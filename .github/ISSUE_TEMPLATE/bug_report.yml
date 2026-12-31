@@ -1,0 +1,31 @@
+name: Bug report
+description: Something hemogoblin did wrong
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened
+      description: What you did, what you expected and what you got.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: hemogoblin's log
+      description: The lines around the problem. Remove anything private.
+      render: text
+  - type: textarea
+    attributes:
+      label: Config
+      description: Your config with paths and addresses changed if you prefer.
+      render: json
+  - type: input
+    attributes:
+      label: GPU and driver
+      placeholder: RTX 3090, driver 580.x
+  - type: input
+    attributes:
+      label: Model servers
+      placeholder: llama.cpp llama-server b1234, vLLM 0.x
+  - type: input
+    attributes:
+      label: hemogoblin commit and Blood version

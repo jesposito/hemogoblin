@@ -1,0 +1,9 @@
+.blood/
+*.dll
+*.exe
+*.exp
+/hemogoblin
+*.lib
+*.o
+*.obj
+*.pdb

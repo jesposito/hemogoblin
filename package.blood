@@ -1,0 +1,15 @@
+/// One GPU, several model servers: loads the model a request names, after stopping the one that
+/// was loaded, and streams the reply through.
+Package {
+    name: "hemogoblin"
+    version: "0.1.0"
+    entry: "hemogoblin.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

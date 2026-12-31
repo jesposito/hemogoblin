@@ -1,0 +1,39 @@
+{
+ "listen": "127.0.0.1",
+ "port": 8091,
+ "home": "voice",
+ "home_after_s": 20,
+ "vram_wait_s": 60,
+ "models": [
+  {
+   "name": "voice",
+   "aliases": ["assistant"],
+   "program": "/opt/llama.cpp/llama-server",
+   "args": ["-m", "/models/small-fast.gguf", "--host", "127.0.0.1", "--port", "5801", "-ngl", "99", "--jinja"],
+   "cwd": "",
+   "upstream": "http://127.0.0.1:5801",
+   "health": "/health",
+   "needs_free_mib": 9000,
+   "start_s": 300,
+   "stop_s": 30,
+   "ttl_s": 0,
+   "drain_s": 10,
+   "linger_s": 45
+  },
+  {
+   "name": "coder",
+   "aliases": [],
+   "program": "/opt/llama.cpp/llama-server",
+   "args": ["-m", "/models/big-slow.gguf", "--host", "127.0.0.1", "--port", "5802", "-ngl", "99", "-c", "65536", "--jinja"],
+   "cwd": "",
+   "upstream": "http://127.0.0.1:5802",
+   "health": "/health",
+   "needs_free_mib": 20000,
+   "start_s": 600,
+   "stop_s": 30,
+   "ttl_s": 300,
+   "drain_s": 180,
+   "linger_s": 0
+  }
+ ]
+}

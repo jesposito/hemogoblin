@@ -1,0 +1,117 @@
+namespace hemogoblin
+
+priv fn model(name: str, alias: str) -> Model {
+    Model {
+        name: name.clone(),
+        aliases: [alias.clone()],
+        program: "/bin/true",
+        args: [],
+        cwd: "",
+        upstream: "http://127.0.0.1:5801",
+        health: "/health",
+        needs_free_mib: 0,
+        start_s: 1,
+        stop_s: 1,
+        ttl_s: 300,
+        drain_s: 10,
+        linger_s: 45,
+    }
+}
+
+priv fn two() -> Config {
+    Config { listen: "127.0.0.1", port: 0, home: "nano", home_after_s: 20, vram_wait_s: 5, models: [model("nano", "voice"), model("coder", "loop")] }
+}
+
+priv fn holder(idx: u64, in_flight: u64, idle_s: u64, linger_s: u64) -> Option<Holder> {
+    .Some(Holder { idx, in_flight, idle_s, linger_s })
+}
+
+test "find matches names and aliases only" {
+    let c = two()
+    assert c.find("nano") == Option<u64>.Some(0)
+    assert c.find("voice") == Option<u64>.Some(0)
+    assert c.find("loop") == Option<u64>.Some(1)
+    assert c.find("gpt-4") is .None
+    assert c.find("") is .None
+}
+
+test "fault names a bad config" {
+    assert two().fault() == ""
+    let no_home = two()
+    no_home.home = "missing"
+    assert no_home.fault().contains("home model")
+    let clash = two()
+    clash.models[1].aliases = ["nano"]
+    assert clash.fault().contains("already taken")
+    let https = two()
+    https.models[0].upstream = "https://x:1"
+    assert https.fault().contains("upstream")
+}
+
+test "a request for the loaded model is served, whatever else is going on" {
+    assert decide(holder(1, 5, 0, 45), 1, 0, 10) == Step.Serve
+}
+
+test "an empty GPU swaps at once" {
+    assert decide(.None, 0, 0, 10) == Step.Swap
+}
+
+test "a busy holder is waited for, then evicted when patience runs out" {
+    assert decide(holder(1, 1, 0, 0), 0, 0, 10) == Step.Wait
+    assert decide(holder(1, 1, 0, 0), 0, 9, 10) == Step.Wait
+    assert decide(holder(1, 1, 0, 0), 0, 10, 10) == Step.Swap
+}
+
+test "a quiet holder past its linger is evicted without waiting" {
+    assert decide(holder(1, 0, 0, 0), 0, 0, 10) == Step.Swap
+    assert decide(holder(0, 0, 45, 45), 1, 0, 180) == Step.Swap
+}
+
+test "a holder inside its linger keeps the GPU until the request's patience ends" {
+    assert decide(holder(0, 0, 10, 45), 1, 0, 180) == Step.Wait
+    assert decide(holder(0, 0, 10, 45), 1, 180, 180) == Step.Swap
+}
+
+test "idle check unloads an expired model but never the home model" {
+    assert idle_step(holder(1, 0, 300, 0), 300, .Some(0), 0, 20) == Idle.Unload
+    assert idle_step(holder(1, 0, 299, 0), 300, .Some(0), 0, 20) == Idle.Keep
+    assert idle_step(holder(1, 1, 900, 0), 300, .Some(0), 0, 20) == Idle.Keep
+    assert idle_step(holder(0, 0, 900, 0), 300, .Some(0), 0, 20) == Idle.Keep
+    assert idle_step(holder(1, 0, 900, 0), 0, .Some(0), 0, 20) == Idle.Keep
+}
+
+test "idle check brings the home model back to an empty GPU" {
+    assert idle_step(.None, 0, .Some(0), 20, 20) == Idle.LoadHome
+    assert idle_step(.None, 0, .Some(0), 19, 20) == Idle.Keep
+    assert idle_step(.None, 0, .None, 999, 20) == Idle.Keep
+}
+
+test "requested_model reads the model field" {
+    assert requested_model(b"{\"messages\":[],\"model\":\"coder\",\"stream\":true}") == Option<str>.Some("coder")
+    assert requested_model(b"{\"messages\":[]}") is .None
+    assert requested_model(b"{\"model\":7}") is .None
+    assert requested_model(b"not json") is .None
+}
+
+test "parse_free_mib reads the first GPU" {
+    assert parse_free_mib("23783\n") == Option<u64>.Some(23783)
+    assert parse_free_mib(" 134 \n 9000\n") == Option<u64>.Some(134)
+    assert parse_free_mib("") is .None
+    assert parse_free_mib("N/A") is .None
+}
+
+test "host_port splits an upstream" {
+    assert host_port("http://127.0.0.1:5801") == Option<(str, u16)>.Some(("127.0.0.1", 5801u16))
+    assert host_port("http://10.0.0.5:18090") == Option<(str, u16)>.Some(("10.0.0.5", 18090u16))
+    assert host_port("https://a:1") is .None
+    assert host_port("http://a") is .None
+    assert host_port("http://a:0") is .None
+    assert host_port("http://a:99999") is .None
+}
+
+test "config round-trips through JSON" {
+    let text = std.json.encode(two())
+    let back: Option<Config> = try std.json.decode<Config>(text)
+    let .Some(c) = back else { assert false; return }
+    assert c.models.len() == 2 && c.home == "nano" && c.models[1].aliases[0] == "loop"
+}

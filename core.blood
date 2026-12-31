@@ -1,0 +1,142 @@
+/// The GPU manager's rules, with no I/O: which model a request means, and when the one model the
+/// GPU holds may be swapped for another. `main.blood` carries these decisions out.
+namespace hemogoblin
+
+/// One model server the manager can start. `program` runs with `args` in `cwd` and must answer
+/// HTTP on `upstream`, returning `200` on `health` once it is loaded.
+@derive(std.Json)
+pub struct Model {
+    pub name: str,
+    pub aliases: Vec<str>,
+    pub program: str,
+    pub args: Vec<str>,
+    pub cwd: str,
+    pub upstream: str,
+    pub health: str,
+    /// Free GPU memory this model needs before it starts. `0` skips the check.
+    pub needs_free_mib: u64,
+    /// Longest wait for `health` to turn `200` after starting.
+    pub start_s: u64,
+    /// Longest wait after SIGTERM before the process group is killed.
+    pub stop_s: u64,
+    /// Unload after this long with no request. `0` keeps it loaded.
+    pub ttl_s: u64,
+    /// How long a request for this model waits for another model to go quiet before evicting it.
+    pub drain_s: u64,
+    /// How long after its last request this model resists eviction by a waiting request.
+    pub linger_s: u64,
+}
+
+@derive(std.Json)
+pub struct Config {
+    /// IPv4 address to listen on, such as `127.0.0.1` or `0.0.0.0`.
+    pub listen: str,
+    pub port: u16,
+    /// Model to load at start and whenever the GPU has sat empty for `home_after_s`. Empty for none.
+    pub home: str,
+    pub home_after_s: u64,
+    /// Longest wait for a stopped model's GPU memory to be returned.
+    pub vram_wait_s: u64,
+    pub models: Vec<Model>,
+}
+
+/// The index of the model called `wanted`, by name or alias.
+pub fn Config.find(c: Config, wanted: str) -> Option<u64> {
+    for i in 0..c.models.len() {
+        if c.models[i].name == wanted || c.models[i].aliases.contains(wanted) { return .Some(i) }
+    }
+    .None
+}
+
+/// What is wrong with `c`, or empty when it can be served.
+pub fn Config.fault(c: Config) -> str {
+    if c.models.len() == 0 { return "no models" }
+    if c.home.len() > 0 && c.find(c.home) is .None { return "home model ${c.home} is not in models" }
+    for i in 0..c.models.len() {
+        let m = c.models[i].name.clone()
+        if m.len() == 0 || c.models[i].program.len() == 0 { return "model $i needs a name and a program" }
+        if !c.models[i].upstream.starts_with("http://") { return "model $m: upstream must start with http://" }
+        if !c.models[i].health.starts_with("/") { return "model $m: health must start with /" }
+        if c.find(m) != Option<u64>.Some(i) { return "model $m: its name is already taken" }
+        for a in 0..c.models[i].aliases.len() {
+            if c.find(c.models[i].aliases[a]) != Option<u64>.Some(i) { return "model $m: alias ${c.models[i].aliases[a]} is already taken" }
+        }
+    }
+    ""
+}
+
+/// What to do with a request for model `want`.
+@derive(Copy, Eq)
+pub enum Step {
+    /// `want` is loaded: send the request.
+    Serve,
+    /// Another model is busy or was just used: look again shortly.
+    Wait,
+    /// Stop whatever is loaded, then start `want`.
+    Swap,
+}
+
+/// The loaded model as a request sees it.
+@derive(Copy)
+pub struct Holder {
+    pub idx: u64,
+    /// Requests it is still answering.
+    pub in_flight: u64,
+    /// Seconds since its last request began or ended.
+    pub idle_s: u64,
+    pub linger_s: u64,
+}
+
+/// A request for `want` that has waited `waited_s` out of its model's `drain_s`. The holder keeps
+/// the GPU while it is answering or inside its linger, until the request's patience runs out.
+pub fn decide(holder: Option<Holder>, want: u64, waited_s: u64, drain_s: u64) -> Step {
+    let .Some(h) = holder else { return Step.Swap }
+    if h.idx == want { return Step.Serve }
+    let holding = h.in_flight > 0 || h.idle_s < h.linger_s
+    if holding && waited_s < drain_s { Step.Wait } else { Step.Swap }
+}
+
+/// What the background check does when no request is asking.
+@derive(Copy, Eq)
+pub enum Idle {
+    Keep,
+    /// The loaded model outlived its `ttl_s`.
+    Unload,
+    /// The GPU is empty and the home model should come back.
+    LoadHome,
+}
+
+pub fn idle_step(holder: Option<Holder>, ttl_s: u64, home: Option<u64>, empty_s: u64, home_after_s: u64) -> Idle {
+    if holder is .Some(h) {
+        let expired = ttl_s > 0 && h.in_flight == 0 && h.idle_s >= ttl_s && home != Option<u64>.Some(h.idx)
+        return if expired { Idle.Unload } else { Idle.Keep }
+    }
+    if home is .Some(_) && empty_s >= home_after_s { Idle.LoadHome } else { Idle.Keep }
+}
+
+/// The `model` a JSON request body names.
+pub fn requested_model(body: [u8]) -> Option<str> {
+    let name: Option<str> = try { std.json.Cursor.new(body).field("model")?.as_str()? }
+    name
+}
+
+/// Megabytes free on the first GPU, from `nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits`.
+pub fn parse_free_mib(out: str) -> Option<u64> {
+    let lines = out.trim().lines()
+    if lines.len() == 0 { return .None }
+    let mib: Option<u64> = try std.num.parse_u64(lines[0].trim())
+    mib
+}
+
+/// `host` and `port` of an `http://host:port` upstream.
+pub fn host_port(upstream: str) -> Option<(str, u16)> {
+    if !upstream.starts_with("http://") { return .None }
+    let rest = upstream[7..upstream.len()]
+    let colon: Option<u64> = try rest.find(":")
+    let .Some(at) = colon else { return .None }
+    let port: Option<u64> = try std.num.parse_u64(rest[at + 1..rest.len()])
+    let .Some(p) = port else { return .None }
+    if at == 0 || p == 0 || p > 65_535 { return .None }
+    let host: str = rest[0..at].clone()
+    .Some((move host, p.to_u16()))
+}

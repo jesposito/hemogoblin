@@ -1,0 +1,16 @@
+# systemd user unit: ~/.config/systemd/user/hemogoblin.service
+[Unit]
+Description=hemogoblin: the one owner of the GPU
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/hemogoblin %h/.config/hemogoblin.json
+Restart=on-failure
+RestartSec=5
+# Stopping the unit signals every model server it started (systemd's default control-group kill),
+# so no model outlives its manager.
+TimeoutStopSec=90
+
+[Install]
+WantedBy=default.target

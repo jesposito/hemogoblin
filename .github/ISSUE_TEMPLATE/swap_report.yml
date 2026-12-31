@@ -1,0 +1,19 @@
+name: Hardware report
+description: Tell us how swapping went on your card, good or bad
+labels: [hardware-report]
+body:
+  - type: input
+    attributes:
+      label: GPU, driver and OS
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Models and servers
+      description: Which model servers, roughly how big, and the needs_free_mib values that worked.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: What you saw
+      description: Load times, stop times, anything surprising. Log lines help.

@@ -1,0 +1,542 @@
+/// `hemogoblin`: the one owner of the GPU. It proxies OpenAI and Anthropic style requests to the
+/// model server each request names, and only ever runs one of them: before a model starts, the
+/// loaded one is stopped and its GPU memory is seen to be free.
+namespace hemogoblin
+
+/// Proxied paths take this id and the ones after it, one each.
+priv const ROUTE_PROXY: u32 = 100
+priv const ROUTE_MODELS: u32 = 2
+priv const ROUTE_HEALTH: u32 = 3
+priv const ROUTE_RUNNING: u32 = 4
+priv const ROUTE_UNLOAD: u32 = 5
+
+priv const NONE: u64 = std.u64.MAX
+priv const SIGTERM: i32 = 15
+priv const MAX_BODY: u64 = 67_108_864
+priv const WORKERS: u64 = 16
+priv const MAX_STREAMS: u64 = 64
+priv const NS: u64 = 1_000_000_000
+/// How often a waiting request, a starting model and the idle check look again.
+priv const POLL_MS: i64 = 250
+priv const IDLE_CHECK_MS: i64 = 2_000
+/// No reply byte for this long ends a proxied request. Long, because a model may think for minutes.
+priv const UPSTREAM_QUIET_MS: u64 = 3_600_000
+/// Request headers passed to the model server. The rest are the proxy's own business.
+priv fn forwarded() -> Vec<str> { ["Content-Type", "Accept", "Authorization", "x-api-key", "anthropic-version", "anthropic-beta"] }
+priv fn proxied_posts() -> Vec<str> { ["/v1/chat/completions", "/v1/completions", "/v1/messages", "/v1/messages/count_tokens", "/v1/embeddings", "/v1/responses"] }
+
+/// Why the program could not start. Reported on stderr with exit code `2`.
+priv struct Stop {
+    message: str,
+}
+
+/// The model server that holds the GPU.
+priv struct Live {
+    idx: u64,
+    child: std.sys.IoChild,
+}
+
+/// What request workers, the reactor and the idle check share.
+priv struct Ctx {
+    cfg: Config,
+    /// The loaded model's process. Held for the whole of a swap, so swaps never overlap.
+    gpu: std.sync.Mutex<Option<Live>>,
+    /// Ids of the requests being streamed from the loaded model.
+    active: std.sync.Mutex<Set<u64>>,
+    /// Index of the model that is loaded and healthy, or `NONE`. For status replies.
+    loaded: std.sync.Atomic<u64>,
+    /// Index of the model being started, or `NONE`.
+    loading: std.sync.Atomic<u64>,
+    /// When a request last began or ended, or the GPU last changed hands.
+    touched_ns: std.sync.Atomic<u64>,
+    stopping: std.sync.Atomic<bool>,
+}
+
+/// Gives the shared state up, killing a model server that is somehow still held.
+priv fn Ctx.close(move ctx: Ctx) needs { std.sys.Process } {
+    let Ctx { cfg: _, gpu, active, loaded: _, loading: _, touched_ns: _, stopping: _ } = move ctx
+    let _ = std.sync.Mutex.into_inner(move active)
+    let left = std.sync.Mutex.into_inner(move gpu)
+    if move left is .Some(live) {
+        let Live { idx: _, child } = move live
+        child.abort()
+    }
+}
+
+priv fn log(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemogoblin: $line")
+}
+
+/// Sleeps `ms`. `false` when the wait was cancelled, so the caller should give up instead of spinning.
+priv fn pause(ms: i64) -> bool needs { std.tasks.Tasks } {
+    let slept: Option<()> = try std.tasks.sleep(std.time.millis(ms))
+    slept is .Some(_)
+}
+
+priv fn Ctx.touch(ctx: Ctx) needs { std.sys.Clock } {
+    ctx.touched_ns.store(std.sys.Clock.now(), std.sync.Ordering.Release)
+}
+
+priv fn Ctx.idle_s(ctx: Ctx) -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let then = ctx.touched_ns.load(std.sync.Ordering.Acquire)
+    if now > then { (now - then) / NS } else { 0 }
+}
+
+priv fn Ctx.in_flight(ctx: Ctx) -> u64 {
+    ctx.active.with { ids => ids.len() }
+}
+
+// The GPU and the model processes
+
+/// Megabytes free on the GPU, or `.None` when `nvidia-smi` cannot say.
+priv fn free_mib() -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    cmd.timeout_ns = 10 * NS
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(o) = out else { return .None }
+    parse_free_mib(o.stdout)
+}
+
+/// Waits until the GPU has `need` MiB free. Empty on success, else why it gave up.
+priv fn await_free(need: u64, wait_s: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if need == 0 { return "" }
+    let start = std.sys.Clock.now()
+    loop {
+        let .Some(free) = free_mib() else { return "nvidia-smi gave no free-memory figure" }
+        if free >= need { return "" }
+        if (std.sys.Clock.now() - start) / NS >= wait_s {
+            return "the GPU has $free MiB free, below the $need MiB this model needs, so something else is holding it"
+        }
+        if !pause(1_000) { return "cancelled while waiting for GPU memory" }
+    }
+}
+
+/// Whether `GET path` on the model server answers `200`.
+priv fn healthy(m: Model) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some((host, port)) = host_port(m.upstream) else { return false }
+    let answer: Option<bool> = try { with_timeout(std.time.millis(3_000)) {
+        let addr = std.sys.SocketAddr.parse_ip(host, port)?
+        let fd = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, std.bytes.of_str("GET ${m.health} HTTP/1.0\r\nHost: $host\r\nConnection: close\r\n\r\n"))?
+        let rx = std.bytes.Bytes.new()
+        while rx.len() < 12 && std.sys.Net.recv_upto(fd, mut rx, 256)? > 0 {}
+        std.bytes.starts_with(rx.view_of(), b"HTTP/1.1 200") || std.bytes.starts_with(rx.view_of(), b"HTTP/1.0 200")
+    } }
+    answer ?? false
+}
+
+/// Sends SIGTERM, gives `child` up to `stop_s` to leave, then kills what is left of its process
+/// group. `true` when it left by itself.
+priv fn end_child(move child: std.sys.IoChild, stop_s: u64) -> bool needs { std.sys.Process } {
+    // A child that is already gone makes this fail, which is the state wanted anyway.
+    let _sent: Option<()> = try std.sys.Process.kill(child.pid().to_u64(), SIGTERM)
+    let left: Option<Option<std.sys.Exit>> = try child.wait_within(stop_s * NS)
+    child.abort()
+    left is .Some(.Some(_))
+}
+
+/// Ends the model server that held the GPU.
+priv fn stop_live(move live: Live, cfg: Config) needs { std.sys.Process, std.sys.Stdio } {
+    let Live { idx, child } = move live
+    let name = cfg.models[idx].name.clone()
+    log("stopping $name (pid ${child.pid()})")
+    if !end_child(move child, cfg.models[idx].stop_s) { log("$name did not leave within ${cfg.models[idx].stop_s} s and was killed") }
+}
+
+/// Starts model `idx` and waits for it to answer healthy. `.Err` says why it did not.
+priv fn start_live(cfg: Config, idx: u64) -> Result<Live, str>
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let m = cfg.models[idx]
+    let cmd = std.sys.command(m.program)
+    cmd.args = m.args.clone()
+    cmd.cwd = m.cwd.clone()
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(cmd, opts)
+    let child: std.sys.IoChild = match move spawned {
+        .Ok(c) => move c,
+        .Err(e) => return .Err("could not start ${m.name}: $e"),
+    }
+    log("starting ${m.name} (pid ${child.pid()})")
+    let start = std.sys.Clock.now()
+    loop {
+        let gone: Option<Option<std.sys.Exit>> = try child.try_wait()
+        if gone is .Some(.Some(exit)) {
+            child.abort()
+            return .Err("${m.name} exited while loading ($exit)")
+        }
+        if healthy(m) {
+            log("${m.name} is ready after ${(std.sys.Clock.now() - start) / NS} s")
+            return .Ok(Live { idx, child: move child })
+        }
+        if (std.sys.Clock.now() - start) / NS >= m.start_s {
+            let _ = end_child(move child, m.stop_s)
+            return .Err("${m.name} was not healthy after ${m.start_s} s")
+        }
+        if !pause(POLL_MS) {
+            child.abort()
+            return .Err("cancelled while ${m.name} was loading")
+        }
+    }
+}
+
+/// Puts `live` in the empty `slot`.
+priv fn hold(mut slot: Option<Live>, move live: Live) needs { std.sys.Process } {
+    let old = std.mem.replace<Option<Live>>(mut slot, .Some(move live))
+    if move old is .Some(stale) {
+        let Live { idx: _, child } = move stale
+        child.abort()
+    }
+}
+
+/// Forgets a model server that ended by itself.
+priv fn reap(ctx: Ctx, mut slot: Option<Live>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let held = std.mem.replace<Option<Live>>(mut slot, .None)
+    let .Some(live) = move held else { return }
+    let Live { idx, child } = move live
+    let gone: Option<Option<std.sys.Exit>> = try child.try_wait()
+    if !(gone is .Some(.Some(_))) {
+        hold(mut slot, Live { idx, child: move child })
+        return
+    }
+    log("${ctx.cfg.models[idx].name} ended by itself")
+    child.abort()
+    ctx.loaded.store(NONE, std.sync.Ordering.Release)
+    ctx.touch()
+}
+
+/// Empties the GPU. The caller holds the `gpu` lock.
+priv fn unload(ctx: Ctx, mut slot: Option<Live>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let held = std.mem.replace<Option<Live>>(mut slot, .None)
+    ctx.loaded.store(NONE, std.sync.Ordering.Release)
+    if move held is .Some(live) { stop_live(move live, ctx.cfg) }
+    ctx.touch()
+}
+
+/// Makes model `want` the only one loaded. Empty on success. The caller holds the `gpu` lock.
+priv fn swap_to(ctx: Ctx, mut slot: Option<Live>, want: u64) -> str
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    unload(ctx, mut slot)
+    let m = ctx.cfg.models[want]
+    let blocked = await_free(m.needs_free_mib, ctx.cfg.vram_wait_s)
+    if blocked.len() > 0 {
+        log("not starting ${m.name}: $blocked")
+        return blocked
+    }
+    ctx.loading.store(want, std.sync.Ordering.Release)
+    let started = start_live(ctx.cfg, want)
+    ctx.loading.store(NONE, std.sync.Ordering.Release)
+    ctx.touch()
+    match move started {
+        .Ok(live) => {
+            hold(mut slot, move live)
+            ctx.loaded.store(want, std.sync.Ordering.Release)
+            ""
+        },
+        .Err(why) => {
+            log(why)
+            why
+        },
+    }
+}
+
+priv fn holder_of(ctx: Ctx, slot: Option<Live>) -> Option<Holder> needs { std.sys.Clock } {
+    let .Some(live) = slot else { return .None }
+    .Some(Holder { idx: live.idx, in_flight: ctx.in_flight(), idle_s: ctx.idle_s(), linger_s: ctx.cfg.models[live.idx].linger_s })
+}
+
+/// How one look at the GPU went for a waiting request.
+priv enum Look {
+    /// The request may be sent.
+    Admitted,
+    /// Look again shortly.
+    Again,
+    Refused(str),
+}
+
+/// Gets model `want` loaded and counts `request` as running on it. Empty on success, else why not.
+priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let start = std.sys.Clock.now()
+    loop {
+        if ctx.stopping.load(std.sync.Ordering.Acquire) { return "hemogoblin is shutting down" }
+        let waited_s = (std.sys.Clock.now() - start) / NS
+        let look: Look = ctx.gpu.with { mut slot =>
+            reap(ctx, mut slot)
+            let look: Look = match decide(holder_of(ctx, slot), want, waited_s, ctx.cfg.models[want].drain_s) {
+                Step.Wait => Look.Again,
+                Step.Serve => Look.Admitted,
+                Step.Swap => {
+                    let why = swap_to(ctx, mut slot, want)
+                    if why.len() == 0 { Look.Admitted } else { Look.Refused(why) }
+                },
+            }
+            // Counted while the lock is held, so no swap can start between the look and the count.
+            if look is Look.Admitted {
+                ctx.active.with { mut ids => { let _ = ids.insert(request) } }
+                ctx.touch()
+            }
+            look
+        }
+        match look {
+            Look.Admitted => return "",
+            Look.Refused(why) => return why,
+            Look.Again => { if !pause(POLL_MS) { return "cancelled while waiting for the GPU" } },
+        }
+    }
+}
+
+/// Unloads a model past its `ttl_s` and brings the home model back to an empty GPU, until told to stop.
+priv fn idle_loop(ctx: Ctx) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let home = if ctx.cfg.home.len() > 0 { ctx.cfg.find(ctx.cfg.home) } else { Option<u64>.None }
+    // The home model loads at once on start, then only after the GPU has sat empty.
+    let first = true
+    while !ctx.stopping.load(std.sync.Ordering.Acquire) {
+        ctx.gpu.with { mut slot =>
+            reap(ctx, mut slot)
+            let holder = holder_of(ctx, slot)
+            let ttl_s: u64 = if holder is .Some(h) { ctx.cfg.models[h.idx].ttl_s } else { 0 }
+            let after_s: u64 = if first { 0 } else { ctx.cfg.home_after_s }
+            match idle_step(holder, ttl_s, home, ctx.idle_s(), after_s) {
+                Idle.Keep => {},
+                Idle.Unload => {
+                    log("unloading an idle model")
+                    unload(ctx, mut slot)
+                },
+                Idle.LoadHome => {
+                    if home is .Some(h) { let _ = swap_to(ctx, mut slot, h) }
+                },
+            }
+        }
+        first = false
+        if !pause(IDLE_CHECK_MS) { break }
+    }
+    ctx.gpu.with { mut slot => unload(ctx, mut slot) }
+}
+
+// HTTP
+
+@derive(std.Json)
+priv struct ModelEntry {
+    id: str,
+    object: str,
+    owned_by: str,
+}
+
+@derive(std.Json)
+priv struct ModelList {
+    object: str,
+    data: Vec<ModelEntry>,
+}
+
+@derive(std.Json)
+priv struct Running {
+    model: str,
+    state: str,
+}
+
+@derive(std.Json)
+priv struct Status {
+    running: Vec<Running>,
+    in_flight: u64,
+    idle_s: u64,
+}
+
+priv fn model_list(cfg: Config) -> ModelList {
+    let data: Vec<ModelEntry> = []
+    for i in 0..cfg.models.len() {
+        data.push(ModelEntry { id: cfg.models[i].name.clone(), object: "model", owned_by: "hemogoblin" })
+        for a in 0..cfg.models[i].aliases.len() {
+            data.push(ModelEntry { id: cfg.models[i].aliases[a].clone(), object: "model", owned_by: "hemogoblin" })
+        }
+    }
+    ModelList { object: "list", data }
+}
+
+priv fn status(ctx: Ctx) -> Status needs { std.sys.Clock } {
+    let running: Vec<Running> = []
+    let loaded = ctx.loaded.load(std.sync.Ordering.Acquire)
+    let loading = ctx.loading.load(std.sync.Ordering.Acquire)
+    if loaded != NONE { running.push(Running { model: ctx.cfg.models[loaded].name.clone(), state: "ready" }) }
+    if loading != NONE { running.push(Running { model: ctx.cfg.models[loading].name.clone(), state: "starting" }) }
+    Status { running, in_flight: ctx.in_flight(), idle_s: ctx.idle_s() }
+}
+
+priv layer Exchange.Front(ctx: Ctx): http.Exchange needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let posts = proxied_posts()
+        for i in 0..posts.len() {
+            b.add_with_plan(http.Method.Post, posts[i], ROUTE_PROXY + i.to_u32(), http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+        }
+        b.add_with_plan(http.Method.Get, "/unload", ROUTE_UNLOAD, http.BodyPlan.Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/running", ROUTE_RUNNING, http.BodyPlan.Discard)?
+    }
+
+    /// Answers on the reactor thread, so nothing here may wait.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_HEALTH { return http.Outcome.Reply(http.Response.text(200u16, "ok")) }
+        if meta.route_id == ROUTE_MODELS { return http.Outcome.Reply(http.Response.json(200u16, model_list(ctx.cfg))) }
+        if meta.route_id == ROUTE_RUNNING { return http.Outcome.Reply(http.Response.json(200u16, status(ctx))) }
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+
+    /// A streamed request ended, however it ended: it no longer holds the model.
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        let was_active: bool = ctx.active.with { mut ids => ids.remove(meta.request_id) }
+        if was_active { ctx.touch() }
+    }
+}
+
+priv fn refusal(status: u16, why: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response.error_json(status, "hemogoblin", why))
+}
+
+/// The same request, addressed to the model server.
+priv fn upstream_request(origin: str, req: http.Request) -> http.ClientRequest fails { http.InvalidHeader, std.Malformed } {
+    let path = std.bytes.to_str(req.path())?
+    let query = std.bytes.to_str(req.query())?
+    let url = if query.is_empty() { "$origin$path" } else { "$origin$path?$query" }
+    let out = http.ClientRequest.new(req.method(), url).with_bytes_body(req.body_bytes().to_vec())
+    let names = forwarded()
+    for i in 0..names.len() {
+        if req.header(names[i]) is .Some(value) { out = out.with_header(names[i], value)? }
+    }
+    out.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: UPSTREAM_QUIET_MS, total_ms: 0, idle_ms: UPSTREAM_QUIET_MS })
+}
+
+/// Runs on a worker, which may wait here for as long as a swap takes.
+priv layer WorkerHandler.Front(ctx: Ctx): http.WorkerHandler
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_UNLOAD {
+            ctx.gpu.with { mut slot => unload(ctx, mut slot) }
+            return http.Outcome.Reply(http.Response.text(200u16, "ok"))
+        }
+        let .Some(name) = requested_model(req.body_bytes()) else { return refusal(400u16, "the request body names no model") }
+        let .Some(want) = ctx.cfg.find(name) else { return refusal(404u16, "no model called $name") }
+        let why = admit(ctx, want, meta.request_id)
+        if why.len() > 0 { return refusal(503u16, why) }
+        let made: Option<http.ClientRequest> = try upstream_request(ctx.cfg.models[want].upstream, req)
+        match move made {
+            .Some(request) => http.Outcome.Pipe { upstream: move request },
+            .None => {
+                let _ = ctx.active.with { mut ids => ids.remove(meta.request_id) }
+                refusal(400u16, "the request could not be forwarded")
+            },
+        }
+    }
+}
+
+priv fn serve(ctx: Ctx) -> u8
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { Stop }
+{
+    let listen: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(ctx.cfg.listen, ctx.cfg.port) catch {
+        _ => fail Stop { message: "listen ${ctx.cfg.listen} is not an IP address" },
+    }
+    let std.sys.IpAddr.V4(ip) = listen.ip() else { fail Stop { message: "listen must be an IPv4 address" } }
+    let limits = http.Config { max_body: MAX_BODY }
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_STREAMS }, workers: WORKERS }) catch {
+        http.WorkerLimitExceeded { requested, limit } => fail Stop { message: "$requested workers is above this host's limit of $limit" },
+    }
+    defer pool.release()
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip.bits(), port: ctx.cfg.port, config: limits, max_conns: MAX_STREAMS + 64 }) catch {
+        e => fail Stop { message: "could not listen on ${ctx.cfg.listen}:${ctx.cfg.port}: $e" },
+    }
+    defer handle.release()
+    log("listening on ${ctx.cfg.listen}:${srv.port()} for ${ctx.cfg.models.len()} models, home ${ctx.cfg.home}")
+    let pipe = http.PipeConfig {
+        client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
+        max_in_flight: MAX_STREAMS,
+    }
+    let fault: str = provide { http.SseHub.None, WorkerHandler.Front(ctx) } {
+        scope {
+            let idle = fork { idle_loop(ctx) }
+            let workers = fork { pool.run() }
+            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
+                provide { tls.Disabled, Exchange.Front(ctx), http.Ticker.None, http.PipeLane.Live(pipe) } {
+                    try {
+                        srv.run()?
+                        ""
+                    } catch {
+                        std.sys.IoError { kind, .. } => "$kind",
+                        e => "$e",
+                    }
+                }
+            }
+            ctx.stopping.store(true, std.sync.Ordering.Release)
+            pool.close()
+            workers.join_ok()
+            idle.join_ok()
+            ended
+        }
+    }
+    if fault.len() > 0 { fail Stop { message: "the server stopped: $fault" } }
+    0
+}
+
+priv fn load_config(path: str) -> Config needs { std.sys.Fs } fails { Stop } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail Stop { message: "could not read $path" },
+    }
+    let cfg: Config = std.json.decode<Config>(text) catch {
+        e => fail Stop { message: "$path is not a valid config: $e" },
+    }
+    let fault = cfg.fault()
+    if fault.len() > 0 { fail Stop { message: "$path: $fault" } }
+    cfg
+}
+
+priv fn run() -> u8
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+    fails { Stop }
+{
+    let args = std.os.args()
+    if args.len() != 1 { fail Stop { message: "usage: hemogoblin CONFIG.json" } }
+    let ctx = Ctx {
+        cfg: load_config(args[0])?,
+        gpu: std.sync.Mutex.new<Option<Live>>(.None),
+        active: std.sync.Mutex.new<Set<u64>>(Set.new()),
+        loaded: std.sync.Atomic.new<u64>(NONE),
+        loading: std.sync.Atomic.new<u64>(NONE),
+        touched_ns: std.sync.Atomic.new<u64>(std.sys.Clock.now()),
+        stopping: std.sync.Atomic.new<bool>(false),
+    }
+    let outcome: Result<u8, Stop> = try serve(ctx)
+    ctx.close()
+    match move outcome {
+        .Ok(code) => code,
+        .Err(stop) => fail stop,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { http.DnsLookup, std.tasks.PoolTasks } {
+        try {
+            provide { http.HostLookup.Cached(300 * NS) } { run()? }
+        } catch {
+            Stop { message } => {
+                std.sys.Stdio.eprintln("hemogoblin: $message")
+                2
+            },
+            _ => {
+                std.sys.Stdio.eprintln("hemogoblin: could not start the host cache")
+                2
+            },
+        }
+    }
+}
