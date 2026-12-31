@@ -1,0 +1,41 @@
+pair,what,files,model,hemogoblin_s,hemogoblin_loaded,llamacpp_best_s,llamacpp_best_mode,llamacpp_defaults_s,times_faster_than_best
+qwen38-gemma26,load,cached,Qwen3.8 27B,1.73,whole model loaded,2.84,mmap,3.05,1.64
+qwen38-gemma26,first switch,cached,Gemma 4 26B A4B,1.73,whole model loaded,3.01,none,3.19,1.74
+qwen38-gemma26,switch,cached,Qwen3.8 27B,1.56 (1.56 to 1.59),whole model loaded,3.04 (3.03 to 3.07),mmap,3.24 (3.24 to 3.25),1.94
+qwen38-gemma26,switch,cached,Gemma 4 26B A4B,1.67 (1.67 to 1.68),whole model loaded,2.94 (2.86 to 2.95),none,3.19 (3.19 to 3.21),1.76
+qwen38-gemma26,load,cold,Qwen3.8 27B,4.63 (4.63 to 4.77),whole model loaded,5.61 (5.60 to 5.67),dio,13.07,1.21
+qwen38-gemma26,switch,cold,Gemma 4 26B A4B,5.77 (5.75 to 5.89),whole model loaded,6.17 (6.16 to 6.18),dio,13.18,1.07
+qwen38-gemma26,load,cold,Gemma 4 26B A4B,5.81 (5.78 to 5.87),whole model loaded,5.96 (5.94 to 6.02),dio,13.68,1.03
+qwen38-gemma26,switch,cold,Qwen3.8 27B,4.63 (4.61 to 4.79),whole model loaded,5.85 (5.85 to 5.90),dio,13.09,1.27
+ornith-gemma26,load,cached,Ornith 1.5 9B,0.63,whole model loaded,1.21,mmap,1.44,1.92
+ornith-gemma26,first switch,cached,Gemma 4 26B A4B,1.85,whole model loaded,3.00,none,3.27,1.62
+ornith-gemma26,switch,cached,Ornith 1.5 9B,0.56 (0.56 to 0.56),whole model loaded,1.44 (1.43 to 1.45),mmap,1.65 (1.63 to 1.67),2.58
+ornith-gemma26,switch,cached,Gemma 4 26B A4B,0.66 (0.64 to 0.67),6.6 GB came back,2.96 (2.82 to 3.03),none,3.28 (3.26 to 3.28),4.48
+ornith-gemma26,load,cold,Ornith 1.5 9B,1.64 (1.63 to 1.65),whole model loaded,2.37 (2.34 to 2.39),dio,4.94,1.45
+ornith-gemma26,switch,cold,Gemma 4 26B A4B,5.78 (5.77 to 5.92),whole model loaded,6.14 (6.13 to 6.20),dio,14.81,1.06
+ornith-gemma26,load,cold,Gemma 4 26B A4B,5.81 (5.78 to 5.84),whole model loaded,6.02 (6.01 to 6.13),dio,14.15,1.04
+ornith-gemma26,switch,cold,Ornith 1.5 9B,1.59 (1.59 to 1.62),whole model loaded,2.61 (2.59 to 2.62),dio,5.80,1.64
+qwen3-qwen35,load,cached,Qwen3 4B,0.37,whole model loaded,0.69,mmap,0.83,1.88
+qwen3-qwen35,first switch,cached,Qwen3.5 9B,0.59,whole model loaded,1.22,mmap,1.43,2.05
+qwen3-qwen35,switch,cached,Qwen3 4B,0.03 (0.03 to 0.03),nothing loaded,0.01 (0.01 to 0.01),mmap,0.01 (0.01 to 0.01),0.32
+qwen3-qwen35,switch,cached,Qwen3.5 9B,0.02 (0.02 to 0.02),nothing loaded,0.04 (0.04 to 0.04),mmap,0.05 (0.05 to 0.05),2.16
+qwen3-qwen35,load,cold,Qwen3 4B,0.79 (0.79 to 0.79),whole model loaded,1.34 (1.32 to 1.35),dio,2.16,1.70
+qwen3-qwen35,switch,cold,Qwen3.5 9B,1.60 (1.60 to 1.60),whole model loaded,2.32 (2.32 to 2.33),dio,4.58,1.45
+qwen3-qwen35,load,cold,Qwen3.5 9B,1.64 (1.64 to 1.64),whole model loaded,2.33 (2.32 to 2.33),dio,4.85,1.42
+qwen3-qwen35,switch,cold,Qwen3 4B,0.75 (0.75 to 0.75),whole model loaded,1.31 (1.30 to 1.33),dio,2.14,1.74
+muse-inkling,load,cached,Muse Glimmer 1.5 30B,1.74,whole model loaded,2.87,mmap,3.04,1.65
+muse-inkling,first switch,cached,Inkling 2 Mini,1.97,whole model loaded,3.07,mmap,3.33,1.56
+muse-inkling,switch,cached,Muse Glimmer 1.5 30B,1.63 (1.63 to 1.63),whole model loaded,2.94 (2.94 to 2.99),mmap,3.21 (3.21 to 3.22),1.81
+muse-inkling,switch,cached,Inkling 2 Mini,1.94 (1.94 to 1.94),16.4 GB came back,2.98 (2.97 to 2.98),mmap,3.28 (3.27 to 3.28),1.54
+muse-inkling,load,cold,Muse Glimmer 1.5 30B,4.61 (4.60 to 4.61),whole model loaded,5.54 (5.51 to 5.54),dio,11.74,1.20
+muse-inkling,switch,cold,Inkling 2 Mini,5.08 (5.07 to 5.08),whole model loaded,5.96 (5.96 to 5.98),dio,12.81,1.17
+muse-inkling,load,cold,Inkling 2 Mini,5.07 (5.07 to 5.08),whole model loaded,5.74 (5.73 to 5.77),dio,12.53,1.13
+muse-inkling,switch,cold,Muse Glimmer 1.5 30B,4.58 (4.58 to 4.59),whole model loaded,5.74 (5.72 to 5.75),dio,12.49,1.25
+gemma12-muse,load,cached,Gemma 4 12B,0.94,whole model loaded,1.58,mmap,1.92,1.68
+gemma12-muse,first switch,cached,Muse Glimmer 1.5 30B,1.74,whole model loaded,2.88,mmap,3.52,1.66
+gemma12-muse,switch,cached,Gemma 4 12B,0.83 (0.79 to 0.84),whole model loaded,1.86 (1.78 to 1.87),mmap,2.12 (2.09 to 2.58),2.25
+gemma12-muse,switch,cached,Muse Glimmer 1.5 30B,1.09 (1.05 to 1.11),9.2 GB came back,2.97 (2.94 to 3.01),mmap,3.19 (3.14 to 3.24),2.71
+gemma12-muse,load,cold,Gemma 4 12B,3.18 (3.17 to 3.21),whole model loaded,3.05 (3.04 to 3.06),dio,5.87,0.96
+gemma12-muse,switch,cold,Muse Glimmer 1.5 30B,4.58 (4.57 to 5.25),whole model loaded,5.71 (5.71 to 5.72),dio,13.62,1.25
+gemma12-muse,load,cold,Muse Glimmer 1.5 30B,4.61 (4.61 to 4.64),whole model loaded,5.53 (5.53 to 5.56),dio,12.28,1.20
+gemma12-muse,switch,cold,Gemma 4 12B,3.15 (3.14 to 3.17),whole model loaded,3.28 (3.27 to 3.33),dio,6.61,1.04

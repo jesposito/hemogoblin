@@ -1,0 +1,127 @@
+model,file,prompt_tokens,engine,trial,read_tokens_per_s,write_tokens_per_s,hemogoblin_build
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,hemogoblin,1,8873,213.1,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,hemogoblin,2,8814,213.3,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,hemogoblin,3,8833,213.5,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,"llama.cpp, defaults",1,6150,206.3,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,"llama.cpp, defaults",2,6298,204.7,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,"llama.cpp, defaults",3,6381,207.0,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",1,8692,207.3,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",2,7899,206.9,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",3,8666,207.3,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,hemogoblin,1,8238,184.8,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,hemogoblin,2,8222,184.3,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,hemogoblin,3,8189,184.6,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,"llama.cpp, defaults",1,6306,184.3,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,"llama.cpp, defaults",2,6415,185.2,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,"llama.cpp, defaults",3,6438,185.4,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",1,8011,185.6,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",2,8390,185.1,3ed917eb7c039884
+Qwen3 4B,Qwen3-4B-Instruct-2507-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",3,8184,186.0,3ed917eb7c039884
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,hemogoblin,1,4208,132.5,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,hemogoblin,2,4227,132.6,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,hemogoblin,3,4222,132.5,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,"llama.cpp, defaults",1,3948,134.6,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,"llama.cpp, defaults",2,3938,134.1,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,"llama.cpp, defaults",3,3811,134.1,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",1,4115,133.9,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",2,3977,133.0,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",3,4125,134.0,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,hemogoblin,1,4395,127.6,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,hemogoblin,2,4389,127.7,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,hemogoblin,3,4391,127.4,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,"llama.cpp, defaults",1,4656,131.3,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,"llama.cpp, defaults",2,4517,131.1,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,"llama.cpp, defaults",3,4649,131.3,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",1,4862,131.1,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",2,4808,131.1,0d3abc8111faa3fc
+Qwen3.5 9B,Qwen3.5-9B-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",3,4850,131.3,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,hemogoblin,1,4116,135.6,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,hemogoblin,2,4140,135.6,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,hemogoblin,3,4134,135.7,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,"llama.cpp, defaults",1,3802,133.5,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,"llama.cpp, defaults",2,3855,136.5,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,"llama.cpp, defaults",3,3933,136.5,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",1,3916,136.2,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",2,3915,136.3,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",3,4075,136.4,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,hemogoblin,1,4325,131.2,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,hemogoblin,2,4317,131.0,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,hemogoblin,3,4316,130.8,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,"llama.cpp, defaults",1,4541,133.4,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,"llama.cpp, defaults",2,4607,133.4,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,"llama.cpp, defaults",3,4556,133.1,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",1,4814,133.4,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",2,4829,132.9,0d3abc8111faa3fc
+Ornith 1.5 9B,Ornith-1.5-9B-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",3,4748,133.4,0d3abc8111faa3fc
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,hemogoblin,1,3060,90.5,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,hemogoblin,2,3061,90.4,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,hemogoblin,3,3057,90.3,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,"llama.cpp, defaults",1,1984,86.9,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,"llama.cpp, defaults",2,1903,86.3,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,"llama.cpp, defaults",3,1979,87.0,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",1,2102,86.7,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",2,2144,86.9,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",3,2091,87.1,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,hemogoblin,1,3106,87.9,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,hemogoblin,2,3098,87.8,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,hemogoblin,3,3092,87.7,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,"llama.cpp, defaults",1,2720,85.2,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,"llama.cpp, defaults",2,2713,85.4,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,"llama.cpp, defaults",3,2721,85.0,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",1,2795,85.2,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",2,2783,85.2,78243b728440d742
+Gemma 4 12B,gemma-4-12b-it-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",3,2793,85.1,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,hemogoblin,1,5164,152.3,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,hemogoblin,2,5195,152.2,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,hemogoblin,3,5224,152.0,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,"llama.cpp, defaults",1,2920,138.4,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,"llama.cpp, defaults",2,2815,138.7,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,"llama.cpp, defaults",3,2865,137.9,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",1,3235,141.2,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",2,3205,140.6,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",3,3265,140.8,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,hemogoblin,1,5641,147.5,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,hemogoblin,2,5648,147.0,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,hemogoblin,3,5654,147.4,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,"llama.cpp, defaults",1,4402,137.2,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,"llama.cpp, defaults",2,4514,137.3,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,"llama.cpp, defaults",3,4520,137.1,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",1,4622,137.3,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",2,4763,137.5,78243b728440d742
+Gemma 4 26B A4B,gemma-4-26B-A4B-it-UD-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",3,4701,137.8,78243b728440d742
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,hemogoblin,1,1383,47.0,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,hemogoblin,2,1381,47.0,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,hemogoblin,3,1377,46.9,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,"llama.cpp, defaults",1,1327,48.1,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,"llama.cpp, defaults",2,1345,48.0,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,"llama.cpp, defaults",3,1328,48.0,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",1,1376,48.0,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",2,1375,48.0,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,1124,"llama.cpp, --cache-ram 0",3,1355,47.9,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,hemogoblin,1,1427,45.4,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,hemogoblin,2,1425,45.4,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,hemogoblin,3,1423,45.4,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,"llama.cpp, defaults",1,1538,47.3,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,"llama.cpp, defaults",2,1545,47.3,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,"llama.cpp, defaults",3,1535,47.2,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",1,1589,47.3,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",2,1584,47.2,0d3abc8111faa3fc
+Qwen3.8 27B,Qwen3.8-27B-UD-Q4_K_M.gguf,4096,"llama.cpp, --cache-ram 0",3,1586,47.3,0d3abc8111faa3fc
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,hemogoblin,1,1530,51.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,hemogoblin,2,1528,51.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,hemogoblin,3,1525,51.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,"llama.cpp, defaults",1,1504,50.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,"llama.cpp, defaults",2,1506,50.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,"llama.cpp, defaults",3,1512,50.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,"llama.cpp, --cache-ram 0",1,1529,50.2,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,"llama.cpp, --cache-ram 0",2,1537,50.1,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,1124,"llama.cpp, --cache-ram 0",3,1509,50.0,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,hemogoblin,1,1558,50.1,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,hemogoblin,2,1553,50.1,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,hemogoblin,3,1548,50.0,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,"llama.cpp, defaults",1,1557,49.6,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,"llama.cpp, defaults",2,1561,49.5,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,"llama.cpp, defaults",3,1561,49.5,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,"llama.cpp, --cache-ram 0",1,1572,49.6,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,"llama.cpp, --cache-ram 0",2,1572,49.5,78243b728440d742
+Muse Glimmer 1.5 30B,Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf,4096,"llama.cpp, --cache-ram 0",3,1571,49.5,78243b728440d742

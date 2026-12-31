@@ -1,0 +1,29 @@
+{
+  "listen": "127.0.0.1",
+  "port": 49380,
+  "home": "",
+  "home_after_s": 0,
+  "vram_wait_s": 60,
+  "models": [
+    {
+      "name": "small",
+      "aliases": [],
+      "program": "./engine/hemogoblin-server",
+      "args": [
+        "--port", "49385",
+        "--threads", "2",
+        "--context", "512",
+        "small=engine/models/SmolLM2-135M-Instruct-Q8_0.gguf"
+      ],
+      "cwd": "",
+      "upstream": "http://127.0.0.1:49385",
+      "health": "/health",
+      "needs_free_mib": 0,
+      "start_s": 45,
+      "stop_s": 5,
+      "ttl_s": 0,
+      "drain_s": 10,
+      "linger_s": 0
+    }
+  ]
+}
