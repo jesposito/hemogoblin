@@ -36,13 +36,41 @@ priv struct Live {
     child: std.sys.IoChild,
 }
 
+/// Which proxied requests hold the loaded model.
+priv struct Flights {
+    /// Ids being streamed from the loaded model.
+    active: Set<u64> = Set.new(),
+    /// Ids whose client left before a worker admitted them, with when. A worker that finds its id
+    /// here must not count it: nothing would ever uncount it.
+    gone: Map<u64, u64> = Map.new(),
+}
+
+/// How long a `gone` id is kept. Longer than any request can wait for the GPU.
+priv const GONE_KEEP_NS: u64 = 7_200 * NS
+
+/// Records that `request` ended. `true` when it was streaming.
+priv fn Flights.close(mut f: Flights, request: u64, proxied: bool, now: u64) -> bool {
+    if f.active.remove(request) { return true }
+    if proxied {
+        if f.gone.len() >= 256 { f.gone.retain { _id, at => now - at < GONE_KEEP_NS } }
+        f.gone.insert(request, now)
+    }
+    false
+}
+
+/// Counts `request` as streaming, unless its client already left.
+priv fn Flights.admit(mut f: Flights, request: u64) -> bool {
+    if f.gone.remove(request) is .Some(_) { return false }
+    let _ = f.active.insert(request)
+    true
+}
+
 /// What request workers, the reactor and the idle check share.
 priv struct Ctx {
     cfg: Config,
     /// The loaded model's process. Held for the whole of a swap, so swaps never overlap.
     gpu: std.sync.Mutex<Option<Live>>,
-    /// Ids of the requests being streamed from the loaded model.
-    active: std.sync.Mutex<Set<u64>>,
+    flights: std.sync.Mutex<Flights>,
     /// Index of the model that is loaded and healthy, or `NONE`. For status replies.
     loaded: std.sync.Atomic<u64>,
     /// Index of the model being started, or `NONE`.
@@ -54,8 +82,8 @@ priv struct Ctx {
 
 /// Gives the shared state up, killing a model server that is somehow still held.
 priv fn Ctx.close(move ctx: Ctx) needs { std.sys.Process } {
-    let Ctx { cfg: _, gpu, active, loaded: _, loading: _, touched_ns: _, stopping: _ } = move ctx
-    let _ = std.sync.Mutex.into_inner(move active)
+    let Ctx { cfg: _, gpu, flights, loaded: _, loading: _, touched_ns: _, stopping: _ } = move ctx
+    let _ = std.sync.Mutex.into_inner(move flights)
     let left = std.sync.Mutex.into_inner(move gpu)
     if move left is .Some(live) {
         let Live { idx: _, child } = move live
@@ -84,7 +112,7 @@ priv fn Ctx.idle_s(ctx: Ctx) -> u64 needs { std.sys.Clock } {
 }
 
 priv fn Ctx.in_flight(ctx: Ctx) -> u64 {
-    ctx.active.with { ids => ids.len() }
+    ctx.flights.with { f => f.active.len() }
 }
 
 // The GPU and the model processes
@@ -284,10 +312,12 @@ priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
             }
             // Counted while the lock is held, so no swap can start between the look and the count.
             if look is Look.Admitted {
-                ctx.active.with { mut ids => { let _ = ids.insert(request) } }
                 ctx.touch()
+                let counted: bool = ctx.flights.with { mut f => f.admit(request) }
+                if counted { look } else { Look.Refused("the client went away") }
+            } else {
+                look
             }
-            look
         }
         match look {
             Look.Admitted => return "",
@@ -395,8 +425,21 @@ priv layer Exchange.Front(ctx: Ctx): http.Exchange needs { std.sys.Clock } {
 
     /// A streamed request ended, however it ended: it no longer holds the model.
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        let was_active: bool = ctx.active.with { mut ids => ids.remove(meta.request_id) }
-        if was_active { ctx.touch() }
+        let now = std.sys.Clock.now()
+        let was_streaming: bool = ctx.flights.with { mut f => f.close(meta.request_id, meta.route_id >= ROUTE_PROXY, now) }
+        if was_streaming { ctx.touch() }
+    }
+}
+
+/// Stops the server when a watched signal has arrived.
+priv layer Ticker.Signals(watcher: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals, std.sys.Stdio } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let got: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(watcher)
+        if got is .Some(.Some(_)) {
+            log("signal received, shutting down")
+            return http.TickAction.Stop
+        }
+        http.TickAction.Continue
     }
 }
 
@@ -434,7 +477,7 @@ priv layer WorkerHandler.Front(ctx: Ctx): http.WorkerHandler
         match move made {
             .Some(request) => http.Outcome.Pipe { upstream: move request },
             .None => {
-                let _ = ctx.active.with { mut ids => ids.remove(meta.request_id) }
+                let _ = ctx.flights.with { mut f => f.active.remove(meta.request_id) }
                 refusal(400u16, "the request could not be forwarded")
             },
         }
@@ -442,7 +485,7 @@ priv layer WorkerHandler.Front(ctx: Ctx): http.WorkerHandler
 }
 
 priv fn serve(ctx: Ctx) -> u8
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.tasks.Tasks }
     fails { Stop }
 {
     let listen: std.sys.SocketAddr = std.sys.SocketAddr.parse_ip(ctx.cfg.listen, ctx.cfg.port) catch {
@@ -454,8 +497,16 @@ priv fn serve(ctx: Ctx) -> u8
         http.WorkerLimitExceeded { requested, limit } => fail Stop { message: "$requested workers is above this host's limit of $limit" },
     }
     defer pool.release()
-    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip.bits(), port: ctx.cfg.port, config: limits, max_conns: MAX_STREAMS + 64 }) catch {
-        e => fail Stop { message: "could not listen on ${ctx.cfg.listen}:${ctx.cfg.port}: $e" },
+    // Opened before any task starts, so every thread inherits the blocked signals. The reactor's
+    // tick reads them: SIGTERM or Ctrl-C drains the server, and the idle loop then stops the model.
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch {
+        e => fail Stop { message: "could not watch for SIGTERM: $e" },
+    }
+    let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: ip.bits(), port: ctx.cfg.port, config: limits, max_conns: MAX_STREAMS + 64, tick_ms: .Some(500) }) catch {
+        e => {
+            let _closed: Option<()> = try std.sys.Signals.close(move signals)
+            fail Stop { message: "could not listen on ${ctx.cfg.listen}:${ctx.cfg.port}: $e" }
+        },
     }
     defer handle.release()
     log("listening on ${ctx.cfg.listen}:${srv.port()} for ${ctx.cfg.models.len()} models, home ${ctx.cfg.home}")
@@ -468,7 +519,7 @@ priv fn serve(ctx: Ctx) -> u8
             let idle = fork { idle_loop(ctx) }
             let workers = fork { pool.run() }
             let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { tls.Disabled, Exchange.Front(ctx), http.Ticker.None, http.PipeLane.Live(pipe) } {
+                provide { tls.Disabled, Exchange.Front(ctx), Ticker.Signals(signals), http.PipeLane.Live(pipe) } {
                     try {
                         srv.run()?
                         ""
@@ -485,6 +536,7 @@ priv fn serve(ctx: Ctx) -> u8
             ended
         }
     }
+    let _closed: Option<()> = try std.sys.Signals.close(move signals)
     if fault.len() > 0 { fail Stop { message: "the server stopped: $fault" } }
     0
 }
@@ -502,7 +554,7 @@ priv fn load_config(path: str) -> Config needs { std.sys.Fs } fails { Stop } {
 }
 
 priv fn run() -> u8
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
     fails { Stop }
 {
     let args = std.os.args()
@@ -510,7 +562,7 @@ priv fn run() -> u8
     let ctx = Ctx {
         cfg: load_config(args[0])?,
         gpu: std.sync.Mutex.new<Option<Live>>(.None),
-        active: std.sync.Mutex.new<Set<u64>>(Set.new()),
+        flights: std.sync.Mutex.new<Flights>(Flights {}),
         loaded: std.sync.Atomic.new<u64>(NONE),
         loading: std.sync.Atomic.new<u64>(NONE),
         touched_ns: std.sync.Atomic.new<u64>(std.sys.Clock.now()),

@@ -149,11 +149,6 @@ What is not there yet:
 - **Linux only** in practice. Nothing else has been tried.
 - **A killed stream is not retried.** When a higher-priority model evicts a busy one, that client's
   request ends early and the client must send it again.
-- **Run it under systemd for now.** hemogoblin does not handle SIGINT or SIGTERM itself yet, so
-  stopped with Ctrl-C it can leave a model server running. Under systemd the unit's control group
-  takes the model servers down with it.
-- **A request cancelled while it waits for a swap can be miscounted** as still running, which stops
-  that model from unloading when idle until hemogoblin restarts. A fix is in progress.
 - No request rewriting, metrics, web UI or per-request keep-alive.
 
 ## How it compares
