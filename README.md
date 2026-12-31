@@ -125,7 +125,8 @@ calculate.
 |---|---|
 | `POST /v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`, `/v1/embeddings`, `/v1/responses` | Loads the model the body names, then proxies. |
 | `GET /v1/models` | Every name and alias in the config. |
-| `GET /running` | What is loaded or starting, how many requests are streaming, seconds idle. |
+| `GET /running` | What is loaded or starting, how many requests are streaming, seconds idle, and the home model. |
+| `POST /home` | Chooses the model that loads itself into an empty GPU: `{"model": "coder"}` for on, `{"model": ""}` for off. Lasts until hemogoblin restarts, then the config decides again. |
 | `GET /unload` | Empties the GPU now. The home model returns after `home_after_s`. |
 | `GET /health` | `200 ok` when hemogoblin itself is up. |
 

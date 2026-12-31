@@ -9,6 +9,7 @@ priv const ROUTE_MODELS: u32 = 2
 priv const ROUTE_HEALTH: u32 = 3
 priv const ROUTE_RUNNING: u32 = 4
 priv const ROUTE_UNLOAD: u32 = 5
+priv const ROUTE_HOME: u32 = 6
 
 priv const NONE: u64 = std.u64.MAX
 priv const SIGTERM: i32 = 15
@@ -75,14 +76,21 @@ priv struct Ctx {
     loaded: std.sync.Atomic<u64>,
     /// Index of the model being started, or `NONE`.
     loading: std.sync.Atomic<u64>,
+    /// Index of the model that loads itself into an empty GPU, or `NONE`. `POST /home` changes it.
+    home: std.sync.Atomic<u64>,
     /// When a request last began or ended, or the GPU last changed hands.
     touched_ns: std.sync.Atomic<u64>,
     stopping: std.sync.Atomic<bool>,
 }
 
+priv fn Ctx.home_model(ctx: Ctx) -> Option<u64> {
+    let h = ctx.home.load(std.sync.Ordering.Acquire)
+    if h == NONE { .None } else { .Some(h) }
+}
+
 /// Gives the shared state up, killing a model server that is somehow still held.
 priv fn Ctx.close(move ctx: Ctx) needs { std.sys.Process } {
-    let Ctx { cfg: _, gpu, flights, loaded: _, loading: _, touched_ns: _, stopping: _ } = move ctx
+    let Ctx { cfg: _, gpu, flights, loaded: _, loading: _, home: _, touched_ns: _, stopping: _ } = move ctx
     let _ = std.sync.Mutex.into_inner(move flights)
     let left = std.sync.Mutex.into_inner(move gpu)
     if move left is .Some(live) {
@@ -329,13 +337,13 @@ priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
 
 /// Unloads a model past its `ttl_s` and brings the home model back to an empty GPU, until told to stop.
 priv fn idle_loop(ctx: Ctx) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
-    let home = if ctx.cfg.home.len() > 0 { ctx.cfg.find(ctx.cfg.home) } else { Option<u64>.None }
     // The home model loads at once on start, then only after the GPU has sat empty.
     let first = true
     while !ctx.stopping.load(std.sync.Ordering.Acquire) {
         ctx.gpu.with { mut slot =>
             reap(ctx, mut slot)
             let holder = holder_of(ctx, slot)
+            let home = ctx.home_model()
             let ttl_s: u64 = if holder is .Some(h) { ctx.cfg.models[h.idx].ttl_s } else { 0 }
             let after_s: u64 = if first { 0 } else { ctx.cfg.home_after_s }
             match idle_step(holder, ttl_s, home, ctx.idle_s(), after_s) {
@@ -381,6 +389,8 @@ priv struct Status {
     running: Vec<Running>,
     in_flight: u64,
     idle_s: u64,
+    /// The model that loads itself into an empty GPU, or empty.
+    home: str,
 }
 
 priv fn model_list(cfg: Config) -> ModelList {
@@ -400,7 +410,8 @@ priv fn status(ctx: Ctx) -> Status needs { std.sys.Clock } {
     let loading = ctx.loading.load(std.sync.Ordering.Acquire)
     if loaded != NONE { running.push(Running { model: ctx.cfg.models[loaded].name.clone(), state: "ready" }) }
     if loading != NONE { running.push(Running { model: ctx.cfg.models[loading].name.clone(), state: "starting" }) }
-    Status { running, in_flight: ctx.in_flight(), idle_s: ctx.idle_s() }
+    let home: str = if ctx.home_model() is .Some(h) { ctx.cfg.models[h].name.clone() } else { "" }
+    Status { running, in_flight: ctx.in_flight(), idle_s: ctx.idle_s(), home }
 }
 
 priv layer Exchange.Front(ctx: Ctx): http.Exchange needs { std.sys.Clock } {
@@ -409,6 +420,7 @@ priv layer Exchange.Front(ctx: Ctx): http.Exchange needs { std.sys.Clock } {
         for i in 0..posts.len() {
             b.add_with_plan(http.Method.Post, posts[i], ROUTE_PROXY + i.to_u32(), http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
         }
+        b.add_with_plan(http.Method.Post, "/home", ROUTE_HOME, http.BodyPlan.Worker { max_bytes: .Some(4096) })?
         b.add_with_plan(http.Method.Get, "/unload", ROUTE_UNLOAD, http.BodyPlan.Worker { max_bytes: .Some(0) })?
         b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
@@ -470,7 +482,15 @@ priv layer WorkerHandler.Front(ctx: Ctx): http.WorkerHandler
             return http.Outcome.Reply(http.Response.text(200u16, "ok"))
         }
         let .Some(name) = requested_model(req.body_bytes()) else { return refusal(400u16, "the request body names no model") }
+        if meta.route_id == ROUTE_HOME && name.is_empty() {
+            ctx.home.store(NONE, std.sync.Ordering.Release)
+            return http.Outcome.Reply(http.Response.json(200u16, status(ctx)))
+        }
         let .Some(want) = ctx.cfg.find(name) else { return refusal(404u16, "no model called $name") }
+        if meta.route_id == ROUTE_HOME {
+            ctx.home.store(want, std.sync.Ordering.Release)
+            return http.Outcome.Reply(http.Response.json(200u16, status(ctx)))
+        }
         let why = admit(ctx, want, meta.request_id)
         if why.len() > 0 { return refusal(503u16, why) }
         let made: Option<http.ClientRequest> = try upstream_request(ctx.cfg.models[want].upstream, req)
@@ -559,12 +579,15 @@ priv fn run() -> u8
 {
     let args = std.os.args()
     if args.len() != 1 { fail Stop { message: "usage: hemogoblin CONFIG.json" } }
+    let cfg = load_config(args[0])?
+    let home: u64 = if cfg.home.len() > 0 && cfg.find(cfg.home) is .Some(h) { h } else { NONE }
     let ctx = Ctx {
-        cfg: load_config(args[0])?,
+        cfg,
         gpu: std.sync.Mutex.new<Option<Live>>(.None),
         flights: std.sync.Mutex.new<Flights>(Flights {}),
         loaded: std.sync.Atomic.new<u64>(NONE),
         loading: std.sync.Atomic.new<u64>(NONE),
+        home: std.sync.Atomic.new<u64>(home),
         touched_ns: std.sync.Atomic.new<u64>(std.sys.Clock.now()),
         stopping: std.sync.Atomic.new<bool>(false),
     }
