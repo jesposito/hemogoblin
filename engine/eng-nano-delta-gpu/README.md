@@ -11,9 +11,15 @@ cache.eval(mut s, slot, sequence, layer, x, out, tokens)?
 
 Here `w` is the bound `nano.Gdp` in the block's mixer. `x` and `out` are `eng_gpu.DevicePtr<f32>` with at least `tokens * m.embed` values each, token-major. `capacity` is the maximum tokens per call. `cache.reset(slot, sequence)?` and `cache.reset_sequence(sequence)?` clear state on the next evaluation. Each slot and sequence advances independently.
 
+## Saving a sequence
+
+Use `cache.snapshot_bytes(sequence)` for the payload budget. With no verification pending, `cache.snapshot(mut s, sequence)?` captures every active slot's convolution history and matrix in host memory. Call `cache.validate(sequence, saved)?` on every component before restoring with `cache.restore(mut s, sequence, saved)?`. The caller checks model identity. The batch capacity and target sequence number may change. Compare raw payload bits with `saved.same(other)` and clear each owned copy with `saved.wipe()`.
+
+`cache.wipe(mut s)?` invalidates all sequences and queues zeros over every cache and scratch allocation. The model owner synchronizes the session after clearing all components and closes it if clearing fails. Uploaded weights remain resident. Host snapshots and driver transfer buffers require separate erasure.
+
 ## Computation
 
-The layer preserves the GGUF encoding of each projection. Adjacent input matrices with the same encoding share storage. At one token, `eng_gpu.Session.project_many` reads up to five of these matrices in one launch. Every GDP block in the target fits, including blocks with different Q, K, V, gate and control encodings. This gives three launches per block for the default decode path, covering input projections, the recurrent update and the output projection. Longer batches use the driver's regular batched projections.
+The layer preserves the GGUF encoding of each projection. Adjacent input matrices with the same encoding share storage. For one token with aligned input, `eng_gpu.Session.vector_many` reads up to five of these matrices in one launch. Every GDP block in the target fits, including blocks with different Q, K, V, gate and control encodings. This gives three launches per block for the default decode path, covering input projections, the recurrent update and the output projection. In the default mode, each larger batch uses the same reduction order as one token. Aligned batches use `vector_rows` for both inputs and output. Unaligned input uses `project_many` for one token and `batched_rows` with warp reduction for several. This keeps the replay of a partially accepted batch exact.
 
 Pass `true` as the optional last argument of `Cache.eval` to use reduced-precision activations on devices with compute capability 8.0 or later. The default is `false`. Both input and output matrices use `fast_rows` when `eng_gpu.supports_fast_rows(kind, k, tokens)` permits it. Other projections use the F32 product, including the BF16 alpha and beta matrices. The recurrent calculation and state stay in F32. GDP has no BF16 attention cache. The reduced-precision option may change logits and greedy IDs.
 
@@ -63,7 +69,16 @@ The RTX 3090 run used 45,770,784 arena bytes and sampled 322 MiB process memory.
 
 `HEMO_GPU_BENCH=1` runs the full-width fixture in an exclusive window. The benchmark checks three launches for the first token and compares its output to the reference before timing seven groups of 128 single-token calls. It excludes the surrounding stream operations, expert feed-forward and output head.
 
-The shared driver took a median 178.87 µs per GDP block in the three-launch test. The trained model's 32 GDP blocks together took 6.76 ms per warm single-token step with the surrounding stream operations included. Reduced-precision activation products brought that to 5.13 ms. The complete model matched the CPU's greedy choices at 18 of 18 positions in the default mode and 16 of 18 in the reduced-precision run. That run enabled reduced precision in several components, so it does not isolate the cause of either difference.
+The 32 trained blocks use 29 distinct combinations of projection encodings.
+With finite seeded weights in those layouts, the combined vector projection
+matched independent vector rows bit for bit. The largest CPU state or output
+difference was 4.18e-7. The sum of 32 individual block timings dropped from
+5.04 to 2.60 ms. In those runs input projections took 4.34 and 1.86 ms
+respectively. Separate vector launches took 2.52 ms for the same inputs.
+The recurrent update took 0.315 ms and the output projection 0.235 ms.
+These totals exclude the surrounding stream operations.
+
+On the earlier warp reduction, the shared driver took a median 178.87 µs per GDP block in the three-launch test. The trained model's 32 GDP blocks together took 6.76 ms per warm single-token step with the surrounding stream operations included. Reduced-precision activation products brought that to 5.13 ms. The complete model matched the CPU's greedy choices at 18 of 18 positions in the default mode and 16 of 18 in the reduced-precision run. That run enabled reduced precision in several components, so it does not isolate the cause of either difference.
 
 In the prototype comparison on the RTX 3090, the fabricated full-width block went from 506.48 to 210.75 µs per token. A second synthetic block matching the first trained block's matrix shapes and encodings went from 767.75 to 231.12 µs. Neither test read trained weight payloads. The following medians cover individual full-width fixture matrices. The combined launch also avoids separate calls for the five input matrices.
 

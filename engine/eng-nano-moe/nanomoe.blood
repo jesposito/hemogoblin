@@ -48,6 +48,47 @@ pub struct Scratch {
     pub order: Vec<u32>,
     /// Their routing weights.
     pub weights: Vec<f32>,
+    /// Not exact routing, off while `lean` is 0: `moe` re-picks with `prefer`, counting an
+    /// expert marked here for `lean` more and leaving the best `keep` alone. One flag an expert.
+    pub resident: Vec<bool> = [],
+    pub lean: f32 = 0.0,
+    pub keep: u64 = 3,
+    /// How many chosen experts exact routing would not have chosen, added up over calls.
+    pub moved: u64 = 0,
+}
+
+/// Which experts a pool of `slots` would hold, the least recently used going first. A stand-in
+/// for a device pool when measuring `prefer`.
+pub struct Residents { priv stamp: Vec<u64>, priv slots: u64, priv clock: u64 = 0 }
+
+pub fn Residents.new(experts: u64, slots: u64) -> Residents { Residents { stamp: Vec.filled(experts, 0u64), slots } }
+
+/// Sets `flags[e]` for every expert held.
+pub fn Residents.flags(r: Residents, mut flags: Vec<bool>) {
+    if flags.len() != r.stamp.len() { flags = Vec.filled(r.stamp.len(), false) }
+    for e in 0..r.stamp.len() { flags[e] = r.stamp[e] != 0 }
+}
+
+/// Notes one call's experts as used now and returns how many were not held. Others are
+/// dropped, oldest first, until `slots` remain.
+pub fn Residents.touch(mut r: Residents, ids: [u32]) -> u64 {
+    r.clock += 1
+    let misses: u64 = 0
+    for id in ids {
+        if r.stamp[id.to_u64()] == 0 { misses += 1 }
+        r.stamp[id.to_u64()] = r.clock
+    }
+    let held: u64 = 0
+    for t in r.stamp { if t != 0 { held += 1 } }
+    while held > r.slots {
+        let oldest = r.stamp.len()
+        for e in 0..r.stamp.len() {
+            if r.stamp[e] != 0 && (oldest == r.stamp.len() || r.stamp[e] < r.stamp[oldest]) { oldest = e }
+        }
+        r.stamp[oldest] = 0
+        held -= 1
+    }
+    misses
 }
 
 pub fn Scratch.new() -> Scratch {
@@ -95,6 +136,38 @@ pub fn route(mut probs: [f32], bias: [f32], scale: f32, mut order: [u32], mut we
     for i in 0..k { weights[i] = probs[order[i].to_u64()] * gain }
 }
 
+/// Not exact routing: after `route`, re-picks every place but the first `keep` so that an
+/// expert marked in `resident` counts for `lean` more than its score. `lean` 0 changes nothing.
+/// `probs` are `route`'s probabilities. Returns how many chosen experts `route` did not choose.
+pub fn prefer(probs: [f32], bias: [f32], resident: [bool], lean: f32, keep: u64, scale: f32, mut order: [u32], mut weights: [f32]) -> u64
+    requires order.len() == weights.len() && order.len() <= probs.len() && bias.len() == probs.len() && resident.len() == probs.len() {
+    let k = order.len()
+    let exact: Vec<bool> = Vec.filled(probs.len(), false)
+    let taken: Vec<bool> = Vec.filled(probs.len(), false)
+    for i in 0..k { exact[order[i].to_u64()] = true }
+    for i in 0..std.num.min(keep, k) { taken[order[i].to_u64()] = true }
+    let moved: u64 = 0
+    for place in std.num.min(keep, k)..k {
+        let best = probs.len()
+        let top: f32 = 0.0
+        for e in 0..probs.len() {
+            let v = probs[e] + bias[e] + (if resident[e] { lean } else { 0.0f32 })
+            if !taken[e] && (best == probs.len() || v > top) {
+                best = e
+                top = v
+            }
+        }
+        taken[best] = true
+        order[place] = best.to_u32()
+        if !exact[best] { moved += 1 }
+    }
+    let sum: f32 = 0.0
+    for i in 0..k { sum += probs[order[i].to_u64()] }
+    let gain = scale / (sum + 1.0e-20f32)
+    for i in 0..k { weights[i] = probs[order[i].to_u64()] * gain }
+    moved
+}
+
 /// The feed-forward for one token: `out` gets the routed branch plus the shared branch.
 /// `s.order` and `s.weights` keep the route taken.
 pub fn moe<M: forward.Mat>(m: Moe<M>, c: Config, x_sc: [f32], x_sh: [f32], mut s: Scratch, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
@@ -114,6 +187,7 @@ pub fn moe<M: forward.Mat>(m: Moe<M>, c: Config, x_sc: [f32], x_sh: [f32], mut s
     if s.order.len() != c.used { s.order = Vec.filled(c.used, 0u32) }
     apply(m.router, x_sc, 0, mut s.probs, workers)
     route(mut s.probs, m.bias, c.scale, mut s.order, mut s.weights)
+    if s.lean > 0.0 && s.resident.len() == s.probs.len() { s.moved += prefer(s.probs, m.bias, s.resident, s.lean, s.keep, c.scale, mut s.order, mut s.weights) }
 
     fit(mut s.z, latent)
     fit(mut s.h, ff)

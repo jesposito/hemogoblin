@@ -1,0 +1,84 @@
+namespace recurrent_gpu
+
+test "recurrent snapshot compares raw bits and invalidates on wipe" {
+    let a = HistorySnapshot { width: 1, active: [0, 1], data: [0, 0, 0, 128] }
+    let b = HistorySnapshot { width: 1, active: [0, 1], data: [0, 0, 0, 0] }
+    assert a.bytes() == 6 && !a.same(b)
+    b.data[3] = 128
+    assert a.same(b)
+    b.active[0] = 1
+    assert !a.same(b)
+    a.wipe()
+    assert a.bytes() == 0 && !a.same(a)
+    a.wipe()
+}
+
+// Two adjacent live slots, a gap, then one live slot. The seed includes
+// arbitrary float patterns. A reset slot must never be copied from the arena.
+priv fn snapshot_round_trip(mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let from = Cache.new(mut s, tiny(), 4, 2, 3)?
+    let dest = Cache.new(mut s, tiny(), 4, 2, 1)?
+    let width = from.history.width * 4
+    let seed: Vec<u8> = Vec.with_capacity(width * 4)
+    for i in 0..width * 4 { seed.push(((i * 37 + i / width) % 256).to_u8()) }
+    s.upload_bytes(from.history.state.offset() + 4 * width, seed)?
+    for i in 0..4 { from.history.commit(i, 1, true)? }
+    from.reset(2, 1)?
+    let saved = from.snapshot(mut s, 1)?
+    assert saved.bytes() == 4 + 3 * width && saved.bytes() == from.snapshot_bytes(1)
+    assert from.snapshot_bytes(2) == 0 && (try from.snapshot(mut s, 2)).is_err()
+    assert saved.rows.data.view_of()[0..2 * width] == seed.view_of()[0..2 * width]
+    assert saved.rows.data.view_of()[2 * width..] == seed.view_of()[3 * width..]
+    let blank = from.snapshot(mut s, 0)?
+    assert blank.bytes() == 4 && !blank.same(saved)
+    dest.reserve_verify(mut s, 1)?
+    dest.begin_verify(1, 1)?
+    assert (try dest.snapshot(mut s, 0)).is_err()
+    assert (try dest.restore(mut s, 0, saved)).is_err()
+    dest.finish_verify(mut s, 0)?
+    dest.restore(mut s, 0, saved)?
+    assert saved.same(dest.snapshot(mut s, 0)?)
+    assert blank.same(dest.snapshot(mut s, 1)?)
+    let broken = from.snapshot(mut s, 1)?
+    broken.rows.active[0] = 2
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    broken.rows.active[0] = 0
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    broken.rows.active[0] = 1
+    broken.config.family = .Qwen35
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    broken.wipe()
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    assert saved.same(dest.snapshot(mut s, 0)?)
+    dest.restore(mut s, 0, blank)?
+    assert blank.same(dest.snapshot(mut s, 0)?)
+    dest.restore(mut s, 1, saved)?
+    dest.begin_verify(1, 1)?
+    let .Some(marks) = dest.history.marks else { assert false; return }
+    for p in [dest.history.state, marks, dest.gated, dest.projected] {
+        s.upload_bytes(p.offset(), Vec.filled(p.len() * 4, 19u8))?
+    }
+    dest.wipe(mut s)?
+    for p in [dest.history.state, marks, dest.gated, dest.projected] {
+        assert s.download_bytes(p.offset(), p.len() * 4)? == Vec.filled(p.len() * 4, 0u8)
+    }
+    assert blank.same(dest.snapshot(mut s, 1)?)
+    dest.restore(mut s, 1, saved)?
+    assert saved.same(dest.snapshot(mut s, 1)?)
+    saved.wipe()
+    blank.wipe()
+}
+
+test "recurrent snapshot restores live runs across sequences" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(2 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        snapshot_round_trip(mut s)?
+        footprint()?
+    }
+}

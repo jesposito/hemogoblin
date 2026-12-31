@@ -1,0 +1,91 @@
+namespace eng_gpu
+
+// Vary the half scale in every Q8_0 block and the maximum in each input
+// group. Constant binary scales can hide rounding from reordered sums.
+priv fn stream_weights(mut s: Session, w: DevicePtr<u8>, rows: u64, k: u64, seed: u64)
+    -> Matrix needs { Driver, std.Unsafe } fails { Error } {
+    let state = seed
+    let data = w.slice(0, rows * row_bytes(8,k)?)?
+    let raw: Vec<u8> = Vec.with_capacity(data.len())
+    for _ in 0..rows*k/32 {
+        let scale = (1 + gg_random(mut state) % 5000).to_f32() / 500000.0f32
+        raw.push_u16_le(scale.to_f16().to_bits())
+        for _ in 0..32 { raw.push((gg_random(mut state) % 256).to_u8()) }
+    }
+    s.upload_bytes(data.offset(), raw)?
+    Matrix { data, rows, k, kind: 8 }
+}
+
+priv fn stream_run(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, n: u64, split: bool)
+    -> Vec<f32> needs { Driver, std.Unsafe, std.sys.Stdio } fails { Error } {
+    let before = s.stats().launches
+    for j in 0..512/n {
+        let a = x.slice(j*n*m.k,n*m.k)?
+        let b = y.slice(j*n*m.rows,n*m.rows)?
+        assert s.uses_mmq(m,a,n)
+        s.fast_rows(m,a,b,n,.None,1,1,split)?
+    }
+    let parts = if split { gg_split(s.owner.gg.sm,8,m.rows,m.k,n,s.mv_bytes) } else { 0u64 }
+    let launches = s.stats().launches - before
+    assert launches == (512/n) * (if parts > 0 { 3u64 } else { 2u64 })
+    std.sys.Stdio.eprintln("stream control n=$n split=$split parts=$parts launches=$launches")
+    s.download(y.offset(),512*m.rows)?
+}
+
+priv fn stream_error(label: str, ref: [f32], got: [f32]) -> u64 needs { std.sys.Stdio } {
+    assert ref.len() == got.len()
+    let changed = 0u64
+    let flips = 0u64
+    let peak = 0.0f32
+    let delta = 0.0f32
+    let relative = 0.0f32
+    let zero = 0u64
+    for i in 0..ref.len() {
+        let a = ref[i].abs()
+        let e = (got[i]-ref[i]).abs()
+        assert e.is_finite()
+        peak = std.f32.max(peak,a)
+        delta = std.f32.max(delta,e)
+        if a > 0.0 { relative = std.f32.max(relative,e/a) } else if e > 0.0 { zero += 1 }
+        let bits = got[i].to_bits() ^ ref[i].to_bits()
+        if bits != 0 { changed += 1 }
+        while bits != 0 { bits = bits & (bits - 1); flips += 1 }
+    }
+    assert peak > 0.0
+    std.sys.Stdio.eprintln("stream $label changed=$changed of ${ref.len()} bit_flips=$flips max_abs=$delta max_abs_over_peak=${delta/peak} max_pointwise_relative=$relative nonzero_at_zero=$zero")
+    // Pointwise relative error is ill conditioned close to zero.
+    assert delta/peak < 0.0001f32
+    changed
+}
+
+test "stream k rounding with varying scales at 64 and 512 tokens" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(96*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let data = s.alloc_bytes(18*1024*1024)?
+        let x = s.alloc_f32(4096*512)?
+        let y = s.alloc_f32(8192*512)?
+        let input: Vec<f32> = Vec.with_capacity(x.len())
+        let seed = 19777u64
+        for _ in 0..x.len() {
+            input.push((gg_random(mut seed)%200001).to_f32()/100000.0f32 - 1.0f32)
+        }
+        s.upload(x.offset(),input)?
+        for (name,rows,k) in [("K",512u64,2048u64),("V",512,2048),("O",2048,4096),("Q",8192,2048)] {
+            let w = stream_weights(mut s,data,rows,k,gg_random(mut seed))?
+            std.sys.Stdio.eprintln("stream Q8_0 $name rows=$rows k=$k")
+            let a = stream_run(mut s,w,x,y,64,false)?
+            let b = stream_run(mut s,w,x,y,512,false)?
+            let c = stream_run(mut s,w,x,y,64,true)?
+            let d = stream_run(mut s,w,x,y,512,true)?
+            let c64 = stream_error("$name 64 off/on",a,c)
+            let c512 = stream_error("$name 512 off/on",b,d)
+            let plain = stream_error("$name off 64/512",a,b)
+            let _ = stream_error("$name on 64/512",c,d)
+            assert plain == 0
+            if gg_split(s.owner.gg.sm,8,rows,k,64,s.mv_bytes) == 0 { assert c64 == 0 }
+            if gg_split(s.owner.gg.sm,8,rows,k,512,s.mv_bytes) == 0 { assert c512 == 0 }
+        }
+    }
+}

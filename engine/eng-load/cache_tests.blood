@@ -1,0 +1,51 @@
+namespace load
+
+priv fn ask(fd: i32, file_offset: u64, len: u64) -> Option<(u64, u64)> needs { Disk } {
+    cached(fd, [Span { file_offset, dst_offset: 0, len }])
+}
+
+test "the page cache is asked page by page, for whole, partly and never read files" {
+    provide { std.sys.Host, std.Unsafe, Disk } {
+        let dir = std.r#test.TempDir.new_in(base(), "eng-load-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("data.bin")?
+        std.sys.Fs.write(path, pattern(BLOCK * 10))?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let raw = fd.borrow().raw_fd()
+        if ask(raw, 0, 1).is_none() { std.test.skip("this kernel has no cachestat"); return }
+        assert ask(raw, 0, BLOCK * 10) == .Some((10, 10))
+        // Two bytes on two pages, and nothing at all.
+        assert ask(raw, BLOCK - 1, 2) == .Some((2, 2)) && ask(raw, 5, 0) == .Some((0, 0))
+        // The new half of the file was never written or read, so it can not be cached.
+        std.sys.Fs.truncate(fd, BLOCK * 20)?
+        assert ask(raw, BLOCK * 10, BLOCK * 10) == .Some((0, 10))
+        assert ask(raw, BLOCK * 8, BLOCK * 8) == .Some((2, 8))
+        let both = [Span { file_offset: 0, dst_offset: 9, len: BLOCK * 3 }, Span { file_offset: BLOCK * 12, dst_offset: 0, len: BLOCK }]
+        assert cached(raw, both) == .Some((3, 4))
+        assert ask(raw, std.u64.MAX, 2).is_none() && cached(-1, both).is_none()
+    }
+}
+
+test "without read-ahead a read brings in only the pages it asks for" {
+    provide { std.sys.Host, std.Unsafe, Disk } {
+        let dir = std.r#test.TempDir.new_in(base(), "eng-load-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("data.bin")?
+        std.sys.Fs.write(path, b"start")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        // Pages after the first were never written or read, so they are not cached.
+        std.sys.Fs.truncate(fd, BLOCK * 256)?
+        let raw = fd.borrow().raw_fd()
+        if ask(raw, 0, 1).is_none() { std.test.skip("this kernel has no cachestat"); return }
+        assert no_read_ahead(raw) && !no_read_ahead(-1)
+        // One after the other, which is when ordinary reads run ahead.
+        for page in [64u64, 65, 66] {
+            let into = std.bytes.Bytes.new()
+            assert std.sys.Fs.read_at(fd, BLOCK * page, BLOCK, mut into)? == BLOCK
+        }
+        assert ask(raw, BLOCK * 64, BLOCK * 3) == .Some((3, 3))
+        assert ask(raw, BLOCK, BLOCK * 255) == .Some((3, 255))
+    }
+}

@@ -1,0 +1,40 @@
+namespace q4_ple_gpu
+
+// Restrict the BF16 product to the two complete shapes measured at
+// 512 tokens. Other lengths, widths, encodings and exact mode use the
+// same projections as before.
+priv fn tiled(fast: bool, n: u64, kind: u64, rows: u64, k: u64) -> bool {
+    fast && n == 512 && kind == 30 && (rows == 8192 || rows == 2048) && k == 2048
+}
+
+priv fn project(mut s: eng_gpu.Session, mut state: State, m: eng_gpu.Matrix,
+    x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, n: u64, fast: bool)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if !tiled(fast,n,m.kind,m.rows,m.k) || m.data.offset()%16 != 0 || x.offset()%16 != 0 {
+        return s.project_matrix(m,x,y,n)?
+    }
+    let start = y.offset()
+    let end = start + n*m.rows*4
+    if m.data.len() < m.rows*m.k*2 || x.len() < n*m.k || y.len() < n*m.rows ||
+        (m.data.offset() < end && m.data.offset()+m.rows*m.k*2 > start) ||
+        (x.offset() < end && x.offset()+n*m.k*4 > start) {
+        fail eng_gpu.Error { message: "invalid PLE tile buffers" }
+    }
+    if state.tile.is_none() {
+        let module = s.load_module(bf16_ptx())?
+        state.tile = .Some(s.lookup(module,c"ple_tile")?)
+    }
+    let .Some(tile) = state.tile else { fail eng_gpu.Error { message: "missing PLE tile" } }
+    s.dispatch(tile,[m.data.arg(),x.arg(),y.arg(),scalar(m.rows),scalar(m.k)],128*(n/64)*(m.rows/64))?
+}
+
+test "PLE fast tiles only the measured full BF16 batches" {
+    for rows in [8192u64,2048] {
+        assert tiled(true,512,30,rows,2048)
+        assert !tiled(false,512,30,rows,2048)
+        for n in [1u64,64,511,513] { assert !tiled(true,n,30,rows,2048) }
+        assert !tiled(true,512,1,rows,2048)
+        assert !tiled(true,512,30,rows,2047)
+    }
+    assert !tiled(true,512,30,1024,2048)
+}

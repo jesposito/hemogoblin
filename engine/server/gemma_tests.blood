@@ -1,0 +1,88 @@
+namespace server
+
+test "Gemma tool calls interrupt reasoning and preserve nested values in whole and split output" {
+    let r = tool_reply(false)?
+    let stream = tool_reply(true)?
+    let usage = eng_api.Usage {}
+    let open = "<|channel>thought\nplan"
+    let calls = r#"<|tool_call>call:read{path:<|"|>a,:雪{}<|"|>,limit:3,extra:[{ok:true,"score":-1.5},false,null]}<tool_call|><|tool_call>call:now{}<tool_call|>"#
+    let body = "$open$calls"
+    let rules = tool_rules(r.asked.tools, .Gemma)?
+    let output = ToolOutput.new(stream, .Gemma, "")
+    let sse = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let next = at + std.text.decode_char_bounded(body, at, body.len()).len
+        rules.accept_piece(0, std.bytes.of_str(body[at..next]))?
+        sse.push(output.push(stream, body[at..next])?)
+        at = next
+    }
+    assert rules.complete()
+    sse.push(output.finish(stream, "", .Stop, usage)?)
+    assert !sse.contains("<|") && !sse.contains("channel|>") && sse.contains("\"finish_reason\":\"tool_calls\"")
+    let parts = assemble(sse)?
+    assert parts.len() == 2 && parts[1] == "{}"
+    let args = std.json.Value.parse(parts[0])?
+    assert args.get("path")?.as_str() == .Some("a,:雪{}") && args.get("limit")?.as_i64() == .Some(3)
+    assert args.get("extra")?.encode() == r#"[{"ok":true,"score":-1.5},false,null]"#
+    let full = ToolOutput.new(r, .Gemma, "<channel|>")
+    let bytes = std.bytes.of_str(full.finish(r, body, .Stop, usage)?)
+    let msg = std.json.Cursor.new(bytes).field("choices")?.index(0)?.field("message")?
+    assert msg.field("reasoning_content")?.as_str()? == "plan"
+    for i in 0..2 { assert msg.field("tool_calls")?.index(i)?.field("function")?.field("arguments")?.as_str()? == parts[i] }
+    let literal = r#"<|tool_call>call:read{path:<|"|>x<tool_call|>y<<|"|>}<tool_call|>"#
+    let grammar_check = tool_rules(r.asked.tools, .Gemma)?
+    grammar_check.accept_piece(0, std.bytes.of_str(literal))?
+    assert grammar_check.complete()
+    let quoted_call = ToolOutput.new(r, .Gemma, "")
+    assert quoted_call.finish(r, literal, .Stop, usage)?.contains("x<tool_call|>y<")
+    let bad = tool_rules(r.asked.tools, .Gemma)?
+    bad.accept_piece(48, std.bytes.of_str("<|tool_call>"))?
+    assert (try bad.accept_piece(0, std.bytes.of_str("call:missing{"))).is_err()
+}
+
+test "Gemma rejects unknown, incomplete, duplicate and incorrectly typed calls" {
+    for stream in [true, false] {
+        let r = tool_reply(stream)?
+        for bad in ["call:unknown{}", "call:read{}", "call:read{path:false}", "call:now{a:1,a:2}", "call:now{a:[1,]}", "call:now{a:1}x", "call:now{a:<|\"|>x}", "call:now{a:{a:1,b:}}"] {
+            let o = ToolOutput.new(r, .Gemma, "")
+            assert (try o.finish(r, "<|tool_call>$bad<tool_call|>", .Stop, eng_api.Usage {})).is_err()
+        }
+        let o = ToolOutput.new(r, .Gemma, "")
+        let out = o.push(r, "<|tool_call>call:now{")?
+        assert !out.contains("tool_calls")
+        assert (try o.finish(r, "", .Length, eng_api.Usage {})).is_err()
+        let thought = ToolOutput.new(r, .Gemma, "<tool_response|><|channel>thought\n")
+        verify_sections(thought.finish(r, "plan\n<channel|>answer", .Stop, eng_api.Usage {})?, stream, false)?
+        let normal = ToolOutput.new(r, .Gemma, "<|turn>model\n<|channel>thought\n<channel|>")
+        let text = normal.finish(r, "ok<|channel>thought\n<channel|>", .Stop, eng_api.Usage {})?
+        assert text.contains("\"content\":\"ok\"") && !text.contains("reasoning_content")
+    }
+}
+
+test "Gemma history renders the returned call and a matching tool response using the embedded template" {
+    provide { std.sys.SystemFs } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        if !std.sys.Fs.exists("$root/ref-gemma4/vocab.gguf")? { std.test.skip("requires Gemma vocabulary"); return }
+        let bytes = std.sys.Fs.read("$root/ref-gemma4/vocab.gguf")?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes)?
+        let template = words.chat_template() ?? ""
+        assert tool_style(template) == .Gemma
+        let r = tool_reply(false)?
+        let call = r#"<|tool_call>call:read{limit:3,path:<|"|>x,y<|"|>}<tool_call|>"#
+        let full = ToolOutput.new(r, .Gemma, "")
+        let json = std.bytes.of_str(full.finish(r, call, .Stop, eng_api.Usage {})?)
+        let msg = std.json.Cursor.new(json).field("choices")?.index(0)?.field("message")?
+        let history = std.text.from_utf8_lossy(msg.raw()?)
+        let req = decode(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"read\"},$history,{\"role\":\"tool\",\"tool_call_id\":\"call_chatcmpl-7_0\",\"content\":\"done\"}]}"), true)?
+        let ids = words.chat_ids(template, req.messages, eng_tokens.ChatOptions { add_generation_prompt: true, tools: r.asked.tools.clone(), bos_token: "<bos>" })?
+        let text = words.decode(ids)
+        assert text.contains(call)
+        assert text.ends_with("<|tool_response>response:read{value:<|\"|>done<|\"|>}<tool_response|>")
+        for id in [50u32, 106] {
+            let stop = false
+            for t in words.ends() { if t == id { stop = true } }
+            assert stop
+        }
+    }
+}

@@ -31,10 +31,22 @@ pub struct Cache {
     priv config: attention.Config,
     priv indexer: Option<attention.Indexer>,
     priv capacity: u64,
-    /// Most tokens one launch chain takes; longer calls go in pieces.
+    /// Maximum number of rows scored together.
     priv batch: u64,
+    // Rows staged for selection across multiple projections.
+    priv prompt: u64,
+    priv radix: eng_gpu.Kernel,
     priv slots: u64,
     priv lens: Vec<u64>,
+    // Half storage packs two values per arena word. The projection
+    // scratch holds raw V and index keys until the conversion launch.
+    priv half: bool,
+    priv narrow: eng_gpu.Kernel,
+    priv compact: eng_gpu.Kernel,
+    priv grouped: Option<Grouped> = .None,
+    priv dense: Option<DenseKernels> = .None,
+    priv transfer: eng_gpu.Kernel,
+    priv staging: Option<eng_gpu.DevicePtr<f32>>,
     priv k: eng_gpu.DevicePtr<f32>,
     priv v: eng_gpu.DevicePtr<f32>,
     priv raw: Option<eng_gpu.DevicePtr<f32>>,
@@ -42,10 +54,18 @@ pub struct Cache {
     priv module: eng_gpu.Module,
     priv rows: eng_gpu.Kernel,
     priv attend: eng_gpu.Kernel,
+    priv step_dot: eng_gpu.Kernel,
+    priv step_softmax: eng_gpu.Kernel,
+    priv step_values: eng_gpu.Kernel,
     priv norm: eng_gpu.Kernel,
+    priv norm_fast: eng_gpu.Kernel,
+    priv step_store: eng_gpu.Kernel,
     priv pool_keys: eng_gpu.Kernel,
+    priv index_rows: eng_gpu.Kernel,
+    priv score_tile: eng_gpu.Kernel,
     priv pool_scores: eng_gpu.Kernel,
-    priv keep_pools: eng_gpu.Kernel,
+    priv threshold: eng_gpu.Kernel,
+    priv select_one: eng_gpu.Kernel,
     priv heap: eng_gpu.DevicePtr<u32>,
     priv q_full: eng_gpu.DevicePtr<f32>,
     priv q: eng_gpu.DevicePtr<f32>,
@@ -60,9 +80,18 @@ pub struct Cache {
 
 priv fn fault(message: str) -> eng_gpu.Error { eng_gpu.Error { message: message.clone() } }
 
-/// An upper bound on the arena bytes `Cache.new` takes with the same arguments, without a
-/// session.
-pub fn cache_bytes(c: attention.Config, indexer: Option<attention.Indexer>, capacity: u64, slots: u64, sequences: u64, batch: u64 = 1) -> u64 {
+priv fn prompt_rows(c: attention.Config, indexer: Option<attention.Indexer>, capacity: u64, batch: u64, half: bool, prompt: u64) -> u64 {
+    if half && batch == 64 && c.embed == 2048 && c.heads == 16 && c.kv_heads == 2 && c.head_size == 256 &&
+        attention.POOL_SIZE == 4 && indexer is .Some(ic) && ic.heads == 4 && ic.head_size == 128 && ic.top_k == 2048 {
+        return std.num.max(batch, std.num.min(prompt, std.num.min(512, capacity)) / batch * batch)
+    }
+    batch
+}
+
+/// An upper bound on the arena bytes used by Cache.new. The optional
+/// prompt limit lets fast indexed attention reuse probability space for
+/// wider selection. Complete 512-row fast calls also share projections.
+pub fn cache_bytes(c: attention.Config, indexer: Option<attention.Indexer>, capacity: u64, slots: u64, sequences: u64, batch: u64 = 1, half: bool = false, prompt: u64 = 0) -> u64 {
     let n = c.heads * c.head_size
     let kv = c.kv_heads * c.head_size
     let pools = std.num.max(capacity / attention.POOL_SIZE, 1)
@@ -70,13 +99,15 @@ pub fn cache_bytes(c: attention.Config, indexer: Option<attention.Indexer>, capa
         .Some(i) => (i.head_size, i.heads * i.head_size, i.top_k / attention.POOL_SIZE),
         .None => (0u64, 1u64, 1u64),
     }
-    let history = slots * sequences * capacity * (2 * kv + 2 * key)
-    let work = batch * (heap + 4 * n + kv + 2 * index_size + 2 * pools + c.heads * capacity)
-    4 * (history + work) + 14 * 15
+    let history = slots * sequences * (capacity * (2 * kv + key) + pools * key)
+    let rows = prompt_rows(c, indexer, capacity, batch, half, prompt)
+    let work = rows * (4 * n + kv + index_size) + batch * (heap + index_size + 2 * pools + c.heads * capacity)
+    if half { 2 * history + 4 * (work + rows * (kv + key)) + 15 * 15 }
+    else { 4 * (history + work) + 14 * 15 }
 }
 
 pub fn Cache.new(mut s: eng_gpu.Session, c: attention.Config, indexer: Option<attention.Indexer>,
-    capacity: u64, slots: u64, sequences: u64, batch: u64 = 1) -> Cache needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    capacity: u64, slots: u64, sequences: u64, batch: u64 = 1, half: bool = false, prompt: u64 = 0) -> Cache needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if capacity == 0 || slots == 0 || sequences == 0 || batch == 0 || c.embed == 0 || c.heads == 0 || c.kv_heads == 0 ||
         c.head_size == 0 || c.heads % c.kv_heads != 0 || c.rope_dim == 0 || c.rope_dim > c.head_size ||
         c.rope_dim % 2 != 0 || c.rope_base <= 0.0 || c.norm_eps <= 0.0 || capacity > std.u32.MAX.to_u64() {
@@ -95,31 +126,45 @@ pub fn Cache.new(mut s: eng_gpu.Session, c: attention.Config, indexer: Option<at
     if capacity > limit / kv || batch > limit / (2 * n) || batch > limit / c.heads || batch * c.heads > limit / capacity {
         fail fault("attention cache too large for the kernels")
     }
+    let key = if indexer is .Some(i) { i.head_size } else { 0u64 }
+    if half && (kv % 2 != 0 || key % 2 != 0) { fail fault("packed cache requires even row widths") }
+    let pack: u64 = if half { 2 } else { 1 }
     let states = slots * sequences
     let index_size = if indexer is .Some(i) { i.heads * i.head_size } else { 1 }
     let pools = std.num.max(capacity / attention.POOL_SIZE, 1)
+    let rows = prompt_rows(c, indexer, capacity, batch, half, prompt)
     let module = s.load_module(module())?
     let wide = s.load_module(attn_ptx())?
     Cache {
-        config: c, indexer, capacity, batch, slots, lens: Vec.filled(states, 0),
-        k: s.alloc_f32(states * capacity * kv)?,
-        v: s.alloc_f32(states * capacity * kv)?,
-        raw: if indexer is .Some(i) { .Some(s.alloc_f32(states * capacity * i.head_size)?) } else { .None },
-        pooled: if indexer is .Some(i) { .Some(s.alloc_f32(states * capacity * i.head_size)?) } else { .None },
+        config: c, indexer, capacity, batch, prompt: rows, slots, lens: Vec.filled(states, 0),
+        half, narrow: s.lookup(wide, c"narrow_cache")?, compact: s.lookup(wide, c"compact_pools")?,
+        transfer: s.lookup(wide, c"transfer_prefix")?,
+        staging: if half { .Some(s.alloc_f32(rows * (kv + key))?) } else { .None },
+        k: s.alloc_f32(states * capacity * kv / pack)?,
+        v: s.alloc_f32(states * capacity * kv / pack)?,
+        raw: if indexer is .Some(i) { .Some(s.alloc_f32(states * capacity * i.head_size / pack)?) } else { .None },
+        pooled: if indexer is .Some(i) { .Some(s.alloc_f32(states * pools * i.head_size / pack)?) } else { .None },
         module,
         rows: s.lookup(wide, c"rows5")?, attend: s.lookup(wide, c"attend")?,
-        norm: s.lookup(wide, c"norm_rope")?, pool_keys: s.lookup(wide, c"pool_keys")?,
-        pool_scores: s.lookup(wide, c"pool_scores_all")?, keep_pools: s.lookup(wide, c"keep_pools")?,
+        step_dot: s.lookup(wide, c"step_dot")?, step_softmax: s.lookup(wide, c"step_softmax")?,
+        step_values: s.lookup(wide, c"step_values")?,
+        norm: s.lookup(wide, c"norm_rope")?,
+        norm_fast: s.lookup(wide, c"norm_fast")?, pool_keys: s.lookup(wide, c"pool_keys")?,
+        step_store: s.lookup(wide, c"dense_step_store")?,
+        index_rows: s.lookup(wide, c"index_bf16")?, score_tile: s.lookup(wide, c"pool_scores_tile")?,
+        pool_scores: s.lookup(wide, c"pool_scores_all")?, threshold: s.lookup(wide, c"threshold_pools")?,
+        radix: s.lookup(wide, c"select_rows")?,
+        select_one: s.lookup(wide, c"select_one")?,
         heap: s.alloc_u32(batch * (match indexer { .Some(i) => i.top_k / attention.POOL_SIZE, .None => 1 }))?,
-        q_full: s.alloc_f32(batch * 2 * n)?,
-        q: s.alloc_f32(batch * n)?,
-        k_raw: s.alloc_f32(batch * kv)?,
-        iq_raw: s.alloc_f32(batch * index_size)?,
+        q_full: s.alloc_f32(rows * 2 * n)?,
+        q: s.alloc_f32(rows * n)?,
+        k_raw: s.alloc_f32(rows * kv)?,
+        iq_raw: s.alloc_f32(rows * index_size)?,
         iq: s.alloc_f32(batch * index_size)?,
         scores: s.alloc_f32(batch * pools)?,
         probs: s.alloc_f32(batch * c.heads * capacity)?,
         flags: s.alloc_u32(batch * pools)?,
-        attended: s.alloc_f32(batch * n)?,
+        attended: s.alloc_f32(rows * n)?,
     }
 }
 
@@ -198,6 +243,7 @@ priv fn split(k: u64, kinds: [u64]) -> u64 {
 
 /// One matrix and where its product goes, for `project`.
 priv struct Target {
+    index: bool = false,
     m: eng_gpu.Matrix,
     y: eng_gpu.DevicePtr<f32>,
 }
@@ -236,64 +282,221 @@ priv fn project(mut s: eng_gpu.Session, kernel: eng_gpu.Kernel, x: eng_gpu.Devic
 
 /// One launch of the batched norm and rotation: `heads` heads a token, read `stride` apart.
 priv fn Cache.normed(cache: Cache, mut s: eng_gpu.Session, raw: eng_gpu.DevicePtr<f32>, norm: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>,
-    heads: u64, d: u64, stride: u64, pos: u64, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    heads: u64, d: u64, stride: u64, pos: u64, n: u64, pitch: u64 = 0, fast: bool = false) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
     let args: Vec<eng_gpu.Arg> = [raw.arg(), norm.arg(), out.arg(), word(heads), word(d), word(stride), word(c.rope_dim), word(pos), word(n),
-        real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32()))]
-    s.dispatch(cache.norm, args, n * heads * 128)?
+        real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32())), word(pitch), word(if cache.half && pitch > 0 { 1 } else { 0 })]
+    s.dispatch(if fast { cache.norm_fast } else { cache.norm }, args, n * heads * 128)?
 }
 
-/// `n` tokens at cache positions `pos` onward in one chain of launches, whatever `n` is. With
-/// `all` every token sees every position before it; otherwise each token's pools are scored
-/// and chosen first. The caller has checked that cache and weights agree on the indexer.
-priv fn Cache.run(cache: Cache, mut s: eng_gpu.Session, state: u64, w: Weights, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, pos: u64, n: u64, all: bool)
+// The first three queries from position 2048 have exactly 512 whole
+// pools. Keeping them all plus the causal tail lets a complete masked
+// batch start there, avoiding separate products for 3 and 61 rows.
+priv fn selection_start(ic: attention.Indexer, fast_grouped: bool, half: bool,
+    capacity: u64, batch: u64, pos: u64, tokens: u64) -> u64 {
+    if fast_grouped && batch == 64 && attention.POOL_SIZE == 4 &&
+        ic.heads == 4 && ic.head_size == 128 && ic.top_k == 2048 &&
+        pos % 64 == 0 && masked_rows(half, capacity, pos, tokens, 512) {
+        return ic.top_k
+    }
+    ic.top_k + attention.POOL_SIZE - 1
+}
+
+// Combine only complete attention pieces. A short last piece or a short
+// prefix before the first selection can change the projection kernel.
+priv fn staged_rows(batch: u64, prompt: u64, left: u64, fast: bool) -> u64 {
+    if !fast || left < batch { return std.num.min(batch, left) }
+    std.num.min(prompt, left / batch * batch)
+}
+
+// During selection, flags, scores and normalized index queries use the
+// front of the idle probability buffer. After selection make_four reads
+// the flags before dot_four overwrites them. The compact list at the end
+// stays live until the value sum. No additional arena allocation is needed.
+priv struct Scratch {
+    flags: eng_gpu.Arg,
+    list: eng_gpu.Arg,
+    scores: eng_gpu.DevicePtr<f32>,
+    iq: eng_gpu.DevicePtr<f32>,
+}
+
+priv fn piece_rows(cache: Cache, pos: u64, left: u64, fast: bool) -> u64 {
+    // Fused tiles keep softmax in registers. One block still computes
+    // the same eight queries regardless of the number of tiles launched.
+    if fast && cache.prompt > cache.batch && masked_rows(cache.half, cache.capacity, pos, left, 512) {
+        return left
+    }
+    if !fast || cache.prompt <= cache.batch || pos < 2560 || pos % 4 != 0 || pos + left > 65536 {
+        return std.num.min(cache.batch, left)
+    }
+    // Each row has up to 2051 positions x 16 heads, 2049 link words,
+    // a count and 512 list entries. Flags use at most 16384 words per
+    // row and are consumed before these probability rows overwrite them.
+    let room = cache.probs.len() / (16 * 2051 + 2049 + 1 + 512)
+    std.num.min(left, std.num.max(64, room / 64 * 64))
+}
+
+priv fn Cache.workspace(cache: Cache, pos: u64, n: u64) -> Scratch fails { eng_gpu.Error } {
+    if n <= cache.batch {
+        return Scratch { flags: cache.flags.arg(), list: cache.heap.arg(), scores: cache.scores, iq: cache.iq }
+    }
+    let pools = (pos + n) / 4
+    let flags = cache.probs.slice(0, n * pools)?.arg()
+    let scores = cache.probs.slice(n * pools, n * pools)?
+    let iq = cache.probs.slice(2 * n * pools, n * 512)?
+    let list = cache.probs.slice(cache.probs.len() - n * 512, n * 512)?.arg()
+    Scratch { flags, list, scores, iq }
+}
+
+priv fn Cache.choose(cache: Cache, mut s: eng_gpu.Session, ic: attention.Indexer, iw: IndexerWeights, work: Scratch,
+    pooled: eng_gpu.DevicePtr<f32>, first: u64, pos: u64, n: u64, fast: bool)
+    -> (u64, u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let id = ic.head_size
+    let iq = cache.iq_raw.slice(first * ic.heads * id, n * ic.heads * id)?
+    cache.normed(mut s, iq, iw.q_norm, work.iq, ic.heads, id, id, pos, n, 0, fast)?
+    let stride = (pos + n) / attention.POOL_SIZE
+    score_rows(mut s, cache, work, pooled, stride, pos, n, ic.heads, id, true)?
+    let kept = if cache.config.head_size == 256 && attention.POOL_SIZE == 4 { ic.top_k / attention.POOL_SIZE } else { 0u64 }
+    // The block has room for 512 ballots of 32 pool scores.
+    if fast && cache.prompt > cache.batch && n > 1 && kept == 512 && stride <= 16384 {
+        s.dispatch(cache.radix, [work.scores.arg(), work.flags, work.list, word(stride), word(pos)], n * 128)?
+    } else if n == 1 && kept == 512 && stride <= 16384 {
+        s.dispatch(cache.select_one, [work.scores.arg(), work.flags, work.list, word(stride)], 128)?
+    } else {
+        let args: Vec<eng_gpu.Arg> = [work.scores.arg(), work.flags, work.list, word(stride), word(ic.top_k / attention.POOL_SIZE),
+            word(attention.POOL_SIZE), word(pos), word(n)]
+        s.dispatch(cache.threshold, args, n * 32)?
+        if kept != 0 {
+            s.dispatch(cache.compact, [work.flags, work.list, word(stride), word(kept), word(pos), word(n)], n * 32)?
+        }
+    }
+    (stride, kept)
+}
+
+// Use one product for complete 512-row fast prompts. Partial prompts
+// keep the original Stream-K reduction order in 64-row pieces.
+priv fn project_slices(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>,
+    targets: [Target], tokens: u64, fast: bool) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if tokens <= cache.batch || (fast && tokens == 512) {
+        return projected(mut s, cache, x, targets, tokens, fast)?
+    }
+    let at: u64 = 0
+    let k = targets[0].m.k
+    while at < tokens {
+        let n = std.num.min(tokens - at, cache.batch)
+        let part: Vec<Target> = []
+        for t in targets {
+            part.push(Target { index: t.index, m: t.m, y: t.y.slice(at * t.m.rows, n * t.m.rows)? })
+        }
+        projected(mut s, cache, x.slice(at * k, n * k)?, part, n, fast)?
+        at += n
+    }
+}
+
+/// Each query sees only its causal prefix,
+/// even when the key and value buffers already hold the following rows.
+priv fn run_piece(cache: Cache, mut s: eng_gpu.Session, state: u64, w: Weights, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, pos: u64, n: u64, all: bool, fast: bool, writing: bool)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
     let d = c.head_size
     let kv = c.kv_heads * d
-    let keys = cache.k.slice(state * cache.capacity * kv, cache.capacity * kv)?
-    let values = cache.v.slice(state * cache.capacity * kv, cache.capacity * kv)?
-    let targets: Vec<Target> = [Target { m: w.q, y: cache.q_full }, Target { m: w.k, y: cache.k_raw }, Target { m: w.v, y: values.slice(pos * kv, n * kv)? }]
+    let pack: u64 = if cache.half { 2 } else { 1 }
+    let span = cache.capacity * kv / pack
+    let keys = cache.k.slice(state * span, span)?
+    let values = cache.v.slice(state * span, span)?
+    let v = values.slice(pos * kv / pack, n * kv / pack)?
+    let vt = if cache.staging is .Some(tmp) { tmp.slice(0, n * kv)? } else { v }
+    let targets: Vec<Target> = [Target { m: w.q, y: cache.q_full }, Target { m: w.k, y: cache.k_raw }, Target { m: w.v, y: vt }]
+    let raw_dst = v
+    let raw_count: u64 = 0
     if cache.indexer is .Some(ic) && w.indexer is .Some(iw) {
         let .Some(raw_cache) = cache.raw else { fail fault("missing raw indexer cache") }
-        targets.push(Target { m: iw.k, y: raw_cache.slice((state * cache.capacity + pos) * ic.head_size, n * ic.head_size)? })
-        if !all { targets.push(Target { m: iw.q, y: cache.iq_raw }) }
+        raw_count = n * ic.head_size
+        raw_dst = raw_cache.slice((state * cache.capacity + pos) * ic.head_size / pack, raw_count / pack)?
+        let target = if cache.staging is .Some(tmp) { tmp.slice(n * kv, raw_count)? } else { raw_dst }
+        targets.push(Target { index: true, m: iw.k, y: target })
+        if !all { targets.push(Target { index: true, m: iw.q, y: cache.iq_raw }) }
     }
-    project(mut s, cache.rows, x, targets, n)?
-    cache.normed(mut s, cache.q_full, w.q_norm, cache.q, c.heads, d, 2 * d, pos, n)?
-    cache.normed(mut s, cache.k_raw, w.k_norm, keys.slice(pos * kv, n * kv)?, c.kv_heads, d, d, pos, n)?
-    let stride: u64 = 1
+    // Store each key channel across positions for coalesced score reads.
+    // Use the same layout for every call, including decode and replay.
+    let pitch = if cache.half || (d == 256 && cache.indexer.is_some()) { cache.capacity } else { 0u64 }
+    project_slices(mut s, cache, x, targets, n, fast)?
+    if cache.staging is .Some(tmp) {
+        s.dispatch(cache.narrow, [tmp.arg(), v.arg(), raw_dst.arg(), word(n * kv), word(raw_count)], n * kv + raw_count)?
+    }
+    cache.normed(mut s, cache.q_full, w.q_norm, cache.q, c.heads, d, 2 * d, pos, n, 0, fast)?
+    let dest = if pitch > 0 { keys } else { keys.slice(pos * kv, n * kv)? }
+    cache.normed(mut s, cache.k_raw, w.k_norm, dest, c.kv_heads, d, d, pos, n, pitch, fast)?
+    let pooled: Option<eng_gpu.DevicePtr<f32>> = .None
+    let half = word(if cache.half { 1 } else { 0 })
     if cache.indexer is .Some(ic) && w.indexer is .Some(iw) {
         let .Some(raw_cache) = cache.raw else { fail fault("missing raw indexer cache") }
         let .Some(pooled_cache) = cache.pooled else { fail fault("missing pooled indexer cache") }
         let id = ic.head_size
-        let raw = raw_cache.slice(state * cache.capacity * id, cache.capacity * id)?
-        let pooled = pooled_cache.slice(state * cache.capacity * id, cache.capacity * id)?
-        let args: Vec<eng_gpu.Arg> = [raw.arg(), iw.k_norm.arg(), pooled.arg(), word(id), word(attention.POOL_SIZE), word(c.rope_dim), word(pos), word(n),
-            real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32()))]
+        let raw = raw_cache.slice(state * cache.capacity * id / pack, cache.capacity * id / pack)?
+        let pool_span = std.num.max(cache.capacity / attention.POOL_SIZE, 1) * id / pack
+        let slot = pooled_cache.slice(state * pool_span, pool_span)?
+        pooled = .Some(slot)
+        let args: Vec<eng_gpu.Arg> = [raw.arg(), iw.k_norm.arg(), slot.arg(), word(id), word(attention.POOL_SIZE), word(c.rope_dim), word(pos), word(n),
+            real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32())), half]
         s.dispatch(cache.pool_keys, args, n * 128)?
-        if !all {
-            cache.normed(mut s, cache.iq_raw, iw.q_norm, cache.iq, ic.heads, id, id, pos, n)?
-            stride = (pos + n) / attention.POOL_SIZE
-            let args: Vec<eng_gpu.Arg> = [cache.iq.arg(), pooled.arg(), cache.scores.arg(), word(stride), word(ic.heads), word(id), word(attention.POOL_SIZE),
-                word(pos), word(n), real(1.0f32 / id.to_f32().sqrt())]
-            s.dispatch(cache.pool_scores, args, n * stride)?
-            let args: Vec<eng_gpu.Arg> = [cache.scores.arg(), cache.flags.arg(), cache.heap.arg(), word(stride), word(ic.top_k / attention.POOL_SIZE),
-                word(attention.POOL_SIZE), word(pos), word(n)]
-            s.dispatch(cache.keep_pools, args, n)?
-        }
     }
+    let first: u64 = 0
+    while first < n {
+        let count = piece_rows(cache, pos + first, n - first, fast)
+        // Visible rows never read selection scratch. At the minimum
+        // cache pitch there is no room for 512 unused lists and queries.
+        let work = cache.workspace(pos + first, if all { 0 } else { count })?
+        let (stride, kept) = if !all && cache.indexer is .Some(ic) && w.indexer is .Some(iw) {
+            let .Some(slot) = pooled else { fail fault("missing pooled indexer cache") }
+            cache.choose(mut s, ic, iw, work, slot, first, pos + first, count, fast)?
+        } else { (1u64, 0u64) }
+        if fast && (writing || count >= 8) && cache.grouped is .Some(g) {
+            grouped(g, mut s, cache, keys, values, pos + first, count, kept, first, work)?
+        } else {
+            cache.single_piece(mut s, keys, values, pitch, pos, count, stride, kept, all, fast, writing)?
+        }
+        first += count
+    }
+    project_slices(mut s, cache, cache.attended, [Target { m: w.output, y: out }], n, fast)?
+}
+
+// Only fast grouped attention stages several projection pieces. Every other
+// path reads and writes a single piece starting at scratch row zero.
+priv fn Cache.single_piece(cache: Cache, mut s: eng_gpu.Session, keys: eng_gpu.DevicePtr<f32>, values: eng_gpu.DevicePtr<f32>,
+    pitch: u64, pos: u64, n: u64, stride: u64, kept: u64, all: bool, fast: bool, writing: bool)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = cache.config
+    if fast && all && dense_fits(c, cache.probs.len(), pos + n, n) && cache.dense is .Some(dense) {
+        return dense_attend(dense, mut s, c, cache.q, keys, values, cache.q_full, cache.probs, cache.attended, pos + n, n)?
+    }
+    let d = c.head_size
+    let half = word(if cache.half { 1 } else { 0 })
     let args: Vec<eng_gpu.Arg> = [cache.q.arg(), keys.arg(), values.arg(), cache.flags.arg(), cache.q_full.arg(),
         cache.probs.arg(), cache.attended.arg(), word(c.heads), word(c.kv_heads), word(d), word(pos), word(n), real(1.0f32 / d.to_f32().sqrt()),
-        word(if all { 1 } else { 0 }), word(stride), word(attention.POOL_SIZE)]
-    s.dispatch(cache.attend, args, n * c.heads * 128)?
-    project(mut s, cache.rows, cache.attended, [Target { m: w.output, y: out }], n)?
+        word(if all { 1 } else { 0 }), word(stride), word(attention.POOL_SIZE), word(pitch), half, cache.heap.arg(), word(kept)]
+    if !fast && writing && pos + 1 >= 32 && grouped_shape(cache) {
+        // At very short lengths one launch still wins. At longer lengths
+        // split positions and output channels, preserving each sum's order.
+        let seen = pos + 1
+        let width = if kept == 0 { seen } else { kept * 4 + seen % 4 }
+        let cols = (width + 127) / 128
+        let p = cache.probs.arg()
+        let list = cache.heap.arg()
+        s.dispatch(cache.step_dot, [cache.q.arg(), keys.arg(), p, list,
+            word(seen), word(kept), word(cols), word(pitch), half], c.heads * cols * 128)?
+        s.dispatch(cache.step_softmax, [p, list, cache.flags.arg(), word(seen), word(kept)], c.heads * 128)?
+        s.dispatch(cache.step_values, [p, values.arg(), cache.q_full.arg(), cache.attended.arg(),
+            list, word(seen), word(kept), half], c.heads * (d / 16) * 128)?
+    } else {
+        s.dispatch(cache.attend, args, n * c.heads * 128)?
+    }
 }
 
 /// Evaluate one contiguous batch between device input and output buffers.
 /// All histories and selection state remain on the device.
 pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Weights,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool = false)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let state = cache.state(slot, sequence)?
     let c = cache.config
@@ -314,16 +517,49 @@ pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence:
     } else if w.indexer is .Some(_) {
         fail fault("cache without an indexer given indexer weights")
     }
-    // While every cached position is visible nothing is chosen: `last` is the first position
-    // whose token sees more whole pools than the budget holds.
-    let last = match cache.indexer { .Some(ic) => ic.top_k + attention.POOL_SIZE - 1, .None => cache.capacity }
+    let last = match cache.indexer {
+        .Some(ic) => selection_start(ic, fast && grouped_shape(cache), cache.half, cache.capacity, cache.batch, pos0, tokens),
+        .None => cache.capacity,
+    }
+    // A short piece of a larger batch keeps its existing reduction order,
+    // independent of which kernels a previous evaluation loaded.
+    let writing = tokens == 1
+    if fast && !cache.half && cache.indexer.is_none() && dense_shape(c) && cache.dense.is_none() {
+        cache.dense = .Some(load_dense(mut s, c)?)
+    }
+    if fast && (writing || tokens >= 8) && grouped_shape(cache) && cache.grouped.is_none() {
+        cache.grouped = .Some(load_grouped(mut s)?)
+    }
     let done: u64 = 0
     while done < tokens {
         let pos = pos0 + done
         let all = pos < last
-        let n = std.num.min(cache.batch, if all { std.num.min(tokens - done, last - pos) } else { tokens - done })
-        cache.run(mut s, state, w, x.slice(done * c.embed, n * c.embed)?, out.slice(done * c.embed, n * c.embed)?, pos, n, all)?
+        let left = if all { std.num.min(tokens - done, last - pos) } else { tokens - done }
+        let n = staged_rows(cache.batch, cache.prompt, left, fast)
+        run_piece(cache, mut s, state, w, x.slice(done * c.embed, n * c.embed)?, out.slice(done * c.embed, n * c.embed)?, pos, n, all, fast, writing)?
         done += n
     }
     cache.lens[state] += tokens
+}
+
+priv fn index_scores(mut s: eng_gpu.Session, cache: Cache, pooled: eng_gpu.DevicePtr<f32>, stride: u64,
+    pos: u64, n: u64, heads: u64, d: u64, tiled: bool = true)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let work = cache.workspace(pos, n)?
+    score_rows(mut s, cache, work, pooled, stride, pos, n, heads, d, tiled)?
+}
+
+priv fn score_rows(mut s: eng_gpu.Session, cache: Cache, work: Scratch, pooled: eng_gpu.DevicePtr<f32>, stride: u64,
+    pos: u64, n: u64, heads: u64, d: u64, tiled: bool)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let half = word(if cache.half { 1 } else { 0 })
+    let scale = real(1.0f32 / d.to_f32().sqrt())
+    if tiled && (n == 1 || n >= 8) && heads == 4 && d == 128 && attention.POOL_SIZE == 4 {
+        let tiles = ((n + 7) / 8) * ((stride + 31) / 32)
+        s.dispatch(cache.score_tile, [work.iq.arg(), pooled.arg(), work.scores.arg(),
+            word(stride), word(pos), word(n), scale, half], tiles * 128)?
+    } else {
+        s.dispatch(cache.pool_scores, [work.iq.arg(), pooled.arg(), work.scores.arg(),
+            word(stride), word(heads), word(d), word(attention.POOL_SIZE), word(pos), word(n), scale, half], n * stride)?
+    }
 }

@@ -114,5 +114,38 @@ for k in 0..missing.len() {
 load.gather([up, down], moves, 2)
 ```
 
+Before copying, `gather` asks the kernel to read every source range from its file in one
+request each (`madvise` with `WILLNEED`), so a range that is not in memory arrives as a whole
+read and not one page fault at a time. `load.ahead(bytes)` does the same for a single slice,
+for callers that still copy experts one by one. How much it helps depends on the size of the
+pieces. For 2 MB experts it raised a cold pass from 0.40 to 0.63 GB/s, far below the 3 GB/s of
+direct reads (`eng-tier`). For 8,192 scattered 1 KiB rows of a 2 GiB test file, asking for all
+of them before touching the first took 32 to 51 ms against 1.0 to 1.1 s touching them one by one
+(the same system call from a script, two runs).
+
 A source range outside its bank traps. The destination is a raw address, so the caller must
 own `len` writable bytes there. Tested on the CPU for 1, 2, 3 and 64 workers; not timed.
+
+## Lending a range
+
+`lease(spans, len, align, most_gaps, slot_bytes)` picks a range of a loaded model that something
+else may use for a while. It does the bookkeeping only; the caller copies.
+
+- `gaps`: bytes in the range that did not come from the file, such as converted norms. Save them
+  when `lend()` returns `true`. After `false`, keep the copy you have: the card holds a borrower's
+  bytes.
+- `lend()` before the first foreign byte. From then on `usable()` is false.
+- `next(count)` gives reads for `with_loader`. When their copies are complete, not merely queued,
+  report `landed(first, count, turn)`. Restore the gaps and report `gaps_landed(turn)`.
+- `usable()` is true again only when every read and the gaps have landed since the last `lend()`.
+  A report for an earlier turn is refused. A failed or stopped return goes on where it left off.
+
+Call `require()` before every run of the model: it fails and names what is missing. Check too that
+the file has not changed.
+The bytes on the card are not hashed.
+
+## Is it in the page cache?
+
+`cached(fd, spans)` returns (cached pages, all pages) of the spans without reading them, or
+`.None` when the kernel can not say (Linux before 6.5, or a sandbox that refuses `cachestat`).
+Use it to choose between the page cache and direct reads. Direct reads leave the cache as it was.

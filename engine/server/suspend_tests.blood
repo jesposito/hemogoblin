@@ -1,0 +1,289 @@
+namespace server
+
+/// Save an independent reference to the active sequence for bit comparisons.
+priv fn reference_image(mut c: Card, m: eng_model.Model, prompt: [u32]) -> eng_model.Saved<eng_model.DeviceImage>
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs } fails { eng_gpu.Error } {
+    let .Busy(device) = c.holders[0] else { fail eng_gpu.Error { message: "missing reference device" } }
+    let shelf = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
+    let size = device.suspend(mut c.session, mut shelf, 0)?
+    assert size > 0 && shelf.used == size
+    let extended = prompt.to_vec()
+    extended.push(1)
+    shelf.take(0, m.sequence_key(c.formats[0], false), extended, 64) ?? fail eng_gpu.Error { message: "missing reference image" }
+}
+
+priv fn enter_chat(mut c: Card, m: eng_model.Model, index: u64, limit: u64, prompt: [u32]) -> Admission
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, tier.Disk } fails { eng_gpu.Error } {
+    let start = std.sys.Clock.now() / 1000000000
+    c.acquire(index, m, limit, prompt, start, false, 0)? ?? fail eng_gpu.Error { message: "unexpected wait for idle model" }
+}
+
+priv fn switch_chat(mut c: Card, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let ids = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42, 5, 31, 33, 16, 1, 54]
+    let prefix = ids[0..12]
+    let m = models[0]
+    // Each reservation claims the whole tiny arena to force the normal
+    // admission path to evict the other model even on a large card.
+    c.sizes[0] = c.session.capacity()
+    c.sizes[1] = c.session.capacity()
+    c.q4_rows = 6
+    let first = enter_chat(mut c, m, 0, 64, prefix)?
+    assert first.fed == 0 && !first.resident_hit
+    let _ = c.eval(0, m, prefix)?
+    let before = reference_image(mut c, m, prefix)?
+    defer { before.wipe() }
+    let want: Vec<u32> = []
+    for i in prefix.len()..ids.len() {
+        for x in c.eval(0, m, ids[i..i + 1])? { want.push(x.to_bits()) }
+    }
+    let after = reference_image(mut c, m, ids)?
+    defer { after.wipe() }
+    assert !before.image.same(after.image)
+    c.finish(0, true)?
+
+    let repeat = enter_chat(mut c, m, 0, 64, prefix)?
+    assert repeat.resident_hit && repeat.fed == 0
+    let _ = c.eval(0, m, prefix)?
+    c.finish(0, true)?
+    let alternate = enter_chat(mut c, models[1], 1, 64, [7, 8])?
+    assert alternate.fed == 0 && !c.session.contains(0)
+    let bytes = c.suspended.bytes_for(0)
+    assert bytes > 4 * prefix.len()
+    let _ = c.eval(1, models[1], [7, 8])?
+    c.finish(1, true)?
+
+    c.q4_rows = 3
+    if m.family() == .Nano { c.exact_slots = m.minimum_slots() }
+    let resumed = enter_chat(mut c, m, 0, ids.len(), ids)?
+    assert !resumed.resident_hit && resumed.fed == prefix.len() && c.suspended.bytes_for(0) == 0
+    let restored = reference_image(mut c, m, prefix)?
+    defer { restored.wipe() }
+    assert restored.ids == before.ids && restored.image.same(before.image)
+    let got: Vec<u32> = []
+    for i in resumed.fed..ids.len() {
+        for x in c.eval(0, m, ids[i..i + 1])? { got.push(x.to_bits()) }
+    }
+    assert got.len() == 4 * m.vocab && got == want
+    let last = reference_image(mut c, m, ids)?
+    defer { last.wipe() }
+    assert last.ids == after.ids && last.image.same(after.image)
+    c.finish(0, true)?
+
+    // An insufficient budget must let a new model in and leave a cold start.
+    c.suspended.clear()
+    c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(bytes - 1)
+    let _ = enter_chat(mut c, models[1], 1, 64, [3, 4])?
+    assert c.suspended.used == 0
+    c.finish(1, false)?
+    let cold = enter_chat(mut c, m, 0, 64, ids)?
+    assert cold.fed == 0 && !cold.resident_hit
+    let _ = c.eval(0, m, ids)?
+    c.finish(0, false)?
+    if m.family() == .Nano {
+        std.sys.Stdio.eprintln("Nano switch verified bytes=$bytes restored=${resumed.fed} new=4 logits=${got.len()} context=64->16")
+        return
+    }
+    std.sys.Stdio.eprintln("switch verified cache=${c.formats[0]} bytes=$bytes restored=${resumed.fed} new=4 logits=${got.len()} batch=6->3 context=64->16")
+}
+
+/// Keep two prompt boundaries, then replace one of the reply tokens.
+/// In both runs evaluate the prefix, suffix and continuation in the
+/// same call sizes. A different split can change the reduction order.
+priv fn edited_turn(mut c: Card, models: [eng_model.Model], switch: bool)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let m = models[0]
+    let ids = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42, 5, 31, 33, 16, 1, 54]
+    let next = ids
+    next[15] = 55
+    let _ = enter_chat(mut c, m, 0, 64, ids[0..12])?
+    let _ = c.read(0, m, ids[0..12], 0, 4)?
+    let expected = c.read(0, m, next[12..16], 12, 4)?
+    let full = reference_image(mut c, m, next)?
+    defer { full.wipe() }
+    c.finish(0, false)?
+    assert c.marks.used == 0
+
+    let _ = enter_chat(mut c, m, 0, 64, ids[0..12])?
+    let _ = c.read(0, m, ids[0..12], 0, 4)?
+    let _ = c.eval(0, m, ids[12..16])?
+    c.finish(0, true)?
+    let bytes = c.marks.used
+    assert bytes > 0 && c.marks.nearest(0, 15) == 12 && c.marks.nearest(0, 11) == 4
+    if switch {
+        let _ = enter_chat(mut c, models[1], 1, 64, [2, 4])?
+        let _ = c.read(1, models[1], [2, 4], 0, 0)?
+        assert c.marks.bytes_for(1) > 0
+        c.finish(1, true)?
+        assert c.suspended.bytes_for(0) > 0
+    }
+    let changed = enter_chat(mut c, m, 0, 64, next)?
+    assert changed.resident_hit != switch && changed.fed == 12
+    let got = c.read(0, m, next[changed.fed..16], changed.fed, 4)?
+    assert got.len() == m.vocab
+    for j in 0..got.len() { assert got[j].to_bits() == expected[j].to_bits() }
+    let resumed = reference_image(mut c, m, next)?
+    defer { resumed.wipe() }
+    assert resumed.ids == full.ids && resumed.image.same(full.image)
+    c.finish(0, false)?
+    std.sys.Stdio.eprintln("branch verified cache=${c.formats[0]} switched=$switch marks=2 bytes=$bytes first_diff=16 reused=12 new=4")
+}
+
+/// One turn, read like the server reads it. Returns its admission and the last logits.
+priv fn said(mut c: Card, m: eng_model.Model, prompt: [u32], system: u64) -> (Admission, Vec<f32>)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let turn = enter_chat(mut c, m, 0, 64, prompt)?
+    let scores = c.read(0, m, prompt[turn.fed..prompt.len()], turn.fed, system)?
+    c.finish(0, true)?
+    (turn, move scores)
+}
+
+/// Ten shared tokens, a date, a time, the user marker and the words.
+priv fn opened(m: eng_model.Model, date: u32, time: u32, words: [u32]) -> Vec<u32> {
+    let ids = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42, date, time]
+    for id in m.text.user_marker() { ids.push(id) }
+    for id in words { ids.push(id) }
+    ids
+}
+
+priv fn saved_start(mut c: Card, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let m = models[0]
+    let _ = c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+    let third = opened(m, 24, 7, [35, 36])
+    // The answer without a start, read in the same pieces.
+    let _ = enter_chat(mut c, m, 0, 64, third)?
+    let _ = c.eval(0, m, third[0..10])?
+    let want = c.read(0, m, third[10..third.len()], 10, 12)?
+    c.finish(0, true)?
+    assert c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+
+    // One chat alone, asked twice and continued, leaves no start.
+    for n in [2u64, 2, 4] {
+        let _ = said(mut c, m, opened(m, 21, 5, [31u32, 32, 16, 1][0..n]), 12)?
+        assert c.starts[0].tokens() == 0
+    }
+    let (second, _) = said(mut c, m, opened(m, 23, 6, [33, 34]), 12)?
+    let bytes = c.starts[0].bytes()
+    assert second.fed == 0 && bytes > 40 && c.starts[0].tokens() == 10
+    let _ = enter_chat(mut c, models[1], 1, 64, [2, 4])?
+    c.finish(1, true)?
+    assert !c.session.contains(0) && c.starts[0].bytes() == bytes
+    let (turn, got) = said(mut c, m, third, 12)?
+    assert turn.fed == 10 && turn.fresh && got.len() == m.vocab && got.len() == want.len()
+    for i in 0..got.len() { assert got[i].to_bits() == want[i].to_bits() }
+    assert c.starts[0].tokens() == 10
+    let other = opened(m, 24, 7, [35, 36])
+    other[9] = 41
+    let (cold, _) = said(mut c, m, other, 12)?
+    assert cold.fed == 0
+
+    // Forget everything: no start, and nothing left to compare the next chat with.
+    for i in 0..2 { assert c.erase(i, Erase { cpu: true, gpu: true, counts: true })? }
+    assert c.starts[0].bytes() == 0
+    let (after, _) = said(mut c, m, third, 12)?
+    assert after.fed == 0 && c.starts[0].tokens() == 0
+
+    // A turn that ends before its first token leaves no chat, so no start and no checkpoints.
+    let _ = said(mut c, m, opened(m, 25, 7, [35, 36]), 12)?
+    assert c.starts[0].tokens() == 10
+    let _ = enter_chat(mut c, m, 0, 64, [9, 9, 9])?
+    c.finish(0, true)?
+    assert c.starts[0].bytes() == 0 && c.marks.bytes_for(0) == 0
+
+    // Off the card the start lives as long as the saved chat.
+    let _ = said(mut c, m, third, 12)?
+    let _ = said(mut c, m, opened(m, 25, 7, [35, 36]), 12)?
+    c.evict(0)?
+    assert c.suspended.bytes_for(0) > 0 && c.starts[0].tokens() == 10
+    let _ = enter_chat(mut c, models[1], 1, 64, [2, 4])?
+    c.finish(1, true)?
+    assert c.starts[0].tokens() == 10
+    c.suspended.forget(0)
+    let _ = enter_chat(mut c, models[1], 1, 64, [2, 4])?
+    c.finish(1, true)?
+    assert c.starts[0].bytes() == 0 && c.marks.bytes_for(0) == 0
+    std.sys.Stdio.eprintln("Nano start verified bytes=$bytes tokens=10 logits=${got.len()}")
+}
+
+priv fn switch_cases(models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    for format in [eng_model.Cache.F32, eng_model.Cache.F16] {
+        let c = Card.open(models, [64, 64], Policy {}, [format, .F32], [false, false], [Ranking {}, Ranking {}])?
+        let result: Result<(), eng_gpu.Error> = try {
+            switch_chat(mut c, models)?
+            c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
+            edited_turn(mut c, models, false)?
+            edited_turn(mut c, models, true)?
+        }
+        c.close()?
+        result?
+    }
+}
+
+test "GPU switch keeps Qwen4 conversations bit for bit across batch and context changes" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" || (std.os.env("HEMO_SUSPEND_TEST") ?? "") != "1" {
+            std.test.skip("requires HEMO_GPU_TEST and HEMO_SUSPEND_TEST")
+            return
+        }
+        if no_models() { return }
+        let file = rooted("models/ref-qwen4/tiny.gguf")?
+        let addon = rooted("models/ref-qwen4/loop.gguf")?
+        for passes in [1u32, 3u32] {
+            let files = Vec.new_linear<eng_model.Files>()
+            defer { files.drain_with { move f => f.close() } }
+            if passes == 1 { files.push_linear(eng_model.open([file.clone()])?) }
+            else { files.push_linear(eng_model.open([file.clone(), addon.clone()], passes)?) }
+            files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+            let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+                try switch_cases(models)
+            }?
+            if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+            done?
+            std.sys.Stdio.eprintln("switch passed passes=$passes")
+        }
+    }
+}
+
+test "GPU Nano saves a chat across a coder turn and forgets it on request" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" || (std.os.env("HEMO_SUSPEND_TEST") ?? "") != "1" {
+            std.test.skip("requires HEMO_GPU_TEST and HEMO_SUSPEND_TEST")
+            return
+        }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let c = Card.open(models, [64, 64], Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try {
+                    switch_chat(mut c, models)?
+                    c.suspended.clear()
+                    c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
+                    edited_turn(mut c, models, true)?
+                    let _ = enter_chat(mut c, models[0], 0, 64, [7,8])?
+                    let _ = c.read(0, models[0], [7,8], 0, 0)?
+                    c.finish(0, true)?
+                    let _ = enter_chat(mut c, models[1], 1, 64, [3,4])?
+                    c.finish(1, true)?
+                    assert c.suspended.bytes_for(0) > 0 && c.marks.bytes_for(0) > 0
+                    assert c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+                    assert c.suspended.bytes_for(0) == 0 && c.marks.bytes_for(0) == 0
+                    let fresh = enter_chat(mut c, models[0], 0, 64, [7,8,9])?
+                    assert fresh.fed == 0
+                    c.finish(0, false)?
+                    std.sys.Stdio.eprintln("Nano eviction forget verified")
+                    saved_start(mut c, models)?
+                }
+                c.close()?
+                result?
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}

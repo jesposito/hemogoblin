@@ -29,6 +29,8 @@ pub struct Loop {
     priv norm: eng_gpu.Kernel,
     priv enter: eng_gpu.Kernel,
     priv steer: eng_gpu.Kernel,
+    /// Fast mode's products, there if the model was uploaded for it.
+    priv quick: Option<Quick>,
     /// The residual that entered the core on the first pass, and what the pass before left.
     pub anchor: eng_gpu.DevicePtr<f32>,
     pub prev: eng_gpu.DevicePtr<f32>,
@@ -64,6 +66,7 @@ pub fn upload_loop(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: q4.Loop) ->
         entry_a: resident(mut s, l.entry_a)?, entry_b: resident(mut s, l.entry_b)?, steers: move steers,
         copy: s.lookup(module, c"copy")?, norm: s.lookup(module, c"loop_norm")?,
         enter: s.lookup(module, c"loop_enter")?, steer: s.lookup(module, c"loop_steer")?,
+        quick: if g.work.fast { .Some(quick_load(mut s)?) } else { .None },
         anchor: s.alloc_f32(n * wide)?, prev: s.alloc_f32(n * wide)?, cat: s.alloc_f32(n * 2 * wide)?,
         mid: s.alloc_f32(n * rank)?, delta: s.alloc_f32(n * wide)?,
     }
@@ -90,14 +93,24 @@ pub fn Model.enter(g: Model, mut s: eng_gpu.Session, l: Loop, pass: u64, n: u64)
     let rows = n * g.streams
     s.dispatch(l.norm, [l.prev.arg(), l.norm_s.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(2 * g.streams), value(0), real(l.eps)], rows * 128)?
     s.dispatch(l.norm, [l.anchor.arg(), l.norm_a.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(2 * g.streams), value(g.streams), real(l.eps)], rows * 128)?
-    s.project_matrix(l.entry_a, l.cat, l.mid, n)?
-    s.project_matrix(l.entry_b, l.mid, l.delta, n)?
+    if g.work.fast && l.quick is .Some(k) {
+        quick_product(k, mut s, l.entry_a, l.cat, l.mid, n, l.delta)?
+        quick_product(k, mut s, l.entry_b, l.mid, l.delta, n, l.cat)?
+    } else {
+        s.project_matrix(l.entry_a, l.cat, l.mid, n)?
+        s.project_matrix(l.entry_b, l.mid, l.delta, n)?
+    }
     let plane = (pass - 1) * wide
     s.dispatch(l.enter, [l.anchor.arg(), l.cat.arg(), l.delta.arg(), l.gs.slice(plane, wide)?.arg(), l.gm.slice(plane, wide)?.arg(), g.x.arg(),
         value(d), value(g.streams), value(n), real(l.eps)], rows * 128)?
+    // One token's mixers all norm the same residual, so its scales are worked out once, here.
+    if n == 1 && g.work.fast && l.quick is .Some(k) {
+        s.dispatch(k.scale, [l.prev.arg(), l.cat.arg(), value(d), real(l.eps)], g.streams * 128)?
+    }
 }
 
 /// Steers `g.x` just before block `phys` on extra pass `pass`, if the add-on has a mixer there.
+/// `enter` ran for this pass with the same `n` and in the same mode.
 pub fn Model.steer(g: Model, mut s: eng_gpu.Session, l: Loop, pass: u64, phys: u64, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if pass == 0 || pass >= l.passes || n == 0 || n > g.capacity { fail fault("pass or token count outside the loop") }
     let d = g.embed
@@ -107,9 +120,20 @@ pub fn Model.steer(g: Model, mut s: eng_gpu.Session, l: Loop, pass: u64, phys: u
     for st in l.steers {
         if st.at != phys { continue }
         // `cat` is free between entries; its first `wide` floats a token hold the normed residual.
-        s.dispatch(l.norm, [l.prev.arg(), st.norm.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(g.streams), value(0), real(l.eps)], rows * 128)?
-        s.project_matrix(st.a, l.cat, l.mid, n)?
-        s.project_matrix(st.b, l.mid, l.delta, n)?
+        if n == 1 && g.work.fast && l.quick is .Some(k) && quick_takes(st.a) {
+            // `cat` holds the scales `enter` left.
+            s.dispatch(k.down, [st.a.data.arg(), l.prev.arg(), st.norm.arg(), l.cat.arg(), l.mid.arg(), value(st.a.k), value(d), value(1)], st.a.rows * 128)?
+            quick_product(k, mut s, st.b, l.mid, l.delta, n, l.cat)?
+        } else {
+            s.dispatch(l.norm, [l.prev.arg(), st.norm.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(g.streams), value(0), real(l.eps)], rows * 128)?
+            if g.work.fast && l.quick is .Some(k) {
+                quick_product(k, mut s, st.a, l.cat, l.mid, n, l.delta)?
+                quick_product(k, mut s, st.b, l.mid, l.delta, n, l.cat)?
+            } else {
+                s.project_matrix(st.a, l.cat, l.mid, n)?
+                s.project_matrix(st.b, l.mid, l.delta, n)?
+            }
+        }
         s.dispatch(l.steer, [l.delta.arg(), st.opd.slice(plane, wide)?.arg(), st.gamma.slice(plane, wide)?.arg(), g.x.arg(), value(d), value(g.streams), value(n), real(l.eps)], rows * 128)?
     }
 }
@@ -135,17 +159,25 @@ pub fn Loop.runs(l: Loop, layers: u64) -> Vec<u64> {
 pub fn Model.looped(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: State, tokens: [u32], workers: u64)
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
     let n = tokens.len()
-    g.start(mut s, tokens)?
-    for i in 0..l.start { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    g.start_from(mut s, m, tokens)?
+    let eligible = n == 1 && g.work.fast && st.device && st.pending == 0 && !st.routes.on &&
+        st.pools.is_empty() && st.dense.len() == l.slots && s.owns(g.x) && s.owns(l.anchor)
+    let replay = eligible && st.step.warm && !st.step.refused && st.recurrent.can_continue(s) &&
+        st.step.model == g.x.offset() && st.step.loop_base == l.anchor.offset() &&
+        (st.step.parts.is_empty() || s.has_step(st.step.parts[0].key))
+    let part: u64 = 0
+    stretch(g, mut s, m, l, mut st, tokens, workers, 0, 0, l.start, replay, mut part)?
     g.keep(mut s, l, g.x, l.anchor, n)?
-    for i in l.start..l.end { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    stretch(g, mut s, m, l, mut st, tokens, workers, 0, l.start, l.end, replay, mut part)?
     for pass in 1..l.passes {
         g.keep(mut s, l, g.x, l.prev, n)?
         g.enter(mut s, l, pass, n)?
-        for i in l.start..l.end {
-            g.steer(mut s, l, pass, i, n)?
-            g.block(mut s, m, mut st, i, l.slot(g.layers, pass, i), tokens, workers)?
-        }
+        stretch(g, mut s, m, l, mut st, tokens, workers, pass, l.start, l.end, replay, mut part)?
     }
-    for i in l.end..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    stretch(g, mut s, m, l, mut st, tokens, workers, 0, l.end, g.layers, replay, mut part)?
+    if eligible && !st.step.warm {
+        st.step.warm = true
+        st.step.model = g.x.offset()
+        st.step.loop_base = l.anchor.offset()
+    }
 }

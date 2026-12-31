@@ -12,16 +12,18 @@ factors. A file with a feature the engine does not know is refused with the name
 feature.
 
 With ggml's order of operations in the quantised products, attention, RoPE and SiLU
-(`engine.mapped_with(file, .Ggml)`, code in `eng-forward/ggml.blood`), seven quantised files
-give the same logits as llama.cpp (CPU, weight repacking off, see below) to the last bit: SmolLM2 Q8_0 and Q4_K_M, TinyLlama,
-TinyMistral, Llama 3.2 IQ3_M, Qwen3 Q4_K_M and Gemma 3 Q4_K_M. Dense F16 files differ by 0.01
-to 0.08 and the F32 file by 2e-5; llama.cpp's F16 sum order is not ported. The two 2-bit files
-(Qwen2.5 Q2_K, Phi-3.5 Q2_K) still differ by about 2 logits and miss 2 and 1 greedy ids of 64;
-single products of types 10, 11 and 20 match native ggml in `eng-quant`'s tests, so the cause
-is not named yet.
+(`engine.mapped_with(file, .Ggml)`, code in `eng-forward/ggml.blood`), all nine quantised
+files give the same logits as llama.cpp (CPU, weight repacking off, see below) to the last
+bit, on both prompts and all 64 rows: SmolLM2 Q8_0 and Q4_K_M, TinyLlama, TinyMistral,
+Llama 3.2 IQ3_M, Qwen2.5 Q2_K, Qwen3 Q4_K_M, Gemma 3 Q4_K_M and Phi-3.5 Q2_K. Dense F16 files
+differ by 0.01 to 0.08 and the F32 file by 2e-5; llama.cpp's F16 sum order is not ported.
+
+The last two to fall were the 2-bit files, found by the `eng-quant` owner: ggml sums IQ4_NL
+with one accumulator in a multi-column product and two in a single-row one, and llama.cpp's
+Phi-3 graph scales the rotated query before the dot instead of scaling the score.
 
 Not done: `arch.describe` still answers `Unsupported` for all of these (the generic path does
-not use it); two tokenizer cases differ on five files; TinyMistral has no template in the file
+not use it); TinyMistral has no template in the file
 and llama.cpp's default is not implemented; the GPU path runs the LLaMA family only (see GPU).
 
 ## How each model was checked
@@ -45,10 +47,13 @@ and llama.cpp's default is not implemented; the GPU path runs the LLaMA family o
 
 ## The table
 
-One gate run on the tree of 31 Dec 2026. Forward cells give greedy agreement on the two prompts
+One gate run on the tree of 31 Dec 2026, with the Qwen2.5 and Phi-3.5 rows rerun later that
+day after their fixes. Forward cells give greedy agreement on the two prompts
 and the largest logit difference for each prompt over its 32 rows. "llama.cpp vs itself" is
-the same reference model fed the prompt one token at a time instead of in one batch, measured
-earlier in the day where given: the spread llama.cpp has with itself on that file.
+the same reference model fed the prompt one token at a time instead of in one batch: the
+spread llama.cpp has with itself on that file (greedy agreement and largest difference, per
+prompt for the newer rows, the larger of the two for the first seven). The engine follows
+whichever way it is fed, so it matches the batch reference when given the batch.
 
 | Model, file | `general.architecture` | `arch.describe` | Tokens | Chat template | Forward, engine vs llama.cpp | llama.cpp vs itself |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -57,15 +62,15 @@ earlier in the day where given: the spread llama.cpp has with itself on that fil
 | SmolLM2-135M Q8_0 | llama | Unsupported | 12/12 | same | 32/32, 32/32; **0.0** (bit-equal) | 32/32, 31/32; 1.03 |
 | SmolLM2-135M Q4_K_M | llama | Unsupported | 12/12 | same | 32/32, 32/32; **0.0** (bit-equal) | 32/32, 31/32; 0.86 |
 | TinyLlama-1.1B-Chat Q4_K_M | llama | Unsupported | 12/12 | same | 32/32, 32/32; **0.0** (bit-equal) | 32/32, 32/32; 0.88 |
-| TinyMistral-248M q4_k_m | llama | Unsupported | 11/12 (case 11: 19 ids, llama.cpp 17) | refused: file has no template; llama.cpp falls back to a default | 32/32, 32/32; **0.0** (bit-equal) | 31/32, 32/32; 0.24 |
+| TinyMistral-248M q4_k_m | llama | Unsupported | 12/12 | refused: file has no template; llama.cpp falls back to a default | 32/32, 32/32; **0.0** (bit-equal) | 31/32, 32/32; 0.24 |
 | Llama-3.2-1B IQ3_M | llama | Unsupported | 12/12 | same; `engine.chat_ids` now keeps one BOS as llama.cpp does | 32/32, 32/32; **0.0** (bit-equal) | 31/32, 32/32; 0.89 |
-| Qwen2.5-0.5B Q2_K | qwen2 | Unsupported | 11/12 (case 11: 12 ids, llama.cpp 10) | same | 32/32, 30/32; 1.76, 0.86 | not measured |
-| Qwen2.5-0.5B F16 (made from the Q2_K file with `engine/testdata/to_f16.py`) | qwen2 | Unsupported | 11/12 | same | 32/32, 32/32; 0.030, 0.014 | not measured |
-| Qwen3-0.6B Q4_K_M | qwen3 | Unsupported | 11/12 (case 11: 12 ids, llama.cpp 10) | same | 32/32, 32/32; **0.0** (bit-equal) | not measured |
-| Qwen3-0.6B F16 (made from the Q4_K_M file) | qwen3 | Unsupported | 11/12 | same | 32/32, 32/32; 0.013, 0.019 | not measured |
-| Gemma-3-270M-it Q4_K_M | gemma3 | Unsupported | 11/12 (case 10: 19 ids, llama.cpp 21) | same (the `%` operator was missing; added) | 32/32, 32/32; **0.0** (bit-equal) | not measured |
-| Gemma-3-270M-it F16 (made from the Q4_K_M file) | gemma3 | Unsupported | 11/12 | same | 32/32, 32/32; 0.041, 0.082 | not measured |
-| Phi-3.5-mini Q2_K | phi3 | Unsupported | 11/12 (case 10: 21 ids, llama.cpp 22) | same | 32/32, 31/32; 2.04, 2.22 (at context 256, as the reference) | not measured |
+| Qwen2.5-0.5B Q2_K | qwen2 | Unsupported | 12/12 | same | 32/32, 32/32; **0.0** (bit-equal) | 32/32, 30/32; 1.76, 0.86 |
+| Qwen2.5-0.5B F16 (made from the Q2_K file with `engine/testdata/to_f16.py`) | qwen2 | Unsupported | 12/12 | same | 32/32, 32/32; 0.030, 0.014 | 32/32, 32/32; 0.036, 0.015 |
+| Qwen3-0.6B Q4_K_M | qwen3 | Unsupported | 12/12 | same | 32/32, 32/32; **0.0** (bit-equal) | 32/32, 28/32; 1.32, 1.72 |
+| Qwen3-0.6B F16 (made from the Q4_K_M file) | qwen3 | Unsupported | 12/12 | same | 32/32, 32/32; 0.013, 0.019 | 32/32, 32/32; 0.021, 0.021 |
+| Gemma-3-270M-it Q4_K_M | gemma3 | Unsupported | 12/12 | same (the `%` operator was missing; added) | 32/32, 32/32; **0.0** (bit-equal) | 31/32, 31/32; 2.23, 3.59 |
+| Gemma-3-270M-it F16 (made from the Q4_K_M file) | gemma3 | Unsupported | 12/12 | same | 32/32, 32/32; 0.041, 0.082 | 32/32, 32/32; 0.059, 0.077 |
+| Phi-3.5-mini Q2_K | phi3 | Unsupported | 12/12 | same | 32/32, 32/32; **0.0** (bit-equal; at context 256, as the reference) | 32/32, 30/32; 2.08, 3.41 |
 
 ## Earlier notes from the same day
 
@@ -115,7 +120,65 @@ repeat load, direct then buffered. The card refuses Qwen2.5 and every later fami
 | SmolLM2-135M Q4_K_M | 6632 | 331 | 31/32 | 1.42 | 33.77 / 13.54 |
 | TinyLlama-1.1B Q4_K_M | 2362 | 245 | 32/32 | 1.01 | 190.11 / 81.92 |
 | TinyMistral-248M q4_k_m | 8271 | 688 | 32/32 | 0.33 | 46.16 / 24.56 |
-| Llama-3.2-1B IQ3_M (wrong maths on our side: the file's `rope_freqs.weight` was ignored in this run; the driver has since gained the factors, and this row waits for a rerun on the card) | 1528 | 98 | 30/32 | 0.92 | 186.38 / 88.30 |
+| Llama-3.2-1B IQ3_M, first run (wrong maths on our side: the file's `rope_freqs.weight` was ignored) | 1528 | 98 | 30/32 | 0.92 | 186.38 / 88.30 |
+| Llama-3.2-1B IQ3_M, later run with the factors applied, exact path | 1947 | 217 | 30/32 | 0.85 | not reported |
+| Llama-3.2-1B IQ3_M, same run, fast path | 16043 | 378 | 30/32 | 0.93 | not reported |
+
+In that later run llama.cpp on the same card gave 26105 prefill and 483 decode on this file.
+These are the driver owner's reported medians; not rerun for this page. No switch times were
+taken in that run. The card's exact path keeps activations in F32, while ggml quantises them
+to 8 bits before a product with quantised weights, so on quantised files it differs from
+llama.cpp by precision as well as by order of sums; the CPU path with the ggml kernel does
+the same as ggml and is the one that is bit-equal.
+
+### Dense Qwen on the GPU
+
+Medians of three trials in the same session, with a 512-token prompt.
+Agreement and maximum absolute logit differences use the 32 teacher-forced
+choices from the first CPU llama.cpp prompt for each file.
+
+| File | Mode | Prefill tok/s | Decode tok/s | Agreed | Peak difference |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Qwen2.5 0.5B Q2_K | Exact | 3442 | 229 | 32/32 | 1.763 |
+| Qwen2.5 0.5B Q2_K | Fast | 6880 | 367 | 32/32 | 1.821 |
+| Qwen2.5 0.5B F16 | Exact | 3721 | 199 | 32/32 | 0.030 |
+| Qwen2.5 0.5B F16 | Fast | 23279 | 315 | 32/32 | 0.063 |
+| Qwen3 0.6B Q4_K_M | Exact | 9240 | 595 | 32/32 | 1.393 |
+| Qwen3 0.6B Q4_K_M | Fast | 28486 | 662 | 31/32 | 1.437 |
+| Qwen3 0.6B F16 | Exact | 3432 | 154 | 32/32 | 0.013 |
+| Qwen3 0.6B F16 | Fast | 18388 | 243 | 32/32 | 0.026 |
+
+Across the same 32 prefixes, the exact GPU run on each F16 expansion differed
+from llama.cpp on that expansion by at most 0.030 and 0.013, while llama.cpp
+on the original quantized files differed from its own F16 runs by 1.78 and
+1.40 respectively, so this comparison cannot isolate activation rounding.
+
+### Gemma 3 and Phi-3 on the GPU
+
+The 512-token prefill and decode rates are medians of three trials on the
+same card. The agreement and peak absolute logit difference use 32 choices
+on llama.cpp CPU’s saved prefixes for prompt zero. The last column gives
+the sampled peak device memory in MiB.
+
+| File | Mode | Prefill tok/s | Decode tok/s | Agreed | Peak difference | Peak MiB |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Gemma 3 270M Q4_K_M | Exact | 14095 | 417 | 32/32 | 2.737 | 540 |
+| Gemma 3 270M Q4_K_M | Fast | 45385 | 648 | 32/32 | 3.348 | 536 |
+| Gemma 3 270M F16 | Exact | 9021 | 662 | 32/32 | 0.054 | 816 |
+| Gemma 3 270M F16 | Fast | 38477 | 571 | 32/32 | 0.038 | 812 |
+| Phi-3.5 Mini Q2_K | Exact | 715 | 45 | 32/32 | 7.511 | 2090 |
+| Phi-3.5 Mini Q2_K | Fast | 288 | 40 | 32/32 | 7.531 | 2088 |
+
+In free generation against llama.cpp CUDA, both modes matched all 32 tokens
+on Gemma 3 F16 and Phi-3.5 Q2_K. Gemma 3 Q4_K_M split at token three
+after IDs 9079 and 236761. Both modes chose 108 and llama.cpp CUDA chose
+107. The CPU reference itself switched winners. Reading the prompt in one
+batch gave 108 a lead of 0.282341 over 107. Reading one token at a time
+gave 107 a lead of 0.034172 over 108. Both margins fall within the
+[comparison rule](eng-model/rows_tests.blood) for a near tie. The RMS
+difference between those CPU rows was 0.382742 across all 262,144 logits.
+The common prefix ends there, so later free-running logits cannot establish
+agreement on the same input.
 
 ### What the card needs for each family
 
@@ -178,12 +241,12 @@ The Q2_K file loads too, now that `quant` decodes Q3_K.
 attention and after the feed-forward (`post_attention_norm`, `post_ffw_norm`); and from the
 llama.cpp graph: embeddings scaled by sqrt(embed), GELU in place of SiLU, a sliding window
 (`attention.sliding_window` 512) on most layers with a second RoPE base for them. Tokenizer:
-one SentencePiece case differs. Template: one Jinja construct `eng_tokens` does not parse.
+one case differed, fixed since (cases 10 and 11 below). Template: one Jinja construct `eng_tokens` does not parse.
 
 **Phi-3.5 (`phi3`).** Missing: fused weights (`attn_qkv.weight` 3072 by 9216 holds Q, K and V;
 `ffn_up.weight` 3072 by 16384 holds gate and up), and RoPE scaling
 (`rope.scaling.attn_factor`, `rope_factors_long`, `rope_factors_short`). Tokenizer: one
-SentencePiece case differs.
+case differed, fixed since (cases 10 and 11 below).
 
 **Llama 3.2 and other `llama` files.** They run. Two things to fix: `rope_freqs.weight` is in
 the file and ignored (`engine.config` says RoPE scaling keys are not read); and
@@ -191,10 +254,15 @@ the file and ignored (`engine.config` says RoPE scaling keys are not read); and
 own BOS gets two (read from the code; llama.cpp drops the template's).
 
 **TinyMistral.** No `tokenizer.chat_template` in the file: llama.cpp uses a built-in default,
-`eng_tokens` refuses. One special-token parsing case differs.
+`eng_tokens` refuses. One tokenizer case differed, fixed since (below).
 
-**Tokenizer cases 10 and 11.** Every miss is the one text made of other models' control tokens.
-Ordinary text, spaces, tabs, accents, CJK, emoji and code all match on every model.
+**Tokenizer cases 10 and 11.** Five files missed one of these, the text made of other models'
+control tokens. They mark tokens such as `</s>` as ordinary text and llama.cpp corrects them by
+name; `eng_tokens` now does too, and all 12 match on every model (the F16 files share the
+vocabulary of the file they were made from). Two differences from llama.cpp are on purpose. In a
+chat, control tokens typed by a user, returned by a tool or quoted by the
+assistant stay text. And an ordinary `</s>`, which
+is also HTML's closing tag, does not end a reply.
 
 ## Models and licences
 
@@ -225,7 +293,7 @@ its header).
 
 From the `eng-quant` checks, not rerun for this page.
 
-The CPU path accepts 24 stored weight types through `quant.Matrix`, including folded expert banks. All 24 have native CPU dot tests. The GPU column counts 20 implementations in `eng-gpu/kernels/weight.cuh` and its driver. It describes storage support, with hardware checks for the two newest kernels still pending. The GPU uses its own arithmetic. The CPU `.Ggml` column refers to `w.with_kernel(.Ggml)` through `forward.Mat`. A type that ggml uses for activations or scalar data need not provide a weight dot.
+The CPU path accepts 25 stored weight types through `quant.Matrix`, including folded expert banks. All 25 have native CPU dot tests. The GPU column counts 20 implementations in `eng-gpu/kernels/weight.cuh` and its driver. It describes storage support, with hardware checks for the two newest kernels still pending. The GPU uses its own arithmetic. The CPU `.Ggml` column refers to `w.with_kernel(.Ggml)` through `forward.Mat`. A type that ggml uses for activations or scalar data need not provide a weight dot.
 
 | ID | GGML type | CPU row | CPU .Ggml | GPU | Example zoo file | CPU evidence |
 |---:|---|---|---|---|---|---|
@@ -261,7 +329,7 @@ The CPU path accepts 24 stored weight types through `quant.Matrix`, including fo
 | 34 | TQ1_0 | yes | yes | no | - | P |
 | 35 | TQ2_0 | yes | yes | no | - | P |
 | 39 | MXFP4 | no | no | no | - | - |
-| 40 | NVFP4 | no | no | no | - | - |
+| 40 | NVFP4 | yes | yes | no | - | P |
 | 41 | Q1_0 | yes | yes | no | - | P |
 | 42 | Q2_0 | yes | yes | no | - | P, 4066b9d only |
 | 43 | F8_E4M3 | no | no | no | - | - |

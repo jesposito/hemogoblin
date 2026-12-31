@@ -20,6 +20,10 @@ impl forward.Weights for Oracle {
 priv fn config(file: weights.Model) -> forward.Config fails { weights.Error } {
     let meta = file.metadata()?
     forward.Config {
+        attn_bias: meta.architecture == "qwen2",
+        qk_norm: meta.architecture == "qwen3" || meta.architecture == "gemma3",
+        rope_split: meta.architecture != "llama",
+        head_size: if meta.key_length is .Some(width) && width.to_u64() * meta.head_count.to_u64() != meta.embedding_length.to_u64() { width } else { 0 },
         layers: meta.block_count.to_u64(),
         heads: meta.head_count.to_u64(),
         kv_heads: meta.head_count_kv.to_u64(),

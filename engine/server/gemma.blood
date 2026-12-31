@@ -1,0 +1,185 @@
+/// Gemma uses its own string delimiters. A brace or comma in a string
+/// has no structural meaning, including inside nested lists and maps.
+namespace server
+
+priv const QUOTE: str = "<|\"|>"
+priv const CALL: str = "<|tool_call>"
+priv const END_CALL: str = "<tool_call|>"
+priv const THOUGHT: str = "<|channel>thought"
+priv const END_THOUGHT: str = "<channel|>"
+
+priv fn gemma_rules(tools: [std.json.Value]) -> str fails { grammar.Bad } {
+    let names: Vec<str> = []
+    for tool in tools {
+        let f = function(tool)
+        let .Some(name) = (f.get("name") ?? std.json.Value.Null).as_str() else { fail grammar.Bad { why: "tool needs a name" } }
+        if name.is_empty() || name.contains("{") || name.contains("<") { fail grammar.Bad { why: "invalid Gemma tool name" } }
+        names.push(std.json.encode("call:$name"))
+    }
+    let rules = r#"root ::= call (ws call)* ws
+call ::= "<|tool_call>" name obj "<tool_call|>"
+obj ::= "{" ws (field ("," ws field)*)? "}"
+field ::= key ws ":" ws value ws
+key ::= raw | [a-zA-Z0-9_.-]+ | "\"" [^"\n]+ "\"" | "'" [^'\n]+ "'"
+value ::= obj | list | raw | number | "true" | "false" | "null"
+list ::= "[" ws (value ws ("," ws value ws)*)? "]"
+raw ::= delim [^<]* ("<" after-lt)* delim
+after-lt ::= ([^<|] [^<]* | "|" after-bar)?
+after-bar ::= ([^<"] [^<]* | "\"" after-quote)?
+after-quote ::= ([^<|] [^<]* | "|" ([^<>] [^<]*)?)?
+delim ::= "<|\"|>"
+number ::= "-"? ("0" | [1-9] [0-9]*) ("." [0-9]+)? ([eE] [-+]? [0-9]+)?
+ws ::= [ \t\r\n]*
+"#
+    let choices = std.text.join(names, " | ")
+    rules.push("name ::= $choices\n")
+    rules
+}
+
+priv fn space(text: str, mut pos: u64) {
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' { break }
+        pos += 1
+    }
+}
+
+priv fn take_tag(text: str, mut pos: u64, tag: str) -> bool {
+    if pos > text.len() || !text[pos..text.len()].starts_with(tag) { return false }
+    pos += tag.len()
+    true
+}
+
+priv fn quoted(text: str, mut pos: u64, delimiter: str) -> str fails { Bad } {
+    let finish = text.find_from(delimiter, pos) catch { _ => fail Bad { message: "unfinished Gemma string" } }
+    let out = text[pos..finish].clone()
+    pos = finish + delimiter.len()
+    out
+}
+
+priv fn gemma_key(text: str, mut pos: u64) -> str fails { Bad } {
+    for mark in [QUOTE, "\"", "'"] {
+        if take_tag(text, mut pos, mark) { return quoted(text, mut pos, mark)? }
+    }
+    let start = pos
+    while pos < text.len() && text.byte(pos) != ':' {
+        let c = text.byte(pos)
+        if c == ',' || c == '}' || c == '{' || c == '[' || c == ']' { fail Bad { message: "invalid Gemma argument key" } }
+        pos += 1
+    }
+    text[start..pos].trim().clone()
+}
+
+priv fn gemma_value(text: str, mut pos: u64, depth: u64) -> std.json.Value fails { Bad } {
+    if depth > 64 { fail Bad { message: "Gemma arguments nested too deeply" } }
+    space(text, mut pos)
+    if take_tag(text, mut pos, QUOTE) { return .Str { value: quoted(text, mut pos, QUOTE)? } }
+    if take_tag(text, mut pos, "{") {
+        let obj = std.json.object()
+        let keys: Set<str> = Set.new()
+        space(text, mut pos)
+        if take_tag(text, mut pos, "}") { return obj.finish() }
+        loop {
+            let key = gemma_key(text, mut pos)?
+            space(text, mut pos)
+            if key.is_empty() || !keys.insert(key.clone()) || !take_tag(text, mut pos, ":") {
+                fail Bad { message: "invalid or duplicate Gemma argument key" }
+            }
+            obj.push(key, gemma_value(text, mut pos, depth + 1)?)
+            space(text, mut pos)
+            if take_tag(text, mut pos, "}") { return obj.finish() }
+            if !take_tag(text, mut pos, ",") { fail Bad { message: "expected another Gemma argument or end of object" } }
+            space(text, mut pos)
+        }
+    }
+    if take_tag(text, mut pos, "[") {
+        let items = std.buf.new<std.json.Value>()
+        space(text, mut pos)
+        if !take_tag(text, mut pos, "]") {
+            loop {
+                items.push(gemma_value(text, mut pos, depth + 1)?)
+                space(text, mut pos)
+                if take_tag(text, mut pos, "]") { break }
+                if !take_tag(text, mut pos, ",") { fail Bad { message: "expected another Gemma value or end of array" } }
+            }
+        }
+        return .List { items }
+    }
+    let start = pos
+    while pos < text.len() {
+        let c = text.byte(pos)
+        if c == ',' || c == '}' || c == ']' { break }
+        pos += 1
+    }
+    let value = std.json.Value.parse(text[start..pos]) catch { _ => fail Bad { message: "invalid Gemma scalar" } }
+    if value.is_str() || value.is_object() || value.is_array() { fail Bad { message: "expected a Gemma scalar" } }
+    value
+}
+
+priv fn gemma_call(body: str, tools: [std.json.Value]) -> eng_api.ToolCall fails { Bad } {
+    if !body.starts_with("call:") { fail Bad { message: "expected a Gemma invocation" } }
+    let pos = body.find("{") catch { _ => fail Bad { message: "missing Gemma arguments" } }
+    let name = body[5..pos].clone()
+    let args = gemma_value(body, mut pos, 0)?
+    space(body, mut pos)
+    if pos != body.len() { fail Bad { message: "extra text after Gemma arguments" } }
+    checked_call(name, move args, tools)?
+}
+
+/// A closing tag inside a string belongs to the argument.
+priv fn call_end(text: str) -> Option<u64> {
+    let pos = 0u64
+    loop {
+        let end_at: Option<u64> = try text.find_from(END_CALL, pos)
+        let .Some(end) = end_at else { return .None }
+        let start_at: Option<u64> = try text.find_from(QUOTE, pos)
+        let .Some(start) = start_at else { return .Some(end) }
+        if end < start { return .Some(end) }
+        let close_at: Option<u64> = try text.find_from(QUOTE, start + QUOTE.len())
+        let .Some(close) = close_at else { return .None }
+        pos = close + QUOTE.len()
+    }
+}
+
+/// A tool invocation may also end the thought channel. Only post a
+/// complete call, even when its arguments span many network chunks.
+priv fn gemma_events(mut o: ToolOutput, tools: [std.json.Value], delta: str, end: bool) -> Vec<eng_api.StreamEvent> fails { Bad } {
+    o.pending.push(delta)
+    let events: Vec<eng_api.StreamEvent> = []
+    while !o.pending.is_empty() {
+        if o.section is .Call {
+            let .Some(finish) = call_end(o.pending) else { break }
+            events.push(.ToolCall(gemma_call(o.pending[0..finish], tools)?))
+            o.pending = o.pending[finish + END_CALL.len()..o.pending.len()].clone()
+            o.section = .Prose
+            continue
+        }
+        if o.section is .StartThought {
+            o.pending = o.pending.trim_start().clone()
+            if o.pending.is_empty() { break }
+            o.section = .Thinking
+        }
+        let thinking = o.section is .Thinking
+        let tags: Vec<str> = if thinking { ["\n<channel|>", END_THOUGHT, CALL] } else { [THOUGHT, END_THOUGHT, CALL] }
+        let (safe, hit) = settled(o.pending, tags)
+        if end && !hit && !o.pending[safe..o.pending.len()].trim_start().starts_with("<") { safe = o.pending.len() }
+        if safe > 0 {
+            let part = o.pending[0..safe].clone()
+            events.push(if thinking { eng_api.StreamEvent.Reasoning(part) } else { eng_api.StreamEvent.Content(part) })
+            o.pending = o.pending[safe..o.pending.len()].clone()
+        }
+        if !hit { break }
+        if o.pending.starts_with(CALL) {
+            let _ = through(mut o.pending, CALL)?
+            o.section = .Call
+        } else if o.pending.starts_with(THOUGHT) {
+            let _ = through(mut o.pending, THOUGHT)?
+            o.section = .StartThought
+        } else {
+            let _ = through(mut o.pending, END_THOUGHT)?
+            o.section = .Prose
+        }
+    }
+    if end && o.section is .Call { fail Bad { message: "unfinished Gemma call" } }
+    events
+}

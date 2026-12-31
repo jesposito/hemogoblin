@@ -1,0 +1,33 @@
+namespace nano
+
+/// Live bytes of recurrent history, recurrent matrices and attention rows.
+/// Excludes spare capacity, optional route recording and temporary activations.
+pub fn State.bytes(st: State) -> u64 {
+    let n = st.cache.bytes()
+    for m in st.memories { n += (m.history.len() + m.state.len()) * 4 }
+    n
+}
+
+/// Overwrite this sequence's live history, attention rows, routes and scratch.
+/// The state can start a new sequence without rebinding the model. Independent
+/// clones, exported routes and previously freed allocations cannot be reached.
+pub fn State.wipe(mut st: State) {
+    st.cache.wipe()
+    for i in 0..st.memories.len() {
+        std.mem.volatile_zero_slice(mut st.memories[i].history)
+        std.mem.volatile_zero_slice(mut st.memories[i].state)
+    }
+    std.mem.volatile_zero_slice(mut st.scratch.proj)
+    std.mem.volatile_zero_slice(mut st.scratch.conv)
+    std.mem.volatile_zero_slice(mut st.scratch.heads)
+    std.mem.volatile_zero_slice(mut st.scratch.gated)
+    std.mem.volatile_zero_slice(mut st.streams)
+    std.mem.volatile_zero_slice(mut st.mixed)
+    std.mem.volatile_zero_slice(mut st.input)
+    std.mem.volatile_zero_slice(mut st.shortcut)
+    std.mem.volatile_zero_slice(mut st.out)
+    std.mem.volatile_zero_slice(mut st.dense)
+    st.moe.wipe()
+    st.routes.wipe()
+    st.pos = 0
+}

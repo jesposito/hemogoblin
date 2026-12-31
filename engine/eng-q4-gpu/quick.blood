@@ -1,0 +1,55 @@
+/// Fast mode for the loop's own low-rank products, which the add-on holds in F32. Exact mode
+/// keeps the reference's order of sums; these do not.
+namespace q4_gpu
+
+priv struct Quick {
+    tile: eng_gpu.Kernel,
+    pieces: eng_gpu.Kernel,
+    gather: eng_gpu.Kernel,
+    scale: eng_gpu.Kernel,
+    down: eng_gpu.Kernel,
+    up: eng_gpu.Kernel,
+}
+
+priv fn quick_load(mut s: eng_gpu.Session) -> Quick needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(quick_ptx())?
+    Quick {
+        tile: s.lookup(module, c"dense_half")?, pieces: s.lookup(module, c"quick_pieces")?, gather: s.lookup(module, c"quick_gather")?,
+        scale: s.lookup(module, c"quick_scale")?,
+        down: s.lookup(module, c"quick_down")?, up: s.lookup(module, c"quick_up")?,
+    }
+}
+
+/// Whether these kernels read `m`: F32, with both sides in whole groups of 128.
+priv fn quick_takes(m: eng_gpu.Matrix) -> bool { m.kind == 0 && m.rows % 128 == 0 && m.k % 128 == 0 }
+
+/// Columns one block of `quick_pieces` covers, and the fewest tokens for which that beats the
+/// plain product.
+priv const SPAN: u64 = 512
+priv const PIECES_FROM: u64 = 64
+
+/// `y = m x` for `n` tokens; `spare` is free for scratch. The tiles work on 64 tokens, so a
+/// batch is rounded up: the extra rows read and write what earlier calls left further on in the
+/// loop's own buffers.
+priv fn quick_product(k: Quick, mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, n: u64, spare: eng_gpu.DevicePtr<f32>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let full = (n + 63) / 64 * 64
+    let fits = quick_takes(m) && x.len() >= full * m.k && y.len() >= full * m.rows
+    if fits && m.k > m.rows {
+        let pieces = m.k / SPAN
+        if n >= PIECES_FROM && m.k % SPAN == 0 && spare.len() >= pieces * full * m.rows {
+            s.dispatch(k.pieces, [m.data.arg(), x.arg(), spare.arg(), value(m.rows), value(m.k), value(full)], full / 64 * (m.rows / 128) * pieces * 128)?
+            s.dispatch(k.gather, [spare.arg(), y.arg(), value(pieces), value(full * m.rows)], full * m.rows)?
+        } else if n == 1 {
+            s.dispatch(k.down, [m.data.arg(), x.arg(), x.arg(), x.arg(), y.arg(), value(m.k), value(m.k), value(0)], m.rows * 128)?
+        } else {
+            s.project_matrix(m, x, y, n)?
+        }
+    } else if fits && n >= 8 {
+        s.dispatch(k.tile, [m.data.arg(), x.arg(), y.arg(), value(m.rows), value(m.k), value(0)], full / 64 * (m.rows / 128) * 128)?
+    } else if quick_takes(m) && n == 1 {
+        s.dispatch(k.up, [m.data.arg(), x.arg(), y.arg(), value(m.rows), value(m.k)], m.rows * 32)?
+    } else {
+        s.project_matrix(m, x, y, n)?
+    }
+}

@@ -91,6 +91,8 @@ pub fn load(file: weights.Model, kernel: quant.Kernel = .Fused) -> Model from { 
             down: mapped(file, "$p.ffn_down.weight", kernel)?,
         })
     }
+    // llama.cpp's sum orders in attention too, so that .Ggml is one arithmetic throughout.
+    h.config.full.ggml = kernel == .Ggml
     Model {
         target_bytes: h.target_bytes, bound: h.bound, config: move h.config, blocks, delta, full,
         arithmetic: if kernel == .Ggml { .Ggml } else { .Exact },
@@ -122,6 +124,18 @@ pub fn State.reset(mut st: State) fails { Error } {
     st.pos = 0
 }
 
+/// Bytes the sequence holds: keys and values, recurrent matrices and convolution history. Not
+/// counted are scratch and the allocations' capacity.
+pub fn State.bytes(st: State) -> u64 { st.delta.bytes() + st.full.bytes() }
+
+/// Zeroes what the sequence holds now and starts it over. Wiping cannot reach clones or copies
+/// freed while keys and values grew.
+pub fn State.wipe(mut st: State) {
+    st.delta.wipe()
+    st.full.wipe()
+    st.pos = 0
+}
+
 priv fn check_tokens(c: Config, pos: u64, tokens: [u32], limit: u64) fails { Error } {
     if tokens.is_empty() || pos > limit || tokens.len() > limit - pos { fail .Context }
     for id in tokens {
@@ -131,24 +145,40 @@ priv fn check_tokens(c: Config, pos: u64, tokens: [u32], limit: u64) fails { Err
 
 priv fn branch(m: Model, mut st: State, b: Block, x: [f32], mut out: [f32], workers: u64)
     needs { std.tasks.Tasks } fails { Error } {
+    // llama.cpp multiplies the tokens of one call together, in an order that depends on their number.
+    let n = x.len() / m.config.embed
     if b.recurrent {
         let r = m.delta[b.slot]
         let w = recurrent.Weights {
-            inputs: .Separate { qkv: r.qkv, z: r.z, beta: r.beta, alpha: r.alpha },
+            inputs: .Separate { qkv: r.qkv.over(n), z: r.z.over(n), beta: r.beta.over(n), alpha: r.alpha.over(n) },
             kernel: recurrent.Kernel { conv: r.taps, a: r.a, dt: r.dt, norm: r.norm },
-            out: r.out,
+            out: r.out.over(n),
         }
         st.delta.eval(b.slot, 0, w, x, mut out, workers) catch { cause => fail .Recurrent { cause } }
     } else {
         let f = m.full[b.slot]
         let w = attention.Weights {
-            q: f.q, k: f.k, v: f.v, output: f.output, q_norm: f.q_norm, k_norm: f.k_norm, indexer: .None,
+            q: f.q.over(n), k: f.k.over(n), v: f.v.over(n), output: f.output.over(n), q_norm: f.q_norm, k_norm: f.k_norm, indexer: .None,
         }
         st.full.eval(b.slot, 0, w, x, mut out, workers) catch { cause => fail .Attention { cause } }
     }
 }
 
-priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, mut trace: [f32]) -> Vec<f32>
+/// SwiGLU on the normed residual of one of the `n` tokens of a call.
+priv fn feed_forward(m: Model, b: Block, x: [f32], n: u64, mut gate: [f32], mut up: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    forward.apply(b.gate.over(n), x, 0, mut gate, workers)
+    forward.apply(b.up.over(n), x, 0, mut up, workers)
+    let wide = gate.len()
+    for j in 0..wide {
+        let s = if m.arithmetic == .Ggml { forward.silu_row_ggml(gate[j], j, wide) } else { forward.silu(gate[j]) }
+        gate[j] = s * up[j]
+    }
+    forward.apply(b.down.over(n), gate, 0, mut out, workers)
+}
+
+/// The last block's output for every token. With `last` only the last row of it is finished:
+/// llama.cpp drops the others before the last feed-forward when only the last logits are wanted.
+priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, mut trace: [f32], last: bool = false) -> Vec<f32>
     needs { std.tasks.Tasks } fails { Error } {
     let c = m.config
     check_tokens(c, st.pos, tokens, c.context)?
@@ -167,14 +197,12 @@ priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, mut trace: [f
             forward.rms_norm(x.view_of()[at..at + e], b.attn_norm, c.eps, mut input.slice_mut(at, at + e))
         }
         branch(m, mut st, b, input, mut result, workers)?
-        for t in 0..n {
+        let kept = if last && i + 1 == c.layers { 1 } else { n }
+        for t in n - kept..n {
             let at = t * e
             for j in at..at + e { x[j] += result[j] }
             forward.rms_norm(x.view_of()[at..at + e], b.post_norm, c.eps, mut input.slice_mut(at, at + e))
-            forward.apply(b.gate, input.view_of()[at..at + e], 0, mut gate, workers)
-            forward.apply(b.up, input.view_of()[at..at + e], 0, mut up, workers)
-            for j in 0..c.ffn { gate[j] = forward.silu(gate[j]) * up[j] }
-            forward.apply(b.down, gate, 0, mut result.slice_mut(at, at + e), workers)
+            feed_forward(m, b, input.view_of()[at..at + e], kept, mut gate, mut up, mut result.slice_mut(at, at + e), workers)
             for j in at..at + e { x[j] += result[j] }
         }
         if !trace.is_empty() {
@@ -189,9 +217,10 @@ priv fn logits(m: Model, x: [f32], workers: u64, mut out: [f32]) needs { std.tas
     let e = m.config.embed
     let v = m.config.vocab
     let norm = Vec.filled(e, 0.0f32)
-    for t in 0..x.len() / e {
+    let n = x.len() / e
+    for t in 0..n {
         forward.rms_norm(x[t * e..(t + 1) * e], m.output_norm, m.config.eps, mut norm)
-        forward.apply(m.output, norm, 0, mut out[t * v..(t + 1) * v], workers)
+        forward.apply(m.output.over(n), norm, 0, mut out[t * v..(t + 1) * v], workers)
     }
 }
 
@@ -200,7 +229,7 @@ pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> V
     needs { std.tasks.Tasks } fails { Error } {
     let empty: Vec<f32> = []
     let threads = std.num.clamp(workers, 1, 8)
-    let x = pass(m, mut st, tokens, threads, mut empty)?
+    let x = pass(m, mut st, tokens, threads, mut empty, true)?
     let out = Vec.filled(m.config.vocab, 0.0f32)
     logits(m, x.view_of()[x.len() - m.config.embed..x.len()], threads, mut out)
     out

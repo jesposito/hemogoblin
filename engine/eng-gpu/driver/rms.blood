@@ -1,0 +1,70 @@
+namespace eng_gpu
+
+// Width alone determines the reduction tree. The same row takes the same
+// path in prefill, single-token decode and captured graphs.
+priv fn rms_float(api: Api, p: Projections, args: [u64], rows: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if args[3] < 3584 { return gg_launch(api, p.rms_small, args, rows, 1, 512, 1)? }
+    gg_launch(api, p.rms_large, args, rows, 1, 1024, 1)?
+}
+
+priv fn norm_rows(api: Api, m: Resident, exact: u64, args: [u64], rows: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if m.fast.quant == 0 { return enqueue(api, exact, args, rows * 128)? }
+    rms_float(api, m.functions.projections, args, rows)?
+}
+
+/// Apply per-channel gains to rows normalized with float accumulation.
+/// The gain length sets the width. Input and output may coincide exactly.
+pub fn Session.fast_rms(mut s: Session, x: DevicePtr<f32>, gain: DevicePtr<f32>,
+    y: DevicePtr<f32>, eps: f32, rows: u64) needs { Driver, std.Unsafe } fails { Error } {
+    let width = gain.len()
+    if rows == 0 || rows > 2147483647 || width == 0 || width > std.u32.MAX.to_u64() - 1024 ||
+        rows > std.u32.MAX.to_u64() / width {
+        fail Error { message: "invalid fast_rms shape" }
+    }
+    let bytes = rows * width * 4
+    if !fits(s, x, bytes) || !fits(s, y, bytes) || !fits(s, gain, width * 4) ||
+        (x.start != y.start && overlaps(x.start, bytes, y.start, bytes)) ||
+        overlaps(gain.start, width * 4, y.start, bytes) {
+        fail Error { message: "invalid fast_rms buffers" }
+    }
+    let args = [s.base+x.start, s.base+gain.start, s.base+y.start, width, eps.to_bits().to_u64(), 0]
+    enter(s)?
+    if rows == 1 && width == 2816 && has_rows2816(s) {
+        leave(s, try gg_launch(s.api, s.rows2816.one, [args[0], args[1], args[2], args[4]], 1, 1, 512, 1))?
+    } else {
+        leave(s, try rms_float(s.api, s.projections, args, rows))?
+    }
+    s.counts.launches += 1
+}
+
+/// Normalize one branch in place, add it to the residual and scale the sum.
+/// The gain length sets the width. False leaves both buffers untouched.
+pub fn Session.fast_post_norm(mut s: Session, x: DevicePtr<f32>, branch: DevicePtr<f32>,
+    gain: DevicePtr<f32>, eps: f32, factor: f32) -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let k = gain.len()
+    if k == 0 || k > 8192 { return false }
+    let size = k * 4
+    if !fits(s,x,size) || !fits(s,branch,size) || !fits(s,gain,size) ||
+        overlaps(x.start,size,branch.start,size) || overlaps(x.start,size,gain.start,size) ||
+        overlaps(branch.start,size,gain.start,size) {
+        fail Error { message: "invalid post normalization buffers" }
+    }
+    if s.post_rms == 0 {
+        let module = s.load_module(norm_pack_ptx())?
+        prepare_2816(mut s, module)?
+        s.post_rms = s.lookup(module,c"post_rms")?.handle
+    }
+    let threads = if k < 3584 { 512u32 } else { 1024u32 }
+    enter(s)?
+    if k == 2816 && has_rows2816(s) {
+        leave(s, try gg_launch(s.api, s.rows2816.post, [s.base+x.start, s.base+branch.start, s.base+gain.start,
+            eps.to_bits().to_u64(), factor.to_bits().to_u64()], 1, 1, 512, 1))?
+    } else {
+        leave(s,try gg_launch(s.api,s.post_rms,[s.base+x.start,s.base+branch.start,s.base+gain.start,
+            k,eps.to_bits().to_u64(),factor.to_bits().to_u64()],1,1,threads,1))?
+    }
+    s.counts.launches += 1
+    true
+}

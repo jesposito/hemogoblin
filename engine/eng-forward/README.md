@@ -90,16 +90,20 @@ stage of block 0 has the bits of a second llama.cpp build (4066b9d) for nine sin
 
 A wider run on the same reference build, following its tokens for 2 prompts of 32 steps,
 is recorded in `ZOO.md`: the files that came out bit-equal include Llama 3.2 1B, which
-uses RoPE frequency factors, and Qwen3 0.6B, which uses the per-head norms. The two files
-sold as Q2_K (Qwen2.5 0.5B, which holds IQ4_NL, Q5_0 and Q3_K tensors, and Phi-3.5 mini,
-which holds Q2_K, Q3_K and Q6_K) did not, and F16 files differ by a few hundredths.
+uses RoPE frequency factors, and Qwen3 0.6B, which uses the per-head norms. All nine
+quantised files in that run are now bit-equal; F16 files differ by a few hundredths.
 
-Not run: other llama.cpp builds or thread counts, batches other than 5. Phi-3's scaled
-RoPE has not been shown bit-equal, since its only test file is one of the unequal ones. This is equality with llama.cpp as built on one machine:
+`exp_arm` is the C library's scalar `exp`, ported from Arm Optimized Routines' `expf` and
+equal to glibc 2.39 on 23 million values. `sigmoid_ggml` and the tail of `silu_row_ggml`
+(widths that are not a multiple of 8) use it.
+
+Not run: other llama.cpp builds or thread counts, batches other than 5. This is equality with llama.cpp as built on one machine:
 its compiler chose those fused multiplies and its C library those sines. Another build
 can differ from it in the same small ways.
 
-`sincosf.blood` is under Arm's MIT licence: `LICENSE.arm-optimized-routines`.
+`log1p_c` is the C library's `log1pf` for inputs of 0 and up, and `tanh_c` its `tanhf`, both ported from FreeBSD (Sun's notice is in the files).
+`log_arm` is the C library's `logf` for inputs of 1 and up, ported from Arm Optimized Routines.
+`sincosf.blood`, `expf.blood` and `logf.blood` are under Arm's MIT licence: `LICENSE.arm-optimized-routines`.
 
 ## Wider attention heads and Gemma 3
 

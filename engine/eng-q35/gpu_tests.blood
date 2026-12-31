@@ -37,6 +37,9 @@ priv fn gpu_oracle(mut s: eng_gpu.Session, file: weights.Model, root: str)
     assert invalid.is_none()
     let before = s.used()
     let g = upload(mut s, file, 24, 16)?
+    let last = g.blocks[g.blocks.len()-1].down.data
+    assert g.loan_end > before && g.loan_end == last.offset() + last.len()
+    assert g.loan_end < g.embedding.data.offset()
     assert s.used() - before <= gpu_bytes(file, 24, 16)?
     let out = s.alloc_f32(260 * 16)?
     let used = s.used()
@@ -55,6 +58,14 @@ priv fn gpu_oracle(mut s: eng_gpu.Session, file: weights.Model, root: str)
     let rejected: Option<Vec<f32>> = try g.eval(mut s, ids)
     assert rejected.is_none()
     assert g.len() == 16
+    assert g.state_bytes() > 0
+    g.wipe(mut s)?
+    assert g.len() == 0 && g.state_bytes() == 0
+    assert s.download_u32(g.ids.offset(), g.ids.len())? == Vec.filled(g.ids.len(), 0u32)
+    for p in [g.x, g.input, g.branch, g.gate, g.up, g.logits] {
+        assert s.download_u32(p.offset(), p.len())? == Vec.filled(p.len(), 0u32)
+    }
+    assert gpu_pass(mut g, mut s, ids, mut trace, out)? == all
     g.reset()?
     assert g.len() == 0
     let steps: Vec<f32> = []
@@ -153,9 +164,31 @@ test "GPU reservation covers weights and scales with context and batch" {
         assert bytes == m.gpu_bytes(32, 4)?
         assert bytes > h.target_bytes && bytes < 8388608
         assert gpu_bytes(file, 32, 5)? > bytes
-        assert gpu_bytes(file, 33, 4)? - bytes == 4 * (2*a.kv_heads*a.head_size + 4*a.heads + 2)
+        assert gpu_bytes(file, 33, 4)? - bytes == 4 * (2*a.kv_heads*a.head_size + 4*a.heads)
+        assert gpu_bytes(file, 36, 4)? - bytes == 16 * (2*a.kv_heads*a.head_size + 4*a.heads + 2)
         assert (try arena_bytes(h, 32, 0)) is .Err(.Context)
         assert (try arena_bytes(h, 32, 33)) is .Err(.Context)
         assert (try arena_bytes(h, std.u64.MAX, 1)) is .Err(.Context)
+    }
+}
+
+test "GPU reservation covers both cache allocations for a batched chat" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("Q35_REF") ?? "../models/ref-qwen35"
+        if !std.sys.Fs.exists("$root/tiny.gguf")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let h = describe(file)?
+        let c = h.config
+        let m = load(file)?
+        for context in [128u64, 129u64, 512u64] {
+            let batch = 32u64
+            let delta = recurrent_gpu.cache_bytes(c.delta, h.recurrent_layers, 1, batch)?
+            let attention = q4_attn_gpu.cache_bytes(c.full, .None, context, h.full_layers, 1, batch)
+            let scratch = 4 * (batch * (1 + 3*c.embed + 2*c.ffn) + c.vocab)
+            let bytes = gpu_bytes(file, context, batch)?
+            assert bytes >= h.target_bytes + delta + attention + scratch
+            assert bytes == m.gpu_bytes(context, batch)?
+        }
     }
 }

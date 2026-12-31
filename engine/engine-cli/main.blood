@@ -66,12 +66,12 @@ priv fn run(c: Cli) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     let file = engine.open(c.model)?
     defer { file.close() ?? () }
     let stop = if c.stop is .Some(s) { engine.parse_ids(s)? } else { [] }
-    if gguf.get_u32(file.bytes(), "tokenizer.ggml.eos_token_id") is .Some(eos) { stop.push(eos) }
     let words: Option<eng_tokens.Tokenizer> = if c.prompt is .Some(_) || c.chat is .Some(_) {
         .Some(eng_tokens.Tokenizer.from_gguf(file.bytes()) catch { _ => fail engine.Error.Tokenizer })
     } else {
         .None
     }
+    if words is .Some(t) { for id in t.ends() { stop.push(id) } } else if gguf.get_u32(file.bytes(), "tokenizer.ggml.eos_token_id") is .Some(eos) { stop.push(eos) }
     let prompt = if c.chat is .Some(text) && words is .Some(t) {
         engine.chat_ids(t, file.bytes(), text)?
     } else if c.prompt is .Some(text) && words is .Some(t) {

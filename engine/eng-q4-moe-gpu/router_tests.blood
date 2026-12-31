@@ -1,0 +1,103 @@
+namespace q4moe_gpu
+
+test "quarter router keeps every logit, shared gate and selected weight" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let s = eng_gpu.new_session(128 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 512 }
+        let w = Work.new(mut s, c)?
+        let r = dense(mut s, c.experts, c.d, 12)?
+        let g = dense(mut s, 1, c.d, 33)?
+        // The first launch omits all expert projections.
+        let m = Moe { router: r, shared_router: g, gate: r, up: r, down: r, shared_gate: r, shared_up: r, shared_down: r }
+        let seed = 377u64
+        let x = floats(mut s, random_floats(c.tokens * c.d, mut seed))?
+        for n in [3u64, 40, 512] {
+            s.dispatch(w.first, [r.data.arg(), r.data.arg(), r.data.arg(), g.data.arg(), x.arg(), w.probs.arg(),
+                w.shared_a.arg(), w.shared_gate.arg(), value(c.d), value(c.experts), value(0), value(n), value(4),
+                value(0), value(0), value(0), value(0)], n * (c.experts + 1) * 128)?
+            let logits = s.download_u32(w.probs.offset(), n * c.experts)?
+            let shared = s.download_u32(w.shared_gate.offset(), n)?
+            picked(mut s, w, n)?
+            let ids = s.download_u32(w.ids.offset(), n * c.used)?
+            let weights = s.download_u32(w.weights.offset(), n * c.used)?
+            s.upload(w.shared_gate.offset(), Vec.filled(n, -999.0f32))?
+            routed(mut s, w, m, x, n, true)?
+            let got = s.download_u32(w.probs.offset(), n * c.experts)?
+            let wrong = 0u64
+            for i in 0..got.len() { if got[i] != logits[i] { wrong += 1 } }
+            std.sys.Stdio.eprintln("quarter router $n tokens $wrong of ${got.len()} logits differ")
+            assert wrong == 0 && shared == s.download_u32(w.shared_gate.offset(), n)?
+            picked(mut s, w, n)?
+            assert ids == s.download_u32(w.ids.offset(), n * c.used)?
+            assert weights == s.download_u32(w.weights.offset(), n * c.used)?
+        }
+    }
+}
+
+// The tile against the exact rows in the same rounds: scores, choices, guards and time.
+priv fn router_profile(mut s: eng_gpu.Session) needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 512 }
+    let w = Work.new(mut s, c, true)?
+    let r = dense(mut s, c.experts, c.d, 12)?
+    let g = dense(mut s, 1, c.d, 33)?
+    let m = Moe { router: r, shared_router: g, gate: r, up: r, down: r, shared_gate: r, shared_up: r, shared_down: r }
+    let seed = 377u64
+    let x = floats(mut s, random_floats(c.tokens * c.d, mut seed))?
+    for n in [9u64, 21, 64, 100, 250, 512] {
+        w.fast = false
+        routed(mut s, w, m, x, n, true)?
+        // The pick turns the scores into weights in place, so they are read first.
+        let want = s.download(w.probs.offset(), n * c.experts)?
+        picked(mut s, w, n)?
+        let ids = s.download_u32(w.ids.offset(), n * c.used)?
+        w.fast = true
+        s.upload(w.probs.offset(), Vec.filled(c.tokens * c.experts, -999.0f32))?
+        let before = s.stats().launches
+        routed(mut s, w, m, x, n, true)?
+        // Below its smallest call the exact rows run, bit for bit.
+        let tiled = n >= ROUTER_LEAST
+        assert s.stats().launches == before + if tiled { 3u64 } else { 2 }
+        let got = s.download(w.probs.offset(), c.tokens * c.experts)?
+        for i in n * c.experts..got.len() { assert got[i] == -999.0 }
+        let off = 0.0f64
+        let all = 0.0f64
+        for i in 0..want.len() {
+            let d = (got[i] - want[i]).to_f64()
+            off += d * d
+            all += want[i].to_f64() * want[i].to_f64()
+        }
+        let apart = (off / all).sqrt()
+        picked(mut s, w, n)?
+        let now = s.download_u32(w.ids.offset(), n * c.used)?
+        let changed = 0u64
+        for t in 0..n {
+            let picks = now[t * c.used..(t + 1) * c.used].to_vec()
+            for id in ids[t * c.used..(t + 1) * c.used] { if !picks.contains(id) { changed += 1 } }
+        }
+        let least = [std.u64.MAX, std.u64.MAX]
+        for round in 0u64..6 {
+            for side in 0u64..2 {
+                w.fast = side == 1
+                s.sync()?
+                let start = std.perf.now_ns()
+                for _ in 0u64..32 { routed(mut s, w, m, x, n, true)? }
+                s.sync()?
+                if round > 0 { least[side] = std.num.min(least[side], std.perf.now_ns() - start) }
+            }
+        }
+        std.sys.Stdio.eprintln("router $n tokens: relative difference $apart, $changed of ${ids.len()} experts changed; exact ${least[0].to_f64() / 32000.0} us, tile ${least[1].to_f64() / 32000.0} us, both with the shared gate")
+        // Rounded inputs show; much more than rounding would be a wrong layout.
+        assert if tiled { apart > 0.0 && apart < 0.002 } else { apart == 0.0 }
+    }
+}
+
+test "the fast router stays within rounding of the exact scores" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let s = eng_gpu.new_session(256 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        router_profile(mut s)?
+    }
+}

@@ -1,0 +1,142 @@
+/// Every stage of every block against llama.cpp's dumps of the packed fixture, bit for bit, with
+/// llama.cpp's own value put in after each stage. The first name printed is where to look. State
+/// is compared after each call, because rounded output products can hide an error in it.
+namespace q35
+
+/// Notes the stage when any bit of `got` differs. A stage without a dump is an error.
+priv fn against(mut bad: Vec<str>, dir: str, name: str, got: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = tap("$dir/$name.f32")?
+    assert want.len() == got.len()
+    let wrong: u64 = 0
+    let most: f32 = 0.0
+    for i in 0..got.len() {
+        if got[i].to_bits() == want[i].to_bits() { continue }
+        wrong += 1
+        most = std.f32.max(most, (got[i] - want[i]).abs())
+    }
+    if wrong > 0 { bad.push("$dir $name: $wrong of ${got.len()} values differ, by up to $most") }
+}
+
+priv fn held(m: Model, st: State, b: Block, i: u64, n: u64, dir: str, mut bad: Vec<str>)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    if b.recurrent {
+        against(mut bad, dir, "new_state-$i", st.delta.matrix(b.slot, 0) catch { cause => fail .Recurrent { cause } })?
+        let c = m.config.delta
+        let wide = c.head_size * (2 * c.key_heads + c.value_heads)
+        let history = st.delta.history(b.slot, 0) catch { cause => fail .Recurrent { cause } }
+        let raw = tap("$dir/linear_attn_qkv_mixed-$i.f32")?
+        let wrong: u64 = 0
+        for j in 0..wide {
+            if history[history.len() - wide + j].to_bits() != raw[raw.len() - wide + j].to_bits() { wrong += 1 }
+        }
+        if wrong > 0 { bad.push("$dir history-$i: $wrong of $wide values differ") }
+    } else {
+        let k = st.full.keys(b.slot, 0) catch { cause => fail .Attention { cause } }
+        let v = st.full.values(b.slot, 0) catch { cause => fail .Attention { cause } }
+        let end = k.len()
+        let wide = m.config.full.kv_heads * m.config.full.head_size
+        against(mut bad, dir, "Kcur-$i.2", k[end - n * wide..end])?
+        against(mut bad, dir, "Vcur-$i", v[end - n * wide..end])?
+    }
+}
+
+priv fn staged(m: Model, mut st: State, tokens: [u32], dir: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let c = m.config
+    let e = c.embed
+    let n = tokens.len()
+    let x = Vec.filled(n * e, 0.0f32)
+    for t in 0..n { m.embedding.row(tokens[t].to_u64(), mut x.slice_mut(t * e, (t + 1) * e)) catch { _ => fail .Config } }
+    against(mut bad, dir, "model.input_embed", x)?
+    let normed = Vec.filled(n * e, 0.0f32)
+    let out = Vec.filled(n * e, 0.0f32)
+    let gate = Vec.filled(c.ffn, 0.0f32)
+    let up = Vec.filled(c.ffn, 0.0f32)
+    for i in 0..c.layers {
+        let b = m.blocks[i]
+        for t in 0..n { forward.rms_norm(x.view_of()[t * e..(t + 1) * e], b.attn_norm, c.eps, mut normed.slice_mut(t * e, (t + 1) * e)) }
+        against(mut bad, dir, "attn_norm-$i", normed)?
+        normed = tap("$dir/attn_norm-$i.f32")?
+        branch(m, mut st, b, normed, mut out, 2)?
+        held(m, st, b, i, n, dir, mut bad)?
+        let name = if b.recurrent { "linear_attn_out-$i" } else { "attn_output-$i" }
+        against(mut bad, dir, name, out)?
+        out = tap("$dir/$name.f32")?
+        for j in 0..n * e { x[j] += out[j] }
+        against(mut bad, dir, "attn_residual-$i", x)?
+        for t in 0..n { forward.rms_norm(x.view_of()[t * e..(t + 1) * e], b.post_norm, c.eps, mut normed.slice_mut(t * e, (t + 1) * e)) }
+        against(mut bad, dir, "attn_post_norm-$i", normed)?
+        normed = tap("$dir/attn_post_norm-$i.f32")?
+        for t in 0..n { feed_forward(m, b, normed.view_of()[t * e..(t + 1) * e], n, mut gate, mut up, mut out.slice_mut(t * e, (t + 1) * e), 2) }
+        against(mut bad, dir, "ffn_out-$i", out)?
+        out = tap("$dir/ffn_out-$i.f32")?
+        for j in 0..n * e { x[j] += out[j] }
+        against(mut bad, dir, "l_out-$i", x)?
+        x = tap("$dir/l_out-$i.f32")?
+    }
+    st.pos += n
+    let scores = Vec.filled(n * c.vocab, 0.0f32)
+    logits(m, x, 2, mut scores)
+    against(mut bad, dir, "result_output", scores)?
+}
+
+/// The same tokens with nothing put in: what is left of the stage differences in the logits.
+priv fn unforced(m: Model, dir: str, mut bad: Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let ids = tokens()
+    let v = m.config.vocab
+    let empty: Vec<f32> = []
+    let whole = State.new(m)?
+    let scores = Vec.filled(ids.len() * v, 0.0f32)
+    logits(m, pass(m, mut whole, ids, 2, mut empty)?, 2, mut scores)
+    against(mut bad, "$dir/prefill", "logits", scores)?
+    let st = State.new(m)?
+    let rows: Vec<f32> = []
+    for id in ids { rows.append_copy(m.eval(mut st, [id], 2)?) }
+    against(mut bad, "$dir/step", "logits", rows)?
+}
+
+priv fn stage_bits() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.test.Asserts, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error } {
+    let root = std.sys.Env.var("Q35_REF") ?? "../models/ref-qwen35"
+    if !std.sys.Fs.exists("$root/packed/prefill/logits.f32")? { std.test.skip("reference files are absent"); return }
+    let file = weights.open("$root/packed.gguf")?
+    defer { file.close() ?? () }
+    let m = load(file, .Ggml)?
+    let ids = tokens()
+    let bad: Vec<str> = []
+    let whole = State.new(m)?
+    staged(m, mut whole, ids, "$root/packed/prefill", mut bad)?
+    let st = State.new(m)?
+    for t in 0..ids.len() { staged(m, mut st, ids.view_of()[t..t + 1], "$root/packed/step/$t", mut bad)? }
+    unforced(m, "$root/packed", mut bad)?
+    for line in bad { std.sys.Stdio.eprintln(line) }
+    assert bad.is_empty()
+}
+
+test "with llama.cpp's rounding, every stage of every block has llama.cpp's bits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { stage_bits()? }
+}
+
+/// llama.cpp asked for the last row only, as a chat asks. It then drops the other rows before the
+/// last block's feed-forward, which changes that product's sum order. The output head rounds its
+/// input to 8 bits and hides most such changes, so this takes prompts of 5 to 36 tokens.
+test "with llama.cpp's rounding, the row after a prompt in one call has llama.cpp's bits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("Q35_REF") ?? "../models/ref-qwen35"
+        if !std.sys.Fs.exists("$root/packed-wide-rows/lengths.f32")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/packed-wide.gguf")?
+        defer { file.close() ?? () }
+        let m = load(file, .Ggml)?
+        let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+        for i in 0..20 { ids.push(((37 * i + 11) % 256).to_u32()) }
+        let v = m.config.vocab
+        let want = tap("$root/packed-wide-rows/lengths.f32")?
+        let wrong: u64 = 0
+        for n in 5..37 {
+            let st = State.new(m)?
+            let y = m.eval(mut st, ids.view_of()[0..n], 2)?
+            if !row_bits("$n tokens,", 0, y, want.view_of()[(n - 5) * v..(n - 4) * v]) { wrong += 1 }
+        }
+        assert wrong == 0
+    }
+}

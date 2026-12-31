@@ -1,0 +1,111 @@
+/// Experts in a pool smaller than the block against the whole block on the card.
+namespace q4moe_gpu
+
+// A bank of stored blocks with tame scales, as `bank` makes, kept on the host too.
+priv fn host_bank(kind: u64, rows: u64, k: u64, mut seed: u64) -> Vec<u8> fails { eng_gpu.Error } {
+    let block = eng_gpu.row_bytes(kind, 256)?
+    let out: Vec<u8> = Vec.with_capacity(block * rows * k / 256)
+    for _ in 0..rows * k / 256 {
+        for i in 0..block { out.push(tame(kind, i, block) ?? (step(mut seed) % 256).to_u8()) }
+    }
+    out
+}
+
+priv fn pooled_calls(mut s: eng_gpu.Session, kind: u64, down_kind: u64) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let c = Shape { d: 2048, streams: 4, rank: 256, experts: 32, used: 8, ff: 512, shared_ff: 512, tokens: 512 }
+    // The one-token int8 kernels load only in fast mode; the exact side then turns it off.
+    let w = Work.new(mut s, c, true)?
+    w.fast = false
+    let seed: u64 = 1234
+    let x = floats(mut s, random_floats(c.tokens * c.d, mut seed))?
+    let out = s.alloc_f32(c.tokens * c.d)?
+    let router = dense(mut s, c.experts, c.d, 12)?
+    let shared_router = dense(mut s, 1, c.d, 33)?
+    let shared = bank(mut s, 8, c.shared_ff, c.d, mut seed)?
+    let shared_down = bank(mut s, 8, c.d, c.shared_ff, mut seed)?
+    let gate = host_bank(kind, c.experts * c.ff, c.d, mut seed)?
+    let up = host_bank(kind, c.experts * c.ff, c.d, mut seed)?
+    let down = host_bank(down_kind, c.experts * c.d, c.ff, mut seed)?
+    let m = Moe { router, shared_router, shared_gate: shared, shared_up: shared, shared_down,
+        gate: synthetic(mut s, gate, kind, c.experts * c.ff, c.d)?, up: synthetic(mut s, up, kind, c.experts * c.ff, c.d)?,
+        down: synthetic(mut s, down, down_kind, c.experts * c.d, c.ff)? }
+    for (slots, shelved) in [(9u64, false), (20u64, false), (32u64, false), (9u64, true), (20u64, true), (31u64, true)] {
+        let banks = Banks { gate, up, down }
+        let p = pool(mut s, c, slots, kind, kind, down_kind)?
+        let root = s.open_tier(if shelved { p.shelf_bytes() + 4096 } else { 0 })?
+        if shelved {
+            let ids: Vec<u32> = []
+            for e in 0..slots { ids.push(e.to_u32()) }
+            p.card.prewarm(mut s, ids, up, down, gate)?
+            p.stock(mut s, banks, root, root.address())?
+        }
+        for n in [1u64, 3u64, 40u64, 512u64, 1u64] {
+            moe(mut s, w, m, x, out, n)?
+            let want = s.download(out.offset(), n * c.d)?
+            let ids = s.download_u32(w.ids.offset(), n * c.used)?
+            if shelved && n == 40 {
+                // An exchange that fails must leave every expert where it was.
+                let nowhere = s.open_tier(0)?
+                p.shelf[0].root = nowhere
+                let broken: Result<(), eng_gpu.Error> = try moe_pooled(mut s, w, m, mut p, banks, x, out, n)
+                assert broken.is_err()
+                p.shelf[0].root = root
+            }
+            s.upload(out.offset(), Vec.filled(n * c.d, -112.0f32))?
+            let before = p.card.fetched()
+            let empty: Vec<u8> = []
+            // With a shelf the banks are not read: empty ones prove it.
+            moe_pooled(mut s, w, m, mut p, if shelved { Banks { gate: empty, up: empty, down: empty } } else { banks }, x, out, n)?
+            let got = s.download(out.offset(), n * c.d)?
+            let wrong: u64 = 0
+            for i in 0..want.len() { if got[i].to_bits() != want[i].to_bits() { wrong += 1 } }
+            std.sys.Stdio.eprintln("expert step pooled, kind $kind, $slots of ${c.experts} on the card, shelf $shelved, $n tokens: $wrong of ${want.len()} values differ, ${p.card.fetched() - before} experts copied")
+            assert wrong == 0 && s.download_u32(w.ids.offset(), n * c.used)? == ids
+            for e in 0..c.experts { assert !shelved || p.card.slot(e).is_some() == (p.shelf[0].at[e] == 0) }
+        }
+        if !shelved { quick_calls(mut s, w, m, mut p, banks, x, out, kind, 512)?; quick_calls(mut s, w, m, mut p, banks, x, out, kind, 9)?; quick_calls(mut s, w, m, mut p, banks, x, out, kind, 1)? }
+        p.clear()
+        s.close_tier(root)?
+    }
+}
+
+// Fast mode: near the exact floats, not equal to them, and the same from a pool.
+priv fn quick_calls(mut s: eng_gpu.Session, w: Work, m: Moe, mut p: Pool, banks: Banks, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, kind: u64, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let c = w.shape
+    assert w.one.is_some() && one_takes(w, m, x) && (n == 1 || s.supports_fast_experts(m.gate, m.up, m.down, c.experts, c.used, n * c.used))
+    moe(mut s, w, m, x, out, n)?
+    let exact = s.download(out.offset(), n * c.d)?
+    let f = w
+    f.fast = true
+    moe(mut s, f, m, x, out, n)?
+    let whole = s.download(out.offset(), n * c.d)?
+    moe_pooled(mut s, f, m, mut p, banks, x, out, n)?
+    let pooled = s.download(out.offset(), n * c.d)?
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    let wrong: u64 = 0
+    for i in 0..exact.len() {
+        let d = (whole[i] - exact[i]).to_f64()
+        off += d * d
+        all += exact[i].to_f64() * exact[i].to_f64()
+        if whole[i].to_bits() != pooled[i].to_bits() { wrong += 1 }
+    }
+    let apart = (off / all).sqrt()
+    std.sys.Stdio.eprintln("expert step fast, kind $kind, $n tokens, ${p.card.slots} of ${c.experts} on the card: relative difference from exact $apart; $wrong of ${exact.len()} pooled values differ from the whole block's")
+    assert apart > 0.0 && apart < 0.03 && wrong == 0
+}
+
+test "experts in a small pool give the whole block's floats and routes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("Q4_MIX_PROFILE") ?? "") != "1" {
+            std.r#test.skip("requires a reserved GPU slot")
+            return
+        }
+        for (kind, down_kind) in [(21u64, 12u64), (23, 12), (23, 13), (12, 13), (13, 14)] {
+            let s = eng_gpu.new_session(1024 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            pooled_calls(mut s, kind, down_kind)?
+        }
+    }
+}

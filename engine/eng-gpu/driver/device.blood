@@ -6,12 +6,16 @@ namespace eng_gpu
 pub enum Storage { F32, F16 }
 
 priv struct Block {
+    post_a: u64 = 0, post_f: u64 = 0,
+    q_param: u64, k_param: u64, v_bias: u64,
     attn_norm: RawMatrix, q: RawMatrix, k: RawMatrix, v: RawMatrix, o: RawMatrix,
     ffn_norm: RawMatrix, gate: RawMatrix, up: RawMatrix, down: RawMatrix,
 }
 
 priv struct Functions {
-    qkv: u64, gate_up: u64, residual: u64, argmax: u64,
+    plain_f32: u64, plain_f16: u64,
+    mask_window: u64, scale_values: u64, cap_logits: u64, gelu_gate: u64,
+    split: u64, qkv: u64, gate_up: u64, residual: u64, argmax: u64, best_index: u64, rms_2048: u64,
     projections: Projections,
     embedding: u64, rms: u64, rotate: u64,
     softmax_warp: u64, score_tile: u64, scores: u64, softmax: u64, attend: u64, combine: u64,
@@ -19,6 +23,7 @@ priv struct Functions {
 
 priv struct Scratch {
     x: u64, h: u64, q: u64, a: u64, g: u64, u: u64, logits: u64,
+    policy: forward.Variant = forward.Variant {}, local_angles: u64 = 0,
     temp_k: u64, temp_v: u64, ids: u64, scores: u64, keys: u64, values: u64, angles: u64,
 }
 
@@ -55,40 +60,55 @@ pub fn Device.resident_bytes(d: Device) -> u64 { d.bytes }
 /// Only positions below the cursor participate in attention. Reuse all storage.
 pub fn Device.reset(mut d: Device) { d.pos = 0 }
 
+priv fn head_width(c: forward.Config) -> u64 {
+    (try c.head_width()).ok() ?? 0u64
+}
+
 priv fn scratch_bytes(c: forward.Config, capacity: u64, flash: bool = false) -> u64 fails { Error } {
-    if c.attn_bias || c.rope_split { fail Error { message: "unsupported attention bias or split RoPE" } }
-    if c.qk_norm || c.head_size != 0 { fail Error { message: "unsupported QK normalization or explicit head size" } }
+    let head = head_width(c)
+    if c.rope_split {
+        if (c.attn_bias && c.qk_norm) || head > 256 {
+            fail Error { message: "incompatible split attention parameters or head wider than 256" }
+        }
+    } else if c.attn_bias || c.qk_norm || c.head_size != 0 {
+        fail Error { message: "unexpected features for adjacent RoPE" }
+    }
     if c.heads == 0 || c.kv_heads == 0 || c.embed == 0 || c.vocab == 0 || c.ff == 0 ||
-        c.embed % c.heads != 0 || c.heads % c.kv_heads != 0 || c.embed / c.heads % 2 != 0 ||
+        head == 0 || c.heads > 65536 / head ||
         c.layers > 1024 || c.embed > 65536 || c.ff > 262144 || c.vocab > 1048576 ||
         capacity == 0 || capacity > 1048576 || c.norm_eps <= 0.0 || c.rope_base <= 0.0 {
         fail Error { message: "invalid model dimensions or cache capacity" }
     }
     let e = c.embed
-    let head = e / c.heads
+    let query = c.heads * head
     let kv = head * c.kv_heads
     // Bound flattened warp indices before computing byte sizes.
-    let score_count = if flash { 0 } else { capacity * capacity * c.heads }
-    let batch = chunk_size(capacity, flash)
-    if score_count > 134217728 || batch * e > 134217728 || batch * c.ff > 134217728 ||
+    let batch = chunk_size(capacity, flash, c.heads)
+    let score_count = if flash { 0 } else { batch * capacity * c.heads }
+    if batch == 0 || batch * e > 134217728 || batch * query > 134217728 || batch * c.ff > 134217728 ||
         capacity * kv > std.u32.MAX.to_u64() {
         fail Error { message: "batch outside kernel index range" }
     }
     let cache = if flash { c.layers * kv } else { 2 * c.layers * kv }
     let temp = if flash { 2 * kv } else { 0 }
-    let work = capacity * (1 + cache + head) + batch * (4 * e + 2 * c.ff + temp) + c.vocab + score_count
+    let work = capacity * (1 + cache + head) + batch * (2 * e + 2 * query + 2 * c.ff + temp) + c.vocab + score_count
     work * 4
 }
 
 priv fn plan(c: forward.Config, capacity: u64, storage: Storage, tied: bool, mode: Mode = .Exact) -> u64 fails { Error } {
+    // The decoded source has no fused-row metadata or context-specific factors.
+    if c.rope_split && !c.attn_bias && !c.qk_norm { fail Error { message: "fused attention requires a packed file" } }
     let scratch = scratch_bytes(c, capacity, fused_heads(c, mode))?
     let e = c.embed
-    let kv = e / c.heads * c.kv_heads
+    let head = head_width(c)
+    let query = head * c.heads
+    let kv = head * c.kv_heads
     let matrix = e * c.vocab * (if tied { 1 } else { 2 }) +
-        c.layers * e * (2 * e + 2 * kv + 3 * c.ff)
-    let norms = (2 * c.layers + 1) * e
+        c.layers * e * (2 * query + 2 * kv + 3 * c.ff)
+    let extra = if c.attn_bias { query + 2 * kv } else if c.qk_norm { 2 * head } else { 0u64 }
+    let norms = (2 * c.layers + 1) * e + c.layers * extra
     let size = matrix * (if storage == .F16 { 2 } else { 4 }) + 4 * norms + scratch
-    if e * c.vocab > std.u32.MAX.to_u64() || e * c.ff > std.u32.MAX.to_u64() || e * e > std.u32.MAX.to_u64() { fail Error { message: "matrix outside kernel index range" } }
+    if e * c.vocab > std.u32.MAX.to_u64() || e * c.ff > std.u32.MAX.to_u64() || e * query > std.u32.MAX.to_u64() { fail Error { message: "matrix outside kernel index range" } }
     size
 }
 
@@ -121,36 +141,43 @@ priv fn Arena.put(mut arena: Arena, data: [f32], count: u64, storage: Storage) -
     p
 }
 
-priv fn rotations(c: forward.Config, capacity: u64, factors: [f32] = []) -> Vec<f32> {
-    let head = c.embed / c.heads
+priv fn rotations(c: forward.Config, capacity: u64, factors: [f32] = [], multiplier: f32 = 1.0) -> Vec<f32> {
+    let head = head_width(c)
     let step = c.rope_base.pow(-2.0f32 / head.to_f32())
     let table: Vec<f32> = []
     for pos in 0..capacity {
         let theta = pos.to_f32()
         for i in 0..(head / 2) {
             let angle = if factors.len() == 0 { theta } else { theta / factors[i] }
-            table.push(angle.cos())
-            table.push(angle.sin())
+            table.push(angle.cos() * multiplier)
+            table.push(angle.sin() * multiplier)
             theta *= step
         }
     }
     table
 }
 
-priv fn make_scratch(mut arena: Arena, c: forward.Config, capacity: u64, flash: bool, factors: [f32] = []) -> Scratch
+priv fn make_scratch(mut arena: Arena, c: forward.Config, capacity: u64, flash: bool, factors: [f32] = [], r: Rotation = Rotation {}) -> Scratch
     needs { Driver, std.Unsafe } fails { Error } {
-    let head = c.embed / c.heads
-    let batch = chunk_size(capacity, flash)
+    let head = head_width(c)
+    let batch = chunk_size(capacity, flash, c.heads)
     let row = 4 * c.embed * batch
+    let projection = 4 * c.heads * head * batch
     let cache = (if flash { 2 } else { 4 }) * capacity * c.layers * head * c.kv_heads
     let temp = if flash { 4 * batch * head * c.kv_heads } else { 0 }
-    let scores = if flash { 0 } else { 4 * capacity * capacity * c.heads }
+    let scores = if flash { 0 } else { 4 * batch * capacity * c.heads }
     Scratch {
-        x: reserve_bytes(mut arena, row)?, h: reserve_bytes(mut arena, row)?, q: reserve_bytes(mut arena, row)?, a: reserve_bytes(mut arena, row)?,
+        x: reserve_bytes(mut arena, row)?, h: reserve_bytes(mut arena, row)?, q: reserve_bytes(mut arena, projection)?, a: reserve_bytes(mut arena, projection)?,
         g: reserve_bytes(mut arena, 4 * c.ff * batch)?, u: reserve_bytes(mut arena, 4 * c.ff * batch)?, logits: reserve_bytes(mut arena, 4 * c.vocab)?,
         temp_k: reserve_bytes(mut arena, temp)?, temp_v: reserve_bytes(mut arena, temp)?,
         ids: reserve_bytes(mut arena, 4 * capacity)?, scores: reserve_bytes(mut arena, scores)?, keys: reserve_bytes(mut arena, cache)?, values: reserve_bytes(mut arena, cache)?,
-        angles: arena.put(rotations(c, capacity, factors), head * capacity, .F32)?,
+        policy: r.variant,
+        angles: arena.put(rotations(c, capacity, factors, r.multiplier), head * capacity, .F32)?,
+        local_angles: if separate_angles(r, c) {
+            let local = c
+            local.rope_base = r.variant.window_rope_base
+            arena.put(rotations(local, capacity, factors, r.multiplier), head * capacity, .F32)?
+        } else { 0 },
     }
 }
 
@@ -169,16 +196,21 @@ priv fn dense_parameters(mut arena: Arena, m: forward.Model, storage: Storage) -
     needs { Driver, std.Unsafe } fails { Error } {
     let c = m.config
     let e = c.embed
-    let kv = e / c.heads * c.kv_heads
+    let head = head_width(c)
+    let query = head * c.heads
+    let kv = head * c.kv_heads
     let embedding = arena.matrix(m.embd, e * c.vocab, storage)?
     let norm = arena.matrix(m.out_norm, e, .F32)?
     let output = if m.output is .Some(w) { arena.matrix(w, e * c.vocab, storage)? } else { embedding }
     let blocks: Vec<Block> = []
     for layer in m.layers {
         blocks.push(Block {
+            q_param: if c.attn_bias { arena.put(layer.q_bias, query, .F32)? } else if c.qk_norm { arena.put(layer.q_norm, head, .F32)? } else { 0 },
+            k_param: if c.attn_bias { arena.put(layer.k_bias, kv, .F32)? } else if c.qk_norm { arena.put(layer.k_norm, head, .F32)? } else { 0 },
+            v_bias: if c.attn_bias { arena.put(layer.v_bias, kv, .F32)? } else { 0 },
             attn_norm: arena.matrix(layer.attn_norm, e, .F32)?,
-            q: arena.matrix(layer.q, e * e, storage)?, k: arena.matrix(layer.k, e * kv, storage)?,
-            v: arena.matrix(layer.v, e * kv, storage)?, o: arena.matrix(layer.o, e * e, storage)?,
+            q: arena.matrix(layer.q, e * query, storage)?, k: arena.matrix(layer.k, e * kv, storage)?,
+            v: arena.matrix(layer.v, e * kv, storage)?, o: arena.matrix(layer.o, e * query, storage)?,
             ffn_norm: arena.matrix(layer.ffn_norm, e, .F32)?,
             gate: arena.matrix(layer.gate, e * c.ff, storage)?, up: arena.matrix(layer.up, e * c.ff, storage)?,
             down: arena.matrix(layer.down, e * c.ff, storage)?,
@@ -187,7 +219,7 @@ priv fn dense_parameters(mut arena: Arena, m: forward.Model, storage: Storage) -
     Parameters { blocks, embedding, output, norm }
 }
 
-priv fn open_model(api: Api, mut r: Resources, source: Source, c: forward.Config, capacity: u64, bytes: u64, adapter: Adapter, mode: Mode) -> Resident
+priv fn open_model(lib: u64, api: Api, mut r: Resources, source: Source, c: forward.Config, capacity: u64, bytes: u64, adapter: Adapter, mode: Mode) -> Resident
     needs { Driver, std.Unsafe } fails { Error } {
     let dev = select_device(api, adapter)?
     let ctx: u64 = 0
@@ -211,11 +243,15 @@ priv fn open_model(api: Api, mut r: Resources, source: Source, c: forward.Config
     r.a = allocate(api, total / 4)?
     if fast.bytes > 0 { fast.groups = r.a + arena_bytes }
     let arena = Arena { upload: api.upload, next: r.a, end: r.a + arena_bytes }
+    let rplan = match source {
+        .Packed { bytes: file, .. } => rotation_plan(file, c, capacity)?,
+        .Dense { .. } => Rotation {},
+    }
     let factors = match source {
         .Dense { model, .. } => model.rope_factors.clone(),
-        .Packed { bytes: file, info } => packed_factors(file, info, c)?,
+        .Packed { bytes: file, info } => packed_factors(file, info, c, rplan.long)?,
     }
-    let scratch = make_scratch(mut arena, c, capacity, flash, factors)?
+    let scratch = make_scratch(mut arena, c, capacity, flash, factors, rplan)?
     let weights = match source {
         .Dense { model, storage } => dense_parameters(mut arena, model, storage)?,
         .Packed { bytes: file, info } => packed_parameters(mut arena, c, file, info)?,
@@ -228,9 +264,11 @@ priv fn open_model(api: Api, mut r: Resources, source: Source, c: forward.Config
     check_status("cuMemAllocHost", Driver.alloc(api.pin, mut pinned, elements * 4))?
     r.pinned = pinned
     r.unpin = api.unpin
+    let model = Resident { config: c, capacity, weights, scratch, functions, fast, arena_bytes, pinned }
+    default_replay(lib, api, mut r, model, 0)?
     let popped: u64 = 0
     check_status("cuCtxPopCurrent", Driver.pop_context(api.pop, mut popped))?
-    Resident { config: c, capacity, weights, scratch, functions, fast, arena_bytes, pinned }
+    model
 }
 
 /// Upload a validated CPU model once. Weights can be dropped by the caller afterwards.
@@ -253,7 +291,7 @@ priv fn create(source: Source, c: forward.Config, capacity: u64, bytes: u64, ada
     errdefer { let _ = Driver.close(lib) }
     let api = resolve(lib)?
     let owner = Resources {}
-    let model = open_model(api, mut owner, source, c, capacity, bytes, adapter, mode) catch {
+    let model = open_model(lib, api, mut owner, source, c, capacity, bytes, adapter, mode) catch {
         Error { message } => {
             let faults = cleanup(move owner, api.free, api.unload, api.destroy)
             fail Error { message: "$message$faults" }
@@ -290,8 +328,15 @@ priv fn release_owner(api: Api, move owner: Resources) needs { Driver, std.Unsaf
 
 priv fn core_functions(api: Api, module: u64) -> Functions needs { Driver, std.Unsafe } fails { Error } {
     Functions {
+        plain_f32: function(api, module, c"plain_f32")?, plain_f16: function(api, module, c"plain_f16")?,
+        mask_window: function(api, module, c"mask_window")?,
+        scale_values: function(api, module, c"scale_values")?,
+        cap_logits: function(api, module, c"cap_logits")?,
+        gelu_gate: function(api, module, c"gelu_gate")?,
+        split: function(api, module, c"split_heads")?,
         qkv: function(api, module, c"qkv")?, gate_up: function(api, module, c"gate_up")?,
         residual: function(api, module, c"residual")?, argmax: function(api, module, c"argmax")?,
+        best_index: function(api, module, c"best_index")?, rms_2048: function(api, module, c"rms_2048")?,
         projections: load_projections(api, module)?,
         embedding: function(api, module, c"embedding")?,
         rms: function(api, module, c"rms")?, rotate: function(api, module, c"rotate")?,

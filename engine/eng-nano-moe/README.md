@@ -1,6 +1,6 @@
 # nanomoe
 
-Nano's latent shortcut mixture-of-experts feed-forward (the Nano architecture notes, sections "Shortcut MoE" and
+Nano's latent shortcut mixture-of-experts feed-forward (eng-arch/NANO.md, "Shortcut MoE" and
 "Graph rules for parity"). One token per call, `f32` slices in and out, nothing kept between
 tokens, no file I/O. CPU only.
 
@@ -25,6 +25,7 @@ let s = nanomoe.Scratch.new()                        // buffers, sized on first 
 let c = nanomoe.Config { used: 10, scale: 3.16, eps: 1.0e-5 }
 nanomoe.moe(m, c, x_sc, x_sh, mut s, mut out, workers)       // s.order, s.weights: the route taken
 nanomoe.moe_all(m, c, x_sc, x_sh, mut s, mut out, workers)   // several tokens, same floats
+s.wipe()                                             // zero the buffers and forget the last route
 ```
 
 - `Moe<M> { router, bias, latent_down, latent_up, routed_norm, up, down, shared_up,
@@ -48,7 +49,7 @@ nanomoe.moe_all(m, c, x_sc, x_sh, mut s, mut out, workers)   // several tokens, 
 export BLOOD_JOBS=4 BLOOD_THREADS=4 BLOOD_NO_VERDICT_CACHE=1
 export NANO_REF=$PWD/../models/ref-nano
 export NANO_QUANT_REF=$PWD/../models/ref-nano-quant
-blood check . && blood lint . && blood test . --show-output
+nice -n 15 blood check . && nice -n 15 blood lint . && nice -n 15 blood test . --show-output
 ```
 
 Without the variables a missing fixture folder skips its test.
@@ -87,11 +88,11 @@ Without the variables a missing fixture folder skips its test.
 - Any real Nano weight, and parity at 512 experts or ten used: the fixture has eight experts,
   two used. The timing test uses the real counts with made-up weights.
 - Strata's oracle has no routed-norm weights of its own. The quantised fixture folds them
-  into the oracle's up projection, as Strata's packer does, and this package
+  into the oracle's up projection, as NANO.md says Strata's packer does, and this package
   applies them in the norm; the two agree within 1e-5 there.
 - Bank kinds IQ3_S and IQ4_XS as banks (they are covered as shared matrices), the MXFP4
   draft banks, and the FWHT128 transform some DMTP5 experts carry.
-- Strata's GPU path, including the BF16 rounding of intermediates. The oracle
+- Strata's GPU path, including the BF16 rounding of intermediates NANO.md mentions. The oracle
   is Strata's CPU reference, which rounds nothing here.
 - The `h_e` tap is not compared on its own; `o_e` right after it is.
 - `expert_weights_norm = false` and other gating functions: only the normalised sigmoid
@@ -105,3 +106,12 @@ supplies the banks. The shape of the API (`Moe<M>`, `Scratch` with `order` and `
 `moe`, `moe_all`, `route`, `MAX_WORKERS`) follows `q4moe` in eng-q4-moe. Nothing is imported
 from it: its router is a softmax and its helpers are private, so `fit` and the capped `apply`
 are repeated here, three lines each.
+
+## Preferring experts already loaded (not exact)
+
+Off by default. With `Scratch.lean` above zero and `Scratch.resident` holding one flag an
+expert, `moe` re-picks after `route` with `prefer`: a flagged expert counts for `lean` more
+than its score (a probability plus bias), the best `keep` picks (default 3) are never replaced,
+and `Scratch.moved` adds up the picks exact routing would not have made. `Residents` is a
+least-recently-used stand-in for a device pool, for measuring this without a card. Not yet run
+on real weights.

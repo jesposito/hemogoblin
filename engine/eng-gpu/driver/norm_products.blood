@@ -1,0 +1,100 @@
+namespace eng_gpu
+
+/// Normalize one token into read and share its activation codes across two
+/// to four Q8_0 matrices, or Q4_K matrices with at most one Q6_K.
+/// False means unsupported, with all outputs including read untouched.
+pub fn Session.fast_norm_products(mut s: Session, x: DevicePtr<f32>, gain: DevicePtr<f32>,
+    read: DevicePtr<f32>, eps: f32, matrices: [Matrix], outputs: [DevicePtr<f32>])
+    -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let n = matrices.len()
+    if n < 2 || n > 4 { return false }
+    let k = matrices[0].k
+    let all_q8 = matrices[0].kind == 8
+    let block: u64 = if all_q8 { 32 } else { 256 }
+    if k == 0 || k % block != 0 || k > MV_LIMIT { return false }
+    let six = n
+    for i in 0..n {
+        let m = matrices[i]
+        if m.k != k { return false }
+        check_dims(m.rows,k,1)?
+        if all_q8 {
+            if m.kind != 8 { return false }
+        } else if m.kind == 14 && six == n { six = i }
+        else if m.kind != 12 { return false }
+    }
+    let packed = six != n
+    let group_bytes = k / 32 * 40
+    let bytes = group_bytes + if packed { k / 32 * 36 } else { 0u64 }
+    if bytes > MV_LIMIT / 32 * 40 { return false }
+    let width = k * 4
+    if outputs.len() != n ||
+        !fits(s,x,width) || !fits(s,gain,width) || !fits(s,read,width) ||
+        overlaps(x.start,width,read.start,width) || overlaps(gain.start,width,read.start,width) {
+        fail Error { message: "invalid normalized product buffers" }
+    }
+    let rows = 0u64
+    let args = Vec.filled(14,0u64)
+    let at = 2u64
+    for i in 0..n {
+        let m = matrices[i]
+        let size = row_bytes(m.kind,k)? * m.rows
+        if !fits(s,m.data,size) || overlaps(m.data.start,size,read.start,width) {
+            fail Error { message: "invalid normalized product weights" }
+        }
+        check_range(s.bytes,m.data.start,size,if m.kind == 12 { 4 } else { 2 })?
+        for j in 0..outputs.len() {
+            let y = outputs[j]
+            let amount = matrices[j].rows * 4
+            if !fits(s,y,amount) || overlaps(y.start,amount,m.data.start,size) ||
+                overlaps(y.start,amount,x.start,width) || overlaps(y.start,amount,gain.start,width) ||
+                overlaps(y.start,amount,read.start,width) ||
+                (j < i && overlaps(y.start,amount,outputs[i].start,m.rows*4)) {
+                fail Error { message: "invalid normalized product destination" }
+            }
+        }
+        if i != six {
+            rows += m.rows
+            args[at] = s.base + m.data.start
+            args[at+1] = s.base + outputs[i].start
+            args[at+2] = rows
+            at += 3
+        }
+    }
+    if rows > std.u32.MAX.to_u64()/32 { return false }
+    while at < args.len() { args[at+2] = rows; at += 3 }
+    if s.norm_pack == 0 {
+        let module = s.load_module(norm_pack_ptx())?
+        prepare_2816(mut s, module)?
+        s.group_q4 = s.lookup(module,c"group_q4")?.handle
+        s.group_q8 = s.lookup(module,c"group_q8")?.handle
+        s.norm_pack = s.lookup(module,c"norm_pack")?.handle
+    }
+    enter(s)?
+    let result = try {
+        prepare_fast_rows(mut s)?
+        if packed && s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api,mut s.owner,s.adapter)? }
+        let q4 = s.owner.b
+        let q8 = if packed { s.owner.b+group_bytes } else { 0u64 }
+        let threads = if k < 3584 { 512u32 } else { 1024u32 }
+        if k == 2816 && !packed && has_rows2816(s) {
+            gg_launch(s.api, s.rows2816.pack, [s.base+x.start, s.base+gain.start, s.base+read.start,
+                eps.to_bits().to_u64(), q4], 1, 1, 512, 1)?
+        } else {
+            gg_launch(s.api,s.norm_pack,[s.base+x.start,s.base+gain.start,s.base+read.start,k,
+                eps.to_bits().to_u64(),q4,q8],1,1,threads,1)?
+        }
+        s.counts.launches += 1
+        args[0] = q4
+        args[1] = k
+        enqueue(s.api,if all_q8 { s.group_q8 } else { s.group_q4 },args,rows*32)?
+        s.counts.launches += 1
+        if six != n {
+            let m = matrices[six]
+            gg_rows(s.api,s.owner.gg,q8,s.base+m.data.start,s.base+read.start,s.base+outputs[six].start,
+                m.kind,m.rows,k,1,true)?
+            s.counts.launches += 1
+        }
+    }
+    leave(s, move result)?
+    true
+}

@@ -1,0 +1,60 @@
+namespace q4_gpu
+
+// Use the same split model, loop and input IDs as the whole-model window.
+// The first pass holds the graph cold. The second captures and replays,
+// and the third starts with a reset despite having an existing graph.
+test "resident fast loop replay preserves every residual bit across resets" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver, std.tasks.PoolTasks } {
+        if env("Q4_REPLAY_TEST") != "1" { std.test.skip("requires the full looped coder"); return }
+        let first = weights.open(env("Q4_FIRST"))?
+        defer { first.close() ?? () }
+        let second = weights.open(env("Q4_SECOND"))?
+        defer { second.close() ?? () }
+        let extra = weights.open(env("Q4_LOOP"))?
+        defer { extra.close() ?? () }
+        let a = arch.split(first, second)?
+        let f = q4.Files { first: first.bytes(), second: second.bytes(), addon: extra.bytes() }
+        let host = q4.bind_loop(arch.loop_plan(a, extra, .Some(3u32))?, f)?
+        let m = q4.bind(a, f)?
+        let ids = list(env("Q4_IDS"))?
+        assert ids.len() >= 8
+        let mib = std.num.parse_u64(env("Q4_GPU_ARENA_MIB"))?
+        assert mib > 0 && mib <= 65536
+        let s = eng_gpu.new_session(mib*1048576, .Index { index: 0 }, true, 160*1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let g = upload(mut s, m, first.bytes(), 8, [], true, 1, Overflow {}, .Fast)?
+        let l = upload_loop(mut s, g, m, host)?
+        let st = State.new(mut s, g, m, l.runs(g.layers), ids.len(), .F16)?
+        let rows: Vec<Vec<u32>> = []
+        let eager: Vec<u64> = []
+        for run in 0..3u64 {
+            st.reset()?
+            for i in 0..ids.len() {
+                if run == 0 { st.step.warm = false }
+                let before = s.stats().launches
+                g.looped(mut s, m, l, mut st, ids[i..i+1], 2)?
+                let count = s.stats().launches - before
+                let bits = s.download_u32(g.x.offset(), g.embed*g.streams)?
+                if run == 0 {
+                    assert st.step.parts.is_empty()
+                    rows.push(move bits)
+                    eager.push(count)
+                } else {
+                    assert bits == rows[i]
+                    if i == 0 { assert count == eager[i] }
+                    else { assert st.step.parts.len() > 1 && count < eager[i] }
+                }
+            }
+        }
+        let key = st.step.parts[0].key
+        s.release_step(key)?
+        assert !s.has_step(key)
+        st.reset()?
+        for i in 0..ids.len() {
+            let before = s.stats().launches
+            g.looped(mut s, m, l, mut st, ids[i..i+1], 2)?
+            assert s.stats().launches - before == eager[i]
+            assert s.download_u32(g.x.offset(), g.embed*g.streams)? == rows[i]
+        }
+    }
+}

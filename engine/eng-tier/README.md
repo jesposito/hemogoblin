@@ -1,0 +1,72 @@
+# tier
+
+Experts of a mixture-of-experts model kept in one region of host memory, so that an expert the
+card is missing comes from the drive at most once while it stays in use.
+
+The caller owns the region (for the card, page-locked memory) and passes its address. The tier
+cuts it into equal slots, reads a missing expert's two ranges from the model file straight into
+the least recently used slot with direct I/O, and hands back the addresses. Nothing is copied
+twice on the host. A piece the page cache already holds in full is copied from there instead
+(`peek`, on by default). Size is only a setting: a region with room for one call's misses is a
+plain read buffer, a larger one also remembers.
+
+```blood
+let size = tier.slot_bytes(largest_up_stride, largest_down_stride)
+let t = tier.HostTier.open(model_path, base, bytes, size, blocks * 512)?
+defer { t.close() }
+let got = t.fetch(wants, 4)?   // one Want per missing expert of this call
+// upload from got[i].up and got[i].down before the next fetch
+```
+
+- `fetch_each(wants, workers) { i, got => ... }` hands over each expert as soon as its bytes are in,
+  while later ones are still being read, so uploads and reads overlap. The step runs on the
+  calling thread: experts already held first, then the others, in the order of `wants`. It may
+  fail with an error of its own. `fetch` is the same without the overlap.
+- `Want` offsets are absolute offsets in the file. `key` names the expert, below `keys`.
+- `Got` addresses hold until the next `fetch`, `fetch_each`, `keep` or filling step, also when a
+  later read of the same call failed.
+- One call may want at most `slots()` different experts; cut a larger set into several calls and
+  upload between them. Ask again before each call: `grow` raises it and `keep` lowers it.
+- `keep(wants, workers)` reads popular experts and holds them until `loosen()` or until the tier closes; the
+  other slots stay least recently used. `loosen` goes before each new ranking.
+- `grow(base, bytes)` adds memory, so a large region can be registered in steps while serving.
+  `taken()` gives the slots that hold an expert and all slots.
+- A call that fails keeps none of its new experts.
+- `Filler.new(ranked)` and `step(tier, count, workers)` fill a tier with popular experts, three
+  quarters kept. Each step reads at most `count` experts and returns, so a request can cut in
+  between two steps: check for one before every step and before every `grow`.
+- `split` (2 MiB) is the largest single read; longer ranges are read by several tasks at once.
+  Measured on one NVMe drive, 2.2 MB experts, ten a call, one run each: 128 KiB pieces 0.8 to
+  1.4 GB/s, 512 KiB 2.1 to 3.1, 2 MiB 2.8 to 3.4. Four tasks were enough at 2 MiB (3.36 GB/s);
+  8 and 16 gave the same.
+- `hits` and `reads` count experts, `cached` the bytes that came from the page cache.
+- Asking what is cached needs Linux 6.5 (`cachestat`). Where the call is missing or forbidden the
+  tier reads everything from the drive; `notice()` says so once, for the log.
+- `asked()` lists how often each expert was asked for. Rank a `Filler` by these counts, which are
+  the card's misses, and not by how often the router picked an expert: the most picked ones are
+  on the card already.
+- `track_asked(false)` zeroes those counts and stops counting; hit and read totals go on.
+- `wipe_asked()` zeroes those counts. The experts held stay: they are the model's own bytes, though
+  which ones are held reflects recent text until the tier closes.
+
+Tests compare every fetched byte with the file, on the CPU with a small made-up file.
+`TIER_BENCH_FILE=<file> blood test eng-tier -k "read speed" --release --show-output` times reads
+for several splits and task counts.
+
+Not done: a buffered fallback for a filesystem that refuses direct I/O (`open` or `fetch` fails),
+and targets other than x86-64 Linux.
+
+## How much a larger tier holds
+
+Fifteen recorded questions, each new to the tier, one mixture-of-experts model with 16 card slots
+a block, replayed on the CPU. Share of a whole reply's fetches found in the tier:
+
+| Tier | Recent only, from empty | Left by the last reply | Most missed on other questions, 75 % kept | Perfect foresight |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 MiB | 17 % | 17 % | 19 % | 31 % |
+| 2 GiB | 25 % | 25 % | 33 % | 52 % |
+| 8 GiB | 54 % | 60 % | 67 % | 86 % |
+
+Compare the columns, not the exact values: for a 64-slot tier the replay gives 15 % where a card
+run measured 19 %. A small region is worth having as a read buffer, not for what it remembers.
+With 8 GiB, least recently used is enough. `keep` and `Filler` earn something mainly around 2 GiB.

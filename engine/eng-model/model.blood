@@ -7,33 +7,48 @@ pub struct Error { pub message: str }
 pub linear struct Files {
     priv parts: Vec<weights.Model>,
     priv passes: u32,
+    priv sources: Vec<Source>,
 }
 
 pub fn open(paths: [str], passes: u32 = 1) -> Files needs { std.sys.Fs } fails { Error } {
     let extra: u64 = if passes > 1 { 1 } else { 0 }
     if paths.len() <= extra || paths.len() > 2 + extra { fail Error { message: "expected a GGUF file or two ordered shards, plus a loop file for extra passes" } }
+    let sources: Vec<Source> = []
     let parts = Vec.new_linear<weights.Model>()
     errdefer { parts.drain_with { move f => f.close() ?? () } }
     for path in paths {
+        sources.push(Source.new(path)?)
         let file = weights.open(path) catch {
             std.sys.IoError { kind, .. } => fail Error { message: "cannot read $path ($kind)" },
             e => fail Error { message: "$path: $e" },
         }
         parts.push_linear(move file)
     }
-    Files { parts: move parts, passes }
+    for source in sources { if !source.unchanged() { fail Error { message: "file changed while mapping" } } }
+    Files { parts: move parts, passes, sources }
 }
 
 pub fn Files.close(move files: Files) {
-    let Files { parts, passes: _ } = move files
+    let Files { parts, passes: _, sources: _ } = move files
     parts.drain_with { move f => f.close() ?? () }
 }
 
+/// `Gemma4` is also Muse Glimmer, which shares its decoder.
 @derive(Copy, Eq, Show)
-pub enum Family { Llama, Qwen4, Qwen35, Nano }
+pub enum Family { Llama, Qwen4, Qwen35, Nano, Gemma4, Inkling }
 
 /// Weights borrow from the open mappings.
-priv enum Decoder { Llama(engine.Mapped), Qwen4(q4.Model), Qwen35(q35.Model), Nano(nano.Model) }
+priv enum Decoder { Llama(engine.Mapped), Qwen4(q4.Model), Qwen35(q35.Model), Nano(nano.Model), Gemma4(gemma4.Model), Inkling(inkling.Model) }
+
+pub fn Model.identity(m: Model) -> u64 { m.source.identity() }
+
+/// A placement and batch change preserves the meaning of this state.
+pub fn Model.sequence_key(m: Model, cache: Cache, fast: bool) -> SequenceKey {
+    if m.decoder is .Nano(_) { return SequenceKey { sources: [m.source.clone()], fast } }
+    let .Qwen4(host) = m.decoder else { return SequenceKey {} }
+    let passes = if m.loops.is_empty() { 1u64 } else { m.loops[0].passes }
+    SequenceKey { sources: m.sources.clone(), passes, cache, fast, ggml: host.ggml }
+}
 
 pub fn Model.family(m: Model) -> Family {
     match m.decoder {
@@ -41,11 +56,15 @@ pub fn Model.family(m: Model) -> Family {
         .Qwen4(_) => .Qwen4,
         .Qwen35(_) => .Qwen35,
         .Nano(_) => .Nano,
+        .Gemma4(_) => .Gemma4,
+        .Inkling(_) => .Inkling,
     }
 }
 
 pub struct Model {
+    priv sources: Vec<Source> = [],
     priv decoder: Decoder,
+    priv source: Source,
     pub context: u64,
     pub vocab: u64,
     pub text: Text,
@@ -87,7 +106,8 @@ pub fn with_models<R>(files: [Files], threads: u64, ggml: bool = false, limit: u
         inputs.push(nano.File { bytes: parts[0].bytes() })
         let meta = parts[0].metadata() catch { e => fail Error { message: "$e" } }
         if looping && meta.architecture != "qwen4exp" { fail Error { message: "only Qwen4Exp accepts a loop add-on" } }
-        let generic = parts.len() == 1 && (try engine.config(parts[0])).is_ok()
+        // These two loaders read the file themselves, so they need no layout either.
+        let generic = parts.len() == 1 && (meta.architecture == "muse-glimmer" || inkling_file(meta.architecture) || (try engine.config(parts[0])).is_ok())
         standard.push(generic)
         index.push(layouts.len())
         if n == 2 {
@@ -118,13 +138,23 @@ priv fn with_raw<R>(files: [Files], raw: [q4.Files], layouts: [arch.Arch], index
         let bos = if bos_id is .Some(id) { words.decode([id]) } else { "" }
         let end = gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id") ?? fail Error { message: "missing EOS token" }
         let eos = words.decode([end])
-        let stop: Vec<u32> = [end]
+        let stop = stops(words, end, meta.architecture)
         let text = Text { words, stop, bos, bos_id, eos, qwen: meta.architecture == "qwen4exp" || meta.architecture == "qwen35" }
+        if standard[i] && meta.architecture == "muse-glimmer" {
+            let m = gemma4.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Muse Glimmer tensors" } }
+            models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Gemma4(move m) })
+            continue
+        }
+        if standard[i] && inkling_file(meta.architecture) {
+            let m = inkling.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Inkling 2 tensors" } }
+            models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Inkling(move m) })
+            continue
+        }
         if standard[i] {
             // The generic forward pass validates architecture-specific attention and RoPE.
             let m = bind_forward(parts[0], context, ggml)?
             m.workers = workers
-            let model = Model { context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Llama(move m) }
+            let model = Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Llama(move m) }
             models.push(move model)
             continue
         }
@@ -138,36 +168,73 @@ priv fn with_raw<R>(files: [Files], raw: [q4.Files], layouts: [arch.Arch], index
                     loops.push(q4.bind_loop(plans[repeat[i]], raw[i]) catch { e => fail Error { message: "Qwen4 loop: $e" } })
                 }
                 let addon: Vec<weights.Tensor> = if loops.is_empty() { [] } else { parts[parts.len() - 1].tensors().to_vec() }
-                let model = Model { loops, addon, context, vocab, text, workers, bytes, tensors, decoder: .Qwen4(move m) }
+                let model = Model { source: files[i].sources[0].clone(), sources: files[i].sources.clone(), loops, addon, context, vocab, text, workers, bytes, tensors, decoder: .Qwen4(move m) }
                 models.push(move model)
             },
             .NemoChonk { draft_only: false, .. } if parts.len() == 1 => {
                 let m = nano.bind(layouts[index[i]], inputs[i]) catch { e => fail Error { message: "Nano: $e" } }
-                models.push(Model { context, vocab, text, workers, bytes, tensors, decoder: .Nano(move m) })
+                models.push(Model { source: files[i].sources[0].clone(), context, vocab, text, workers, bytes, tensors, decoder: .Nano(move m) })
             },
             .Qwen35 { .. } if parts.len() == 1 => {
-                let m = q35.load(parts[0]) catch { _ => fail Error { message: "cannot bind Qwen3.6 tensors" } }
-                let model = Model { context, vocab, text, workers, bytes, tensors, decoder: .Qwen35(move m) }
+                let m = q35.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Qwen3.6 tensors" } }
+                let model = Model { source: files[i].sources[0].clone(), context, vocab, text, workers, bytes, tensors, decoder: .Qwen35(move m) }
                 models.push(move model)
+            },
+            .Gemma4 { .. } if parts.len() == 1 => {
+                let m = gemma4.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Gemma 4 tensors" } }
+                models.push(Model { source: files[i].sources[0].clone(), context, vocab, text, workers, bytes, tensors, decoder: .Gemma4(move m) })
             },
             _ => fail Error { message: "no decoder for ${a.metadata.architecture} with ${parts.len()} file(s)" },
         }
     }
     use_models(models)
 }
+/// Inkling 2, with or without its repeated middle layers.
+priv fn inkling_file(architecture: str) -> bool { architecture == "inkling2" || architecture == "inkling2_loop" }
+
+/// The tokens that end a reply, the file's own first. `qwen4exp` stops at that and at
+/// `<|endoftext|>`; every other model at any of its vocabulary's end tokens.
+priv fn stops(words: eng_tokens.Tokenizer, end: u32, architecture: str) -> Vec<u32> {
+    let out: Vec<u32> = [end]
+    for id in words.ends() {
+        if id != end && (architecture != "qwen4exp" || words.decode([id]) == "<|endoftext|>") { out.push(id) }
+    }
+    out
+}
+
 priv const CHATML: str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
 
 /// Use the model's template. Qwen vocabulary-only test files omit it.
-pub fn Text.chat(m: Text, messages: [eng_tokens.Message], tools: [std.json.Value] = []) -> Vec<u32> fails { Error } {
-    let options = eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: m.bos.clone(), eos_token: m.eos.clone(), tools: tools.to_vec() }
-    let text = try {
-        if m.qwen && m.words.chat_template().is_none() {
-            eng_tokens.render_chat(CHATML, messages, options)?
-        } else {
-            m.words.render_chat(messages, options)?
-        }
-    } catch { _ => fail Error { message: "the model's chat template could not render these messages" } }
-    let ids = m.words.encode(text, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+pub fn Text.chat(m: Text, messages: [eng_tokens.Message], tools: [std.json.Value] = [], now: Option<std.time.DateTime> = .None, reasoning_effort: Option<str> = .None) -> Vec<u32> fails { Error } {
+    let options = eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: m.bos.clone(), eos_token: m.eos.clone(), tools: tools.to_vec(), now }
+    let template = m.words.chat_template() ?? if m.qwen { CHATML } else { "" }
+    if template.is_empty() { fail Error { message: "the model's file has no chat template" } }
+    // Nano writes the effort into the first user turn. Off opens the
+    // answer with a closed, empty thinking block instead.
+    let nano_settings = template.contains("[MODEL_SETTINGS]") && template.contains("[THINK]")
+    let off = nano_settings && reasoning_effort == .Some("off")
+    if reasoning_effort is .Some(level) && (template.contains("<|content_thinking|>") || template.contains("<atem:function_calls>") ||
+            (nano_settings && (level == "low" || level == "high" || level == "max"))) {
+        options.variables.push(eng_tokens.TemplateVariable { name: "reasoning_effort", value: .Str { value: level.clone() } })
+    }
+    // This template defaults even a null effort to high. Suppress only
+    // its settings expression for off, without rewriting message text.
+    if off {
+        template = template.replace("'[MODEL_SETTINGS]' + (settings | tojson) + '[/MODEL_SETTINGS]'", "''")
+    }
+    let ids = m.words.chat_ids(template, messages, options) catch {
+        eng_tokens.TemplateError.Invalid(detail) => fail Error { message: "invalid chat template: $detail" },
+        eng_tokens.TemplateError.Unsupported(detail) => fail Error { message: "unsupported chat template construct: $detail" },
+        // An exception can quote the user's input. Keep that out of diagnostics.
+        eng_tokens.TemplateError.Exception(detail) => {
+            if detail.starts_with("Unknown reasoning_effort:") || detail.starts_with("Unsupported reasoning_effort:") { fail Error { message: "chat template rejected reasoning_effort" } }
+            fail Error { message: "chat template rejected the messages (raise_exception)" }
+        },
+    }
+    if off && !messages.is_empty() && messages[messages.len() - 1].role != "assistant" {
+        let tags = m.words.encode("[THINK][/THINK]", eng_tokens.EncodeOptions { parse_special: true })
+        for id in tags { ids.push(id) }
+    }
     single_bos(move ids, m.bos_id)
 }
 
@@ -185,7 +252,7 @@ pub struct State {
     priv history: History,
 }
 
-priv enum History { Empty, Llama(forward.Cache), Qwen4(q4.State), Nano(nano.State), Qwen35(q35.State) }
+priv enum History { Empty, Llama(forward.Cache), Qwen4(q4.State), Nano(nano.State), Qwen35(q35.State), Gemma4(gemma4.State), Inkling(inkling.State) }
 
 impl slots.State for State {
     fn len(s: State) -> u64 { s.pos }
@@ -212,6 +279,8 @@ pub fn Model.new_state(m: Model) -> State fails { Error } {
         .Qwen4(q) => .Qwen4(q4.State.new(q, if m.loops.is_empty() { q.layers } else { m.loops[0].slots }) catch { e => fail Error { message: "$e" } }),
         .Nano(n) => .Nano(nano.State.new(n) catch { e => fail Error { message: "$e" } }),
         .Qwen35(q) => .Qwen35(q35.State.new(q) catch { e => fail Error { message: "$e" } }),
+        .Gemma4(g) => .Gemma4(gemma4.State.new(g)),
+        .Inkling(k) => .Inkling(inkling.State.new(k)),
     }
     State { history: move history }
 }
@@ -247,9 +316,45 @@ pub fn Model.eval(m: Model, mut s: State, ids: [u32]) -> Vec<f32> needs { std.ta
             let scores = q.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
             (History.Qwen35(move st), move scores)
         },
+        .Gemma4(st) => {
+            let .Gemma4(g) = m.decoder else { s.history = .Gemma4(move st); fail Error { message: "wrong decoder state" } }
+            let scores = g.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
+            (History.Gemma4(move st), move scores)
+        },
+        .Inkling(st) => {
+            let .Inkling(k) = m.decoder else { s.history = .Inkling(move st); fail Error { message: "wrong decoder state" } }
+            let scores = k.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
+            (History.Inkling(move st), move scores)
+        },
         other => { s.history = move other; fail Error { message: "wrong decoder state" } },
     }
     s.history = move history
     s.pos += ids.len()
     logits
+}
+
+pub fn State.bytes(s: State) -> u64 {
+    match s.history {
+        .Qwen4(st) => st.bytes() ?? 0,
+        .Qwen35(st) => st.bytes(),
+        .Gemma4(st) => st.bytes(),
+        .Inkling(st) => st.bytes(),
+        .Nano(st) => st.bytes(),
+        .Llama(st) => st.bytes(),
+        .Empty => 0,
+    }
+}
+
+/// Wipe one owned copy. The slot manager visits each checkpoint too.
+pub fn State.wipe(mut s: State) {
+    match std.mem.replace(mut s.history, History.Empty) {
+        .Qwen4(st) => st.wipe(),
+        .Qwen35(st) => st.wipe(),
+        .Gemma4(st) => st.wipe(),
+        .Inkling(st) => st.wipe(),
+        .Nano(st) => st.wipe(),
+        .Llama(st) => st.wipe(),
+        .Empty => {},
+    }
+    s.pos = 0
 }

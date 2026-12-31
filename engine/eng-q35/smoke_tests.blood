@@ -193,3 +193,45 @@ test "real CPU weights 32 token comparison" {
         real_cpu()?
     }
 }
+
+/// One row against llama.cpp's: values with other bits, and the largest difference.
+priv fn row_bits(name: str, i: u64, got: [f32], want: [f32]) -> bool needs { std.sys.Stdio } {
+    let wrong: u64 = 0
+    for j in 0..got.len() { if got[j].to_bits() != want[j].to_bits() { wrong += 1 } }
+    std.sys.Stdio.eprintln("$name row $i: $wrong of ${got.len()} differ, by up to ${max_error(got, want)}, same choice ${forward.greedy(got) == forward.greedy(want)}")
+    wrong == 0
+}
+
+/// llama.cpp's saved rows, each run fed its ids and its call sizes: the prompt in one call, or a token a call.
+priv fn real_rows() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, weights.Error, eng_tokens.Error, Error, arch.Error, quant.Error } {
+    let .Some(path) = std.sys.Env.var("Q35_CPU_FILE") else { std.test.skip("Q35_CPU_FILE is not set"); return }
+    memory_guard(22)?
+    let dir = std.sys.Env.var("Q35_REAL_REF") ?? "../models/ref-qwen35/real-ref"
+    let count = std.num.min(32u64, std.num.parse_u64(std.sys.Env.var("Q35_ROWS") ?? "8") ?? 8)
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let t = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+    let ids = reference_ids(t, dir)?
+    let m = load(file, .Ggml)?
+    let v = m.config.vocab
+    let equal: u64 = 0
+    for name in ["step", "prefill"] {
+        let want = tap("$dir/$name.f32")?
+        let st = State.new(m)?
+        let y: Vec<f32> = []
+        if name == "prefill" { y = m.eval(mut st, ids, 8)? } else { for id in ids { y = m.eval(mut st, [id], 8)? } }
+        for i in 0..count {
+            memory_guard(6)?
+            let row = want.view_of()[i * v..(i + 1) * v]
+            if row_bits(name, i, y, row) { equal += 1 }
+            if i + 1 < count { y = m.eval(mut st, [forward.greedy(row)], 8)? }
+        }
+    }
+    std.sys.Stdio.eprintln("rows with llama.cpp's bits: $equal of ${2 * count}")
+    assert equal == 2 * count
+}
+
+test "real CPU rows have llama.cpp's bits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { real_rows()? }
+}

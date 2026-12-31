@@ -42,7 +42,14 @@ pub struct Options {
     pub limit: u64,
     pub lookahead: u64 = 3,
     pub eos: Option<u32> = .None,
+    pub stop: [u32] = [],
     pub workers: u64 = 1,
+}
+
+priv fn ends(options: Options, id: u32) -> bool {
+    if options.eos == .Some(id) { return true }
+    for token in options.stop { if token == id { return true } }
+    false
 }
 
 @derive(Copy)
@@ -87,14 +94,45 @@ pub fn drive<S: std.Storable + ?Discard, D: std.Storable, M: std.Storable>(mut s
     keep: (mut S, mut D, move M, u64) -> Result<(), Error>,
     propose: (mut S, mut D, u32, mut [f32], u64) -> Result<u32, Error>,
     sync: (mut S, mut D, u64, [u32], [f32], u64) -> Result<(), Error>) -> Output fails { Error } {
+    controlled(mut state, mut cache, prompt, options, resident, { => ready() }, { => false },
+        { st, dc, ids, picks, w => run(mut st, mut dc, ids, mut picks, w) },
+        { st, dc, move marks, kept => keep(mut st, mut dc, move marks, kept) },
+        { st, dc, token, row, w => propose(mut st, mut dc, token, mut row, w) },
+        { st, dc, start, ids, rows, w => sync(mut st, mut dc, start, ids, rows, w) })?
+}
+
+// Read cancellation only at round boundaries, with both caches committed.
+@inline
+priv fn controlled<S: std.Storable + ?Discard, D: std.Storable, M: std.Storable>(mut state: S, mut cache: D, prompt: [u32], options: Options, resident: bool,
+    ready: () -> (), cancelled: () -> bool,
+    run: (mut S, mut D, [u32], mut [u32], u64) -> Result<Batch<M>, Error>,
+    keep: (mut S, mut D, move M, u64) -> Result<(), Error>,
+    propose: (mut S, mut D, u32, mut [f32], u64) -> Result<u32, Error>,
+    sync: (mut S, mut D, u64, [u32], [f32], u64) -> Result<(), Error>) -> Output fails { Error } {
     if prompt.len() == 0 { fail .EmptyPrompt }
     let workers = std.num.clamp(options.workers, 1, 8)
     let ids = prompt.to_vec()
     let seed: Vec<f32> = []
     let result = Output {}
     let start: u64 = 0
+    let pending = 0u32
+    let finished = false
     while true {
+        if cancelled() { fail .Backend { message: "cancelled" } }
+        if finished { break }
         let prefill = start == 0
+        if !prefill {
+            ids = [pending]
+            let budget = std.num.min(options.lookahead, options.limit - result.tokens.len() - 1)
+            if budget > 0 && !ends(options, pending) {
+                let row = seed.clone()
+                for i in 0..budget {
+                    let id = propose(mut state, mut cache, ids[i], mut row, workers)?
+                    ids.push(id)
+                    if ends(options, id) { break }
+                }
+            }
+        }
         let verify = !prefill && ids.len() > 1
         let picks = Vec.filled(if prefill { 1u64 } else { ids.len() }, 0u32)
         let batch = run(mut state, mut cache, ids, mut picks, workers)?
@@ -126,22 +164,12 @@ pub fn drive<S: std.Storable + ?Discard, D: std.Storable, M: std.Storable>(mut s
         start += kept
         if !prefill {
             for i in 0..kept { result.tokens.push(ids[i]) }
-            if options.eos == .Some(ids[kept - 1]) { break }
+            finished = ends(options, ids[kept - 1])
         }
-        if result.tokens.len() == options.limit { break }
+        finished = finished || result.tokens.len() == options.limit
         // After a mismatch take the target correction. A full match
         // leaves a bonus target pick. Both seed the next batch.
-        let pending = picks[if prefill { 0u64 } else { kept - 1 }]
-        ids = [pending]
-        let budget = std.num.min(options.lookahead, options.limit - result.tokens.len() - 1)
-        if budget > 0 && options.eos != .Some(pending) {
-            let row = seed.clone()
-            for i in 0..budget {
-                let id = propose(mut state, mut cache, ids[i], mut row, workers)?
-                ids.push(id)
-                if options.eos == .Some(id) { break }
-            }
-        }
+        pending = picks[if prefill { 0u64 } else { kept - 1 }]
     }
     result
 }

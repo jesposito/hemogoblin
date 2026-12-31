@@ -1,0 +1,100 @@
+namespace recurrent_gpu
+
+/// One sequence in host memory, independent of the arena, batch size and
+/// source sequence number. Active rows contain history then matrix.
+pub struct HistorySnapshot {
+    priv width: u64,
+    priv active: Vec<u8>,
+    priv data: Vec<u8>,
+}
+
+/// Payload bytes including a byte per slot. Zero for an invalid sequence.
+pub fn History.snapshot_bytes(cache: History, sequence: u64) -> u64 {
+    if sequence >= cache.active.len() / cache.slots { return 0 }
+    let size = cache.slots
+    for slot in 0..cache.slots {
+        if cache.active[sequence * cache.slots + slot] { size += 4 * cache.width }
+    }
+    size
+}
+
+pub fn HistorySnapshot.bytes(saved: HistorySnapshot) -> u64 { saved.active.len() + saved.data.len() }
+
+pub fn HistorySnapshot.same(saved: HistorySnapshot, other: HistorySnapshot) -> bool {
+    !saved.active.is_empty() && saved.width == other.width &&
+        saved.active == other.active && saved.data == other.data
+}
+
+pub fn HistorySnapshot.wipe(mut saved: HistorySnapshot) {
+    saved.data.zeroize()
+    saved.active.zeroize()
+    saved.data = []
+    saved.active = []
+}
+
+priv fn end_run(active: [u8], first: u64) -> u64 {
+    let end = first + 1
+    while end < active.len() && active[end] == 1 { end += 1 }
+    end
+}
+
+/// Copy consecutive active slots together. Inactive storage can contain a
+/// previous sequence, so no bytes from those slots leave the device.
+pub fn History.snapshot(cache: History, mut s: eng_gpu.Session, sequence: u64) -> HistorySnapshot
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let first = index(cache, 0, sequence)?
+    if cache.verify_rows != 0 || !s.owns(cache.state) {
+        fail eng_gpu.Error { message: "recurrent snapshot needs an idle cache in this session" }
+    }
+    let saved = HistorySnapshot { width: cache.width, active: Vec.filled(cache.slots, 0),
+        data: Vec.filled(cache.snapshot_bytes(sequence) - cache.slots, 0) }
+    errdefer { saved.wipe() }
+    for i in 0..cache.slots {
+        if cache.active[first + i] { saved.active[i] = 1 }
+    }
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < cache.slots {
+        if saved.active[i] == 0 { i += 1; continue }
+        let end = end_run(saved.active, i)
+        let n = (end - i) * cache.width * 4
+        s.download_bytes_into(cache.state.offset() + (first + i) * cache.width * 4, mut saved.data[at..at + n])?
+        at += n
+        i = end
+    }
+    move saved
+}
+
+pub fn History.validate(cache: History, sequence: u64, saved: HistorySnapshot) fails { eng_gpu.Error } {
+    let _ = index(cache, 0, sequence)?
+    if cache.verify_rows != 0 || cache.slots != saved.active.len() || cache.width != saved.width {
+        fail eng_gpu.Error { message: "recurrent snapshot mismatch or verification pending" }
+    }
+    let size: u64 = 0
+    for active in saved.active {
+        if active > 1 { fail eng_gpu.Error { message: "invalid recurrent slot flag" } }
+        if active == 1 { size += cache.width * 4 }
+    }
+    if size != saved.data.len() { fail eng_gpu.Error { message: "invalid recurrent snapshot length" } }
+}
+
+pub fn History.restore(mut cache: History, mut s: eng_gpu.Session, sequence: u64, saved: HistorySnapshot)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    cache.validate(sequence, saved)?
+    if !s.owns(cache.state) { fail eng_gpu.Error { message: "foreign recurrent session" } }
+    let slots = cache.slots
+    let first = sequence * slots
+    let stride = cache.width * 4
+    cache.reset_sequence(sequence)?
+    let i: u64 = 0
+    let at: u64 = 0
+    while i < slots {
+        if saved.active[i] == 0 { i += 1; continue }
+        let end = end_run(saved.active, i)
+        let n = (end - i) * stride
+        s.upload_bytes_direct(cache.state.offset() + (first + i) * stride, saved.data[at..at + n])?
+        at += n
+        i = end
+    }
+    for j in 0..slots { cache.active[first + j] = saved.active[j] == 1 }
+}

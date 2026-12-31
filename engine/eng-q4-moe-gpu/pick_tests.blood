@@ -1,0 +1,60 @@
+namespace q4moe_gpu
+
+test "a router row is cut into whole sixteens" {
+    assert router_pieces(2816) == .Some(4) && router_pieces(2048) == .Some(4) && router_pieces(768) == .Some(1)
+    assert router_pieces(1552) == .Some(97) && router_pieces(24).is_none() && router_pieces(0).is_none()
+}
+
+test "the prompt's router stays within TF32's rounding of the exact rows" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let s = eng_gpu.new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let p = Pick.new(mut s)?
+        let rows: u64 = 128
+        let k: u64 = 2816
+        let seed = 71u64
+        let wv = random_floats(rows * k, mut seed)
+        let xv = random_floats(512 * k, mut seed)
+        let w = s.alloc_bytes(4 * rows * k)?
+        s.upload(w.offset(), wv)?
+        let m = eng_gpu.Matrix { data: w, kind: 0, rows, k }
+        let x = floats(mut s, xv)?
+        let y = s.alloc_f32(512 * rows + 64)?
+        let exact = s.alloc_f32(512 * rows)?
+        let scratch = s.alloc_f32(4 * 512 * rows)?
+        assert !p.router(mut s, m, x, y, scratch, ROUTER_LEAST - 1)?
+        assert !p.router(mut s, m, x, y, scratch.slice(0, 4 * 21 * rows - 1)?, 21)?
+        for n in [21u64, 64, 101, 512] {
+            s.upload(y.offset(), Vec.filled(y.len(), -999.0f32))?
+            assert p.router(mut s, m, x, y, scratch, n)?
+            s.project_matrix(m, x, exact, n)?
+            let got = s.download(y.offset(), y.len())?
+            let want = s.download(exact.offset(), n * rows)?
+            for i in n * rows..got.len() { assert got[i] == -999.0 }
+            // TF32 keeps 10 bits, so a product moves by up to about 2^-10 of itself. The moves are
+            // independent, so over 2816 products they reach about 2^-10 / sqrt(2816), 1.8e-5 of the sum
+            // of sizes. The limit is five times that, and one lost column would move a sum by more.
+            let worst: f64 = 0.0
+            for t in [0u64, n / 2, n - 1] {
+                for r in 0..rows {
+                    let size: f64 = 0.0
+                    for j in 0..k { size += (wv[r * k + j] * xv[t * k + j]).abs().to_f64() }
+                    worst = std.f64.max(worst, (got[t * rows + r] - want[t * rows + r]).abs().to_f64() / size)
+                }
+            }
+            let least = [std.u64.MAX, std.u64.MAX]
+            for round in 0u64..6 {
+                for side in 0u64..2 {
+                    s.sync()?
+                    let start = std.perf.now_ns()
+                    for _ in 0u64..16 { if side == 0 { s.project_matrix(m, x, exact, n)? } else { assert p.router(mut s, m, x, y, scratch, n)? } }
+                    s.sync()?
+                    if round > 0 { least[side] = std.num.min(least[side], std.perf.now_ns() - start) }
+                }
+            }
+            std.sys.Stdio.eprintln("  router $n tokens: worst $worst of the sum of sizes, exact ${least[0].to_f64() / 16000.0} us, tile ${least[1].to_f64() / 16000.0} us")
+            assert worst > 0.0 && worst < 0.0001
+        }
+    }
+}

@@ -1,0 +1,28 @@
+namespace nano_gpu
+
+/// Ends the conversation in `st` and queues zeroes over everything on the card that was computed
+/// from it: keys, values, recurrent state, residuals, logits and token ids. Weights
+/// and the experts on the card and in the host tier stay.
+/// The bytes are gone once `s.wipe_transfers()` has returned after this. If either call fails,
+/// some may remain: close the session, which frees all of it.
+/// The caller wipes its own marks.
+pub fn Model.forget(g: Model, mut s: eng_gpu.Session, mut st: State) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    // The host's part first: it cannot fail, so the conversation is over whatever happens next.
+    std.mem.volatile_zero_slice(mut st.live)
+    st.live.clear()
+    st.pos = 0
+    for i in 0..st.cells.len() { st.cells[i].reset() }
+    st.wipe_asked()
+    st.delta.wipe(mut s)?
+    for i in 0..st.cells.len() { st.cells[i].wipe(mut s)? }
+    if g.attention is .Some(w) { w.wipe(mut s)? }
+    if g.experts is .Some(w) { w.wipe(mut s)? }
+    for p in [g.x, g.mixed, g.input, g.shortcut, g.out, g.hidden, g.scores] { s.wipe(p)? }
+    s.wipe(g.ids)?
+}
+
+/// Bytes the present conversation fills on the card: 0 when it is empty, more with every token.
+pub fn State.save_bytes(st: State) -> u64 {
+    if st.pos == 0 { return 0 }
+    st.delta.snapshot_bytes(0) + st.cells.len() * st.pos * st.cell
+}

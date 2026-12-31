@@ -1,0 +1,147 @@
+/// An owner stays in its seat while another model occupies part of its
+/// immutable weights. Only the driver can make the owner runnable again.
+namespace server
+
+pub struct Credit {
+    enabled: bool = true,
+    auto_slots: bool = false,
+    auto_tier: bool = false,
+    last_tier_target: u64 = 0,
+    borrowed_slots: u64 = 0,
+    held: Option<eng_model.Loan> = .None,
+    borrower: Option<u64> = .None,
+    returning_ns: u64 = 0,
+}
+
+pub fn Credit.clear(mut slot: Credit) {
+    if std.mem.take(mut slot.held) is .Some(loan) { loan.wipe() }
+    slot.borrower = .None
+    slot.borrowed_slots = 0
+    slot.returning_ns = 0
+}
+
+pub fn Card.unlink(mut c: Card, i: u64) {
+    c.loans[i].clear()
+    for n in 0..c.loans.len() {
+        if c.loans[n].borrower == .Some(i) { c.loans[n].borrower = .None }
+    }
+}
+
+pub fn Card.lend(mut c: Card, i: u64, bytes: u64) -> (u64, u64)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs } fails { eng_gpu.Error } {
+    let .Idle { device, .. } = c.holders[i] else { fail eng_gpu.Error { message: "only idle models can lend" } }
+    if !c.loans[i].enabled || c.loans[i].borrower.is_some() {
+        fail eng_gpu.Error { message: "lending disabled or already occupied" }
+    }
+    if std.mem.take(mut c.loans[i].held) is .Some(loan) {
+        let result: Result<(), eng_gpu.Error> = try loan.repeat(mut c.session, i, bytes)
+        c.loans[i].held = .Some(move loan)
+        result?
+    } else {
+        let loan = device.loan(mut c.session, i, bytes)?
+        c.loans[i].held = .Some(move loan)
+    }
+    c.loans[i].returning_ns = 0
+    let .Some(active) = c.loans[i].held else { fail eng_gpu.Error { message: "missing loan" } }
+    active.range()
+}
+
+/// Prefer a reusable range and then the smallest sufficient allocation.
+/// Try the next candidate if alignment or gaps rule one out.
+priv fn lender(bytes: u64, attempted: [bool], capacity: |u64| -> (bool, u64)) -> Option<u64> {
+    let best: Option<u64> = .None
+    let reuse = false
+    let size = std.u64.MAX
+    for n in 0..attempted.len() {
+        if attempted[n] { continue }
+        let (existing, available) = capacity(n)
+        if available < bytes { continue }
+        if best.is_none() || (!reuse && existing) || (existing == reuse && available < size) {
+            best = .Some(n)
+            size = available
+            reuse = existing
+        }
+    }
+    best
+}
+
+pub fn Card.borrow(mut c: Card, i: u64, bytes: u64, now: u64, waited: u64) -> bool
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let start = std.perf.now_ns()
+    let tried = Vec.filled(c.loans.len(), false)
+    for n in 0..c.loans.len() {
+        if c.loans[n].borrower is .Some(j) { tried[j] = true }
+    }
+    while true {
+        let choice = lender(bytes, tried) { n =>
+            if n == i || !c.loans[n].enabled || c.ram[n] || c.loans[n].borrower.is_some() { return (false, 0u64) }
+            let .Idle { device, last } = c.holders[n] else { return (false, 0u64) }
+            if now - last < c.policy.linger_s && waited < c.policy.drain_s { return (false, 0u64) }
+            if c.loans[n].held is .Some(loan) {
+                let (_, len) = loan.range()
+                return (true, len)
+            }
+            (false, device.weight_bytes())
+        }
+        let .Some(owner) = choice else { return false }
+        tried[owner] = true
+        let range: Result<(u64, u64), eng_gpu.Error> = try c.lend(owner, bytes)
+        let .Ok((_, len)) = range else { continue }
+        c.session.reserve_lent(owner, i, bytes)?
+        c.loans[owner].borrower = .Some(i)
+        std.sys.Stdio.eprintln("server: lent model_index=$owner borrower=$i bytes=$len ms=${(std.perf.now_ns() - start) / 1000000}")
+        return true
+    }
+    false
+}
+
+/// One bounded group of reads during idle time. A foreground request
+/// finishes the remaining reads immediately. Failed reads force a fresh
+/// upload and the usual best-effort restore of the owner's conversation.
+pub fn Card.reclaim(mut c: Card, i: u64, model: eng_model.Model, background: bool) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, eng_gpu.Driver, std.Unsafe, std.tasks.Tasks, load.Disk, tier.Disk } fails { eng_gpu.Error } {
+    if c.loans[i].held.is_none() { return true }
+    let start = std.perf.now_ns()
+    if c.loans[i].borrower is .Some(j) {
+        if c.holders[j] is .Busy(_) { return false }
+        c.evict(j)?
+    }
+    let .Some(loan) = std.mem.take(mut c.loans[i].held) else { fail eng_gpu.Error { message: "missing loan" } }
+    let (_, bytes) = loan.range()
+    let limit = if background { 4u64 } else { std.u64.MAX }
+    let outcome: Result<bool, eng_gpu.Error> = try model.return_loan(mut loan, mut c.session, i, limit)
+    c.loans[i].returning_ns += std.perf.now_ns() - start
+    let ms = c.loans[i].returning_ns / 1000000
+    c.loans[i].held = .Some(move loan)
+    c.returned(i, background, bytes, ms, move outcome)?
+}
+
+pub fn Card.returned(mut c: Card, i: u64, background: bool, bytes: u64, ms: u64, move outcome: Result<bool, eng_gpu.Error>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, eng_gpu.Driver, std.Unsafe, tier.Disk } fails { eng_gpu.Error } {
+    match move outcome {
+        .Ok(false) => false,
+        .Ok(true) => {
+            c.loans[i].clear()
+            std.sys.Stdio.eprintln("server: returned model_index=$i bytes=$bytes ms=$ms background=$background")
+            true
+        },
+        .Err(eng_gpu.Error { message }) => {
+            // A failed return leaves launches blocked. Packing the attention
+            // cache needs a kernel, so preserve only an image we already had.
+            let action = if c.suspended.bytes_for(i) > 0 { "try saved prefix" } else { "reread full prompt" }
+            std.sys.Stdio.eprintln("server: return failed model_index=$i bytes=$bytes ms=$ms ($message), reload and $action")
+            c.evict(i, false)?
+            true
+        },
+    }
+}
+
+test "lending chooses the smallest idle fit, prefers reuse and skips failed ranges" {
+    let sizes = [120u64, 80, 90, 0]
+    let skip = Vec.filled(4, false)
+    assert lender(81, skip, |n| (false, sizes[n])) == .Some(2)
+    assert lender(81, skip, |n| (n == 0, sizes[n])) == .Some(0)
+    skip[0] = true
+    assert lender(81, skip, |n| (n == 0, sizes[n])) == .Some(2)
+    assert lender(91, skip, |n| (false, sizes[n])).is_none()
+}

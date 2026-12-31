@@ -3,7 +3,6 @@ namespace eng_gpu
 /// Cumulative operations on the Session API. A sync is a context wait,
 /// blocking upload or blocking download. Expert times exclude validation,
 /// slot bookkeeping, context changes and allocation of the staging ring.
-@derive(Copy)
 pub struct Stats {
     pub fetches: u64 = 0,
     pub bytes: u64 = 0,
@@ -12,10 +11,11 @@ pub struct Stats {
     pub launches: u64 = 0,
     pub syncs: u64 = 0,
     pub uploads: u64 = 0,
+    pub heads: u64 = 0,
     pub downloads: u64 = 0,
 }
 
-pub fn Session.stats(s: Session) -> Stats { s.counts }
+pub fn Session.stats(s: Session) -> Stats { s.counts.clone() }
 pub fn Session.profile(mut s: Session, enabled: bool) { s.profiling = enabled }
 
 priv fn count_upload(mut s: Session) {

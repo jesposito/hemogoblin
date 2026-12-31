@@ -1,0 +1,88 @@
+namespace q4_ple_gpu
+
+test "packed PLE requests preserve duplicates and reject out-of-range rows" {
+    provide { eng_gpu.Driver, std.Unsafe } {
+        let data = Vec.filled(72 * 8, 0u8)
+        for i in 0..data.len() { data[i] = if i % 18 == 1 { 28 } else { (i % 251).to_u8() } }
+        let m = quant.Matrix.from_bytes(data, 20, 128, 8)?
+        let ids: [u32; 8] = [7, 0, 3, 7, 7, 3, 6, 0]
+        let hints = Hints {}
+        let source = request_rows(m, ids, mut hints)?
+        assert source == [0, 1, 2, 0, 0, 2, 6, 1]
+        assert decode(m, ids, 128, source)? == decode(m, ids, 128)?
+        assert (try request_rows(m, [8], mut hints)).is_err()
+        assert request_rows(m, [], mut hints)?.len() == 0
+    }
+}
+
+test "early PLE hints preserve exact rows, output bits and the two-token window" {
+    provide { std.sys.SystemEnv, eng_gpu.Driver, std.Unsafe } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let data = Vec.filled(ADVISE_BYTES, 0u8)
+        for i in 0..256 { data.put_u32_le(4*i, ((i+1).to_f32()/257.0f32).to_bits()) }
+        let table = quant.Matrix.from_bytes(data, 0, 1, ADVISE_BYTES/4)?
+        let offsets = Vec.filled(16, 0u64)
+        for i in 0..16 { offsets[i] = 16 * i }
+        let sizes: [u64; 16] = [13; 16]
+        let c = q4_ple.Config { eos: 7, multipliers: [1,3,5], offsets, sizes }
+        let s = eng_gpu.new_session(1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let norm = vector(mut s, Vec.filled(64, 1.0f32))?
+        let layer = Layer {
+            config: c, table: .Host { matrix: table },
+            key: eng_gpu.matrix(mut s, data[0..4096], 0, 64, 16)?,
+            value: eng_gpu.matrix(mut s, data[0..1024], 0, 16, 16)?,
+            norm_key: norm, norm_query: norm, norm_conv: norm,
+            conv1d: vector(mut s, Vec.filled(256, 0.25f32))?,
+        }
+        let w = Work.new(mut s, 16, 1)?
+        let a = State.new(mut s, 16)?
+        let b = State.new(mut s, 16)?
+        let input = Vec.filled(64, 0.125f32)
+        let x = vector(mut s, input)?
+        let invalid = q4_ple.Config { eos: 7, multipliers: [1], offsets, sizes }
+        a.prefetch(invalid, table, 3)
+        assert a.advised.is_none() && a.fresh
+        for id in [5u32, 7, 2, 8, 3, 7, 9, 0, 4, 1, 9] {
+            // Include incorrect predictions and wrap the history ring.
+            let guess = if id == 2 { 10u32 } else { id }
+            a.prefetch(c, table, guess)
+            assert a.advised == .Some(guess) && a.context.same(b.context)
+            s.upload(x.offset(), input)?
+            apply(mut s, w, layer, mut a, [id], x)?
+            let expected = s.download_u32(x.offset(), 64)?
+            s.upload(x.offset(), input)?
+            apply(mut s, w, layer, mut b, [id], x)?
+            assert a.advised.is_none() && a.ids == b.ids
+            assert expected == s.download_u32(x.offset(), 64)?
+            let left = a.save(mut s)?
+            assert left.same(b.save(mut s)?)
+            assert a.hints.bits.len() > 0
+        }
+    }
+}
+
+test "prompt hints cover both pages of a split row once and reset on a new table" {
+    provide { std.Unsafe, eng_gpu.Driver } {
+        let storage = Vec.filled(67*PAGE, 0u8)
+        let offset = PAGE - eng_gpu.page_offset(storage)
+        let bytes = storage[offset+17..offset+65*PAGE]
+        let h = Hints {}
+        hints_prepare(mut h, bytes)
+        assert h.bits.len() == 2 && h.prefix == 17
+        // A 72-byte packed row straddles page 63 and page 64.
+        let at = 64*PAGE - 17 - 8
+        hints_request(mut h, bytes,at,72)
+        assert h.bits == [1u64 << 63,1]
+        hints_prepare(mut h, bytes)
+        assert !hints_claim(mut h, 63) && !hints_claim(mut h, 64)
+        hints_request(mut h, bytes,0,72)
+        hints_request(mut h, bytes,bytes.len()-72,72)
+        assert h.bits == [(1u64 << 63)+1,1]
+        hints_prepare(mut h, bytes[1..bytes.len()])
+        assert h.bits == [0,0] && h.prefix == 18
+        assert hints_claim(mut h, 0) && !hints_claim(mut h, 0)
+        hints_clear(mut h)
+        assert h.length == 0 && h.bits.len() == 0
+    }
+}

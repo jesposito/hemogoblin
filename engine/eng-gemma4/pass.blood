@@ -1,0 +1,231 @@
+/// The forward pass over a sequence's keys and values.
+namespace gemma4
+
+/// One sequence. Every layer keeps all its keys and values, the windowed ones too.
+pub struct State {
+    priv cache: forward.Cache,
+}
+
+pub fn State.new(m: Model) -> State { State { cache: forward.Cache.new(m.layers.len()) } }
+pub fn State.len(st: State) -> u64 { st.cache.len }
+pub fn State.bytes(st: State) -> u64 { st.cache.bytes() }
+/// Zeroes the keys and values and starts the sequence over.
+pub fn State.wipe(mut st: State) { st.cache.wipe() }
+/// Drops every token after the first `n`.
+pub fn State.keep(mut st: State, n: u64) requires n <= st.len() { st.cache.keep(n) }
+
+/// Named intermediate rows, kept only when a test asks. The names are llama.cpp's.
+priv struct Trace { on: bool, stages: Vec<Stage> }
+priv struct Stage { name: str, rows: Vec<f32> }
+
+priv fn Trace.add(mut t: Trace, name: str, layer: u64, x: [f32]) {
+    if t.on { t.stages.push(Stage { name: "$name-$layer", rows: x.to_vec() }) }
+}
+
+/// RMS norm of each `gain.len()` wide run of `rows`, in place.
+priv fn norm(mut rows: [f32], gain: [f32], eps: f32) {
+    let n = gain.len()
+    let row = Vec.filled(n, 0.0f32)
+    for i in 0..rows.len() / n {
+        for j in 0..n { row[j] = rows[i * n + j] }
+        forward.rms_norm(row, gain, eps, mut rows[i * n..(i + 1) * n])
+    }
+}
+
+priv fn normed(x: [f32], gain: [f32], eps: f32) -> Vec<f32> {
+    let out = x.to_vec()
+    norm(mut out, gain, eps)
+    out
+}
+
+/// `w` times each token of `x`, in the sum order of a call with that many tokens.
+priv fn times(w: quant.Matrix, x: [f32], workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cols = w.inputs()
+    let rows = w.outputs()
+    let n = x.len() / cols
+    let out = Vec.filled(n * rows, 0.0f32)
+    for t in 0..n { forward.apply(w.over(n), x[t * cols..(t + 1) * cols], 0, mut out[t * rows..(t + 1) * rows], workers) }
+    out
+}
+
+/// One query head. Tokens before the window get no weight. The first cell is a multiple of 32
+/// so that every cell keeps the lane llama.cpp sums it in.
+priv fn attend_one(l: Layer, heads: u64, window: u64, prescaled: bool, new: u64, q: [f32], k: [f32], v: [f32], i: u64, mut out: [f32]) {
+    let d = l.head
+    let kv = d * l.kv_heads
+    let end = k.len() / kv - new + i / heads + 1
+    let from = if l.windowed && end > window { end - window } else { 0 }
+    let start = from / 32 * 32
+    let keep: Vec<u8> = Vec.filled(if from > start { end - start } else { 0 }, 1)
+    for t in 0..from - start { keep[t] = 0 }
+    let lanes: u64 = if new >= 2 && d % 4 == 0 { 8 } else { 32 }
+    let acc = Vec.filled(lanes * d, 0.0f32)
+    let at = i % heads / (heads / l.kv_heads) * d
+    forward.attend_head_ggml(q[i * d..(i + 1) * d], k[start * kv..end * kv], v[start * kv..end * kv], kv, at, end - start, lanes, mut acc, mut out, prescaled, keep)
+}
+
+/// A gated layer returns only the last token's row when `last` is set, as llama.cpp does.
+priv fn attention(m: Model, l: Layer, i: u64, mut cache: forward.Cache, x: [f32], workers: u64, last: bool, mut trace: Trace) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let c = m.config
+    let d = l.head
+    let n = x.len() / c.embed
+    let wide = c.heads * d
+    let kv = l.kv_heads * d
+    let factors: [f32] = if l.windowed { [] } else { m.factors }
+    let q = times(l.q, x, workers)
+    trace.add("Qcur", i, q)
+    norm(mut q, l.q_norm, c.eps)
+    trace.add("Qcur_normed", i, q)
+    let k = times(l.k, x, workers)
+    trace.add("Kcur", i, k)
+    let v = if l.v is .Some(slot) { times(m.values[slot], x, workers) } else { k.clone() }
+    trace.add("Vcur", i, v)
+    norm(mut k, l.k_norm, c.eps)
+    trace.add("Kcur_normed", i, k)
+    let gemma = c.kind == .Gemma
+    if gemma { norm(mut v, Vec.filled(d, 1.0f32), c.eps) }
+    for t in 0..if l.rope_base > 0.0 { n } else { 0 } {
+        forward.rope_ggml(mut q[t * wide..(t + 1) * wide], d, cache.len + t, l.rope_base, gemma, factors, 1.0)
+        forward.rope_ggml(mut k[t * kv..(t + 1) * kv], d, cache.len + t, l.rope_base, gemma, factors, 1.0)
+    }
+    if gemma {
+        trace.add("Vcur_normed", i, v)
+        trace.add("Qcur_pos", i, q)
+        trace.add("Kcur_pos", i, k)
+    }
+    cache.k[i].append_copy(k)
+    cache.v[i].append_copy(v)
+    let keys = cache.k[i].view_of()
+    let values = cache.v[i].view_of()
+    let out = Vec.filled(n * wide, 0.0f32)
+    if workers <= 1 {
+        for h in 0..n * c.heads { attend_one(l, c.heads, c.window, gemma, n, q, keys, values, h, mut out[h * d..(h + 1) * d]) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut out, d, |h: u64, mut row: [f32]| -> () {
+            attend_one(l, c.heads, c.window, gemma, n, q, keys, values, h, mut row)
+        })
+    }
+    if gemma { trace.add("kqv_out", i, out) }
+    let .Some(slot) = l.gate else { return times(l.output, out, workers) }
+    let from = if last { n - 1 } else { 0 }
+    let heads = out[from * wide..n * wide].to_vec()
+    let gate = times(m.values[slot], x[from * c.embed..n * c.embed], workers)
+    for j in 0..heads.len() { heads[j] = heads[j] * forward.sigmoid_ggml(gate[j]) }
+    times(l.output, heads, workers)
+}
+
+/// `gate = gelu(gate) * up`.
+priv fn geglu(mut gate: [f32], up: [f32]) {
+    for j in 0..gate.len() { gate[j] = forward.gelu(gate[j]) * up[j] }
+}
+
+priv fn dense(f: Mlp, x: [f32], kind: Kind, workers: u64, layer: u64, mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } {
+    let gate = times(f.gate, x, workers)
+    trace.add("ffn_gate", layer, gate)
+    let up = times(f.up, x, workers)
+    trace.add("ffn_up", layer, up)
+    if kind == .Gemma { geglu(mut gate, up) } else {
+        let wide = f.gate.outputs()
+        for j in 0..gate.len() { gate[j] = forward.silu_row_ggml(gate[j], j % wide, wide) * up[j] }
+    }
+    trace.add(if kind == .Gemma { "ffn_geglu" } else { "ffn_swiglu" }, layer, gate)
+    times(f.down, gate, workers)
+}
+
+/// The experts' share for each token of `x`. The router reads the residual itself, under a norm
+/// without a gain.
+priv fn mixture(x: [f32], f: Experts, eps: f32, workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let e = f.pre.len()
+    let n = x.len() / e
+    let count = f.router.outputs()
+    let shrink = 1.0f32 / e.to_f32().sqrt()
+    let read = normed(x, Vec.filled(e, 1.0f32), eps)
+    for i in 0..read.len() { read[i] = read[i] * shrink * f.router_scale[i % e] }
+    let probs = times(f.router, read, workers)
+    let order = Vec.filled(n * f.used, 0u32)
+    let share = Vec.filled(n * f.used, 0.0f32)
+    let routed = Vec.filled(count, 0u64)
+    for t in 0..n {
+        let at = t * f.used
+        q4moe.route(mut probs[t * count..(t + 1) * count], mut order[at..at + f.used], mut share[at..at + f.used], true)
+        for i in at..at + f.used { routed[order[i].to_u64()] += 1 }
+    }
+    let input = normed(x, f.pre, eps)
+    let out = Vec.filled(x.len(), 0.0f32)
+    let both = Vec.filled(2 * f.width, 0.0f32)
+    let y = Vec.filled(e, 0.0f32)
+    for t in 0..n {
+        for i in t * f.used..(t + 1) * f.used {
+            let id = order[i].to_u64()
+            forward.apply(f.gate_up, input[t * e..(t + 1) * e], id * 2 * f.width, mut both, workers, routed[id])
+            let up = both[f.width..2 * f.width].to_vec()
+            geglu(mut both[0..f.width], up)
+            forward.apply(f.down, both[0..f.width], id * e, mut y, workers, routed[id])
+            for j in 0..e { out[t * e + j] += y[j] * f.down_scale[id] * share[i] }
+        }
+    }
+    out
+}
+
+/// The last block's output, for every token or only the last. llama.cpp drops the others after
+/// the last attention when only the last logits are wanted, and that changes its sum order.
+priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, last: bool, mut trace: Trace) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    let c = m.config
+    let e = c.embed
+    if tokens.is_empty() || st.len() > c.context || tokens.len() > c.context - st.len() { fail .Context }
+    for id in tokens { if id.to_u64() >= c.vocab { fail .InvalidToken { id } } }
+    let x = Vec.filled(tokens.len() * e, 0.0f32)
+    let grow = e.to_f32().sqrt()
+    for t in 0..tokens.len() { m.embedding.row(tokens[t].to_u64(), mut x[t * e..(t + 1) * e]) catch { _ => fail .Config } }
+    let gemma = c.kind == .Gemma
+    if gemma { for i in 0..x.len() { x[i] *= grow } } else { norm(mut x, Vec.filled(e, 1.0f32), c.eps) }
+    let post_eps: f32 = if gemma { c.eps } else { 0.00000001 }
+    for i in 0..m.layers.len() {
+        let l = m.layers[i]
+        let crop = last && i + 1 == m.layers.len()
+        let read = normed(x, l.attn_norm, c.eps)
+        trace.add("attn_norm", i, read)
+        let a = attention(m, l, i, mut st.cache, read, workers, crop, mut trace)
+        if crop {
+            a = a[a.len() - e..a.len()].to_vec()
+            x = x[x.len() - e..x.len()].to_vec()
+        }
+        norm(mut a, l.attn_post, post_eps)
+        trace.add("attn_post_norm", i, a)
+        for j in 0..x.len() { x[j] = a[j] + x[j] }
+        let y = dense(l.dense, normed(x, l.ffn_norm, c.eps), c.kind, workers, i, mut trace)
+        if l.experts is .Some(slot) {
+            let f = m.experts[slot]
+            norm(mut y, f.dense_post, c.eps)
+            trace.add("ffn_mlp", i, y)
+            let z = mixture(x, f, c.eps, workers)
+            norm(mut z, f.post, c.eps)
+            trace.add("ffn_moe", i, z)
+            for j in 0..y.len() { y[j] += z[j] }
+        }
+        norm(mut y, l.ffn_post, post_eps)
+        trace.add("ffn_post_norm", i, y)
+        for j in 0..x.len() { x[j] = (y[j] + x[j]) * l.scale }
+        trace.add("l_out", i, x)
+    }
+    st.cache.len += tokens.len()
+    x
+}
+
+priv fn logits(m: Model, x: [f32], workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let read = normed(x, m.output_norm, m.config.eps)
+    let out = match m.head { .Some(slot) => times(m.values[slot], read, workers), .None => times(m.embedding, read, workers) }
+    if m.config.logit_scale != 1.0 { for i in 0..out.len() { out[i] *= m.config.logit_scale } }
+    if m.config.softcap > 0.0 { forward.softcap(mut out, m.config.softcap) }
+    out
+}
+
+/// Appends `tokens` and returns the logits after the last one. Use one `State` a sequence.
+pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    let threads = std.num.clamp(workers, 1, forward.MAX_WORKERS)
+    let none = Trace { on: false, stages: [] }
+    logits(m, pass(m, mut st, tokens, threads, true, mut none)?, threads)
+}

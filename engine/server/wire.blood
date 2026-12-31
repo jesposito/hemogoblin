@@ -6,14 +6,29 @@ namespace server
 @derive(Show)
 pub struct Bad { pub message: str }
 
-/// The sampling a request asks for. Fields left out take llama.cpp's server defaults.
-pub fn sampling(r: eng_api.Request) -> forward.Sampling {
+@derive(Copy)
+pub struct Params {
+    pub temp: f32 = 0.8,
+    pub top_p: f32 = 0.95,
+    pub top_k: u64 = 40,
+    pub min_p: f32 = 0.05,
+}
+
+pub fn Params.validate(p: Params) fails { Bad } {
+    if !p.temp.is_finite() || p.temp < 0.0 || !p.top_p.is_finite() || p.top_p <= 0.0 || p.top_p > 1.0 ||
+        !p.min_p.is_finite() || p.min_p < 0.0 || p.min_p > 1.0 {
+        fail Bad { message: "sampling value out of range, expected temp >= 0, 0 < top_p <= 1 and 0 <= min_p <= 1" }
+    }
+}
+
+/// Each explicit request field overrides the selected model's value.
+pub fn sampling(r: eng_api.Request, defaults: Params = Params {}) -> forward.Sampling {
     let plain = forward.Sampling.plain()
     forward.Sampling {
-        temperature: r.temperature ?? 0.8,
-        top_k: r.top_k ?? 40,
-        top_p: r.top_p ?? 0.95,
-        min_p: r.min_p ?? 0.05,
+        temperature: r.temperature ?? defaults.temp,
+        top_k: r.top_k ?? defaults.top_k,
+        top_p: r.top_p ?? defaults.top_p,
+        min_p: r.min_p ?? defaults.min_p,
         repeat_penalty: r.repeat_penalty ?? plain.repeat_penalty,
         repeat_last_n: plain.repeat_last_n,
     }
@@ -24,8 +39,11 @@ pub fn decode(body: [u8], chat: bool) -> eng_api.Request fails { Bad } {
     let r = try {
         if chat { eng_api.chat_request(body)? } else { eng_api.completion_request(body)? }
     } catch { eng_api.Error { message } => fail Bad { message } }
+    if chat { normalize_history(mut r)? }
     let s = sampling(r)
-    if s.temperature < 0.0 || s.top_p <= 0.0 || s.top_p > 1.0 || s.min_p < 0.0 || s.min_p > 1.0 || s.repeat_penalty <= 0.0 {
+    let params = Params { temp: s.temperature, top_p: s.top_p, top_k: s.top_k, min_p: s.min_p }
+    params.validate()?
+    if !s.repeat_penalty.is_finite() || s.repeat_penalty <= 0.0 {
         fail Bad { message: "a sampling value is out of range" }
     }
     r
@@ -49,7 +67,7 @@ pub fn Reply.chunk(r: Reply, first: bool, text: str, reason: Option<eng_api.Fini
 
 /// A whole reply as JSON.
 pub fn Reply.whole(r: Reply, text: str, reason: eng_api.FinishReason, usage: eng_api.Usage) -> str {
-    let all = eng_api.Response { id: r.id.clone(), model: r.model.clone(), created: r.created, content: text.clone(), finish_reason: reason, usage }
+    let all = eng_api.Response { id: r.id.clone(), model: r.model.clone(), created: r.created, content: text.clone(), finish_reason: reason, usage: usage.clone() }
     if r.chat { eng_api.chat_response(r.asked, all) } else { eng_api.completion_response(r.asked, all) }
 }
 
@@ -99,7 +117,7 @@ pub fn settled(text: str, stop: [str]) -> (u64, bool) {
     if hit { return (cut, true) }
     for s in stop {
         let longest = std.num.min(s.len(), text.len())
-        for n in 1..longest {
+        for n in 1..longest + 1 {
             if text.len() - n < cut && s.is_char_boundary(n) && text.ends_with(s[0..n]) { cut = text.len() - n }
         }
     }
@@ -107,13 +125,14 @@ pub fn settled(text: str, stop: [str]) -> (u64, bool) {
     (cut, false)
 }
 
-priv fn constraints(r: eng_api.Request) -> Vec<grammar.Session> fails { grammar.Bad } {
+priv fn constraints(r: eng_api.Request, style: ToolStyle = .Hermes) -> Vec<grammar.Session> fails { grammar.Bad } {
     if !r.tools.is_empty() {
-        let g = grammar.Grammar.parse(grammar.hermes_tools_gbnf(r.tools)?)?
-        return [grammar.Session.lazy(g, grammar.Triggers { tokens: [], words: ["<tool_call>"] })]
+        return [tool_rules(r.tools, style)?]
     }
     if r.response_format == .Json {
-        let g = grammar.Grammar.parse(grammar.schema_to_gbnf(r#"{"type":"object"}"#)?)?
+        if style == .Inkling { return [grammar.Session.new(inkling_rules([])?)] }
+        let schema = grammar.schema_to_gbnf(r#"{"type":"object"}"#)?
+        let g = if style == .Muse { muse_json(schema)? } else { grammar.Grammar.parse(schema)? }
         return [grammar.Session.new(g)]
     }
     []

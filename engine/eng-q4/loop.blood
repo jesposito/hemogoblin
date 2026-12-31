@@ -63,22 +63,32 @@ pub fn Loop.slot(l: Loop, layers: u64, pass: u64, phys: u64) -> u64 requires pas
     layers + (l.end - l.start) * (pass - 1) + phys - l.start
 }
 
-priv fn rms(x: [f32], eps: f32) -> f32 {
+priv fn rms(x: [f32], eps: f32, ggml: bool) -> f32 {
+    if ggml {
+        // ggml_mean: f32 squares summed in f64.
+        let sum: f64 = 0.0
+        for v in x { sum += (v * v).to_f64() }
+        return (sum.to_f32() / x.len().to_f32() + eps).sqrt()
+    }
     (forward.dot(x, x) / x.len().to_f32() + eps).sqrt()
 }
 
 /// `out = w * x / R(x)`, stream by stream.
-priv fn normed(x: [f32], w: [f32], d: u64, eps: f32, mut out: [f32]) {
+priv fn normed(x: [f32], w: [f32], d: u64, eps: f32, mut out: [f32], ggml: bool) {
     for s in 0..x.len() / d {
-        let r = rms(x[s * d..(s + 1) * d], eps)
+        if ggml {
+            forward.rms_norm(x[s * d..(s + 1) * d], w[s * d..(s + 1) * d], eps, mut out[s * d..(s + 1) * d])
+            continue
+        }
+        let r = rms(x[s * d..(s + 1) * d], eps, false)
         for j in s * d..(s + 1) * d { out[j] = w[j] * x[j] / r }
     }
 }
 
 /// Rescales each stream of `x` to the RMS of the same stream of `like`.
-priv fn matched(mut x: [f32], like: [f32], d: u64, eps: f32) {
+priv fn matched(mut x: [f32], like: [f32], d: u64, eps: f32, ggml: bool) {
     for s in 0..x.len() / d {
-        let k = rms(like[s * d..(s + 1) * d], eps) / rms(x[s * d..(s + 1) * d], eps)
+        let k = rms(like[s * d..(s + 1) * d], eps, ggml) / rms(x[s * d..(s + 1) * d], eps, ggml)
         for j in s * d..(s + 1) * d { x[j] *= k }
     }
 }
@@ -101,14 +111,15 @@ pub fn Model.enter(m: Model, l: Loop, pass: u64, anchor: [f32], prev: [f32], mut
     let cat = Vec.filled(2 * wide, 0.0f32)
     let like = Vec.filled(wide, 0.0f32)
     let delta = Vec.filled(wide, 0.0f32)
-    for t in 0..x.len() / wide {
+    let n = x.len() / wide
+    for t in 0..n {
         let a = anchor[t * wide..(t + 1) * wide]
-        normed(prev[t * wide..(t + 1) * wide], l.norm_s, d, m.eps, mut cat[0..wide])
-        normed(a, l.norm_a, d, m.eps, mut cat[wide..2 * wide])
-        low_rank(l.entry_a, l.entry_b, cat, mut delta, workers)
-        matched(mut delta, a, d, m.eps)
+        normed(prev[t * wide..(t + 1) * wide], l.norm_s, d, m.eps, mut cat[0..wide], m.ggml)
+        normed(a, l.norm_a, d, m.eps, mut cat[wide..2 * wide], m.ggml)
+        low_rank(l.entry_a.over(n), l.entry_b.over(n), cat, mut delta, workers)
+        matched(mut delta, a, d, m.eps, m.ggml)
         for j in 0..wide { like[j] = cat[j] }
-        matched(mut like, a, d, m.eps)
+        matched(mut like, a, d, m.eps, m.ggml)
         for j in 0..wide { x[t * wide + j] = a[j] + l.gs[plane + j] * (like[j] - a[j]) + l.gm[plane + j] * delta[j] }
     }
 }
@@ -123,10 +134,11 @@ pub fn Model.steer(m: Model, l: Loop, pass: u64, phys: u64, prev: [f32], mut x: 
         if s.at != phys { continue }
         let u = Vec.filled(wide, 0.0f32)
         let push = Vec.filled(wide, 0.0f32)
-        for t in 0..x.len() / wide {
-            normed(prev[t * wide..(t + 1) * wide], s.norm, d, m.eps, mut u)
-            low_rank(s.a, s.b, u, mut push, workers)
-            matched(mut push, x[t * wide..(t + 1) * wide], d, m.eps)
+        let n = x.len() / wide
+        for t in 0..n {
+            normed(prev[t * wide..(t + 1) * wide], s.norm, d, m.eps, mut u, m.ggml)
+            low_rank(s.a.over(n), s.b.over(n), u, mut push, workers)
+            matched(mut push, x[t * wide..(t + 1) * wide], d, m.eps, m.ggml)
             for j in 0..wide { x[t * wide + j] = s.opd[plane + j] * x[t * wide + j] + s.gamma[plane + j] * push[j] }
         }
     }
@@ -153,9 +165,9 @@ pub fn Model.looped(m: Model, l: Loop, mut st: State, tokens: [u32], workers: u6
         let last = x.clone()
         for j in 0..x.len() { x[j] += l.omega * (x[j] - first[j]) }
         let wide = m.embed * m.streams
-        for t in 0..x.len() / wide { matched(mut x[t * wide..(t + 1) * wide], last[t * wide..(t + 1) * wide], m.embed, m.eps) }
+        for t in 0..x.len() / wide { matched(mut x[t * wide..(t + 1) * wide], last[t * wide..(t + 1) * wide], m.embed, m.eps, m.ggml) }
     }
-    for i in l.end..m.layers { m.block(mut st, i, i, tokens, mut x, workers)? }
+    for i in l.end..m.layers { m.block(mut st, i, i, tokens, mut x, workers, i + 1 == m.layers)? }
     let out = Vec.filled(m.vocab, 0.0f32)
     m.logits(mut st, x[x.len() - m.embed * m.streams..x.len()], mut out, workers)
     out

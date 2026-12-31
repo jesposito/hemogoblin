@@ -1,0 +1,137 @@
+/// Every stage of every block against llama.cpp's dumps of the quantised fixture, bit for bit.
+/// When the logits stop matching, this names the first stage to look at. It also sees errors the
+/// logits cannot: the recurrent state after each call.
+namespace q4
+
+/// Notes the stage when any bit of `got` differs. A stage without a dump is an error.
+priv fn against(mut bad: Vec<str>, dir: str, name: str, got: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = floats_at("$dir/$name.f32")?
+    assert want.len() == got.len()
+    let wrong: u64 = 0
+    let most: f32 = 0.0
+    for i in 0..got.len() {
+        if got[i].to_bits() == want[i].to_bits() { continue }
+        wrong += 1
+        most = std.f32.max(most, (got[i] - want[i]).abs())
+    }
+    if wrong > 0 { bad.push("$dir $name: $wrong of ${got.len()} values differ, by up to $most") }
+}
+
+/// One block from `x`, with llama.cpp's own value put in after every stage, so that a stage
+/// that differs is named and does not spoil the next.
+priv fn forced(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: Vec<f32>, dir: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let n = tokens.len()
+    let b = m.blocks[phys]
+    if m.ple is .Some(p) && p.at == phys {
+        let layer = q4_ple.Layer {
+            config: q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: m.eps },
+            key: p.key.over(n), value: p.value.over(n), norm_key: p.norm_key, norm_query: p.norm_query, norm_conv: p.norm_conv, conv1d: p.conv1d,
+        }
+        q4_ple.apply(layer, Table { m: p.table }, mut st.ple, tokens, mut x, [], 2) catch { cause => fail .Ple { cause } }
+        against(mut bad, dir, "ple_out-$slot", x)?
+        x = floats_at("$dir/ple_out-$slot.f32")?
+    }
+    let mixed = Vec.filled(n * m.embed, 0.0f32)
+    let inject = Vec.filled(n * m.streams, 0.0f32)
+    q4moe.mix_all(b.attn.view(n), x, mut st.scratch, mut mixed, mut inject, 2)
+    against(mut bad, dir, "attn_mix-$slot", mixed)?
+    against(mut bad, dir, "hc_inject-$slot", inject)?
+    mixed = floats_at("$dir/attn_mix-$slot.f32")?
+    let out = Vec.filled(n * m.embed, 0.0f32)
+    if b.recurrent {
+        let r = m.recurrent[b.at]
+        let w = recurrent.Weights {
+            inputs: recurrent.Projections.Fused { qkvz: r.qkvz.over(n), beta_alpha: r.beta_alpha.over(n) },
+            kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm }, out: r.out.over(n),
+        }
+        st.recurrent.eval(slot, 0, w, mixed, mut out, 2) catch { cause => fail .Recurrent { cause } }
+        let held = st.recurrent.matrix(slot, 0) catch { cause => fail .Recurrent { cause } }
+        against(mut bad, dir, "new_state-$slot", held)?
+        against(mut bad, dir, "linear_attn_out-$slot", out)?
+    } else {
+        let i = m.indexed[b.at]
+        let w = attention.Weights {
+            q: i.q.over(n), k: i.k.over(n), v: i.v.over(n), output: i.output.over(n), q_norm: i.q_norm, k_norm: i.k_norm,
+            indexer: .Some(attention.IndexerWeights { q: i.iq.over(n), k: i.ik.over(n), q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
+        }
+        st.attention.eval(slot, 0, w, mixed, mut out, 2) catch { cause => fail .Attention { cause } }
+        against(mut bad, dir, "attn_output-$slot", out)?
+    }
+    q4moe.inject_all(mut x, out, inject, n, true)
+    against(mut bad, dir, "hc_combine-$slot", x)?
+    x = floats_at("$dir/hc_combine-$slot.f32")?
+    q4moe.mix_all(b.ffn.view(n), x, mut st.scratch, mut mixed, mut inject, 2)
+    against(mut bad, dir, "ffn_mix-$slot", mixed)?
+    mixed = floats_at("$dir/ffn_mix-$slot.f32")?
+    let v = b.router.outputs()
+    let scores = Vec.filled(n * v, 0.0f32)
+    for t in 0..n { forward.apply(b.router.over(n), mixed[t * m.embed..(t + 1) * m.embed], 0, mut scores[t * v..(t + 1) * v], 2) }
+    against(mut bad, dir, "ffn_moe_logits-$slot", scores)?
+    let experts = q4moe.Moe {
+        router: b.router.over(n), gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate.over(n), shared_up: b.shared_up.over(n), shared_down: b.shared_down.over(n),
+    }
+    out = Vec.filled(n * m.embed, 0.0f32)
+    q4moe.moe_all(experts, m.used, mixed, mut st.scratch, mut out, 2)
+    against(mut bad, dir, "ffn_out-$slot", out)?
+    q4moe.inject_all(mut x, out, inject, n, true)
+    against(mut bad, dir, "l_last-$slot", x)?
+    x = floats_at("$dir/l_last-$slot.f32")?
+}
+
+priv fn staged(m: Model, loops: [Loop], mut st: State, tokens: [u32], dir: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let x = m.start(tokens)?
+    against(mut bad, dir, "hc_init", x)?
+    let from = if loops.is_empty() { m.layers } else { loops[0].start }
+    for i in 0..from { forced(m, mut st, i, i, tokens, mut x, dir, mut bad)? }
+    for l in loops {
+        let anchor = x.clone()
+        for i in l.start..l.end { forced(m, mut st, i, i, tokens, mut x, dir, mut bad)? }
+        for pass in 1..l.passes {
+            let prev = x.clone()
+            m.enter(l, pass, anchor, prev, mut x, 2)
+            against(mut bad, dir, "loop_entry-$pass", x)?
+            x = floats_at("$dir/loop_entry-$pass.f32")?
+            for i in l.start..l.end {
+                m.steer(l, pass, i, prev, mut x, 2)
+                forced(m, mut st, i, l.slot(m.layers, pass, i), tokens, mut x, dir, mut bad)?
+            }
+        }
+        assert l.omega == 0.0 && l.end == m.layers
+    }
+    let scores = Vec.filled(tokens.len() * m.vocab, 0.0f32)
+    m.logits(mut st, x, mut scores, 2)
+    against(mut bad, dir, "result_output", scores)?
+}
+
+priv fn stage_bits() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/quant/tiny.gguf")?
+    defer { file.close() ?? () }
+    let addon = weights.open("$r/quant/loop.gguf")?
+    defer { addon.close() ?? () }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let f = Files { first: file.bytes(), addon: addon.bytes(), ggml: true }
+    let m = bind(a, f)?
+    let tokens = ids("$r/quant/")?
+    let bad: Vec<str> = []
+    for passes in [1u32, 2, 3] {
+        let loops: Vec<Loop> = []
+        if passes > 1 { loops.push(bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?) }
+        let slots = if passes > 1 { loops[0].slots } else { m.layers }
+        let dir = if passes > 1 { "$r/quant/loop$passes" } else { "$r/quant/plain" }
+        let whole = State.new(m, slots)?
+        staged(m, loops, mut whole, tokens, "$dir/prefill", mut bad)?
+        let st = State.new(m, slots)?
+        for t in 0..tokens.len() { staged(m, loops, mut st, tokens[t..t + 1], "$dir/step/$t", mut bad)? }
+    }
+    for line in bad { std.sys.Stdio.eprintln(line) }
+    assert bad.is_empty()
+}
+
+test "bound with llama.cpp's rounding, every stage of every block has llama.cpp's bits" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { stage_bits()? }
+}

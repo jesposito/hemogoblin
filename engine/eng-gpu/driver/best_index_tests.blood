@@ -1,0 +1,59 @@
+namespace eng_gpu
+
+test "Two-pass argmax keeps the first maximum across blocks and strides" {
+    provide { std.sys.SystemEnv, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(2 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let module = s.load_module(fast_ptx())?
+        let x = s.alloc_f32(248320)?
+        let tmp = s.alloc_u32(128)?
+        let out = s.alloc_u32(2)?
+        for n in [8192u64, 16385, 49152, 248320] {
+            let v = Vec.filled(n, -3.0f32)
+            v[n-2] = std.f32.NAN
+            for winner in [n-1, n/2+3, 1537, 129, 0] {
+                v[winner] = 2.0f32
+                s.upload(x.offset(), v)?
+                s.core(c"argmax", [x.arg(), .Value { bits: n }, out.arg()], 128)?
+                s.launch(module, c"best_index", [x.arg(), .Value { bits: n }, tmp.arg(), .Value { bits: 0 }], 128 * 128)?
+                s.launch(module, c"best_index", [x.arg(), .Value { bits: 128 }, out.slice(1, 1)?.arg(), tmp.arg()], 128)?
+                let got = s.download_u32(out.offset(), 2)?
+                assert got[0] == winner.to_u32() && got[1] == got[0]
+            }
+        }
+    }
+}
+
+test "gpu exact reductions preserve ties and the double precision norm tree" {
+    provide { std.sys.SystemEnv, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(2 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let n: u64 = 128256
+        let x = s.alloc_f32(n)?
+        let tmp = s.alloc_u32(128)?
+        let out = s.alloc_u32(2)?
+        let v = Vec.filled(n,-3.0f32)
+        v[n-1] = std.f32.NAN
+        for winner in [n-2,65539,16384,127,0] {
+            v[winner] = 4.0f32
+            s.upload(x.offset(),v)?
+            s.core(c"argmax",[x.arg(),.Value { bits:n },out.arg()],128)?
+            s.core(c"best_index",[x.arg(),.Value { bits:n },tmp.arg(),.Value { bits:0 }],128*128)?
+            s.core(c"best_index",[x.arg(),.Value { bits:128 },out.slice(1,1)?.arg(),tmp.arg()],128)?
+            let got = s.download_u32(out.offset(),2)?
+            assert got[0] == winner.to_u32() && got[1] == got[0]
+        }
+        let gain = s.alloc_f32(2048)?
+        let y = s.alloc_f32(4096)?
+        let z = s.alloc_f32(4096)?
+        s.upload(x.offset(),inputs(4096,32))?
+        s.upload(gain.offset(),inputs(2048,72))?
+        let args: Vec<Arg> = [x.arg(),gain.arg(),y.arg(),.Value { bits:2048 },.Value { bits:1.0e-5f32.to_bits().to_u64() },.Value { bits:0 }]
+        s.core(c"rms",args,256)?
+        args[2] = z.arg()
+        s.core(c"rms_2048",args,256)?
+        assert s.download_bytes(y.offset(),16384)? == s.download_bytes(z.offset(),16384)?
+    }
+}

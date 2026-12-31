@@ -85,7 +85,7 @@ pub fn chat_response(_request: Request, response: Response) -> str {
         created: response.created,
         model: response.model.clone(),
         choices: [ChatChoice { index: 0, message: chat_message(response), finish_reason: .Some(finish_text(response.finish_reason)) }],
-        usage: response.usage,
+        usage: response.usage.clone(),
     })
 }
 
@@ -114,7 +114,7 @@ pub fn completion_response(_request: Request, response: Response) -> str {
         created: response.created,
         model: response.model.clone(),
         choices: [CompletionChoice { index: 0, text: response.content.clone(), logprobs: .None, finish_reason: .Some(finish_text(response.finish_reason)) }],
-        usage: response.usage,
+        usage: response.usage.clone(),
     })
 }
 
@@ -234,7 +234,7 @@ pub fn chat_sse(id: str, model: str, created: u64, delta: str, finish_reason: Op
             },
             finish_reason: reason,
         }],
-        usage,
+        usage: usage.clone(),
     })
     "data: $json\n\n"
 }
@@ -256,7 +256,7 @@ pub fn chat_event_sse(id: str, model: str, created: u64, event: StreamEvent) -> 
         }),
         .Done { finish_reason, usage: final_usage } => {
             finish = .Some(finish_text(finish_reason))
-            usage = .Some(final_usage)
+            usage = .Some(final_usage.clone())
         },
     }
     let json = std.json.encode(ChatChunk {
@@ -269,7 +269,7 @@ pub fn chat_event_sse(id: str, model: str, created: u64, event: StreamEvent) -> 
             delta: ChatDelta { role: .None, content, reasoning_content: reasoning, tool_calls: tools },
             finish_reason: finish,
         }],
-        usage,
+        usage: move usage,
     })
     "data: $json\n\n"
 }
@@ -292,7 +292,7 @@ pub fn completion_sse(id: str, model: str, created: u64, delta: str, finish_reas
         created,
         model: model.clone(),
         choices: [CompletionChoice { index: 0, text: delta.clone(), logprobs: .None, finish_reason: reason }],
-        usage,
+        usage: usage.clone(),
     })
     "data: $json\n\n"
 }

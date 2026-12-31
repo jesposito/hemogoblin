@@ -85,3 +85,15 @@ when it is missing. Make it from the public f16 file:
 ```sh
 llama-quantize --allow-requantize SmolLM2-135M-Instruct-f16.gguf SmolLM2-135M-Instruct-F32.gguf F32
 ```
+
+### Column order during prefill
+
+`Rows.rows` receives `batched = true` when its input is one column of a
+multi-token product. In `.Ggml` mode, IQ4_NL then accumulates consecutive
+blocks in one SIMD sum, following the CPU matrix kernel in
+[llamafile sgemm.cpp](https://github.com/ggml-org/llama.cpp/blob/050ee92d04c2e1f639025786dea701c70e7d4204/ggml/src/ggml-cpu/llamafile/sgemm.cpp).
+The one-token kernel alternates two sums. For a reference requesting only
+the last token's logits, llama.cpp selects that row before the final FFN.
+The forward pass therefore uses the one-token order for each row of that
+FFN. With fused QKV weights, it scales rotated queries before the dot,
+as in the CPU [Phi-3 graph](https://github.com/ggml-org/llama.cpp/blob/050ee92d04c2e1f639025786dea701c70e7d4204/src/models/phi3.cpp).

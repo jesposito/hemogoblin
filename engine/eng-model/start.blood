@@ -1,0 +1,195 @@
+/// Where a new chat may leave a saved start for the next one: a beginning that two chats shared
+/// token for token, and never any of a user's message.
+namespace eng_model
+
+/// Shorter beginnings are not worth a copy, and would replace a better one.
+priv const SHORTEST_START: u64 = 8
+
+/// What to keep of a prompt to compare the next one with: up to the first user message and one
+/// token of it. `system` is where the user marker begins, 0 if there is none, `marker` its length.
+pub fn opening(prompt: [u32], system: u64, marker: u64) -> Vec<u32> {
+    if system == 0 || marker == 0 || prompt.len() <= marker || system >= prompt.len() - marker { return [] }
+    prompt[0..system + marker + 1].to_vec()
+}
+
+/// How many tokens of `prompt` to read before saving a start, or 0 for none. `last` is the
+/// previous chat's `opening`, `fed` what is already restored, `have` the length of a saved start
+/// that fits. If all of `last` matches, this may be the same chat again, whose beginning only one
+/// chat has used. A start that fits gives way only to one twice as long: a little more is a date.
+pub fn start_at(last: [u32], prompt: [u32], system: u64, fed: u64, have: u64 = 0) -> u64 {
+    if last.is_empty() || system == 0 || system >= prompt.len() { return 0 }
+    let shared = slots.common_prefix(last, prompt)
+    if shared == last.len() { return 0 }
+    let at = std.num.min(shared, system)
+    if at < SHORTEST_START || at <= fed || at / 2 < have { 0 } else { at }
+}
+
+/// Whether a saved start can begin `prompt`. One token must remain to be read for fresh logits.
+pub fn starts(start: [u32], prompt: [u32]) -> bool {
+    !start.is_empty() && start.len() < prompt.len() && slots.common_prefix(start, prompt) == start.len()
+}
+
+/// One model's saved start and what the next chat is compared with. In host memory only. The
+/// owner wipes it with the model's checkpoints.
+pub struct Start<T> {
+    /// What made `last` and `saved`; nothing is used under another key.
+    priv key: SequenceKey = SequenceKey {},
+    priv last: Vec<u32> = [],
+    /// At most one.
+    priv saved: Vec<Saved<T>> = [],
+}
+
+pub fn Start.new<T>() -> Start<T> { Start {} }
+
+pub fn Start.bytes<T: Image>(start: Start<T>) -> u64 {
+    let size = 4 * start.last.len()
+    for kept in start.saved { size += kept.image.bytes() + 4 * kept.ids.len() }
+    size
+}
+
+priv fn Start.drop<T: Image>(mut start: Start<T>) {
+    for i in 0..start.saved.len() { start.saved[i].wipe() }
+    start.saved.clear()
+}
+
+pub fn Start.wipe<T: Image>(mut start: Start<T>) {
+    std.mem.volatile_zero_slice(mut start.last)
+    start.last.clear()
+    start.drop()
+}
+
+/// Tokens in the saved start, 0 without one.
+pub fn Start.tokens<T>(start: Start<T>) -> u64 { if start.saved.is_empty() { 0 } else { start.saved[0].ids.len() } }
+
+/// Call before any use. Another file, mode or cache format wipes everything.
+pub fn Start.bind<T: Image>(mut start: Start<T>, key: SequenceKey, current: bool) {
+    if current && start.key == key { return }
+    start.wipe()
+    start.key = key.clone()
+}
+
+/// Tokens of `prompt` the saved start holds, 0 if it does not fit.
+pub fn Start.fits<T>(start: Start<T>, prompt: [u32]) -> u64 {
+    for kept in start.saved { if starts(kept.ids, prompt) { return kept.ids.len() } }
+    0
+}
+
+/// Where to stop while reading `prompt` and save a start, or 0. The next chat is then compared
+/// with this one, if its opening fits into `room` free bytes and those of the one before.
+pub fn Start.follow<T>(mut start: Start<T>, prompt: [u32], system: u64, marker: u64, fed: u64, room: u64 = std.u64.MAX) -> u64 {
+    let next = opening(prompt, system, marker)
+    // Without a message this is no chat to share with.
+    let at = if next.is_empty() { 0u64 } else { start_at(start.last, prompt, system, fed, start.fits(prompt)) }
+    let fits = 4 * next.len() <= room.saturating_add(4 * start.last.len())
+    std.mem.volatile_zero_slice(mut start.last)
+    start.last.clear()
+    if fits { start.last = move next } else { std.mem.volatile_zero_slice(mut next) }
+    at
+}
+
+pub fn Start.put<T: Image>(mut start: Start<T>, owner: u64, ids: [u32], move image: T) {
+    start.drop()
+    start.saved.push(Saved { owner, key: start.key.clone(), ids: ids.to_vec(), image: move image })
+}
+
+/// A chat for the tests: ten fixed tokens, a date, a time, the marker 90 91, then the message.
+priv fn chat(date: u32, time: u32, said: [u32]) -> Vec<u32> {
+    let ids = [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, date, time, 90, 91]
+    for id in said { ids.push(id) }
+    ids
+}
+
+test "a start ends before the date and never holds a user's words" {
+    let first = opening(chat(40, 50, [70, 71, 72]), 12, 2)
+    // One token of the message is kept, to recognise the same chat. No more.
+    assert first == chat(40, 50, [70])
+    assert start_at(first, chat(41, 50, [70, 71]), 12, 0) == 10
+    assert start_at(first, chat(40, 51, [70, 71]), 12, 0) == 11
+    // Same minute, other message: all of the system prompt, none of the message.
+    assert start_at(first, chat(40, 50, [80, 71]), 12, 0) == 12
+}
+
+test "one chat alone never makes a start" {
+    let first = opening(chat(40, 50, [70, 71]), 12, 2)
+    // The same request again, and the next turn.
+    assert start_at(first, chat(40, 50, [70, 71]), 12, 0) == 0
+    assert start_at(first, chat(40, 50, [70, 71, 5, 6, 90, 91, 77]), 12, 0) == 0
+    // Two chats that begin with the same word look the same. That only misses a chance.
+    assert start_at(first, chat(40, 50, [70, 99]), 12, 0) == 0
+    assert start_at([], chat(40, 50, [70]), 12, 0) == 0
+}
+
+test "no user marker, no message or too little in common makes no start" {
+    let prompt = chat(41, 50, [70, 71])
+    assert opening(prompt, 0, 2).is_empty() && opening(prompt, 12, 0).is_empty()
+    // The marker is the last thing in the prompt, or lies past its end.
+    assert opening(chat(40, 50, []), 12, 2).is_empty() && opening([1, 2], 1, 2).is_empty()
+    assert opening(prompt, std.u64.MAX, 2).is_empty()
+    let first = opening(chat(40, 50, [70]), 12, 2)
+    assert start_at(first, prompt, 0, 0) == 0 && start_at(first, prompt, prompt.len(), 0) == 0
+    assert start_at([1, 2, 3, 99, 90, 91, 70], prompt, 12, 0) == 0
+    // Already restored that far.
+    assert start_at(first, prompt, 12, 10) == 0 && start_at(first, prompt, 12, 9) == 10
+}
+
+test "a start serves only prompts that begin with all of it" {
+    let start = chat(0, 0, [])[0..10].to_vec()
+    assert starts(start, chat(40, 50, [70])) && starts(start, chat(41, 51, [71]))
+    assert !starts(start, start) && !starts(start, start[0..9]) && !starts([], start)
+    assert !starts([1, 2, 3, 4, 5, 6, 7, 99], chat(40, 50, [70]))
+}
+
+test "a start that fits stays when two chats share their date, and gives way to a much longer one" {
+    let first = opening(chat(40, 50, [70]), 12, 2)
+    assert start_at(first, chat(40, 50, [80]), 12, 0, 10) == 0
+    assert start_at(first, chat(40, 50, [80]), 12, 0, 6) == 12
+}
+
+test "a saved start is kept after use, fits every such chat and is gone after a wipe" {
+    let start = Start.new<Example>()
+    let key = SequenceKey { passes: 3 }
+    start.bind(key, true)
+    let (one, two, three) = (chat(40, 50, [70, 71]), chat(41, 50, [72, 73]), chat(42, 50, [74]))
+    assert start.follow(one, 12, 2, 0) == 0
+    assert start.follow(two, 12, 2, 0) == 10
+    start.put(0, two[0..10], Example { data: [99] })
+    // Ten ids and one value saved, fifteen ids to compare with.
+    assert start.tokens() == 10 && start.bytes() == 44 + 60
+    for _ in 0..2 { assert start.fits(three) == 10 }
+    for id in start.saved[0].ids { assert id <= 10 }
+    start.wipe()
+    assert start.bytes() == 0 && start.last.is_empty() && start.fits(three) == 0
+    // After a wipe the next chat is the first one again.
+    assert start.follow(three, 12, 2, 0) == 0
+}
+
+test "another model key or a changed file wipes the start and the tokens to compare with" {
+    let key = SequenceKey { passes: 3 }
+    let (one, two) = (chat(40, 50, [70, 71]), chat(41, 50, [72, 73]))
+    for (next, current) in [(SequenceKey { passes: 3, fast: true }, true), (SequenceKey { passes: 3 }, false)] {
+        let start = Start.new<Example>()
+        start.bind(key, true)
+        let _ = start.follow(one, 12, 2, 0)
+        start.put(0, one[0..10], Example { data: [99] })
+        start.bind(key, true)
+        assert start.fits(two) == 10
+        start.bind(next, current)
+        assert start.bytes() == 0 && start.fits(two) == 0 && start.follow(two, 12, 2, 0) == 0
+    }
+}
+
+test "tokens to compare with are kept only where they fit" {
+    let start = Start.new<Example>()
+    let (one, two) = (chat(40, 50, [70]), chat(41, 50, [71]))
+    // An opening is fifteen ids, 60 bytes.
+    assert start.follow(one, 12, 2, 0, 59) == 0 && start.bytes() == 0
+    assert start.follow(one, 12, 2, 0, 60) == 0 && start.bytes() == 60
+    // The new one may take the old one's place, and what both share is still found.
+    assert start.follow(two, 12, 2, 0, 0) == 10 && start.bytes() == 60
+}
+
+test "a prompt without a message makes no start" {
+    let start = Start.new<Example>()
+    let _ = start.follow(chat(40, 50, [70]), 12, 2, 0)
+    assert start.follow(chat(41, 50, []), 12, 2, 0) == 0 && start.bytes() == 0
+}

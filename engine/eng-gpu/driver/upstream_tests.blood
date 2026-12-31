@@ -1,0 +1,268 @@
+namespace eng_gpu
+
+@overflow(wrap)
+priv fn gg_random(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+// Exercise packed grid indices and sign bits. Use finite power-of-two
+// scales at the real offsets (Q3_K and Q6_K store d after its codes and scales).
+priv fn gg_fixture(mut s: Session, w: DevicePtr<u8>, kind: u64, rows: u64, k: u64)
+    -> Matrix needs { Driver, std.Unsafe } fails { Error } {
+    let bytes = row_bytes(kind, k)? * rows
+    let stride = row_bytes(kind, if kind == 8 || kind == 20 { 32 } else { 256 })?
+    let chunk: Vec<u8> = Vec.with_capacity(4093 * stride)
+    let seed = 1557u64 + kind
+    let d = if kind == 11 || kind == 14 { stride - 2 } else { 0u64 }
+    for _ in 0..4093 {
+        for j in 0..stride {
+            if j == d || (affine_group(kind) && j == 2) { chunk.push(0) }
+            else if j == d + 1 || (affine_group(kind) && j == 3) { chunk.push(4) }
+            else { chunk.push((gg_random(mut seed) % 256).to_u8()) }
+        }
+    }
+    let data = w.slice(0, bytes)?
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(bytes - at, chunk.len())
+        s.upload_bytes(data.offset() + at, chunk[0..n])?
+        at += n
+    }
+    Matrix { data, rows, k, kind }
+}
+
+// Each group has max 127/128, so Q8 activation and sum rounding are
+// lossless. This isolates packing, indexing and matrix arithmetic.
+priv fn gg_inputs(n: u64) -> Vec<f32> {
+    let v: Vec<f32> = Vec.with_capacity(n)
+    let seed = 90210u64
+    for i in 0..n {
+        let code = if i % 32 == 0 { 127i32 } else { (gg_random(mut seed) % 15).to_i32() - 7 }
+        v.push(code.to_f32() / 128.0)
+    }
+    v
+}
+
+priv fn gg_delta(a: [f32], b: [f32]) -> f32 {
+    let error = 0.0f32
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        let e = (a[i] - b[i]).abs()
+        assert e.is_finite()
+        error = std.f32.max(error, e)
+    }
+    error
+}
+
+test "upstream launch shapes and fast division" {
+    assert !gg_space(4, 256, 9, 327680)
+    assert !gg_space(16, 256, 9, 9 * 256 / 32 * 40)
+    assert gg_space(16, 768, 129, 327680)
+    assert gg_space(4, 256, 8, 8 * 256 / 32 * 40)
+    assert gg_divisor(1) == (1u64, 0u64)
+    assert gg_divisor(3) == (1431655766u64, 2u64)
+    assert gg_divisor(16) == (1u64, 4u64)
+    assert gg_shape(23, 262144, 3072, 512, false, 0)
+    assert !gg_shape(23, 128, 768, 1, true, 2)
+    assert !gg_shape(23, 128, 768, 512, false, 2)
+    assert !gg_shape(12, 128, 768, 512, false, 2)
+    assert !gg_shape(12, 128, 2048, 1, false, 0)
+    assert !gg_shape(12, 2048, 2048, 8, false, 0)
+    assert gg_shape(12, 8192, 2048, 8, false, 0)
+    assert gg_shape(12, 129, 2048, 512, false, 0)
+    assert !gg_shape(23, 129, 2048, 8, false, 0)
+    assert !gg_shape(22, 128, 128, 1, false, 0)
+    assert gg_shape(8, 12288, 2048, 512, false, 2)
+    assert gg_shape(8, 2048, 4096, 512, false, 0)
+    assert gg_shape(8, 128, 8192, 64, false, 0)
+    assert gg_shape(8, 260, 8192, 512, false, 0)
+    assert gg_shape(12, 260, 8192, 512, false, 0)
+    assert !gg_shape(14, 260, 8192, 512, false, 0)
+    assert gg_shape(13, 5120, 6144, 512, false, 0)
+    assert gg_shape(13, 260, 8192, 512, false, 0)
+    assert !gg_shape(13, 5120, 6144, 512, false, 2)
+    assert !gg_shape(13, 5120, 6144, 512, true, 0)
+    assert gg_shape(13, 5120, 6144, 1, false, 0)
+    assert !gg_shape(13, 5120, 6144, 1, true, 0)
+    assert !gg_shape(13, 5120, 6144, 8, false, 0)
+    assert gg_blocks(8, 8192) == 256
+    assert gg_blocks(20, 5120) == 160 && gg_blocks(11, 5120) == 20
+    assert !supports_fast_rows(11, 5120, 8)
+    assert supports_fast_rows(11, 5120, 512)
+    for kind in [11u64, 20] {
+        assert gg_split(82, kind, 128, 4096, 64, 8388608) == 0
+        assert gg_shape(kind, 17408, 5120, 512, false, 2)
+        assert gg_shape(kind, 5120, 17408, 240, false, 0)
+        assert !gg_shape(kind, 17408, 5120, 512, false, 1)
+        assert !gg_shape(kind, 127, 5120, 512, false, 0)
+        assert !gg_shape(kind, 128, 5120, 8, false, 0)
+        assert !gg_shape(kind, 128, 5120, 64, true, 0)
+        assert !gg_shape(kind, 128, 128, 64, false, 0)
+    }
+    assert !gg_shape(8, 128, 2048, 1, false, 0)
+    assert !gg_shape(8, 128, 2048, 63, false, 0)
+    assert !gg_shape(8, 128, 2048, 64, true, 0)
+    assert !gg_shape(8, 128, 2048, 64, false, 1)
+    assert !gg_shape(8, 128, 576, 512, false, 0)
+    assert gg_shape(8, 1152, 1152, 512, false, 2)
+    assert gg_shape(8, 6912, 896, 512, false, 0)
+    assert !gg_shape(8, 260, 1152, 512, false, 2)
+    assert !gg_shape(8, 128, 1152, 511, false, 0)
+    assert !gg_shape(8, 128, 1152, 513, false, 0)
+    assert !gg_shape(8, 128, 896, 64, false, 0)
+    assert !gg_shape(8, 128, 1152, 63, false, 0)
+    assert !gg_shape(8, 128, 1152, 64, true, 0)
+    assert !gg_shape(12, 128, 1152, 512, false, 0)
+    assert gg_shape(8, 129, 2048, 512, false, 0)
+    assert !gg_shape(8, 262144, 8192, 65535, false, 0)
+    for kind in [14u64, 18, 21, 22] {
+        let stride = 3 * row_bytes(kind, 768)?
+        assert stride % 4 == 2
+        assert gg_shape(kind, 3, 768, 1, true, stride)
+        assert !gg_shape(kind, 3, 768, 1, true, stride + 1)
+    }
+}
+
+test "upstream Q8 products match exact on representable groups" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(16 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(2 * 1024 * 1024)?
+        let k = 768u64
+        let x = s.alloc_f32(257 * k)?
+        let y = s.alloc_f32(257 * 128)?
+        let ids = s.alloc_u32(6)?
+        let indices = [2u32, 0, MISS, 1, 3, 2]
+        s.upload_u32(ids.offset(), indices)?
+        s.upload(x.offset(), gg_inputs(257 * k))?
+        for kind in [8u64, 12, 13, 14, 18, 21, 22, 23] {
+            let m = gg_fixture(mut s, w, kind, 128, k)?
+            let peak = 0.0f32
+            for n in [1u64, 2, 7, 8, 9, 129, 257] {
+                s.project_matrix(m, x, y, n)?
+                let expected = s.download(y.offset(), n * 128)?
+                s.upload(y.offset(), Vec.filled(n * 128, -17.0f32))?
+                s.fast_rows(m, x, y, n)?
+                peak = std.f32.max(peak, gg_delta(expected, s.download(y.offset(), n * 128)?))
+            }
+            let banks = gg_fixture(mut s, w, kind, 3 * 128, k)?
+            for fan in [1u64, 2] {
+                s.upload(y.offset(), Vec.filled(6 * 128, -21.0f32))?
+                s.fast_rows(banks, x, y, 6 / fan, .Some(ids), 3, fan)?
+                let got = s.download(y.offset(), 6 * 128)?
+                for i in 0u64..6u64 {
+                    let bank = indices[i].to_u64()
+                    let actual = got[i*128..(i+1)*128]
+                    if bank >= 3 {
+                        for f in actual { assert f == -21.0f32 }
+                    } else {
+                        s.project_rows(kind, banks.data, x.slice(i / fan * k, k)?, y, bank * 128, 128, k, 1)?
+                        peak = std.f32.max(peak, gg_delta(actual, s.download(y.offset(), 128)?))
+                    }
+                }
+            }
+            if !affine_group(kind) {
+                // Three odd-width rows per bank and an initial two-byte
+                // offset. IQ4_XS must use the byte-safe fallback here.
+                let odd = gg_fixture(mut s, w.slice(2, w.len()-2)?, kind, 9, k)?
+                s.fast_rows(odd, x, y, 3, .Some(ids), 3, 2)?
+                let got = s.download(y.offset(), 18)?
+                for i in 0u64..6u64 {
+                    let bank = indices[i].to_u64()
+                    if bank >= 3 { continue }
+                    s.project_rows(kind, odd.data, x.slice(i / 2 * k, k)?, y, bank * 3, 3, k, 1)?
+                    peak = std.f32.max(peak, gg_delta(got[i*3..(i+1)*3], s.download(y.offset(), 3)?))
+                }
+            }
+            std.sys.Stdio.eprintln("upstream kind $kind max error $peak")
+            assert peak < 0.0001
+        }
+    }
+}
+
+test "upstream dense last tile preserves output guards at the activation limit" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(32 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(3 * 1024 * 1024)?
+        let x = s.alloc_f32(8192 * 512)?
+        s.upload(x.offset(), gg_inputs(x.len()))?
+        let guarded = s.alloc_f32(260 * 512 + 2)?
+        let y = guarded.slice(1, 260 * 512)?
+        for kind in [8u64, 12, 13] {
+            let m = gg_fixture(mut s, w, kind, 260, 8192)?
+            assert s.uses_mmq(m, x, 512)
+            assert !s.uses_mmq(m, x, 513)
+            assert !s.uses_mmq(m, x.slice(1, x.len()-1)?, 128)
+            s.project_matrix(m, x, y, 512)?
+            let expected = s.download(y.offset(), y.len())?
+            s.upload(guarded.offset(), Vec.filled(guarded.len(), -99.0f32))?
+            s.fast_rows(m, x, y, 512)?
+            let got = s.download(guarded.offset(), guarded.len())?
+            assert got[0] == -99.0 && got[guarded.len()-1] == -99.0
+            assert gg_delta(expected, got[1..guarded.len()-1]) < 0.0001
+            // Batches that leave part of a tile empty, on a matrix with rows enough for the tile.
+            let tall = gg_fixture(mut s, w, kind, 1024, 2048)?
+            for n in [8u64, 9, 31, 32, 33, 63, 64] {
+                assert s.uses_mmq(tall, x, n) == (n > 8)
+                let part = guarded.slice(1, n * 1024)?
+                s.project_matrix(tall, x, part, n)?
+                let whole = s.download(part.offset(), part.len())?
+                s.upload(guarded.offset(), Vec.filled(guarded.len(), -99.0f32))?
+                s.fast_rows(tall, x, part, n)?
+                let all = s.download(guarded.offset(), part.len() + 2)?
+                assert all[0] == -99.0 && all[all.len()-1] == -99.0
+                assert gg_delta(whole, all[1..all.len()-1]) < 0.0001
+            }
+        }
+    }
+}
+
+test "Q8 depth tail protects codes, scales and incomplete output tiles" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(8 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let weights = s.alloc_bytes(1024 * 1024)?
+        let inputs = s.alloc_f32(512 * 1152 + 8)?
+        let outputs = s.alloc_f32(512 * 260 + 2)?
+        // Each 34-byte block starts with a half scale. Surround the
+        // complete matrix with more than four blocks of poison on each
+        // side, keeping the first scale aligned to two bytes at an odd half index.
+        let guard = Vec.filled(274, 255u8)
+        for (rows, k, n) in [(128u64, 1152u64, 512u64), (256, 896, 512), (1, 128, 64), (260, 896, 129), (259, 1152, 67)] {
+            let bytes = rows * row_bytes(8, k)?
+            let m = gg_fixture(mut s, weights.slice(guard.len(), bytes)?, 8, rows, k)?
+            let x = inputs.slice(4, n*k)?
+            let y = outputs.slice(1, n*rows)?
+            assert s.uses_mmq(m, x, n) == (n == 512)
+            s.upload(inputs.offset(), Vec.filled(n*k+8, -817.0f32))?
+            s.upload(x.offset(), gg_inputs(n*k))?
+            s.project_matrix(m, x, y, n)?
+            let expected = s.download_u32(y.offset(), n*rows)?
+            for byte in [0u8, 255u8] {
+                for i in 0..guard.len() { guard[i] = byte }
+                s.upload_bytes(weights.offset(), guard)?
+                s.upload_bytes(m.data.offset()+bytes, guard)?
+                s.upload(outputs.offset(), Vec.filled(n*rows+2, -131.0f32))?
+                if n == 512 {
+                    s.fast_rows(m, x, y, n)?
+                } else {
+                    // Production uses the local kernel here. Exercise
+                    // the import directly to guard both partial edges.
+                    enter(s)?
+                    leave(s, try gg_rows(s.api, s.owner.gg, s.owner.b, s.base + m.data.start,
+                        s.base + x.start, s.base + y.start, 8, rows, k, n, false))?
+                }
+                let result = s.download_u32(outputs.offset(), n*rows+2)?
+                assert result[0] == (-131.0f32).to_bits() && result[n*rows+1] == result[0]
+                assert result[1..n*rows+1] == expected
+                assert s.download_bytes(weights.offset(), guard.len())? == guard
+                assert s.download_bytes(m.data.offset()+bytes, guard.len())? == guard
+            }
+        }
+    }
+}

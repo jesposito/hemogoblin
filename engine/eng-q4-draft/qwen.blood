@@ -77,7 +77,17 @@ priv fn catch_up(layer: nextn.Layer<quant.Matrix>, model: q4.Model, mut cache: n
 /// and one pass. The caller supplies the task scheduler.
 pub fn qwen(model: q4.Model, mut state: q4.State, layer: nextn.Layer<quant.Matrix>, mut cache: nextn.State,
     prompt: [u32], options: Options) -> Output needs { std.tasks.Tasks } fails { Error } {
-    drive(mut state, mut cache, prompt, options, false, { => () },
+    qwen_controlled(model, mut state, layer, mut cache, prompt, options, { => () }, { => false })?
+}
+
+/// ready runs after target prefill and any draft catch-up. cancelled runs
+/// before prefill and after each committed batch, including the prompt.
+/// On cancellation, discard both states as for any other backend error.
+@inline
+pub fn qwen_controlled(model: q4.Model, mut state: q4.State, layer: nextn.Layer<quant.Matrix>, mut cache: nextn.State,
+    prompt: [u32], options: Options, ready: () -> (), cancelled: () -> bool) -> Output
+    needs { std.tasks.Tasks } fails { Error } {
+    controlled(mut state, mut cache, prompt, options, false, { => ready() }, { => cancelled() },
         { st, _dc, ids, picks, w => try evaluate(model, mut st, ids, mut picks, w) },
         { st, _dc, move marks, kept => try commit(model, mut st, move marks, kept) },
         { _st, dc, token, row, w => try proposal(layer, model, mut dc, token, mut row, w) },

@@ -1,0 +1,17 @@
+namespace q4_attn_gpu
+
+/// Invalidate all prefixes before the first device call, then clear all
+/// storage, including stale rows past a truncation and unused capacity.
+pub fn Cache.wipe(mut cache: Cache, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    std.mem.volatile_zero_slice(mut cache.lens)
+    for p in [cache.k, cache.v, cache.q_full, cache.q, cache.k_raw, cache.iq_raw,
+              cache.iq, cache.scores, cache.probs, cache.attended] {
+        s.wipe(p)?
+    }
+    for optional in [cache.raw, cache.pooled, cache.staging] {
+        if optional is .Some(p) { s.wipe(p)? }
+    }
+    s.wipe(cache.flags)?
+    s.wipe(cache.heap)?
+}

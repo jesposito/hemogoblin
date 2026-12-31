@@ -290,6 +290,32 @@ test "tiny grouped-query model matches an independent implementation, with and w
     }
 }
 
+test "cache bytes counts live rows, keep drops the rest, and a wiped cache starts afresh" {
+    provide { std.tasks.PoolTasks } {
+        let c = Config { layers: 2, heads: 4, kv_heads: 2, embed: 8, ff: 12, vocab: 10, rope_base: 10000.0, norm_eps: 1.0e-5 }
+        let m = load(tiny_model(), c)?
+        let cache = Cache.new(2)
+        assert cache.bytes() == 0
+        let first = m.eval(mut cache, [3])?
+        let one = cache.bytes()
+        // Two layers of keys and values, two heads of two each.
+        assert one == 2 * 2 * 4 * 4
+        let next = m.eval(mut cache, [7, 1])?
+        assert cache.bytes() == 3 * one
+        cache.keep(1)
+        assert cache.bytes() == one && cache.len == 1
+        assert m.eval(mut cache, [7, 1])? == next
+        cache.wipe()
+        assert cache.bytes() == 0 && cache.len == 0
+        assert m.eval(mut cache, [3])? == first
+        let v: Vec<f32> = [1.0, 2.0, 3.0]
+        cut(mut v, 1)
+        assert v.len() == 1 && v[0] == 1.0
+        cut(mut v, 5)
+        assert v.len() == 1
+    }
+}
+
 test "apply over a Mat gives matmul's rows, whole or from a row offset, threaded or not" {
     provide { std.tasks.PoolTasks } {
         let n: u64 = 512

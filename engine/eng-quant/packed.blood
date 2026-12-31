@@ -1,5 +1,17 @@
 namespace quant
 
+// NVFP4 codes, and its scale bytes: four exponent bits and three of fraction, no sign, halved.
+priv const FP4_LEVELS: [u8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, 255, 254, 253, 252, 250, 248, 244]
+
+@inline(always)
+priv fn fp4_scale(v: u8) -> f32 {
+    if v == 0 || v == 0x7f { return 0.0 }
+    let exponent = ((v >> 3) & 15).to_u32()
+    let fraction = (v & 7).to_u32()
+    if exponent == 0 { return fraction.to_f32() / 1024.0 }
+    std.f32.from_bits(((exponent + 119) << 23) | (fraction << 20))
+}
+
 // Each Q3_K subblock has a signed six-bit scale. Its low nibble and
 // high pair are packed in different parts of the 12-byte scale array.
 @inline(always)
@@ -14,6 +26,7 @@ priv fn k23_scale(b: [u8], kind: u32, g: u64) -> i32 {
 priv fn packed_scale(b: [u8], kind: u32, g: u64) -> (f32,f32) {
     if kind == 10 { return (half(b,80)*k23_scale(b,kind,g).to_f32(),half(b,82)*(b[g] >> 4).to_f32()) }
     if kind == 11 { return (half(b,108)*k23_scale(b,kind,g).to_f32(),0.0) }
+    if kind == 40 { return (fp4_scale(b[g]),0.0) }
     (half(b,if kind == 34 || kind == 35 { b.len()-2 } else { 0 }),0.0)
 }
 
@@ -21,6 +34,10 @@ priv fn packed_scale(b: [u8], kind: u32, g: u64) -> (f32,f32) {
 // then four trits per byte in its last strip of four bytes.
 @inline(always)
 priv fn packed_code(b: [u8], kind: u32, j: u64) -> i8 {
+    if kind == 40 {
+        let pair = b[4+j/16*8+j%8]
+        return FP4_LEVELS[(if j%16 < 8 { pair & 15 } else { pair >> 4 }).to_u64()].to_i8()
+    }
     if kind == 41 { return if ((b[2+j/8] >> (j%8).to_u8()) & 1) == 1 { 1 } else { -1 } }
     if kind == 42 { return ((b[2+j/4] >> (2*(j%4)).to_u8()) & 3).to_i8()-1 }
     if kind == 34 {
@@ -58,7 +75,7 @@ priv fn packed_codes(b: [u8], kind: u32, g: u64, uncentred: bool) -> simd<i8, 32
 }
 
 priv fn packed_vector(row: [u8], kind: u32, x: [f32], mut sums: Sums) {
-    let width: u64 = if kind == 41 { 128 } else if kind == 42 { 64 } else { 256 }
+    let width: u64 = if kind == 41 { 128 } else if kind == 40 || kind == 42 { 64 } else { 256 }
     let stride = row.len() / (x.len()/width)
     for i in 0..x.len()/width {
         let b = row[i*stride..(i+1)*stride]
@@ -99,16 +116,45 @@ priv fn binary_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed) {
     }
 }
 
-priv fn packed_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64) {
+// NVFP4 has four scales over two Q8_0 blocks. Each step of the one sum takes two of them.
+priv fn fp4_dot(mut dot: Dot, row: [u8], p: Packed) {
+    let table = std.simd.u8x16.from_array(FP4_LEVELS)
+    for i in 0..row.len()/36 {
+        let b = row[i*36..i*36+36]
+        for g in 0..2 {
+            let pairs = std.simd.u8x16.load(b,4+16*g)
+            let lo = table.swizzle(pairs & 15u8).to_array()
+            let hi = table.swizzle(pairs >> 4u8).to_array()
+            let raw: [u8; 32] = [0; 32]
+            for j in 0..8 {
+                raw[j] = lo[j]
+                raw[8+j] = hi[j]
+                raw[16+j] = lo[8+j]
+                raw[24+j] = hi[8+j]
+            }
+            let x = std.simd.i8x32.load_slice(p.codes,64*i+32*g)
+            let v = std.simd.i8x32.sdot(std.simd.i32x8.splat(0),std.simd.i8x32.load(raw,0),x).to_f32()
+            let a = fp4_scale(b[2*g])*p.scales[2*i+g]
+            let c = fp4_scale(b[2*g+1])*p.scales[2*i+g]
+            dot.acc = v.fma(std.simd.f32x8.from_array([a,a,a,a,c,c,c,c]),dot.acc)
+        }
+    }
+}
+
+// `tiled` as in `k_dot`, for Q2_K and Q3_K.
+priv fn packed_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64, tiled: bool = false) {
     let stride = row.len()/count
     for i in 0..count {
         let b = row[i*stride..(i+1)*stride]
         let acc = std.simd.i32x8.splat(0)
         let sums = std.simd.i16x16.load_slice(p.sums,16*i)
+        let mins = std.simd.i32x8.splat(0)
         if kind == 10 {
-            let minimum = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b,0) >> 4u8)
-            let factor = std.simd.f32x8.splat(-p.scales[i]*half(b,82))
-            dot.acc = minimum.madd(sums).to_f32().fma(factor,dot.acc)
+            mins = std.simd.i16x16.widen_u8(std.simd.u8x16.load(b,0) >> 4u8).madd(sums)
+            if !tiled {
+                let factor = std.simd.f32x8.splat(-p.scales[i]*half(b,82))
+                dot.acc = mins.to_f32().fma(factor,dot.acc)
+            }
         } else if kind == 34 || kind == 35 {
             acc = sums.madd(std.simd.i16x16.splat(-1))
         }
@@ -123,7 +169,14 @@ priv fn packed_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64) {
             }
             acc = acc.wrapping_add(v)
         }
-        let d = p.scales[i]*half(b,if kind == 10 { 80 } else { stride-2 })
+        let scale = half(b,if kind == 10 { 80 } else { stride-2 })
+        if tiled {
+            let sum = scale*acc.reduce_add().to_f32()
+            if kind == 10 { sum = (-half(b,82)).fma(mins.reduce_add().to_f32(),sum) }
+            dot.bias = sum.fma(p.scales[i],dot.bias)
+            continue
+        }
+        let d = p.scales[i]*scale
         dot.acc = acc.to_f32().fma(std.simd.f32x8.splat(d),dot.acc)
     }
 }

@@ -6,6 +6,26 @@ pub struct Move { pub bank: u64, pub from: u64, pub to: u64, pub len: u64 }
 
 pub shareable extern service Memory {
     priv fn copy(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+    // memmove of nothing onto itself returns the address of the slice.
+    priv fn address(@ptr a: [u8], @ptr b: [u8], n: u64) -> u64 = "memmove";
+    priv fn advise(address: u64, len: u64, advice: i32) -> i32 = "madvise";
+}
+
+priv const WILLNEED: i32 = 3
+
+/// Asks the kernel to read `bytes` from its file now, in one request, so that touching it
+/// later does not read the drive one page fault at a time. Does nothing useful for memory
+/// that is not a file mapping, and nothing at all for an empty slice.
+pub fn ahead(bytes: [u8]) needs { Memory, std.Unsafe } {
+    // Advice only: a refusal changes nothing.
+    let _ = advised(bytes)
+}
+
+priv fn advised(bytes: [u8]) -> i32 needs { Memory, std.Unsafe } {
+    if bytes.is_empty() { return 0 }
+    let at = Memory.address(bytes, bytes, 0)
+    let start = at - at % BLOCK
+    Memory.advise(start, at - start + bytes.len(), WILLNEED)
 }
 
 priv fn every(banks: [[u8]], moves: [Move], first: u64, step: u64) needs { Memory, std.Unsafe } {
@@ -18,9 +38,11 @@ priv fn every(banks: [[u8]], moves: [Move], first: u64, step: u64) needs { Memor
 }
 
 /// Copies every move and returns when all are done, sharing them over `workers` tasks.
+/// All sources are requested from the drive first, so uncached ones arrive as whole reads.
 /// A source outside its bank traps; every destination must be writable for `len` bytes
 /// and no two may overlap.
 pub fn gather(banks: [[u8]], moves: [Move], workers: u64) needs { Memory, std.Unsafe, std.tasks.Tasks } {
+    for m in moves { ahead(banks[m.bank][m.from..m.from + m.len]) }
     // ponytail: round-robin by index, the moves of one expert layer are near equal in size.
     let n = std.num.max(1, std.num.min(workers, moves.len()))
     scope {

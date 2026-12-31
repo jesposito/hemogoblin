@@ -1,0 +1,128 @@
+/// Keeps the Nano weights that go to the card at every load in the page cache, so that the next
+/// load copies them from memory. The kernel counts such pages as available memory and takes them
+/// back when it needs them; nothing is locked. Left out is what a load does not send: the expert banks,
+/// which the host tier has, and the word table, which stays on the host.
+namespace eng_model
+
+/// Bytes one read asks for.
+priv const READ: u64 = 1048576
+
+pub struct Warmer {
+    priv source: Source,
+    priv pieces: Vec<eng_gpu.UploadSpan>,
+    priv next: u64 = 0,
+    priv buffer: std.bytes.Bytes,
+}
+
+/// Has nothing to do for a model of another family.
+pub fn Model.warmer(m: Model) -> Warmer {
+    let parts: Vec<eng_gpu.UploadSpan> = []
+    if m.decoder is .Nano(_) { for t in m.tensors { if resident(t.name) { parts.push(piece(t.offset, 0, t.byte_len)) } } }
+    warmer(m.source, parts)
+}
+
+priv fn resident(name: str) -> bool { !name.contains("_exps.") && name != "token_embd.weight" }
+
+priv fn warmer(source: Source, parts: [eng_gpu.UploadSpan]) -> Warmer {
+    // The same cut as at loading, which takes a piece from memory only when all of it is there.
+    let (_, pieces) = split(parts) { _p => false }
+    Warmer { source: source.clone(), pieces: move pieces, buffer: std.bytes.Bytes.new() }
+}
+
+/// Reads the next piece that is not cached, at most 16 MiB. False when none is left, the file
+/// changed or can not be read, or the system does not say what is cached. For moments in which
+/// nothing is asked of any model and memory is free.
+pub fn Warmer.step(mut w: Warmer) -> bool needs { std.sys.Fs, load.Disk } {
+    if w.next == w.pieces.len() { return false }
+    let done: Result<bool, eng_gpu.Error> = try {
+        let fd = w.source.reopen()?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        w.advance(fd)?
+    }
+    if done is .Ok(true) { return true }
+    w.next = w.pieces.len()
+    w.buffer = std.bytes.Bytes.new()
+    false
+}
+
+priv fn Warmer.advance(mut w: Warmer, fd: std.os.Fd) -> bool needs { std.sys.Fs, load.Disk } fails { eng_gpu.Error } {
+    while w.next < w.pieces.len() {
+        let p = w.pieces[w.next]
+        w.next += 1
+        let .Some((held, all)) = in_cache(fd.borrow().raw_fd(), p.file_offset, p.len) else { return false }
+        if held == all { continue }
+        let _ = load.no_read_ahead(fd.borrow().raw_fd())
+        let done: u64 = 0
+        while done < p.len {
+            w.buffer.clear()
+            let n = std.sys.Fs.read_at(fd, p.file_offset + done, std.num.min(READ, p.len - done), mut w.buffer) catch { _ => fail eng_gpu.Error { message: "cannot read the weights ahead" } }
+            if n == 0 { return false }
+            done += n
+        }
+        return true
+    }
+    false
+}
+
+priv fn in_cache(fd: i32, at: u64, len: u64) -> Option<(u64, u64)> needs { load.Disk } {
+    load.cached(fd, [load.Span { file_offset: at, dst_offset: 0, len }])
+}
+
+/// Goes through all pieces again; those still cached are not read. For after the model has left
+/// the card.
+pub fn Warmer.restart(mut w: Warmer) { w.next = 0 }
+
+test "the weights beside the experts are read into the page cache piece by piece, and only once" {
+    provide { std.sys.Host, std.Unsafe, load.Disk } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "warm-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("weights")?
+        std.sys.Fs.write(path, b"start")?
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        // Pages after the first were never written or read, so they are not cached.
+        std.sys.Fs.truncate(fd, PAGE_BYTES * 3)?
+        let raw = fd.borrow().raw_fd()
+        let parts = [piece(0, 0, 100), piece(PAGE_BYTES - 5000, 0, PAGE_BYTES)]
+        let .Some((none, all)) = in_cache(raw, PAGE_BYTES - 5000, PAGE_BYTES) else { std.test.skip("this kernel has no cachestat"); return }
+        assert none == 0
+        let w = warmer(Source.new(path)?, parts)
+        // The first piece is there already; the second range is cut in two.
+        assert w.step() && w.step() && !w.step() && !w.step()
+        assert in_cache(raw, PAGE_BYTES - 5000, PAGE_BYTES) == .Some((all, all))
+        // The range that nobody asked for was not read to its end.
+        let .Some((rest, _)) = in_cache(raw, PAGE_BYTES * 2 + 1048576, PAGE_BYTES - 1048576) else { return }
+        assert rest == 0
+        w.restart()
+        assert !w.step()
+        // A changed file is left alone.
+        std.sys.Fs.truncate(fd, PAGE_BYTES * 4)?
+        let old = warmer(w.source, [piece(PAGE_BYTES * 3, 0, 4096)])
+        assert !old.step()
+        assert in_cache(raw, PAGE_BYTES * 3, 4096) == .Some((0, 1))
+    }
+}
+
+test "only the tensors that a load sends to the card are kept warm" {
+    assert !resident("blk.3.ffn_up_exps.weight") && !resident("blk.3.ffn_down_exps.weight")
+    assert !resident("token_embd.weight")
+    assert resident("blk.3.ffn_gate_inp.weight") && resident("output.weight")
+}
+
+test "a Nano file gives what its load sends to the card, a coder nothing" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let paths = ["$root/ref-nano/chat.gguf", "$root/ref-qwen4/tiny.gguf"]
+        for p in paths { if !std.sys.Fs.exists(p)? { std.test.skip("requires the small reference models"); return } }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        for p in paths { files.push_linear(open([p.clone()])?) }
+        let ok = with_models(files.view_linear(), 1) { models =>
+            let .Nano(m) = models[0].decoder else { return false }
+            let h = m.header
+            h.embedding_bytes > 0 && h.bank_bytes > 0 && models[1].warmer().pieces.is_empty() &&
+                total(models[0].warmer().pieces) == h.resident_bytes - h.embedding_bytes
+        }?
+        assert ok
+    }
+}

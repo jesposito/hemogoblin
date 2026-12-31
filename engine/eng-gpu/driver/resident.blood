@@ -6,8 +6,17 @@ pub struct ResidentModel {
     priv session_id: u64,
     priv epoch: u64,
     priv model: Resident,
+    priv span: UploadSpan = UploadSpan { file_offset: 0, dst_offset: 0, len: 0 },
     priv pos: u64 = 0,
+    priv filled: bool = true,
 }
+
+/// Contiguous packed GGUF bytes relative to this model's reservation.
+/// Excludes state, rotation tables, padding at the end and fast scratch.
+pub fn ResidentModel.payload(m: ResidentModel) -> UploadSpan { m.span }
+
+/// Says that all of `payload()` has arrived. A model uploaded without `send` runs only after this.
+pub fn ResidentModel.filled(mut m: ResidentModel) { m.filled = true }
 
 pub fn ResidentModel.len(m: ResidentModel) -> u64 { m.pos }
 pub fn ResidentModel.capacity(m: ResidentModel) -> u64 { m.model.capacity }
@@ -19,10 +28,10 @@ pub fn ResidentModel.truncate(mut m: ResidentModel, n: u64) fails { Error } {
     m.pos = n
 }
 
-priv fn upload_active(mut s: Session, file: [u8], c: forward.Config, capacity: u64, mode: Mode) -> ResidentModel
+priv fn upload_active(mut s: Session, file: [u8], c: forward.Config, capacity: u64, mode: Mode, send: bool) -> ResidentModel
     needs { Driver, std.Unsafe } fails { Error } {
     let fast = load_fast(s.api, mut s.owner, s.adapter, mode, c, capacity, s.fast_module)?
-    if fast.quant != 0 && s.fast_module == 0 { s.fast_module = s.owner.modules[s.owner.modules.len() - 1] }
+    if fast.quant != 0 && s.fast_module == 0 { s.fast_module = fast.module }
     let actual = if fast.quant == 0 { Mode.Exact } else { Mode.Fast }
     let (info, bytes) = inspect_plan(file, c, capacity, actual)?
     if bytes + fast.bytes > s.bytes { fail Error { message: "model exceeds active region" } }
@@ -30,44 +39,61 @@ priv fn upload_active(mut s: Session, file: [u8], c: forward.Config, capacity: u
         // Shared by all model calls on the single owner. Model validation
         // bounds both capacity and vocabulary at 2^20 four-byte elements.
         let ptr: u64 = 0
-        check_status("cuMemAllocHost", Driver.alloc(s.api.pin, mut ptr, 4194304))?
+        check_status("cuMemAllocHost", Driver.alloc(s.api.pin, mut ptr, READBACK_BYTES))?
         s.owner.pinned = ptr
         s.owner.unpin = s.api.unpin
     }
     let arena = Arena { next: s.base, end: s.base + bytes, upload: s.api.upload }
     let functions = core_functions(s.api, s.owner.module)?
-    let scratch = make_scratch(mut arena, c, capacity, fast.flash != 0, packed_factors(file, info, c)?)?
+    let rplan = rotation_plan(file, c, capacity)?
+    let scratch = make_scratch(mut arena, c, capacity, fast.flash != 0, packed_factors(file, info, c, rplan.long)?, rplan)?
     let payload = file[info.data_offset..file.len()]
     let base = reserve_bytes(mut arena, (payload.len() + 3) / 4 * 4)?
     let weights = bind(c, file, info, base)?
-    advise_range(file, info.data_offset, payload.len())
-    transfer_bytes(mut s, base, payload)?
+    if send {
+        advise_range(file, info.data_offset, payload.len())
+        transfer_bytes(mut s, base, payload)?
+    }
     if arena.next != arena.end { fail Error { message: "incomplete region upload" } }
     if fast.bytes != 0 { fast.groups = arena.end }
     s.cursor = bytes + fast.bytes
     let model = Resident { config: c, capacity, weights, scratch, functions, fast, arena_bytes: bytes, pinned: s.owner.pinned }
-    ResidentModel { session_id: s.id, epoch: s.epoch, model }
+    default_replay(s.lib, s.api, mut s.owner, model, s.epoch)?
+    let span = UploadSpan { file_offset: info.data_offset, dst_offset: base - s.base, len: payload.len() }
+    ResidentModel { session_id: s.id, epoch: s.epoch, model, span, filled: send }
 }
 
 /// Load into a newly reserved region. On failure discard the reservation
-/// with drop_model. Other resident regions remain valid.
-pub fn resident_gguf(mut s: Session, bytes: [u8], c: forward.Config, capacity: u64, mode: Mode = .Exact) -> ResidentModel
+/// with drop_model. Other resident regions remain valid. Without `send` the weights are not
+/// copied, and the model refuses to run until its caller has filled `payload()` and called `filled`.
+pub fn resident_gguf(mut s: Session, bytes: [u8], c: forward.Config, capacity: u64, mode: Mode = .Exact, send: bool = true) -> ResidentModel
     needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
     if s.epoch == 0 || s.cursor != 0 { fail Error { message: "reserve a fresh model region first" } }
     enter(s)?
-    let outcome = try upload_active(mut s, bytes, c, capacity, mode)
+    let outcome = try upload_active(mut s, bytes, c, capacity, mode, send)
     leave(s, move outcome)?
 }
 
-priv fn run_active(mut m: ResidentModel, s: Session, ids: [u32], count: u64)
+priv fn run_active(mut m: ResidentModel, mut s: Session, ids: [u32], count: u64, interruptible: bool, cancelled: || -> bool)
     needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    runnable(s.pool, m.epoch)?
     if m.session_id != s.id || m.epoch != s.epoch { fail Error { message: "inactive or evicted model" } }
-    m.pos = run_at(s.api, s.owner.context, m.model, m.pos, ids, count)?
+    if !m.filled || s.gathering || s.batch.base != 0 { fail Error { message: "pending upload" } }
+    let replay = if s.owner.replay.epoch == m.epoch { s.owner.replay } else { Replay {} }
+    m.pos = run_at(s.api, s.owner.context, m.model, m.pos, ids, count, replay, mut s.counts, interruptible, cancelled)?
 }
 
 pub fn ResidentModel.eval(mut m: ResidentModel, mut s: Session, ids: [u32]) -> Vec<f32>
     needs { Driver, std.Unsafe } fails { Error } {
-    run_active(mut m, s, ids, 0)?
+    m.eval_checked(mut s, ids, false) { => false }?
+}
+
+/// A cancelled prompt leaves the committed prefix unchanged.
+pub fn ResidentModel.eval_checked(mut m: ResidentModel, mut s: Session, ids: [u32], interruptible: bool, cancelled: || -> bool) -> Vec<f32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    run_active(mut m, mut s, ids, 0, interruptible, cancelled)?
     let out: Vec<f32> = Vec.filled(m.model.config.vocab, 0.0)
     let _ = Driver.copy_logits(mut out, m.model.pinned, m.model.config.vocab * 4)
     out
@@ -76,7 +102,7 @@ pub fn ResidentModel.eval(mut m: ResidentModel, mut s: Session, ids: [u32]) -> V
 pub fn ResidentModel.greedy(mut m: ResidentModel, mut s: Session, ids: [u32], count: u64) -> Vec<u32>
     needs { Driver, std.Unsafe } fails { Error } {
     if count == 0 { fail Error { message: "zero greedy predictions" } }
-    run_active(mut m, s, ids, count)?
+    run_active(mut m, mut s, ids, count, false) { => false }?
     let out: Vec<u32> = Vec.filled(count, 0)
     let _ = Driver.copy_ids(mut out, m.model.pinned, count * 4)
     out

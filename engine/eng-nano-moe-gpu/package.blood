@@ -4,7 +4,7 @@ Package {
     name: "nanomoe_gpu"
     version: "0.1.0"
     caps: []
-    deps: [Dep { name: "eng_gpu", allow_ffi: true }]
+    deps: [Dep { name: "eng_gpu", allow_ffi: true }, Dep { name: "load", allow_ffi: true }, Dep { name: "tier", allow_ffi: true }]
     ffi: Ffi {}
     test_caps: [.Scheduler, .Env, .Fs, .Stdio]
     test_deps: [

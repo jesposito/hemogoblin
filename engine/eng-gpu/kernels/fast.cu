@@ -1,11 +1,6 @@
 // Optional Ampere path. Follows ggml/src/ggml-cuda in llama.cpp at 050ee92d04c2, MIT: see NOTICE
 // and LICENSE-ggml.
-#include "weight.cuh"
-
-struct Group { U q[8]; float d, sum; };
-
-__device__ inline float half_round(float x) { return __half2float(__float2half(x)); }
-__device__ inline U byte(int x) { return U(x) & 255; }
+#include "packed_vector.cuh"
 
 extern "C" __global__ void quantize(const float *x, Group *out, U k, U n, U affine) {
     U i = index1(), group = i / 8, lane = i % 8;
@@ -33,87 +28,6 @@ extern "C" __global__ void quantize(const float *x, Group *out, U k, U n, U affi
         b.d = affine ? half_round(d) : d;
         b.sum = affine ? half_round(sum) : 0;
     }
-}
-
-__device__ inline U read4(const Byte *p) {
-    U u;
-    memcpy(&u, p, sizeof u);
-    return u;
-}
-
-// Return four packed signed codes plus the scale and bias of the group.
-// Q6_K instead has two 16-element scales, no bias.
-template<U kind>
-__device__ __forceinline__ U codes4(const Byte *w, U group, U j, float2 &scale) {
-    U g = group & 7;
-    if (kind == 12 || kind == 13) {
-        const Byte *p = w + (kind == 12 ? 144 : 176) * (group / 8);
-        U sc = g < 4 ? p[4+g]&63 : (p[8+g]&15) | ((p[g]>>6)<<4);
-        U mn = g < 4 ? p[8+g]&63 : (p[8+g]>>4) | ((p[4+g]>>6)<<4);
-        scale = make_float2(fp16(p)*sc, -fp16(p+2)*mn);
-        U bits = *reinterpret_cast<const U *>(p + (kind == 12 ? 16 : 48) + g/2*32 + j);
-        U lo = (bits >> (4*(g%2))) & 0x0f0f0f0f;
-        if (kind == 13) lo |= ((read4(p+16+j) >> g) & 0x01010101) << 4;
-        return lo;
-    }
-    if (kind == 14) {
-        const Byte *p = w + 210 * (group / 8);
-        float d = fp16(p+208);
-        const auto *s = reinterpret_cast<const signed char *>(p+192+g*2);
-        scale = make_float2(d*s[0], d*s[1]);
-        U lo = read4(p + g/4*64 + (g%2)*32 + j) >> ((g/2%2)*4);
-        U hi = read4(p + 128 + g/4*32 + j) >> ((g%4)*2);
-        U q = (lo & 0x0f0f0f0f) | ((hi & 0x03030303) << 4);
-        return ((q | 0x80808080) - 0x20202020) ^ 0x80808080;
-    }
-    if (kind == 8) {
-        const Byte *p = w + 34 * group;
-        scale = make_float2(fp16(p),0);
-        return read4(p + 2 + j);
-    }
-    if ((kind>=16 && kind<=18) || kind==22) {
-        float d;
-        U out=0;
-        #pragma unroll
-        for (U i=0;i<4;++i) out |= byte(low_code(w,group*32+j+i,kind,d)) << (8*i);
-        low_code(w,group*32,kind,scale.x);
-        low_code(w,group*32+16,kind,scale.y);
-        return out;
-    }
-    if (kind == 21) {
-        const Byte *p = w + 110 * (group / 8);
-        U q = 8*g + j/4;
-        U index = p[2+q] | (((p[66+g] >> (j/4)) & 1) << 8);
-        U level = (p[106+g/2] >> (4*(g%2))) & 15;
-        scale = make_float2(fp16(p)*(2*level+1),0);
-        U signs = p[74+q/2] >> (4*(q%2));
-        U bytes = iq3_grid[index], out = 0;
-        #pragma unroll
-        for (U t = 0; t < 4; ++t) {
-            int v = byte(bytes >> (8*t));
-            out |= byte((signs >> t) & 1 ? -v : v) << (8*t);
-        }
-        return out;
-    }
-    const Byte *p = w + (kind == 23 ? 136*(group/8) :
-                         (kind == 6 ? 22 : 18)*group);
-    float d = fp16(p);
-    if (kind == 23) {
-        U lo = (p[4+g/2] >> (4*(g%2))) & 15;
-        U hi = (p[2+g/4] >> (2*(g%4))) & 3;
-        d *= int(lo | (hi<<4)) - 32;
-    }
-    scale = make_float2(d,0);
-    U bits = read4(p + (kind == 23 ? 8+16*g : kind == 6 ? 6 : 2) + j%16);
-    U codes = (bits >> (4*(j/16))) & 0x0f0f0f0f;
-    U out = 0;
-    #pragma unroll
-    for (U t = 0; t < 4; ++t) {
-        int v = byte(codes >> (8*t));
-        if (kind == 6) v |= ((p[2+j/8] >> (j%8+t))&1) << 4;
-        out |= byte(kind == 20 || kind == 23 ? iq4_levels[v] : v - (kind == 6 ? 16 : 8)) << (8*t);
-    }
-    return out;
 }
 
 __device__ inline int4 mma32(U a, U b, U c, U d, U x, U y) {
@@ -229,6 +143,44 @@ extern "C" __global__ void quantize_one(const float *x, Group *out, U k) {
     }
 }
 
+// One warp computes the two projections of a SwiGLU row. Read each
+// activation group once and preserve both independent reduction orders.
+extern "C" __global__ void paired_gate(const Byte *gate, const Byte *up,
+        const Group *x, float *out, U rows, U k) {
+    U r = index1()/32, lane = threadIdx.x%32;
+    if (r >= rows) return;
+    float a = 0, b = 0;
+    #pragma unroll 1
+    for (U z=lane; z<k/32; z+=32) {
+        U group = r*(k/32)+z;
+        a += group_dot<12>(gate,group,x[z]);
+        b += group_dot<12>(up,group,x[z]);
+    }
+    a = finish_vector(a);
+    b = finish_vector(b);
+    if (!lane) out[r] = a / (1.0f + expf(-a)) * b;
+}
+
+extern "C" __global__ void packed_qkv(const Byte *qw, const Byte *kw, const Byte *vw,
+        const Group *x, float *q, float *k, float *v, U e, U kv, U vk) {
+    U r = index1()/32;
+    if (r >= e+2*kv) return;
+    const Byte *w = r<e ? qw : r<e+kv ? kw : vw;
+    float *y = r<e ? q : r<e+kv ? k : v;
+    bool six = r>=e+kv && vk==14;
+    r -= r<e ? 0 : r<e+kv ? e : e+kv;
+    float a = six ? warp_vector<14>(w,x,r,e) : warp_vector<12>(w,x,r,e);
+    if (threadIdx.x%32 == 0) y[r] = a;
+}
+
+extern "C" __global__ void packed_residual(const Byte *w, const Group *x,
+        float *y, U rows, U k) {
+    U r = index1()/32;
+    if (r >= rows) return;
+    float a = warp_vector<12>(w,x,r,k);
+    if (threadIdx.x%32 == 0) y[r] += a;
+}
+
 template<U kind>
 __device__ inline void vector_dot(const Byte *w, const Group *x, float *y, U m, U k, U n,
         const U *ids = nullptr, U fan = 1, U banks = 1, unsigned long long stride = 0) {
@@ -258,6 +210,7 @@ __device__ inline void vector_dot(const Byte *w, const Group *x, float *y, U m, 
     }
     #pragma unroll
     for (int d=16;d;d/=2) acc += __shfl_down_sync(mask,acc,d);
+
     if (!lane) y[r] = acc;
 }
 #define MV(K) \
@@ -411,7 +364,17 @@ __device__ void flash(const float *q,const __half *keys,const __half *values,
         }
     }
 }
-#define FLASH(D) extern "C" __global__ void flash##D(const float *q,const __half *k,const __half *v,float *out,U heads,U kv_heads,U seen,U batch,float scale) {flash<D>(q,k,v,out,heads,kv_heads,seen,batch,scale);}
+#include "prompt_flash.cuh"
+template<U D>
+__device__ __forceinline__ void prefill(const float *q,const __half *keys,const __half *values,float *out,
+                                          U heads,U kv_heads,U seen,U batch,float scale) {
+    if (batch>=16 && (heads/kv_heads)%4==0) {
+        prompt_flash::run<D,16>(q,keys,values,out,heads,kv_heads,seen,batch,scale);
+    } else {
+        flash<D>(q,keys,values,out,heads,kv_heads,seen,batch,scale);
+    }
+}
+#define FLASH(D) extern "C" __global__ void flash##D(const float *q,const __half *k,const __half *v,float *out,U heads,U kv_heads,U seen,U batch,float scale) {prefill<D>(q,k,v,out,heads,kv_heads,seen,batch,scale);}
 FLASH(64)
 FLASH(128)
 
@@ -461,3 +424,55 @@ __device__ void attend_one(const float *q,const __half *keys,const __half *value
 STEP(64)
 STEP(128)
 #include "hgemm.cuh"
+
+// Replayed kernels read a device-side position and token. Stream zero
+// orders this write after the preceding argmax, before graph launch.
+extern "C" __global__ void seed_step(U *cursor, const U *ids, U token, U pos) {
+    if (index1() == 0) {
+        cursor[0] = pos;
+        cursor[1] = token == 0xffffffffu ? ids[0] : token;
+    }
+}
+
+// Match the separate multiply and add instructions of rotate in block.cu.
+// Each lane owns a pair, so cached K and V can be written immediately.
+extern "C" __global__ void step_rotate(float *q, const float *k, const float *v,
+    __half *keys, __half *values, const float *table, const U *cursor, U head, U e, U kv) {
+    U i = 2 * index1();
+    if (i >= e + kv) return;
+    bool key = i >= e;
+    if (key) i -= e;
+    const float *src = key ? k : q;
+    unsigned long long at = (unsigned long long)(cursor ? cursor[0] : 0) * head + i % head;
+    float c = table[at], s = table[at+1], a = src[i], b = src[i+1];
+    float left = __fsub_rn(__fmul_rn(a,c), __fmul_rn(b,s));
+    float right = __fadd_rn(__fmul_rn(a,s), __fmul_rn(b,c));
+    if (key) {
+        unsigned long long p = (unsigned long long)(cursor ? cursor[0] : 0) * kv + i;
+        keys[p] = __float2half(left);
+        keys[p+1] = __float2half(right);
+        values[p] = __float2half(v[i]);
+        values[p+1] = __float2half(v[i+1]);
+    } else {
+        q[i] = left;
+        q[i+1] = right;
+    }
+}
+
+#define REPLAY(D) extern "C" __global__ void replay##D(const float *q,const __half *k,const __half *v,float *out,U heads,U kv_heads,const U *cursor,float scale) {attend_one<D>(q,k,v,out,heads,kv_heads,cursor[0]+1,scale);}
+REPLAY(64)
+REPLAY(128)
+
+// Convert each weight once for the prompt. Dense tiles can then stage
+// the same packed matrix for every 64-token panel.
+extern "C" __global__ void plain_pack(const float4 *w, half2 *out, U n) {
+    U i=index1();
+    if (i>=n/4) return;
+    const float4 a=w[i];
+    out[2*i]=__floats2half2_rn(a.x,a.y);
+    out[2*i+1]=__floats2half2_rn(a.z,a.w);
+}
+
+#include "best.cuh"
+
+#include "sequence.cuh"

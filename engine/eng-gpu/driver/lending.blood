@@ -1,0 +1,194 @@
+/// A loan protects its owner's entire region from computation until the
+/// caller restores the affected bytes. Epochs survive key reuse. Epoch 0
+/// is reserved for the anonymous arena and cannot be a borrower.
+namespace eng_gpu
+
+@derive(Copy)
+priv struct Loan {
+    owner: u64,
+    offset: u64,
+    bytes: u64,
+    borrower: u64 = 0,
+    returning: bool = false,
+    wiping: bool = false,
+}
+
+priv fn loan_index(p: Pool, epoch: u64) -> Option<u64> {
+    for i in 0..p.loans.len() {
+        if p.loans[i].owner == epoch { return .Some(i) }
+    }
+    .None
+}
+
+priv fn borrowed(p: Pool, epoch: u64) -> bool {
+    for l in p.loans { if l.borrower == epoch && epoch != 0 { return true } }
+    false
+}
+
+priv fn runnable(p: Pool, epoch: u64) fails { Error } {
+    if !p.loans.is_empty() && loan_index(p, epoch).is_some() {
+        fail Error { message: "model has lent device memory" }
+    }
+}
+
+priv fn selectable(p: Pool, key: u64) -> u64 fails { Error } {
+    let i = slot_index(p, key) ?? fail Error { message: "model is not resident" }
+    runnable(p, p.slots[i].epoch)?
+    i
+}
+
+priv fn mark_range(mut p: Pool, key: u64, offset: u64, bytes: u64) fails { Error } {
+    let i = slot_index(p, key) ?? fail Error { message: "model is not resident" }
+    let r = p.slots[i]
+    if borrowed(p, r.epoch) || bytes == 0 || offset % 16 != 0 || offset > r.used || bytes > r.used - offset {
+        fail Error { message: "invalid lending range or nested borrower" }
+    }
+    if loan_index(p, r.epoch) is .Some(j) {
+        let loan = p.loans[j]
+        if loan.borrower != 0 || loan.offset != offset || loan.bytes != bytes {
+            fail Error { message: "range already lent" }
+        }
+        p.loans[j].returning = false
+        p.loans[j].wiping = false
+        return
+    }
+    p.loans.push(Loan { owner: r.epoch, offset, bytes })
+}
+
+priv fn add_borrower(mut p: Pool, owner: u64, key: u64, bytes: u64) -> Slot fails { Error } {
+    let i = slot_index(p, owner) ?? fail Error { message: "owner is not resident" }
+    let j = loan_index(p, p.slots[i].epoch) ?? fail Error { message: "owner has not lent a range" }
+    let loan = p.loans[j]
+    if bytes == 0 || bytes > loan.bytes || loan.borrower != 0 || loan.returning || slot_index(p, key).is_some() {
+        fail Error { message: "invalid borrower or busy lent range" }
+    }
+    p.clock += 1
+    let slot = Slot { key, offset: p.slots[i].offset + loan.offset, size: bytes, used: 0, touched: p.clock, epoch: p.clock }
+    p.loans[j].borrower = slot.epoch
+    p.slots.push(slot)
+    slot
+}
+
+priv fn return_slot(mut p: Pool, key: u64) -> Slot fails { Error } {
+    let i = slot_index(p, key) ?? fail Error { message: "owner is not resident" }
+    let j = loan_index(p, p.slots[i].epoch) ?? fail Error { message: "owner has not lent a range" }
+    if p.loans[j].borrower != 0 { fail Error { message: "lent range still occupied" } }
+    p.loans[j].returning = true
+    p.loans[j].wiping = false
+    p.slots[i]
+}
+
+priv fn unlock_owner(mut p: Pool, key: u64, active: u64) fails { Error } {
+    let i = slot_index(p, key) ?? fail Error { message: "owner is not resident" }
+    let j = loan_index(p, p.slots[i].epoch) ?? fail Error { message: "owner has not lent a range" }
+    if active != p.slots[i].epoch || !p.loans[j].returning || p.loans[j].borrower != 0 {
+        fail Error { message: "select the lent region for return first" }
+    }
+    let _ = p.loans.remove(j) catch { _ => fail Error { message: "missing loan" } }
+}
+
+priv fn release_slot(mut p: Pool, i: u64) -> Slot fails { Error } {
+    let slot = p.slots.remove(i) catch { _ => fail Error { message: "missing model region" } }
+    if loan_index(p, slot.epoch) is .Some(j) {
+        let _ = p.loans.remove(j) catch { _ => fail Error { message: "missing loan" } }
+    } else {
+        for j in 0..p.loans.len() {
+            if p.loans[j].borrower == slot.epoch { p.loans[j].borrower = 0 }
+        }
+    }
+    slot
+}
+
+priv fn check_idle(s: Session) fails { Error } {
+    outside_capture(s)?
+    if s.gathering || s.batch.base != 0 { fail Error { message: "pending model upload" } }
+}
+
+/// Only lend a reloadable range chosen by the model owner. Save any
+/// gaps first. Offset is relative to the model and aligned to 16 bytes.
+pub fn Session.mark_lent(mut s: Session, key: u64, offset: u64, bytes: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_idle(s)?
+    s.sync()?
+    save_cursor(mut s)
+    mark_range(mut s.pool, key, offset, bytes)?
+}
+
+/// Select one borrower over the beginning of the lent range. Drop it
+/// with drop_model on every exit, including a failed model upload.
+pub fn Session.reserve_lent(mut s: Session, owner: u64, key: u64, bytes: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_idle(s)?
+    s.sync()?
+    save_cursor(mut s)
+    let slot = add_borrower(mut s.pool, owner, key, bytes)?
+    select_slot(mut s, slot)
+}
+
+/// Select a blocked owner to clear its private state. Keep its entire
+/// lent range intact, including bytes beyond a smaller borrower.
+pub fn Session.activate_wipe(mut s: Session, key: u64) fails { Error } {
+    check_idle(s)?
+    let i = slot_index(s.pool, key) ?? fail Error { message: "owner is not resident" }
+    let epoch = s.pool.slots[i].epoch
+    let j = loan_index(s.pool, epoch) ?? fail Error { message: "owner has not lent a range" }
+    save_cursor(mut s)
+    s.pool.loans[j].wiping = true
+    s.pool.loans[j].returning = false
+    let slot = s.pool.slots[i]
+    select_slot(mut s, slot)
+}
+
+priv fn allow_transfer(p: Pool, epoch: u64) fails { Error } {
+    if loan_index(p, epoch) is .Some(i) && p.loans[i].wiping {
+        fail Error { message: "lent owner selected for wiping only" }
+    }
+}
+
+/// Select an unoccupied loan for transfers. Launches stay disabled.
+pub fn Session.activate_return(mut s: Session, key: u64) fails { Error } {
+    check_idle(s)?
+    save_cursor(mut s)
+    let slot = return_slot(mut s.pool, key)?
+    select_slot(mut s, slot)
+}
+
+/// Call only after the lease has verified all restored spans and gaps.
+/// A selection error or synchronization failure leaves the owner locked.
+pub fn Session.finish_return(mut s: Session, key: u64) needs { Driver, std.Unsafe } fails { Error } {
+    check_idle(s)?
+    s.sync()?
+    let active = s.epoch
+    unlock_owner(mut s.pool, key, active)?
+}
+
+priv fn exclusion(p: Pool, r: Slot) -> (u64, u64) fails { Error } {
+    if loan_index(p, r.epoch) is .Some(i) {
+        let epoch = p.loans[i].borrower
+        if epoch != 0 {
+            for b in p.slots {
+                if b.epoch == epoch { return (b.offset - r.offset, b.size) }
+            }
+            fail Error { message: "missing borrower" }
+        }
+    }
+    (r.size, 0)
+}
+
+/// Clear the region, preserving the bytes of a live borrower. The caller
+/// clears shared transfer storage separately. Does not select the model.
+pub fn Session.drop_model_wiped(mut s: Session, key: u64) needs { Driver, std.Unsafe } fails { Error } {
+    check_idle(s)?
+    let i = slot_index(s.pool, key) ?? fail Error { message: "model is not resident" }
+    let r = s.pool.slots[i]
+    let (before, keep) = exclusion(s.pool, r)?
+    s.sync()?
+    let base = s.owner.a + r.offset
+    enter_wipe(s)?
+    let result = try {
+        queue_zero(mut s, base, before)?
+        queue_zero(mut s, base + before + keep, r.size - before - keep)?
+    }
+    leave(s, move result)?
+    s.drop_model(key)?
+}

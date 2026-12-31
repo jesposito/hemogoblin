@@ -67,6 +67,40 @@ priv fn worked() needs { std.tasks.Tasks } {
     assert (out[0] - 3.0f32 / r).abs() > 0.5
 }
 
+test "prefer swaps in a resident expert only past the margin and never in the kept places" {
+    // Probabilities 0.9, 0.8, 0.7, 0.6, 0.5; two are chosen exactly: 0 and 1.
+    let probs = [0.9f32, 0.8, 0.7, 0.6, 0.5]
+    let none = [0.0f32, 0.0, 0.0, 0.0, 0.0]
+    let home = [false, false, false, true, false]
+    let order = [0u32, 1]
+    let weights = [0.0f32, 0.0]
+    // Expert 3 is 0.2 behind expert 1: a lean of 0.1 is not enough, and 0 is exact.
+    assert prefer(probs, none, home, 0.1, 1, 2.0, mut order, mut weights) == 0
+    assert order[0] == 0 && order[1] == 1
+    assert prefer(probs, none, home, 0.0, 0, 2.0, mut order, mut weights) == 0
+    assert order[0] == 0 && order[1] == 1
+    // 0.25 is: 3 replaces 1, and the weights use the chosen probabilities 0.9 and 0.6.
+    assert prefer(probs, none, home, 0.25, 1, 2.0, mut order, mut weights) == 1
+    assert order[0] == 0 && order[1] == 3
+    assert near(weights[0], 1.2) && near(weights[1], 0.8)
+    // Negative control: with both places kept, no lean moves anything.
+    let kept = [0u32, 1]
+    assert prefer(probs, none, home, 9.0, 2, 2.0, mut kept, mut weights) == 0
+    assert kept[0] == 0 && kept[1] == 1
+}
+
+test "residents keep the most recently used experts and count the ones not held" {
+    let r = Residents.new(6, 3)
+    assert r.touch([0u32, 1]) == 2
+    assert r.touch([1u32, 2]) == 1
+    // Four seen, three slots: expert 0 is the oldest and goes.
+    assert r.touch([3u32]) == 1
+    let flags: Vec<bool> = []
+    r.flags(mut flags)
+    assert !flags[0] && flags[1] && flags[2] && flags[3] && !flags[4]
+    assert r.touch([0u32]) == 1
+}
+
 test "one token through two projections per expert, the routed norm and the shared branch" {
     provide { std.tasks.PoolTasks } { worked() }
 }

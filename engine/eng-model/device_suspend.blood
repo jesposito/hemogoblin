@@ -1,0 +1,141 @@
+/// Device snapshots stay on the host and hold no references to a region.
+namespace eng_model
+
+pub enum DeviceImage { Empty, Coder(q4_gpu.Snapshot), Nano(nano_gpu.Snapshot) }
+
+pub fn DeviceImage.same(a: DeviceImage, b: DeviceImage) -> bool {
+    match a {
+        .Coder(image) => b is .Coder(other) && image.same(other),
+        .Nano(image) => b is .Nano(other) && image.same(other),
+        .Empty => false,
+    }
+}
+
+impl Image for DeviceImage {
+    fn bytes(image: DeviceImage) -> u64 {
+        match image {
+            .Coder(saved) => saved.bytes(),
+            .Nano(saved) => saved.bytes(),
+            .Empty => 0,
+        }
+    }
+
+    fn wipe(mut image: DeviceImage) {
+        match std.mem.replace(mut image, DeviceImage.Empty) {
+            .Coder(saved) => saved.wipe(),
+            .Nano(saved) => saved.wipe(),
+            .Empty => {},
+        }
+    }
+}
+
+pub fn Device.forget(mut d: Device) {
+    std.mem.volatile_zero_slice(mut d.held)
+    d.held.clear()
+}
+
+/// Only call for a settled idle sequence. Count ids too, and evict older
+/// images before checking available RAM and starting the device transfer.
+pub fn Device.suspend(d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceImage>, owner: u64, reserved: u64 = 0, returning: bool = false) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    if d.held.is_empty() || shelf.budget == 0 { return 0 }
+    let bytes = d.suspend_bytes()
+    if bytes == 0 { return 0 }
+    if !d.key.current() { fail eng_gpu.Error { message: "model file changed" } }
+    if reserved > shelf.budget || bytes > shelf.budget - reserved || !shelf.reserve(owner, bytes + reserved) {
+        fail eng_gpu.Error { message: "conversation too large, bytes=$bytes budget_bytes=${shelf.budget}" }
+    }
+    if !host_room(bytes) { fail eng_gpu.Error { message: "saving $bytes bytes would risk the 6 GB host reserve" } }
+    if returning { s.activate_return(owner)? } else { s.activate(owner)? }
+    let saved = match d.decoder {
+        .Qwen4 { state, .. } => DeviceImage.Coder(state.save(mut s)?),
+        .Nano { state, .. } => DeviceImage.Nano(state.save(mut s)?),
+        _ => return 0,
+    }
+    if saved.bytes() + 4 * d.held.len() != bytes {
+        saved.wipe()
+        fail eng_gpu.Error { message: "unexpected conversation size" }
+    }
+    if !shelf.put(owner, d.key, d.held, move saved) {
+        fail eng_gpu.Error { message: "cannot retain conversation" }
+    }
+    bytes
+}
+
+/// The caller has activated a fresh sequence. A rejected image leaves
+/// that sequence empty. A failed transfer resets it before returning.
+pub fn Device.resume(mut d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceImage>, owner: u64, prompt: [u32], context: u64, rewind: u64 = 0) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    if !d.held.is_empty() || !(d.decoder is .Qwen4 { .. } || d.decoder is .Nano { .. }) { return 0 }
+    let .Some(chat) = shelf.take(owner, d.key, prompt, context, rewind) else { return 0 }
+    defer { chat.wipe() }
+    if !d.key.current() { fail eng_gpu.Error { message: "model file changed" } }
+    let restored: Result<(), eng_gpu.Error> = .Err(eng_gpu.Error { message: "wrong model family for saved chat" })
+    d.decoder = match std.mem.replace(mut d.decoder, Resident.Empty) {
+        .Qwen4 { model, state, plan } => {
+            if chat.image is .Coder(saved) { restored = try state.restore(mut s, saved) }
+            Resident.Qwen4 { model: move model, state: move state, plan }
+        },
+        .Nano { model, state } => {
+            if chat.image is .Nano(saved) { restored = try state.restore(mut s, saved) }
+            Resident.Nano { model: move model, state: move state }
+        },
+        other => move other,
+    }
+    restored?
+    d.held = chat.ids.clone()
+    d.held.len()
+}
+
+pub fn Device.suspend_bytes(d: Device) -> u64 {
+    if d.held.is_empty() { return 0 }
+    match d.decoder {
+        .Qwen4 { state, .. } => state.save_bytes() + 4 * d.held.len(),
+        .Nano { state, .. } => state.save_bytes() + 4 * d.held.len(),
+        _ => 0,
+    }
+}
+
+/// Where to stop reading `ids`, the rest of a prompt, to save a start for later chats, or 0. `room` is
+/// the free part of the memory limit.
+pub fn Device.follow_start(d: Device, mut start: Start<DeviceImage>, ids: [u32], system: u64, marker: u64, room: u64) -> u64 {
+    if !(d.decoder is .Nano { .. }) { return 0 }
+    start.bind(d.key, true)
+    let prompt = d.held.clone()
+    for id in ids { prompt.push(id) }
+    let at = start.follow(prompt, system, marker, d.held.len(), room)
+    std.mem.volatile_zero_slice(mut prompt)
+    at
+}
+
+/// Saves what has been read so far as the start of later chats, if it takes at most `room` bytes.
+pub fn Device.keep_start(d: Device, mut s: eng_gpu.Session, mut start: Start<DeviceImage>, owner: u64, room: u64) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    let bytes = d.suspend_bytes()
+    if bytes == 0 || bytes > room || !host_room(bytes) { return 0 }
+    let .Nano { state, .. } = d.decoder else { return 0 }
+    start.put(owner, d.held, DeviceImage.Nano(state.save(mut s)?))
+    bytes
+}
+
+/// Call for every request that takes the card: a start of another file, mode or cache format is
+/// wiped here. Begins an empty sequence from the saved start, which stays for the next chat. Returns the
+/// tokens restored. After a failure the sequence is empty.
+pub fn Device.use_start(mut d: Device, mut s: eng_gpu.Session, mut start: Start<DeviceImage>, prompt: [u32]) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    if !(d.decoder is .Nano { .. }) { return 0 }
+    start.bind(d.key, d.key.current())
+    if !d.held.is_empty() || start.fits(prompt) == 0 { return 0 }
+    let .Nano(image) = start.saved[0].image else { return 0 }
+    let restored: Result<(), eng_gpu.Error> = .Err(eng_gpu.Error { message: "wrong model family for saved start" })
+    d.decoder = match std.mem.replace(mut d.decoder, Resident.Empty) {
+        .Nano { model, state } => {
+            restored = try state.restore(mut s, image)
+            Resident.Nano { model: move model, state: move state }
+        },
+        other => move other,
+    }
+    restored?
+    d.held = start.saved[0].ids.clone()
+    d.held.len()
+}

@@ -61,7 +61,7 @@ priv fn best(row: [f32]) -> u64 {
 }
 
 priv fn measure(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) -> Report
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error, std.sys.IoError } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error, std.sys.IoError } {
     let n = ids.len()
     let g = upload(mut s, m, n, 64)?
     let st = State.new(mut s, g, m, 16)?
@@ -128,7 +128,7 @@ priv fn measure(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) ->
 }
 
 /// One run of the fixture in its own session; `wrong` scales the first head read weight by 2 %.
-priv fn assembled(root: str, wrong: bool) -> Report needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+priv fn assembled(root: str, wrong: bool) -> Report needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
     let ids: Vec<u32> = []
     for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
@@ -150,7 +150,7 @@ priv fn assembled(root: str, wrong: bool) -> Report needs { eng_gpu.Driver, std.
     r
 }
 
-priv fn real_width() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+priv fn real_width() needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
     if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || (std.sys.Env.var("NANO_GPU_GEOM") ?? "") != "1" {
         std.test.skip("HEMO_GPU_TEST and NANO_GPU_GEOM are not both 1")
@@ -163,5 +163,5 @@ priv fn real_width() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env
 }
 
 test "GPU Nano assembled at real widths: exact before the first store, counted code flips and identical ids after, and one wrong gain fails" {
-    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { real_width()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { real_width()? }
 }

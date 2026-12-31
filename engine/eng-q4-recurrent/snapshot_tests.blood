@@ -55,3 +55,21 @@ test "partial and cancelled verification always release their marks" {
     let marks = cache.finish_verify()?
     assert marks[0].bytes() == 88
 }
+
+test "a wiped cache is empty, drops an open verification and starts afresh" {
+    let c = small(.Qwen4Exp)
+    let taps = Vec.filled(24, 1.0f32)
+    let k = Kernel { conv: taps.view_of(), a: [-1.0], dt: [0.0], norm: [1.0, 1.0] }
+    let used = Cache.new(c, 2, 1)?
+    let y = Vec.filled(2, 0.0f32)
+    used.begin_verify(2)?
+    used.step(1, 0, k, values(1, 8), [1.0, 1.0], mut y)?
+    used.wipe()
+    assert used.matrix(1, 0)?.is_empty() && used.history(1, 0)?.is_empty()
+    assert (try used.finish_verify()).is_err()
+    let fresh = Cache.new(c, 2, 1)?
+    let z = y.clone()
+    used.step(1, 0, k, values(3, 8), [1.0, 1.0], mut y)?
+    fresh.step(1, 0, k, values(3, 8), [1.0, 1.0], mut z)?
+    assert y[0].to_bits() == z[0].to_bits() && y[1].to_bits() == z[1].to_bits()
+}

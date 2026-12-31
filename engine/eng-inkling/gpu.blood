@@ -1,0 +1,567 @@
+/// The same pass on a GPU session, one sequence an instance. Exact products only.
+namespace inkling
+
+/// The most tokens scored at once. Their probabilities take a row as long as the sequence for every
+/// head, so a longer call goes in slices.
+priv const SLICE: u64 = 16
+
+/// The epsilon of the norms without a gain.
+priv const PLAIN_EPS: f32 = 0.000001
+
+priv struct GpuControl { down: eng_gpu.Matrix, gain: eng_gpu.Matrix, forget: eng_gpu.Matrix }
+
+priv struct GpuExperts {
+    router: eng_gpu.Matrix,
+    router_bias: eng_gpu.DevicePtr<f32>,
+    gate_up: eng_gpu.Matrix,
+    gate_up_scale: eng_gpu.DevicePtr<f32>,
+    down: eng_gpu.Matrix,
+    down_scale: eng_gpu.DevicePtr<f32>,
+}
+
+/// The fields are `Layer`'s.
+priv struct GpuLayer {
+    windowed: bool,
+    norms: Vec<eng_gpu.DevicePtr<f32>>,
+    q: eng_gpu.Matrix,
+    k: eng_gpu.Matrix,
+    v: eng_gpu.Matrix,
+    output: eng_gpu.Matrix,
+    gate: eng_gpu.Matrix,
+    sink: eng_gpu.Matrix,
+    rel: eng_gpu.Matrix,
+    q_clip: eng_gpu.DevicePtr<f32>,
+    rel_clip: eng_gpu.DevicePtr<f32>,
+    rel_bias: eng_gpu.DevicePtr<f32>,
+    k_conv: eng_gpu.DevicePtr<f32>,
+    v_conv: eng_gpu.DevicePtr<f32>,
+    attn_conv: eng_gpu.DevicePtr<f32>,
+    ffn_conv: eng_gpu.DevicePtr<f32>,
+    taps: u64,
+    attn_query: Option<eng_gpu.DevicePtr<f32>>,
+    ffn_query: eng_gpu.DevicePtr<f32>,
+    ffn_norm: eng_gpu.DevicePtr<f32>,
+    controls: u64,
+    messages: Option<eng_gpu.DevicePtr<f32>>,
+}
+
+priv struct GpuSlot { k: eng_gpu.DevicePtr<f32>, v: eng_gpu.DevicePtr<f32>, past: Vec<eng_gpu.DevicePtr<f32>> }
+
+priv struct Kernels {
+    rms: eng_gpu.Kernel,
+    attend: eng_gpu.Kernel,
+    scale: eng_gpu.Kernel,
+    cap: eng_gpu.Kernel,
+    combine: eng_gpu.Kernel,
+    mix: eng_gpu.Kernel,
+    convolve: eng_gpu.Kernel,
+    keep: eng_gpu.Kernel,
+    clip: eng_gpu.Kernel,
+    scores: eng_gpu.Kernel,
+    softmax: eng_gpu.Kernel,
+    pair: eng_gpu.Kernel,
+    steer: eng_gpu.Kernel,
+    add: eng_gpu.Kernel,
+    pick: eng_gpu.Kernel,
+    situ: eng_gpu.Kernel,
+}
+
+/// Buffers a call works in. Each holds rows for `batch` tokens.
+priv struct Work {
+    ids: eng_gpu.DevicePtr<u32>,
+    x: eng_gpu.DevicePtr<f32>,
+    /// The loop's input, and the last pass's output.
+    entry: eng_gpu.DevicePtr<f32>,
+    last: eng_gpu.DevicePtr<f32>,
+    /// The normed inputs of the earlier blocks, and those the last pass left.
+    blocks: eng_gpu.DevicePtr<f32>,
+    bank: eng_gpu.DevicePtr<f32>,
+    /// Up to three mixes, four messages and three normed inputs.
+    mixed: eng_gpu.DevicePtr<f32>,
+    told: eng_gpu.DevicePtr<f32>,
+    read: eng_gpu.DevicePtr<f32>,
+    own: eng_gpu.DevicePtr<f32>,
+    steered: eng_gpu.DevicePtr<f32>,
+    branch: eng_gpu.DevicePtr<f32>,
+    /// A product before its convolution.
+    raw: eng_gpu.DevicePtr<f32>,
+    both: eng_gpu.DevicePtr<f32>,
+    low: eng_gpu.DevicePtr<f32>,
+    gain: eng_gpu.DevicePtr<f32>,
+    forget: eng_gpu.DevicePtr<f32>,
+    q: eng_gpu.DevicePtr<f32>,
+    heads: eng_gpu.DevicePtr<f32>,
+    r: eng_gpu.DevicePtr<f32>,
+    sink: eng_gpu.DevicePtr<f32>,
+    taps: eng_gpu.DevicePtr<f32>,
+    scores: eng_gpu.DevicePtr<f32>,
+    router: eng_gpu.DevicePtr<f32>,
+    order: eng_gpu.DevicePtr<u32>,
+    share: eng_gpu.DevicePtr<f32>,
+    scale: eng_gpu.DevicePtr<f32>,
+    routes: eng_gpu.DevicePtr<u32>,
+    gate: eng_gpu.DevicePtr<f32>,
+    up: eng_gpu.DevicePtr<f32>,
+    down: eng_gpu.DevicePtr<f32>,
+    zeros: eng_gpu.DevicePtr<f32>,
+    logits: eng_gpu.DevicePtr<f32>,
+}
+
+pub struct Gpu {
+    /// Bytes of the session that hold weights copied as they are in the file.
+    pub loan_start: u64,
+    pub loan_end: u64,
+    priv config: Config,
+    priv context: u64,
+    priv batch: u64,
+    priv pos: u64,
+    priv pending: bool,
+    priv kernels: Kernels,
+    priv sums: q4moe_gpu.Pick,
+    priv embedding: eng_gpu.Matrix,
+    priv head: eng_gpu.Matrix,
+    priv embedding_norm: eng_gpu.DevicePtr<f32>,
+    priv output_query: eng_gpu.DevicePtr<f32>,
+    priv output_norm: eng_gpu.DevicePtr<f32>,
+    priv ones: eng_gpu.DevicePtr<f32>,
+    priv layers: Vec<GpuLayer>,
+    priv experts: Vec<GpuExperts>,
+    priv taps: Vec<eng_gpu.Matrix>,
+    priv controls: Vec<GpuControl>,
+    priv slots: Vec<GpuSlot>,
+    priv w: Work,
+}
+
+/// Values in each of `Work`'s buffers, in the order `upload` takes them.
+priv fn sizes(m: Model, context: u64, batch: u64) -> Vec<u64> fails { Error } {
+    let c = m.config
+    if batch == 0 || batch > context || context > c.context { fail .Context }
+    let row = batch * c.embed
+    let kv = c.kv_heads * c.head
+    let wide = c.heads * c.head
+    let rank: u64 = 0
+    for g in m.controls { rank = std.num.max(rank, g.down.outputs()) }
+    let looped = c.end > c.start
+    let runs = batch * c.used
+    let words = eng_gpu.route_words(runs, c.experts) catch { _ => fail .Context }
+    let deep = (m.layers.len() + c.block - 1) / c.block
+    // The kernels keep a mix's scores, and rank a token's experts, in 64 places.
+    if deep >= 64 { fail .Config { key: "attn_res.block_size" } }
+    if c.used > 64 { fail .Config { key: "expert_used_count" } }
+    [
+        batch, row, if looped { row } else { 1 }, if looped { row } else { 1 }, deep * row, if looped { (c.end - c.start) / c.block * row } else { 1 },
+        3 * row, if looped { 4 * row } else { 1 }, 3 * row, row, row, row, batch * std.num.max(c.embed, kv),
+        if looped { 2 * row } else { 1 }, std.num.max(1, batch * rank), if looped { row } else { 1 }, if looped { row } else { 1 },
+        batch * wide, batch * wide, batch * c.heads * c.relative, batch * c.heads, batch * c.taps * c.kv_heads,
+        std.num.min(batch, SLICE) * c.heads * context,
+        batch * c.experts, runs, runs, runs, words, runs * c.width, runs * c.width, runs * c.embed, row, c.padded,
+    ]
+}
+
+priv fn visits(m: Model) -> u64 { m.layers.len() + (m.config.passes - 1) * (m.config.end - m.config.start) }
+
+priv fn reserve(mut total: u64, bytes: u64) { total += (bytes + 15) / 16 * 16 }
+
+/// Bytes `upload` takes from the session, for `context` tokens in calls of up to `batch`.
+/// The CUDA context and its modules come on top.
+pub fn Model.gpu_bytes(m: Model, context: u64, batch: u64) -> u64 fails { Error } {
+    let c = m.config
+    // Allocations start on 16 bytes; the first one may have to skip up to 15.
+    let total: u64 = 16
+    for l in m.layers {
+        for w in [l.q, l.k, l.v, l.output, l.gate, l.sink, l.rel] { reserve(mut total, w.bytes().len()) }
+        for t in l.norms { reserve(mut total, 4 * t.len()) }
+        for n in [l.q_clip.len(), l.rel_clip.len(), l.rel_bias.len(), l.k_conv.len(), l.v_conv.len(), l.attn_conv.len(), l.ffn_conv.len(),
+            l.ffn_query.len(), l.ffn_norm.len(), l.attn_query.len(), l.messages.len()] { reserve(mut total, 4 * n) }
+    }
+    for f in m.experts {
+        for w in [f.router, f.gate_up, f.down] { reserve(mut total, w.bytes().len()) }
+        for n in [f.router_bias.len(), f.gate_up_scale.len(), f.down_scale.len()] { reserve(mut total, 4 * n) }
+    }
+    for w in m.taps { reserve(mut total, w.bytes().len()) }
+    for g in m.controls { for w in [g.down, g.gain, g.forget] { reserve(mut total, w.bytes().len()) } }
+    for w in [m.embedding, m.head] { reserve(mut total, w.bytes().len()) }
+    for _ in 0..4 { reserve(mut total, 4 * std.num.max(c.embed, c.head)) }
+    let kv = c.kv_heads * c.head
+    for _ in 0..visits(m) {
+        for _ in 0..2 { reserve(mut total, 4 * context * kv) }
+        for channels in [kv, kv, c.embed, c.embed] { reserve(mut total, 4 * (c.taps - 1) * channels) }
+    }
+    for n in sizes(m, context, batch)? { reserve(mut total, 4 * n) }
+    total
+}
+
+priv fn to_card(mut s: eng_gpu.Session, m: quant.Matrix) -> eng_gpu.Matrix needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    eng_gpu.matrix(mut s, m.bytes(), m.kind().to_u64(), m.outputs(), m.inputs())?
+}
+
+priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let p = s.alloc_f32(values.len())?
+    s.upload(p.offset(), values)?
+    p
+}
+
+/// `floats`, or nothing for an empty table.
+priv fn some_floats(mut s: eng_gpu.Session, values: [f32]) -> Option<eng_gpu.DevicePtr<f32>> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if values.is_empty() { .None } else { .Some(floats(mut s, values)?) }
+}
+
+/// Copies the weights to the session and reserves the keys, values and working buffers.
+pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, batch: u64) -> Gpu
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let need = m.gpu_bytes(context, batch)?
+    if need > s.capacity() - s.used() { fail eng_gpu.Error { message: "Inkling 2 needs $need bytes of the session" } }
+    let c = m.config
+    let loan_start = s.used()
+    let layers: Vec<GpuLayer> = []
+    for l in m.layers {
+        let norms: Vec<eng_gpu.DevicePtr<f32>> = []
+        for t in l.norms { norms.push(floats(mut s, t)?) }
+        layers.push(GpuLayer {
+            windowed: l.windowed, norms, taps: l.taps, controls: l.controls,
+            q: to_card(mut s, l.q)?, k: to_card(mut s, l.k)?, v: to_card(mut s, l.v)?, output: to_card(mut s, l.output)?,
+            gate: to_card(mut s, l.gate)?, sink: to_card(mut s, l.sink)?, rel: to_card(mut s, l.rel)?,
+            q_clip: floats(mut s, l.q_clip)?, rel_clip: floats(mut s, l.rel_clip)?, rel_bias: floats(mut s, l.rel_bias)?,
+            k_conv: floats(mut s, l.k_conv)?, v_conv: floats(mut s, l.v_conv)?,
+            attn_conv: floats(mut s, l.attn_conv)?, ffn_conv: floats(mut s, l.ffn_conv)?,
+            ffn_query: floats(mut s, l.ffn_query)?, ffn_norm: floats(mut s, l.ffn_norm)?,
+            attn_query: some_floats(mut s, l.attn_query)?, messages: some_floats(mut s, l.messages)?,
+        })
+    }
+    let experts: Vec<GpuExperts> = []
+    for f in m.experts {
+        experts.push(GpuExperts {
+            router: to_card(mut s, f.router)?, router_bias: floats(mut s, f.router_bias)?,
+            gate_up: to_card(mut s, f.gate_up)?, gate_up_scale: floats(mut s, f.gate_up_scale)?,
+            down: to_card(mut s, f.down)?, down_scale: floats(mut s, f.down_scale)?,
+        })
+    }
+    let taps: Vec<eng_gpu.Matrix> = []
+    for w in m.taps { taps.push(to_card(mut s, w)?) }
+    let controls: Vec<GpuControl> = []
+    for g in m.controls { controls.push(GpuControl { down: to_card(mut s, g.down)?, gain: to_card(mut s, g.gain)?, forget: to_card(mut s, g.forget)? }) }
+    let embedding = to_card(mut s, m.embedding)?
+    let head = to_card(mut s, m.head)?
+    let embedding_norm = floats(mut s, m.embedding_norm)?
+    let output_query = floats(mut s, m.output_query)?
+    let output_norm = floats(mut s, m.output_norm)?
+    let ones = floats(mut s, Vec.filled(std.num.max(c.embed, c.head), 1.0f32))?
+    let loan_end = s.used()
+    let kv = c.kv_heads * c.head
+    let slots: Vec<GpuSlot> = []
+    for _ in 0..visits(m) {
+        let past: Vec<eng_gpu.DevicePtr<f32>> = []
+        for channels in [kv, kv, c.embed, c.embed] { past.push(s.alloc_f32((c.taps - 1) * channels)?) }
+        slots.push(GpuSlot { k: s.alloc_f32(context * kv)?, v: s.alloc_f32(context * kv)?, past })
+    }
+    let z = sizes(m, context, batch)?
+    let w = Work {
+        ids: s.alloc_u32(z[0])?, x: s.alloc_f32(z[1])?, entry: s.alloc_f32(z[2])?, last: s.alloc_f32(z[3])?,
+        blocks: s.alloc_f32(z[4])?, bank: s.alloc_f32(z[5])?, mixed: s.alloc_f32(z[6])?, told: s.alloc_f32(z[7])?,
+        read: s.alloc_f32(z[8])?, own: s.alloc_f32(z[9])?, steered: s.alloc_f32(z[10])?, branch: s.alloc_f32(z[11])?,
+        raw: s.alloc_f32(z[12])?, both: s.alloc_f32(z[13])?, low: s.alloc_f32(z[14])?, gain: s.alloc_f32(z[15])?, forget: s.alloc_f32(z[16])?,
+        q: s.alloc_f32(z[17])?, heads: s.alloc_f32(z[18])?, r: s.alloc_f32(z[19])?, sink: s.alloc_f32(z[20])?, taps: s.alloc_f32(z[21])?,
+        scores: s.alloc_f32(z[22])?, router: s.alloc_f32(z[23])?, order: s.alloc_u32(z[24])?, share: s.alloc_f32(z[25])?, scale: s.alloc_f32(z[26])?,
+        routes: s.alloc_u32(z[27])?, gate: s.alloc_f32(z[28])?, up: s.alloc_f32(z[29])?, down: s.alloc_f32(z[30])?,
+        zeros: floats(mut s, Vec.filled(z[31], 0.0f32))?, logits: s.alloc_f32(z[32])?,
+    }
+    let own = s.load_module(inkling_ptx())?
+    Gpu {
+        loan_start, loan_end, config: c, context, batch, pos: 0, pending: false,
+        kernels: Kernels {
+            rms: s.core_kernel(c"rms")?, attend: s.core_kernel(c"attend")?, scale: s.core_kernel(c"scale_values")?,
+            cap: s.core_kernel(c"cap_logits")?, combine: s.core_kernel(c"combine")?,
+            mix: s.lookup(own, c"ink_mix")?, convolve: s.lookup(own, c"ink_convolve")?, keep: s.lookup(own, c"ink_keep")?,
+            clip: s.lookup(own, c"ink_clip")?, scores: s.lookup(own, c"ink_scores")?, softmax: s.lookup(own, c"ink_softmax")?,
+            pair: s.lookup(own, c"ink_pair")?, steer: s.lookup(own, c"ink_steer")?, add: s.lookup(own, c"ink_add")?,
+            pick: s.lookup(own, c"ink_pick")?, situ: s.lookup(own, c"ink_situ")?,
+        },
+        sums: q4moe_gpu.Pick.new(mut s)?,
+        embedding, head, embedding_norm, output_query, output_norm, ones, layers, experts, taps, controls, slots, w,
+    }
+}
+
+pub fn Gpu.len(g: Gpu) -> u64 { g.pos }
+
+/// Bytes of keys, values and convolution inputs the sequence holds now.
+pub fn Gpu.state_bytes(g: Gpu) -> u64 {
+    if g.pos == 0 { return 0 }
+    let c = g.config
+    let kv = c.kv_heads * c.head
+    g.slots.len() * 8 * (g.pos * kv + (c.taps - 1) * (kv + c.embed))
+}
+
+/// Starts the sequence over, also after a failed call.
+pub fn Gpu.reset(mut g: Gpu) {
+    g.pos = 0
+    g.pending = false
+}
+
+/// `reset`, and zeroes everything the sequence left on the card.
+pub fn Gpu.wipe(mut g: Gpu, mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let w = g.w
+    for slot in g.slots {
+        for p in [slot.k, slot.v] { s.wipe(p)? }
+        for p in slot.past { s.wipe(p)? }
+    }
+    for p in [w.ids, w.order, w.routes] { s.wipe(p)? }
+    for p in [w.x, w.entry, w.last, w.blocks, w.bank, w.mixed, w.told, w.read, w.own, w.steered, w.branch, w.raw, w.both, w.low, w.gain, w.forget,
+        w.q, w.heads, w.r, w.sink, w.taps, w.scores, w.router, w.share, w.scale, w.gate, w.up, w.down, w.logits] { s.wipe(p)? }
+    s.wipe_transfers()?
+    g.reset()
+}
+
+priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
+priv fn float_arg(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
+
+priv fn Gpu.norm(g: Gpu, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, gain: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, width: u64, eps: f32, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    s.dispatch(g.kernels.rms, [x.arg(), gain.arg(), y.arg(), value(width), float_arg(eps), value(0)], n * 128)?
+}
+
+/// `out = a + b`, or a copy of `a` without `b`.
+priv fn Gpu.add(g: Gpu, mut s: eng_gpu.Session, a: eng_gpu.DevicePtr<f32>, b: Option<eng_gpu.DevicePtr<f32>>, out: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if n == 0 { return }
+    s.dispatch(g.kernels.add, [a.arg(), if b is .Some(p) { p.arg() } else { value(0) }, out.arg(), value(n)], n)?
+}
+
+/// `mix` of the first `m` sets of `blocks` and `cur` for `asked` queries, into `out`.
+priv fn Gpu.blend(g: Gpu, mut s: eng_gpu.Session, blocks: eng_gpu.DevicePtr<f32>, m: u64, cur: eng_gpu.DevicePtr<f32>,
+    queries: eng_gpu.DevicePtr<f32>, asked: u64, out: eng_gpu.DevicePtr<f32>, n: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let e = g.config.embed
+    g.norm(mut s, cur, g.ones, g.w.own, e, PLAIN_EPS, n)?
+    s.dispatch(g.kernels.mix, [blocks.arg(), g.w.own.arg(), queries.arg(), out.arg(), value(e), value(m), value(asked), value(n), value(n * e)], asked * n * 128)?
+}
+
+/// `convolve`, and moves `past` on.
+priv fn Gpu.convolve(g: Gpu, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, weights: eng_gpu.DevicePtr<f32>, extra: Option<eng_gpu.DevicePtr<f32>>,
+    past: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, channels: u64, heads: u64, n: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let taps = g.config.taps
+    let more = if extra is .Some(p) { p.arg() } else { value(0) }
+    s.dispatch(g.kernels.convolve, [x.arg(), weights.arg(), more, past.arg(), out.arg(), value(channels), value(taps), value(heads), value(n)], n * channels)?
+    s.dispatch(g.kernels.keep, [x.arg(), past.arg(), value(channels), value(taps), value(n)], channels)?
+}
+
+/// Gains if any, the length limit, and growth with the position in a full layer.
+priv fn Gpu.clip(g: Gpu, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, gain: Option<eng_gpu.DevicePtr<f32>>, width: u64, heads: u64, n: u64, limit: f32, grows: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    let by = if gain is .Some(p) { p.arg() } else { value(0) }
+    s.dispatch(g.kernels.clip, [x.arg(), by, value(width), value(heads), value(n), float_arg(limit), value(g.pos), value(if grows { c.floor } else { 0 }), float_arg(c.alpha)], n * heads * 32)?
+}
+
+/// `steer` for gate `at`, into `g.w.steered`.
+priv fn Gpu.steer(g: Gpu, mut s: eng_gpu.Session, at: u64, x: eng_gpu.DevicePtr<f32>, message: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let e = g.config.embed
+    let w = g.w
+    let k = g.controls.get_view(at) ?? fail .Config { key: "loop" }
+    g.norm(mut s, x, g.ones, w.own, e, PLAIN_EPS, n)?
+    g.norm(mut s, message, g.ones, w.raw, e, PLAIN_EPS, n)?
+    s.dispatch(g.kernels.pair, [w.own.arg(), w.raw.arg(), w.both.arg(), value(e), value(n)], 2 * n * e)?
+    s.project_matrix(k.down, w.both, w.low, n)?
+    s.project_matrix(k.gain, w.low, w.gain, n)?
+    s.project_matrix(k.forget, w.low, w.forget, n)?
+    s.dispatch(g.kernels.steer, [x.arg(), message.arg(), w.forget.arg(), w.gain.arg(), w.steered.arg(), value(n * e)], n * e)?
+}
+
+priv fn keep(mut s: eng_gpu.Session, mut trace: Trace, name: str, slot: u64, x: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if trace.on { trace.stages.push(Stage { name: "$name-$slot", rows: s.download(x.offset(), n)? }) }
+}
+
+/// Reads `g.w.read`'s query, key and value inputs. `at` lists where each starts. The result is in
+/// `g.w.branch`.
+priv fn Gpu.attention(g: Gpu, mut s: eng_gpu.Session, l: GpuLayer, at: [u64], n: u64, index: u64, mut trace: Trace)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let c = g.config
+    let w = g.w
+    let row = n * c.embed
+    let kv = c.kv_heads * c.head
+    let wide = c.heads * c.head
+    let slot = g.slots.get_view(index) ?? fail .Context
+    let k = slot.k.slice(g.pos * kv, n * kv)?
+    let v = slot.v.slice(g.pos * kv, n * kv)?
+    let ask = w.read.slice(at[0], row)?
+    for j in 0..2 {
+        let input = w.read.slice(at[j + 1], row)?
+        let extra: Option<eng_gpu.DevicePtr<f32>> = .None
+        if !l.windowed {
+            s.project_matrix(g.taps[l.taps + j], input, w.taps, n)?
+            extra = .Some(w.taps)
+        }
+        s.project_matrix(if j == 0 { l.k } else { l.v }, input, w.raw, n)?
+        g.convolve(mut s, w.raw, if j == 0 { l.k_conv } else { l.v_conv }, extra, slot.past[j], if j == 0 { k } else { v }, kv, c.kv_heads, n)?
+    }
+    s.project_matrix(l.q, ask, w.q, n)?
+    s.project_matrix(l.rel, ask, w.r, n)?
+    s.project_matrix(l.sink, ask, w.sink, n)?
+    g.clip(mut s, w.q, .Some(l.q_clip), c.head, c.heads, n, c.qk_clip, !l.windowed)?
+    g.clip(mut s, k, .None, c.head, c.kv_heads, n, c.qk_clip, false)?
+    g.clip(mut s, w.r, .Some(l.rel_clip), c.relative, c.heads, n, c.relative_clip, !l.windowed)?
+    g.norm(mut s, v, g.ones, v, c.head, c.eps, n * c.kv_heads)?
+    keep(mut s, mut trace, "Qcur", index, w.q, n * wide)?
+    keep(mut s, mut trace, "Kcur", index, k, n * kv)?
+    keep(mut s, mut trace, "Vcur", index, v, n * kv)?
+    keep(mut s, mut trace, "Rcur", index, w.r, n * c.heads * c.relative)?
+    let done: u64 = 0
+    while done < n {
+        let some = std.num.min(SLICE, n - done)
+        // Rows none of these tokens can see are not scored at all.
+        let first = if l.windowed && g.pos + done + 1 > c.window { g.pos + done + 1 - c.window } else { 0 }
+        let seen = g.pos + done + some - first
+        let q = w.q.slice(done * wide, some * wide)?
+        let r = w.r.slice(done * c.heads * c.relative, some * c.heads * c.relative)?
+        let sink = w.sink.slice(done * c.heads, some * c.heads)?
+        let out = w.heads.slice(done * wide, some * wide)?
+        let keys = slot.k.slice(first * kv, seen * kv)?
+        let values = slot.v.slice(first * kv, seen * kv)?
+        s.dispatch(g.kernels.scores, [q.arg(), keys.arg(), r.arg(), l.rel_bias.arg(), sink.arg(), w.scores.arg(), value(c.heads), value(c.head), value(c.kv_heads),
+            value(seen), value(some), value(c.relative), value(if l.windowed { c.window } else { c.extent }), value(if l.windowed { c.window } else { 0 })], some * c.heads * seen * 32)?
+        s.dispatch(g.kernels.softmax, [w.scores.arg(), value(c.heads), value(seen), value(some)], some * c.heads * 128)?
+        s.dispatch(g.kernels.attend, [w.scores.arg(), values.arg(), out.arg(), value(c.heads), value(c.head), value(c.kv_heads), value(seen), value(some)], some * wide)?
+        done += some
+    }
+    keep(mut s, mut trace, "kqv_out", index, w.heads, n * wide)?
+    s.project_matrix(l.gate, ask, w.q, n)?
+    g.sums.weighted(mut s, w.q, w.heads, w.q, w.q, w.heads, 1, 0, n * wide)?
+    s.project_matrix(l.output, w.heads, w.raw, n)?
+    g.convolve(mut s, w.raw, l.attn_conv, .None, slot.past[2], w.branch, c.embed, 1, n)?
+}
+
+/// The experts' sum for the rows in `x`, into `g.w.raw`.
+priv fn Gpu.mixture(g: Gpu, mut s: eng_gpu.Session, f: GpuExperts, x: eng_gpu.DevicePtr<f32>, n: u64, index: u64, mut trace: Trace)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    let w = g.w
+    let runs = n * c.used
+    s.project_matrix(f.router, x, w.router, n)?
+    keep(mut s, mut trace, "ffn_moe_logits", index, w.router, n * c.experts)?
+    let ids = w.order.slice(0, runs)?
+    s.dispatch(g.kernels.pick, [w.router.arg(), f.router_bias.arg(), ids.arg(), w.share.arg(), value(c.experts), value(c.used), value(n), float_arg(c.expert_scale)], n * 128)?
+    keep(mut s, mut trace, "ffn_moe_weights_scaled", index, w.share, runs)?
+    let routes = s.route_tiles(ids, c.experts, c.used, w.routes)?
+    s.batched_rows(f.gate_up, x, w.gate, 0, c.width, runs, 0, 0, .Some(routes.clone()))?
+    s.batched_rows(f.gate_up, x, w.up, c.width, c.width, runs, 0, 0, .Some(routes.clone()))?
+    s.dispatch(g.kernels.situ, [w.gate.arg(), w.up.arg(), f.gate_up_scale.arg(), ids.arg(), value(c.width), value(runs), float_arg(c.beta), float_arg(c.linear_beta)], runs * c.width)?
+    s.batched_rows(f.down, w.gate, w.down, 0, c.embed, runs, 0, 0, .Some(routes.per_route()))?
+    s.lookup_rows(0, f.down_scale, ids, w.scale, c.experts, 1)?
+    s.dispatch(g.kernels.combine, [w.share.arg(), w.scale.arg(), value(runs), value(1)], runs)?
+    g.sums.weighted(mut s, w.down, w.zeros, w.share, w.zeros, w.raw, c.embed, c.used, n)?
+}
+
+/// One visit of layer `phys`, from `g.w.x` to `g.w.x`. `held` counts the blocks and goes up when one
+/// starts. With `told`, `g.w.told` has the last pass's four messages.
+priv fn Gpu.visit(g: Gpu, mut s: eng_gpu.Session, phys: u64, index: u64, mut held: u64, told: bool, n: u64, mut trace: Trace)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let c = g.config
+    let w = g.w
+    let row = n * c.embed
+    let l = g.layers.get_view(phys) ?? fail .Config { key: "block_count" }
+    let asked: u64 = if l.attn_query.is_none() { 0 } else if l.windowed { 1 } else { 3 }
+    if l.attn_query is .Some(query) { g.blend(mut s, w.blocks, held, w.x, query, asked, w.mixed, n)? }
+    let at: Vec<u64> = []
+    for j in 0..3u64 {
+        // Without messages a windowed layer reads one input three times.
+        if l.windowed && !told && j > 0 { at.push(0); continue }
+        let input = if asked == 0 { w.x } else { w.mixed.slice(if asked == 3 { j * row } else { 0 }, row)? }
+        if told {
+            g.steer(mut s, l.controls + j, input, w.told.slice(j * row, row)?, n)?
+            input = w.steered
+        }
+        g.norm(mut s, input, l.norms[if l.windowed { 0 } else { j }], w.read.slice(j * row, row)?, c.embed, c.eps, n)?
+        at.push(j * row)
+    }
+    g.attention(mut s, l, at, n, index, mut trace)?
+    keep(mut s, mut trace, "attn_out", index, w.branch, row)?
+    if phys % c.block == 0 {
+        g.norm(mut s, w.x, g.ones, w.blocks.slice(held * row, row)?, c.embed, PLAIN_EPS, n)?
+        held += 1
+        g.add(mut s, w.branch, .None, w.x, row)?
+    } else { g.add(mut s, w.x, .Some(w.branch), w.x, row)? }
+    keep(mut s, mut trace, "ffn_inp", index, w.x, row)?
+    g.blend(mut s, w.blocks, held, w.x, l.ffn_query, 1, w.mixed, n)?
+    let read = w.mixed
+    if told {
+        g.steer(mut s, l.controls + 3, w.mixed, w.told.slice(3 * row, row)?, n)?
+        read = w.steered
+    }
+    g.norm(mut s, read, l.ffn_norm, w.read, c.embed, c.eps, n)?
+    g.mixture(mut s, g.experts.get_view(phys) ?? fail .Config { key: "block_count" }, w.read, n, index, mut trace)?
+    let slot = g.slots.get_view(index) ?? fail .Context
+    g.convolve(mut s, w.raw, l.ffn_conv, .None, slot.past[3], w.branch, c.embed, 1, n)?
+    keep(mut s, mut trace, "ffn_out", index, w.branch, row)?
+    g.add(mut s, w.x, .Some(w.branch), w.x, row)?
+    keep(mut s, mut trace, "l_out", index, w.x, row)?
+}
+
+/// Leaves the mix the head reads in `g.w.mixed`, a row a token.
+priv fn gpu_pass(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], mut trace: Trace)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let c = g.config
+    let n = tokens.len()
+    let row = n * c.embed
+    if n == 0 || n > g.batch || n > g.context - g.pos { fail .Context }
+    for id in tokens { if id.to_u64() >= c.vocab { fail .InvalidToken { id } } }
+    if g.pending || !s.owns(g.w.ids) { fail .Config { key: "reset" } }
+    // A failed launch can leave only some layers advanced, so nothing more is taken until a reset.
+    g.pending = true
+    // The convolutions read their last inputs from the first token on, and a new sequence has none.
+    if g.pos == 0 { for slot in g.slots { for p in slot.past { s.wipe(p)? } } }
+    let w = g.w
+    let ids = w.ids.slice(0, n)?
+    s.upload_u32(ids.offset(), tokens)?
+    s.lookup_rows(g.embedding.kind, g.embedding.data, ids, w.x, g.embedding.rows, g.embedding.k)?
+    g.norm(mut s, w.x, g.embedding_norm, w.x, c.embed, c.eps, n)?
+    let held: u64 = 0
+    let count = g.layers.len()
+    // Without a loop `end` is 0 and the last range is every layer.
+    for i in 0..c.start { g.visit(mut s, i, i, mut held, false, n, mut trace)? }
+    let kept = held
+    if c.end > c.start { g.add(mut s, w.x, .None, w.entry, row)? }
+    for turn in 0..if c.end > c.start { c.passes } else { 0 } {
+        let bank: u64 = 0
+        if turn > 0 {
+            bank = held - kept - 1
+            if bank > 0 { g.add(mut s, w.blocks.slice((kept + 1) * row, bank * row)?, .None, w.bank, bank * row)? }
+            g.add(mut s, w.x, .None, w.last, row)?
+            g.add(mut s, w.entry, .None, w.x, row)?
+            held = kept
+        }
+        for i in c.start..c.end {
+            if turn > 0 {
+                let l = g.layers.get_view(i) ?? fail .Config { key: "loop" }
+                let .Some(query) = l.messages else { fail .Config { key: "loop" } }
+                g.blend(mut s, w.bank, bank, w.last, query, 4, w.told, n)?
+            }
+            g.visit(mut s, i, if turn == 0 { i } else { count + (turn - 1) * (c.end - c.start) + i - c.start }, mut held, turn > 0, n, mut trace)?
+        }
+    }
+    for i in c.end..count { g.visit(mut s, i, i, mut held, false, n, mut trace)? }
+    g.blend(mut s, w.blocks, held, w.x, g.output_query, 1, w.mixed, n)?
+    g.pos += n
+    g.pending = false
+}
+
+/// Logits after token `at` of the last call.
+priv fn gpu_score(g: Gpu, mut s: eng_gpu.Session, at: u64) -> Vec<f32> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    let w = g.w
+    g.norm(mut s, w.mixed.slice(at * c.embed, c.embed)?, g.output_norm, w.read, c.embed, c.eps, 1)?
+    s.project_matrix(g.head, w.read, w.logits, 1)?
+    if c.softcap > 0.0 {
+        s.dispatch(g.kernels.scale, [w.logits.arg(), value(c.vocab), float_arg(1.0f32 / c.softcap)], c.vocab)?
+        s.dispatch(g.kernels.cap, [w.logits.arg(), value(c.vocab), float_arg(1.0)], c.vocab)?
+        s.dispatch(g.kernels.scale, [w.logits.arg(), value(c.vocab), float_arg(c.softcap)], c.vocab)?
+    }
+    s.download(w.logits.offset(), c.vocab)?
+}
+
+/// Appends `tokens` and returns the logits after the last one.
+pub fn Gpu.eval(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32]) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let none = Trace { on: false, stages: [] }
+    gpu_pass(mut g, mut s, tokens, mut none)?
+    gpu_score(g, mut s, tokens.len() - 1)?
+}

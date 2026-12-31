@@ -1,0 +1,57 @@
+namespace recurrent_gpu
+
+// Keep both products F32 so this comparison isolates the 16-token solve.
+priv fn chunk_matrix(mut s: eng_gpu.Session, k: u64, rows: u64, seed: u64) -> Projection
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let data = s.alloc_bytes(k*rows*4)?
+    s.upload(data.offset(), samples(k*rows, seed))?
+    Projection { data, kind: 0, rows }
+}
+
+priv fn compare_chunk(mut s: eng_gpu.Session)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = recurrent.Config { family: .Qwen4Exp, embed: 32, head_size: 128,
+        key_heads: 16, value_heads: 32, norm_eps: 1.0e-6 }
+    let dims = dimensions(c)?
+    let n = 4*dims.channels + 64 + 128
+    let params = s.alloc_bytes(n*4)?
+    let values = samples(n, 31)
+    for i in 0..32 { values[4*dims.channels+i] = -0.75 }
+    s.upload(params.offset(), values)?
+    let input = chunk_matrix(mut s, 32, dims.projected, 17)?
+    let output = chunk_matrix(mut s, 4096, 32, 23)?
+    let w = Layer { config: c, inputs: [input], params, output }
+    let cache = Cache.new(mut s,c,1,2,79)?
+    let x = s.alloc_f32(79*32)?
+    let y = s.alloc_f32(x.len())?
+    s.upload(x.offset(), samples(x.len(), 42))?
+    // A one- or two-position tail must also retain raw V from the previous tile.
+    for batch in [64u64, 65u64, 66u64, 79u64, 1u64] {
+        cache.eval(mut s,0,0,w,x,y,batch,false)?
+        let exact = s.download(y.offset(), batch*32)?
+        let state = s.download(cache.history.state.offset(), dims.state)?
+        cache.eval(mut s,0,1,w,x,y,batch,true)?
+        assert cache.chunk.is_some()
+        let next = s.download(y.offset(), batch*32)?
+        let after = s.download(cache.history.state.offset() + 4*dims.state, dims.state)?
+        // The convolution history precedes the matrix. It must have
+        // exactly the same bits even when matrix arithmetic differs.
+        for i in 0..(c.value_heads * 9 * c.head_size) {
+            assert state[i].to_bits() == after[i].to_bits()
+        }
+        assert difference(exact, next) <= 0.0001
+        assert difference(state, after) <= 0.00001
+    }
+}
+
+test "chunked delta preserves the stored matrix through a partial tile and decode" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(32*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        compare_chunk(mut s)?
+    }
+}

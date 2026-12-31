@@ -17,6 +17,7 @@ pub struct Config { scale: f32, eps: f32 }
 pub struct Moe { router, latent_down, latent_up, shared_up, shared_down: eng_gpu.Matrix,
                  bias, routed_norm: eng_gpu.DevicePtr<f32> }
 pub fn Work.new(mut s, shape) -> Work            // kernels and scratch, once per session and shape
+pub fn Work.wipe(w, mut s)                       // queue zeroes over the scratch; the pools keep their experts
 pub fn pool(mut s, shape, slots, up_kind, down_kind) -> eng_gpu.ExpertPool   // slots >= shape.used
 pool.routed, pool.fetched(), pool.evicted()      // counters; see eng-gpu/driver/experts.blood
 pub fn moe_timed(..same as moe.., mut p: Profile) -> Vec<u32>   // moe, adding where the time went
@@ -34,18 +35,37 @@ Every failure is an `eng_gpu.Error`. One call takes 1 to `Shape.tokens` tokens; 
 independent of each other. The pool knows the banks' kinds and one expert's bytes, so `up` and
 `down` need nothing beside them: their lengths must be `experts` times `pool.strides()`.
 
-One call is five launches when the batch's experts fit the pool at once:
+One call runs these steps, once each when the batch's experts fit the pool at once:
 
-1. `nmoe_first`: router probabilities, the latent projection and the shared hidden layer.
+1. Router probabilities, the latent projection and the shared hidden layer: three matrix
+   products through the driver's `Session.vector_rows`, then `nmoe_sigmoid` and `nmoe_act`.
 2. `nmoe_pick`: top `used` by probability plus bias, ties to the lower id, and the weights.
    The ids are downloaded (`4 * used` bytes a token).
 3. `nmoe_hidden`: `act(up . z)` for each chosen expert, read from its slot.
 4. `nmoe_latent`: the weighted sum of `down . hidden`.
-5. `nmoe_out`: RMS norm with the routed gain, `latent_up`, plus `shared_down . shared`.
+5. RMS norm with the routed gain, then `latent_up` and `shared_down` through `vector_rows`, and
+   their sum. With `Shape.units` off, steps 1 and 5 are one launch each, `nmoe_first` and
+   `nmoe_out`.
 
-When a batch names more distinct experts than the pool has slots, steps 3 to 5 run in rounds:
-the longest run of tokens whose experts fit, fetch what is absent, launch, repeat. A round never
-pushes out an expert it needs itself.
+The inputs must be 16-byte aligned, as whole session allocations are. A token then gets the same
+floats, bit for bit, alone or in any batch.
+
+When a batch names more distinct experts than the pool has slots, the call runs in rounds and
+visits each expert once (`Shape.by_expert`, default true): first the routes of the experts
+already in the pool, then the absent ones, a pool's worth at a time. Step 3 and the products of
+step 4 run each round for the experts that are there; the weighted sum and step 5 run once at the
+end, in route order, so the floats are those of a single round. The reads for the second round
+overlap the launches of the first. With `by_expert` off, or for a down bank whose latent sum has
+no launch of its own, a round is the longest run of tokens whose experts fit, and an expert may
+be copied again for a later run.
+
+Measured on a 3090, 31 December 2026: the whole model reading 512 tokens in one call, exact, 224
+slots a block, a host tier of 64 slots, every read from the drive, one process, the same pools
+before each case. By runs of tokens 10.13 s and 9,361 experts copied (20.4 GB); by expert 5.39 s
+and 3,641 (8.2 GB); by runs of tokens again 9.73 s and 9,204. The next token was the same.
+With the copies queued as the experts arrive (`moe_tiered` as it is now) 4.94 s and 3,642. That
+last step is about as large as the difference between the two equal runs, so one run does not
+settle how much it gains.
 
 ## Sizing the pool: what to measure
 
@@ -105,19 +125,38 @@ Regenerate the embedded PTX with `make ptx` (needs `nvcc`; compile only).
 
 ## Not tested
 
-- Real Nano weights, speed of any kind, and every number in the sizing section.
+- Every number in the sizing section.
 - More than 12 tokens a call, and blocks whose `d`, `latent` or `ff` are not multiples of 128.
-- `nmoe_out` decodes `latent_up` and `shared_down` one weight at a time; correct for any kind
-  the session decodes, likely slow for the packed ones.
 
 ## Decode modes
 
-`Shape.units` (default true) decodes IQ3_XXS and IQ2_S expert rows 32 weights at a time, a warp
-a row. Off, the rows go through the driver's `dot()`. Both are exact paths; they differ only in
-summation order (7.2e-7 at the real widths, measured 31 December 2026 on an RTX 3090, where one
-block's call took 1,297 microseconds a token before and 1,100 with unit decode).
+`Shape.units` (default true) runs IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S and IQ2_S expert rows
+(`reuses(shape, pool)` says whether a block's two banks qualify) through a kernel in which a
+thread reads one 32-value unit of the input once and reuses it over eight rows. Off, each row
+goes through the driver's `dot()` and reads its input again for every weight. Both are exact
+paths that differ only in summation order (6.3e-7 at the real widths). Measured on an RTX 3090
+on 31 December 2026 at the real widths with made-up weights, one block, one token, experts
+resident: 645 microseconds a call with `dot()`, 256 with this path (route 118 to 107, hidden
+layer 216 to 50, latent sum 207 to 59, output 138 to 42).
+A card test runs every pair of bank formats the real file has against the row sum on made-up
+experts; the largest difference seen was 6.2e-7 of the largest value.
 
 `Shape.fast` (default false) sends every product except the router's through `eng_gpu`'s int8
 rows (`Session.fast_rows`) where they take the matrix's kind. Inputs are rounded to 8 bits a
 group of 32, so the output is close to the exact one, not equal to it. The router stays exact,
-so the experts chosen for a given input are the same. Not yet run on a card.
+so the experts chosen for a given input are the same. In the same measurement a call took
+208 microseconds and its output was off the exact one by at most 0.022 where the largest
+value was 1.68.
+
+## Reading missing experts from the file
+
+`moe_tiered` is `moe_timed` for a caller that keeps experts in an `eng-tier` host tier instead
+of a mapping. It takes the tier and a `Source`: the file offsets of the block's two banks, the
+tier key of the block's expert 0, the session's registered memory (`Session.open_tier`) and the
+number of reading tasks. A round's missing experts are read together, in as many calls as the
+tier's slots require, then queued for the card with `ExpertPool.load_host_async`, in order behind the launches already
+made. Call `Session.sync` before anything else reads into or closes the tier. Give each block its
+own key range in a shared tier. Ids and outputs are the same as `moe`'s: a
+card test compares them bit for bit at the real widths, with a tier smaller than one token's
+experts and a larger one, with a wrong file offset as the control, and with one read that fails among good ones. Times are
+in the section on rounds above.

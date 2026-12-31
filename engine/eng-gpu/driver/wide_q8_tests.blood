@@ -1,0 +1,54 @@
+namespace eng_gpu
+
+test "wide Q8 needs complete token tiles and both shared memory opt-ins" {
+    let g = Upstream { wide8: 1, wide_tail8: 2 }
+    assert gg_wide8(g, 8, 512, 512, 0)
+    assert gg_wide8(g, 8, 2048, 512, 0)
+    assert !gg_wide8(g, 8, 256, 512, 0)
+    assert !gg_wide8(g, 8, 1152, 512, 0)
+    assert !gg_wide8(g, 8, 2048, 511, 0)
+    assert !gg_wide8(g, 8, 2048, 513, 0)
+    assert !gg_wide8(g, 8, 2048, 512, 82)
+    assert !gg_wide8(g, 12, 2048, 512, 0)
+    assert !gg_wide8(Upstream { wide8: 1 }, 8, 2048, 512, 0)
+    assert !gg_wide8(Upstream { wide_tail8: 1 }, 8, 2048, 512, 0)
+}
+
+test "wide Q8 prefill matches 64 columns on full and partial output tiles" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(128*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(32*1024*1024)?
+        let x = s.alloc_f32(512*4096)?
+        let buffer = s.alloc_f32(512*12352+2)?
+        s.upload(x.offset(), gg_inputs(x.len()))?
+        for (rows,k) in [(12352u64,2048u64), (12288,2048), (2048,4096)] {
+            let m = gg_fixture(mut s,w,8,rows,k)?
+            let n = rows*512
+            let y = buffer.slice(1,n)?
+            let fence = -1197.25f32
+            s.upload(buffer.offset(), [fence])?
+            s.upload(buffer.offset()+(n+1)*4, [fence])?
+            s.fast_rows(m,x,y,512)?
+            if !gg_wide8(s.owner.gg, 8, k, 512, 0) {
+                std.test.skip("device did not opt into 57,856 bytes of shared memory")
+                return
+            }
+            // Force ordinary tiling on both sides even on a larger GPU.
+            let bytes = s.mv_bytes
+            s.mv_bytes = gg_packed(k,512)
+            let handle = s.owner.gg.wide8
+            s.owner.gg.wide8 = 0
+            s.fast_rows(m,x,y,512)?
+            let expected = s.download(y.offset(),n)?
+            s.owner.gg.wide8 = handle
+            s.fast_rows(m,x,y,512)?
+            let got = s.download(y.offset(),n)?
+            s.mv_bytes = bytes
+            assert s.download(buffer.offset(),1)?[0] == fence
+            assert s.download(buffer.offset()+(n+1)*4,1)?[0] == fence
+            for i in 0..n { assert got[i].is_finite() && got[i].to_bits() == expected[i].to_bits() }
+        }
+    }
+}

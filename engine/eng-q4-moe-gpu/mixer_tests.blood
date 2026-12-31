@@ -1,0 +1,57 @@
+namespace q4moe_gpu
+
+test "only complete mixer batches with room for both stream buffers join" {
+    let c = wide_shape(1024)
+    assert mix_room(c, 1024)
+    for n in [1u64, 512, 513, 1023, 1025] { assert !mix_room(c, n) }
+    assert !mix_room(wide_shape(512), 1024)
+    c.used = 7
+    assert !mix_room(c, 1024)
+}
+
+test "joined Q8 mixer matches separate full size buffers" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("requires a reserved GPU slot")
+            return
+        }
+        let s = eng_gpu.new_session(256 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = Work.new(mut s, wide_shape(1024), true)?
+        let seed = 547u64
+        let n = 1024u64
+        let width = 8192u64
+        let m = Mixer {
+            norm: floats(mut s, Vec.filled(width, 1.0f32))?,
+            down: bank(mut s, 8, 260, width, mut seed)?,
+            up: bank(mut s, 8, width, 256, mut seed)?,
+        }
+        assert joins_mix(w, m, n) && !joins_mix(w, m, 512)
+        let x = floats(mut s, random_floats(n * width, mut seed))?
+        let out = s.alloc_f32(n * 2048)?
+        let logits = s.alloc_f32(n * 4)?
+        let u = s.alloc_f32(n * width)?
+        let gates = s.alloc_f32(n * width)?
+        let lo = s.alloc_f32(n * 260)?
+        let lows = s.alloc_f32(n * 256)?
+        let before = s.stats().launches
+        normed(mut s, w, m, x, u, n)?
+        s.fast_rows(m.down, u, lo, n)?
+        s.dispatch(w.low, [lo.arg(), lows.arg(), logits.arg(), value(256), value(4), value(n), real(0.25f32)], n * 260)?
+        s.fast_rows(m.up, lows, gates, n)?
+        s.dispatch(w.mean, [u.arg(), gates.arg(), out.arg(), value(2048), value(4), value(n), real(0.25f32)], n * 2048)?
+        let launches = s.stats().launches - before
+        let expected = s.download_u32(out.offset(), out.len())?
+        let gains = s.download_u32(logits.offset(), logits.len())?
+        s.upload(out.offset(), Vec.filled(out.len(), -911.5f32))?
+        s.upload(logits.offset(), Vec.filled(logits.len(), -911.5f32))?
+        let start = s.stats().launches
+        mix(mut s, w, m, x, out, logits, n)?
+        assert s.stats().launches - start == launches
+        assert s.download_u32(out.offset(), out.len())? == expected
+        assert s.download_u32(logits.offset(), logits.len())? == gains
+        w.fast = false
+        assert !joins_mix(w, m, n)
+        assert (try mix(mut s, w, m, x, out, logits, n)).is_err()
+    }
+}

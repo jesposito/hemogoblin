@@ -57,6 +57,9 @@ pub struct State {
     priv recording: bool = false,
     priv before: Vec<Context> = [],
     priv overwritten: Vec<f32> = [],
+    /// Round as llama.cpp's CPU build does, to compare with it bit for bit. The values
+    /// computed are the same either way.
+    pub ggml: bool = false,
 }
 
 pub fn State.new() -> State { State {} }
@@ -144,10 +147,24 @@ priv fn gather<R: RowReader + ?Discard>(table: R, rows: [u64], mut out: [f32]) f
     }
 }
 
-priv fn gate(score: f32) -> f32 {
+priv fn gate(score: f32, ggml: bool = false) -> f32 {
     if score == 0.0 { return 0.5 }
     let root = std.f32.max(score.abs(), 1.0e-6f32).sqrt()
+    if ggml { return forward.sigmoid_ggml(if score < 0.0 { -root } else { root }) }
     1.0f32 / (1.0f32 + (if score < 0.0 { root } else { -root }).exp())
+}
+
+// `ggml_sum_rows` of a product: each term rounds to f32, the sum runs in f64.
+priv fn row_sum_ggml(a: [f32], b: [f32]) -> f32 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += (a[i] * b[i]).to_f64() }
+    sum.to_f32()
+}
+
+// The four conv terms as ggml's F16 by F32 dot adds them: products round to f32, the sum runs
+// in f64.
+priv fn conv_ggml(taps: [f32], a: f32, b: f32, c: f32, d: f32) -> f32 {
+    ((taps[0] * a).to_f64() + (taps[1] * b).to_f64() + (taps[2] * c).to_f64() + (taps[3] * d).to_f64()).to_f32()
 }
 
 // Read the three old taps before replacing the oldest row with this one.
@@ -159,9 +176,12 @@ priv fn convolve(mut state: State, taps: [f32], normalized: [f32], gated: [f32],
         for i in 0..x.len() { state.overwritten.push(state.history[a + i]) }
     }
     for i in 0..x.len() {
-        let sum = taps[4 * i] * state.history[a + i] + taps[4 * i + 1] * state.history[b + i] +
-            taps[4 * i + 2] * state.history[c + i] + taps[4 * i + 3] * normalized[i]
-        x[i] += gated[i] + forward.silu(sum)
+        x[i] += gated[i] + (if state.ggml {
+            forward.silu_row_ggml(conv_ggml(taps[4 * i..4 * i + 4], state.history[a + i], state.history[b + i], state.history[c + i], normalized[i]), i, x.len())
+        } else {
+            forward.silu(taps[4 * i] * state.history[a + i] + taps[4 * i + 1] * state.history[b + i] +
+                taps[4 * i + 2] * state.history[c + i] + taps[4 * i + 3] * normalized[i])
+        })
         state.history[a + i] = normalized[i]
     }
     state.oldest = (state.oldest + 1) % HISTORY
@@ -212,7 +232,7 @@ pub fn apply<R: RowReader + ?Discard, M: forward.Mat>(layer: Layer<M>, table: R,
             let j = t * width + i
             forward.rms_norm(key.view_of()[i..i + d], layer.norm_key[i..i + d], c.norm_eps, mut k)
             forward.rms_norm(x[j..j + d], layer.norm_query[i..i + d], c.norm_eps, mut q)
-            let g = gate(forward.dot(k, q) * scale)
+            let g = gate((if state.ggml { row_sum_ggml(k, q) } else { forward.dot(k, q) }) * scale, state.ggml)
             for p in 0..d { gated[i + p] = value[p] * g }
             forward.rms_norm(gated.view_of()[i..i + d], layer.norm_conv[i..i + d], c.norm_eps, mut normalized.slice_mut(i, i + d))
         }

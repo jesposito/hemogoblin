@@ -101,16 +101,50 @@ weights: each dot product rounds the activations to 8 bits first, as ggml does, 
 the recurrent blocks use ggml's order of operations. The default (`false`) keeps full
 precision and is what the oracle tests at 1e-4 use.
 
-On the quantised fixture against llama.cpp's own dumps, the largest differences move
-from 0.031 to 6.0e-7 at block 0 and from 0.131 to 0.014 on the prefill logits. Later
-blocks do not reach 1e-6: a last-digit difference going into a block can tip an 8-bit
-rounding inside it, so the remaining gap is rounding noise that two builds of llama.cpp
-would also show.
+On the quantised fixture all 4160 logits have the bits of llama.cpp's (4066b9d on the CPU,
+repacking off), both for 16 one-token calls and for one 16-token call. So do two and three
+passes, one token a call, and the last row of prompts of 2 to 16 tokens, where the last
+block's experts see only the last token, as in llama.cpp. Getting there
+took llama.cpp's fused stream mix, C library sigmoid, vector SiLU, softmax and dot orders,
+and the sum orders of the per-layer embedding. A call with several tokens also marks its
+products with `Matrix.over(n)`, since llama.cpp multiplies 2 or more, and 8 or more, tokens
+at once in orders of their own.
 
-On the real model the switch does not bring the output closer to llama.cpp. Over four
-runs of 32 tokens fed llama.cpp's own choices, exact mode picked the same token 125 times
-of 128 and this mode 124. Exact is the default and the mode that gets tuned; this one
-stays as a diagnostic.
+An expert that 8 or more tokens of one call are routed to gets the second of those orders, so
+the tokens of each expert are counted first. A 64-token prefill, with up to 29 tokens on one
+expert, has all 16640 logits equal in every bit. The F32 fixture still differs by up to 2e-7,
+starting in the n-gram embedding's own output; every other stage of it is equal.
+
+Attention and the recurrent blocks follow llama.cpp's rotation, softmax, sigmoid, `exp`, `log1p`
+and sum orders too. **Equal logits do not prove equal state.** The output products round their
+input to 8 bits, which hides last-bit errors in what a block stores for the next token, until one
+crosses a rounding step some calls later. With the wrong `log1p` and `exp` no logit of the
+fixture moved while hundreds of recurrent state values did. So the tests here compare state after each
+call, and `stage_tests.blood` compares every stage of every block and names the first that differs.
+
+### Which mode is exact, and in what sense
+
+| | rounding mode (`ggml: true`) | exact mode (default) |
+| --- | --- | --- |
+| same bits as llama.cpp on the CPU | yes, where tested | no |
+| same bits for a prompt in one call or a token a call | no, and neither has llama.cpp | yes, where tested |
+
+Tested on the real model: two prompts of 5 and 29 tokens, one and three passes, 32 steps fed
+llama.cpp's greedy ids. In rounding mode all 33 rows of logits in all four runs are equal in
+every bit, so its choice is llama.cpp's 128 times of 128. In exact mode no row is, and
+single logits differ by up to 4.2. That is no sign of an error in either: llama.cpp's own logits for
+the same prompt differ by up to 1.19 between one call and a token a call, because it adds in
+another order. This model turns last-bit differences into differences of that size.
+
+Not tested: longer prompts on the real model, other call sizes, other llama.cpp builds, compilers,
+C libraries or processors. The GPU packages have their own arithmetic and are not covered.
+Exact mode stays the default; rounding mode is for finding faults.
+
+### Moving a conversation
+
+`state.bytes()` is what a sequence has live, `a.same(b)` compares two states bit for bit, and
+`state.wipe()` zeroes the buffers held now. Wiping cannot reach clones or copies freed while keys and values grew.
+A state records neither its model nor its loop count, so keep both beside it.
 
 ## Real block shapes and long prompts
 

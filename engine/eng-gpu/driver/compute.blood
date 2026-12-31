@@ -44,12 +44,20 @@ priv fn entry(op: Op) -> std.ffi.CStr {
 /// Only successful acquisitions enter these slots. Scale writes A in place,
 /// so it never puts an alias in C.
 priv linear struct Resources {
+    duplex: Duplex = Duplex {},
+    tiers: Vec<HostTier> = [],
+    next_tier: u64 = 1,
+    replay: Replay = Replay {},
+    step_graph: Replay = Replay {},
+    step_tail: Vec<Replay> = [],
+    step_serial: u64 = 0,
     context: u64 = 0,
     module: u64 = 0,
     a: u64 = 0,
     b: u64 = 0,
     c: u64 = 0,
     modules: Vec<u64> = [],
+    gg: Upstream = Upstream {},
     rings: Vec<Ring> = [],
     direct: Vec<Ring> = [],
     pinned: u64 = 0,
@@ -63,8 +71,23 @@ priv fn release_one(fp: u64, handle: u64, name: str, mut errors: str) needs { st
 }
 
 priv fn cleanup(move r: Resources, free: u64, unload: u64, destroy: u64) -> str needs { std.Unsafe, Driver } {
-    let Resources { context, module, a, b, c, modules, rings, direct, pinned, unpin } = move r
+    let Resources { context, module, a, b, c, modules, rings, direct, pinned, unpin, replay, step_graph, step_tail, duplex, tiers, .. } = move r
     let errors = ""
+    for tier in tiers {
+        if tier.wait != 0 {
+            let code = Driver.sync(tier.wait)
+            if code != 0 { errors.push(" host tier wait returned $code") }
+            break
+        }
+    }
+    free_replay(replay, free, mut errors)
+    free_replay(step_graph, free, mut errors)
+    for graph in step_tail { free_replay(graph, free, mut errors) }
+    close_duplex(duplex,mut errors)
+    for tier in tiers {
+        for piece in tier.pieces { release_one(unpin, piece.pin, "cuMemFreeHost(piece)", mut errors) }
+        release_one(unpin, tier.root.pin, "cuMemFreeHost(tier)", mut errors)
+    }
     for ring in direct { errors.push(free_ring(ring)) }
     for ring in rings { errors.push(free_ring(ring)) }
     for i in 0..modules.len() {
@@ -107,7 +130,7 @@ priv fn enqueue(api: Api, func: u64, args: [u64], len: u64, groups: u32 = 1) nee
         params.push(slots.add(i).raw())
     }
     let grid = ((len + 127) / 128).to_u32()
-    check_status("cuLaunchKernel", Driver.launch(api.launch, func, grid, groups, 1, 128, 1, 1, 0, 0, params, 0))?
+    check_status("cuLaunchKernel", Driver.launch(api.launch, func, grid, groups, 1, 128, 1, 1, 0, api.stream, params, 0))?
 }
 
 priv fn execute(api: Api, mut r: Resources, op: Op, a: [f32], b: [f32], len: u64, adapter: Adapter,

@@ -1,57 +1,7 @@
 namespace eng_tokens
 
-@derive(Copy)
-priv struct SpmSymbol {
-    start: u64,
-    len: u64,
-    prev: i64,
-    next: i64,
-}
-
-priv fn spm_key(text: str, left: SpmSymbol, right: SpmSymbol) -> str {
-    "${text[left.start..left.start + left.len]}${text[right.start..right.start + right.len]}"
-}
-
 priv fn encode_spm_raw(t: Tokenizer, text: str, mut out: Vec<u32>) {
-    let symbols: Vec<SpmSymbol> = []
-    let at: u64 = 0
-    while at < text.len() {
-        let decoded = std.text.decode_char_bounded(text, at, text.len())
-        if decoded.len == 0 { break }
-        let next_at = at + decoded.len
-        symbols.push(SpmSymbol {
-            start: at,
-            len: decoded.len,
-            prev: symbols.len().to_i64() - 1,
-            next: if next_at == text.len() { -1 } else { symbols.len().to_i64() + 1 },
-        })
-        at = next_at
-    }
-    loop {
-        let best_score: f32 = 0.0
-        let best_left: i64 = -1
-        for i in 0..symbols.len() {
-            let right_index = symbols[i].next
-            if symbols[i].len == 0 || right_index < 0 { continue }
-            let right = symbols[right_index.to_u64()]
-            if right.len == 0 { continue }
-            let key = spm_key(text, symbols[i], right)
-            let .Some(id) = t.token_to_id.lookup(key) else { continue }
-            let score = t.scores[id]
-            if best_left < 0 || score > best_score || (score == best_score && i.to_i64() < best_left) {
-                best_score = score
-                best_left = i.to_i64()
-            }
-        }
-        if best_left < 0 { break }
-        let left_index = best_left.to_u64()
-        let right_index = symbols[left_index].next.to_u64()
-        symbols[left_index].len += symbols[right_index].len
-        symbols[right_index].len = 0
-        symbols[left_index].next = symbols[right_index].next
-        let next = symbols[left_index].next
-        if next >= 0 { symbols[next.to_u64()].prev = best_left }
-    }
+    let symbols = joined(t, text)
     for symbol in symbols {
         if symbol.len == 0 { continue }
         let piece = text[symbol.start..symbol.start + symbol.len]
@@ -65,7 +15,7 @@ priv fn encode_spm_raw(t: Tokenizer, text: str, mut out: Vec<u32>) {
 
 priv fn encode_spm(t: Tokenizer, text: str, options: EncodeOptions, mut out: Vec<u32>) {
     let previous_special = true
-    for fragment in special_fragments(t, text, options.parse_special) {
+    for fragment in special_fragments(t, text, options) {
         match fragment {
             .Token(id) => {
                 out.push(id)

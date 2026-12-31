@@ -1,0 +1,95 @@
+namespace recurrent_gpu
+
+// One 256-element block per row. Set the scale and Q5_K minimum
+// explicitly so that every random block decodes to finite weights.
+priv fn fast35_matrix(mut s: eng_gpu.Session, kind: u64, rows: u64) -> Projection
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let stride = eng_gpu.row_bytes(kind, 256)?
+    let rng = std.rand.seeded(kind)
+    let data: Vec<u8> = Vec.with_capacity(rows * stride)
+    for _ in 0..rows * stride { data.push(rng.range_i32(0, 256).to_u8()) }
+    for i in 0..rows {
+        let at = i * stride
+        if kind == 13 {
+            data.put_u16_le(at, 0x0200)
+            data.put_u16_le(at + 2, 0x1000)
+        } else {
+            assert kind == 14
+            data.put_u16_le(at + 208, 0x0100)
+        }
+    }
+    let m = eng_gpu.matrix(mut s, data, kind, rows, 256)?
+    Projection { data: m.data, kind, rows }
+}
+
+priv fn check_fast35(mut s: eng_gpu.Session)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio } fails { eng_gpu.Error, recurrent.Error } {
+    let c = recurrent.Config { family: .Qwen35, embed: 256, head_size: 128,
+        key_heads: 1, value_heads: 2, norm_eps: 1.0e-6 }
+    let taps = samples(4*512, 51)
+    let norm = Vec.filled(128, 1.0f32)
+    let kernel = recurrent.Kernel { conv: taps.view_of(), a: [-0.75, -0.25],
+        dt: [0.125, 0.25], norm: norm.view_of() }
+    let params = s.alloc_bytes(4*(2048+4+128))?
+    s.upload(params.offset(), taps)?
+    s.upload(params.offset()+4*2048, kernel.a)?
+    s.upload(params.offset()+4*2050, kernel.dt)?
+    s.upload(params.offset()+4*2052, norm)?
+    let qkv = fast35_matrix(mut s, 13, 512)?
+    let z = matrix8(mut s, 256, 256, 34)?
+    let controls = chunk_matrix(mut s, 256, 4, 94)?
+    let out = fast35_matrix(mut s, 14, 256)?
+    let w = Layer { config: c, inputs: [qkv, z, controls], params, output: out }
+    let gpu = Cache.new(mut s, c, 1, 1, 64)?
+    let cpu = recurrent.Cache.new(c, 1, 1)?
+    let x = s.alloc_f32(64*256)?
+    let y = s.alloc_f32(64*256)?
+    let work = s.alloc_f32(64*512)?
+    let input = samples(x.len(), 43)
+    for i in 0..input.len() { input[i] *= 1.17f32 }
+    s.upload(x.offset(), input)?
+    // Compare against the driver products chosen independently, with
+    // CPU recurrence carrying state from the prompt to the next token.
+    for n in [64u64, 1u64] {
+        gpu.eval(mut s, 0, 0, w, x, y, n, true)?
+        let qm = eng_gpu.Matrix { data: qkv.data, kind: 13, rows: 512, k: 256 }
+        let zm = eng_gpu.Matrix { data: z.data, kind: 8, rows: 256, k: 256 }
+        let om = eng_gpu.Matrix { data: out.data, kind: 14, rows: 256, k: 256 }
+        assert s.uses_mmq(qm, x, n) == (n == 64)
+        s.fast_rows(qm, x, work, n)?
+        let a = s.download(work.offset(), n*512)?
+        s.fast_rows(zm, x, work, n)?
+        let b = s.download(work.offset(), n*256)?
+        s.project_into(0, controls.data, x, work, 4, 256, n)?
+        let ba = s.download(work.offset(), n*4)?
+        let expected: Vec<f32> = []
+        let row = Vec.filled(256, 0.0f32)
+        for i in 0..n {
+            let qkvz: Vec<f32> = Vec.with_capacity(768)
+            for j in 0..512 { qkvz.push(a[i*512+j]) }
+            for j in 0..256 { qkvz.push(b[i*256+j]) }
+            cpu.step(0, 0, kernel, qkvz, ba.view_of()[i*4..(i+1)*4], mut row)?
+            expected.append_copy(row)
+        }
+        let state = difference(cpu.matrix(0, 0)?, gpu.state(mut s, 0, 0)?)
+        let gate = difference(expected, s.download(gpu.gated.offset(), n*256)?)
+        s.fast_rows(om, gpu.gated, work, n)?
+        let got = s.download(y.offset(), n*256)?
+        assert got == s.download(work.offset(), n*256)?
+        s.project_into(14, out.data, gpu.gated, work, 256, 256, n)?
+        assert got != s.download(work.offset(), n*256)?
+        std.sys.Stdio.eprintln("Qwen35 fast rows $n max state $state gated $gate")
+    }
+}
+
+test "Qwen35 fast projections with mixed Q5_K Q8_0 F32 and Q6_K" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(8*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        check_fast35(mut s)?
+    }
+}

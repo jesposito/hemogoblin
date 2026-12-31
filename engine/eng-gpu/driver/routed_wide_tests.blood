@@ -1,0 +1,90 @@
+namespace eng_gpu
+
+/// `used` different experts a token. `skew` sends every other pick to an eighth of the experts.
+priv fn wide_routes(tokens: u64, used: u64, banks: u64, skew: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let seed = 4099u64
+    for _ in 0..tokens {
+        let taken = Vec.filled(banks, false)
+        for j in 0..used {
+            let among = if skew && j % 2 == 0 { banks / 8 } else { banks }
+            let e = gg_random(mut seed) % among
+            while taken[e] { e = (e + 1) % banks }
+            taken[e] = true
+            out.push(e.to_u32())
+        }
+    }
+    out
+}
+
+test "one expert call of 1024 tokens has the bits of two of 512, and both are timed" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let d = 2048u64
+        let ff = 512u64
+        let banks = 256u64
+        let used = 8u64
+        let tokens = 1024u64
+        let n = tokens * used
+        let half = n / 2
+        for (kind, down_kind) in [(12u64, 13u64), (23, 13), (13, 14)] {
+            let s = new_session(1024 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let gate = gg_fixture(mut s, s.alloc_bytes(banks * ff * row_bytes(kind, d)?)?, kind, banks * ff, d)?
+            let up = gg_fixture(mut s, s.alloc_bytes(banks * ff * row_bytes(kind, d)?)?, kind, banks * ff, d)?
+            let down = gg_fixture(mut s, s.alloc_bytes(banks * d * row_bytes(down_kind, ff)?)?, down_kind, banks * d, ff)?
+            let x = s.alloc_f32(tokens * d)?
+            s.upload(x.offset(), gg_inputs(x.len()))?
+            let ids = s.alloc_u32(n)?
+            let a = s.alloc_f32(n * ff)?
+            let b = s.alloc_f32(n * ff)?
+            let y = s.alloc_f32(n * d)?
+            let tmp = s.alloc_f32(fast_expert_scratch(d, ff, banks, used, n)?)?
+            for skew in [false, true] {
+                s.upload_u32(ids.offset(), wide_routes(tokens, used, banks, skew))?
+                let two: Vec<f64> = []
+                let one: Vec<f64> = []
+                let first: Vec<f32> = []
+                for r in 0..8 {
+                    s.sync()?
+                    let start = std.perf.now_ns()
+                    for p in [0u64, 1] {
+                        assert s.fast_experts(gate, up, down, x.slice(p * tokens / 2 * d, tokens / 2 * d)?, ids.slice(p * half, half)?, banks, used,
+                            a.slice(p * half * ff, half * ff)?, b.slice(p * half * ff, half * ff)?, y.slice(p * half * d, half * d)?, tmp)?
+                    }
+                    s.sync()?
+                    let middle = std.perf.now_ns()
+                    if r == 0 {
+                        first = s.download(y.offset(), y.len())?
+                        s.upload(y.offset(), Vec.filled(y.len(), -19.0f32))?
+                        s.sync()?
+                    }
+                    let again = std.perf.now_ns()
+                    assert s.fast_experts(gate, up, down, x, ids, banks, used, a, b, y, tmp)?
+                    s.sync()?
+                    let end = std.perf.now_ns()
+                    if r == 0 { assert same_bits(first, s.download(y.offset(), y.len())?); continue }
+                    two.push((middle - start).to_f64() / 1000.0)
+                    one.push((end - again).to_f64() / 1000.0)
+                }
+                two.sort()
+                one.sort()
+                std.sys.Stdio.eprintln("wide experts, gate kind $kind, down kind $down_kind, skewed $skew: two of 512 ${two[3]} us, one of 1024 ${one[3]} us")
+            }
+        }
+    }
+}
+
+test "a routed call is held to 1024 tokens and to 8192 routes, each on its own" {
+    assert routed_bound(8192, 256) == 504
+    assert routed_shape(2048, 512, 256, 8, 8192)
+    // 1,025 tokens in few routes, then 912 tokens in too many.
+    assert routed_shape(2048, 512, 256, 4, 4096) && !routed_shape(2048, 512, 256, 4, 4100)
+    assert routed_shape(2048, 512, 256, 9, 8190) && !routed_shape(2048, 512, 256, 9, 8208)
+}
+
+test "a dense product of 512 tokens can split its sums where one of 1024 does not" {
+    let space = gg_packed(2048, 1024) + 82 * 64 * 128 * 4
+    assert gg_split(82, 8, 512, 2048, 512, space) == 82
+    assert gg_split(82, 8, 512, 2048, 1024, space) == 0
+}

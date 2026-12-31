@@ -1,0 +1,127 @@
+namespace q4_attn_gpu
+
+priv fn snapshot_config(d: u64) -> attention.Config {
+    attention.Config { embed: 4, heads: 2, kv_heads: 1, head_size: d, rope_dim: 2,
+        rope_base: 10000.0, norm_eps: 1.0e-6 }
+}
+
+test "attention snapshot counts lengths and compares stored bits" {
+    let c = snapshot_config(2)
+    let a = Snapshot { config: c, indexer: .None, half: true, lens: [1, 0], data: [0, 128] }
+    let b = Snapshot { config: c, indexer: .None, half: true, lens: [1, 0], data: [0, 0] }
+    assert a.bytes() == 18 && !a.same(b)
+    b.data[1] = 128
+    assert a.same(b)
+    b.lens[1] = 1
+    assert !a.same(b)
+    b.lens[1] = 0
+    b.half = false
+    assert !a.same(b)
+    a.wipe()
+    assert a.bytes() == 0 && !a.same(a)
+    a.wipe()
+}
+
+// Fill all capacity with identifiable bytes. Build the expected host
+// order independently, including the gap after every pitched key channel.
+priv fn seed_prefix(mut s: eng_gpu.Session, p: eng_gpu.DevicePtr<f32>, first: u64,
+    n: u64, capacity: u64, d: u64, size: u64, tag: u64, pitched: bool, mut want: Vec<u8>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(capacity * d * size)
+    for j in 0..capacity * d * size {
+        let b = ((tag + j * 71 + j / 19) % 256).to_u8()
+        bytes.push(b)
+        let pos = if pitched { j / size % capacity } else { j / size / d }
+        if pos < n { want.push(b) }
+    }
+    s.upload_bytes(p.offset() + first * bytes.len(), bytes)?
+}
+
+priv fn snapshot_round_trip(mut s: eng_gpu.Session, half: bool, indexed: bool, d: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = snapshot_config(d)
+    let ic: Option<attention.Indexer> = if indexed {
+        .Some(attention.Indexer { heads: 1, head_size: 4, top_k: 4 })
+    } else { .None }
+    let source = Cache.new(mut s, c, ic, 13, 3, 2, 32, half)?
+    let dest = Cache.new(mut s, c, ic, 11, 3, 2, 17, half)?
+    let size = if half { 2u64 } else { 4u64 }
+    let want: Vec<u8> = []
+    for i in 0..3 {
+        let n: u64 = if i == 0 { 3 } else if i == 1 { 0 } else { 11 }
+        let state = 3 + i
+        source.lens[state] = n
+        seed_prefix(mut s, source.k, state, n, 13, d, size, i, half || (d == 256 && indexed), mut want)?
+        seed_prefix(mut s, source.v, state, n, 13, d, size, i + 11, false, mut want)?
+        if source.raw is .Some(r) && source.pooled is .Some(p) {
+            seed_prefix(mut s, r, state, n, 13, 4, size, i + 23, false, mut want)?
+            seed_prefix(mut s, p, state, n / 4, 3, 4, size, i + 37, false, mut want)?
+        }
+    }
+    let saved = source.snapshot(mut s, 1)?
+    assert saved.data == want && saved.bytes() == 24 + want.len()
+    assert source.snapshot_bytes(1) == saved.bytes() && source.snapshot_bytes(2) == 0
+    assert (try source.snapshot(mut s, 2)).is_err()
+    let blank = source.snapshot(mut s, 0)?
+    assert blank.bytes() == 24 && !blank.same(saved)
+    dest.restore(mut s, 0, saved)?
+    assert saved.same(dest.snapshot(mut s, 0)?)
+    assert blank.same(dest.snapshot(mut s, 1)?)
+    let shorter = Cache.new(mut s, c, ic, 10, 3, 1, 1, half)?
+    assert (try shorter.restore(mut s, 0, saved)).is_err()
+    assert blank.same(shorter.snapshot(mut s, 0)?)
+    let broken = source.snapshot(mut s, 1)?
+    broken.half = !half
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    broken.half = half
+    broken.lens[2] = 10
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    broken.wipe()
+    assert (try dest.restore(mut s, 0, broken)).is_err()
+    assert saved.same(dest.snapshot(mut s, 0)?)
+    dest.restore(mut s, 0, blank)?
+    assert blank.same(dest.snapshot(mut s, 0)?)
+    inspect_wipe(source, mut s, true)?
+    source.wipe(mut s)?
+    assert blank.same(source.snapshot(mut s, 1)?)
+    inspect_wipe(source, mut s, false)?
+    source.restore(mut s, 0, saved)?
+    assert saved.same(source.snapshot(mut s, 0)?)
+    saved.wipe()
+    blank.wipe()
+}
+
+test "attention snapshot restores packed and dense prefixes across pitches" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        check_free_memory()?
+        let s = eng_gpu.new_session(2 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        for half in [false, true] {
+            snapshot_round_trip(mut s, half, false, 4)?
+            snapshot_round_trip(mut s, half, true, 4)?
+            snapshot_round_trip(mut s, half, true, 256)?
+        }
+    }
+}
+
+// Cover all rows past a truncation and both optional storage layouts.
+priv fn inspect_wipe(cache: Cache, mut s: eng_gpu.Session, fill: bool)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let parts: Vec<eng_gpu.DevicePtr<f32>> = [cache.k, cache.v, cache.q_full, cache.q, cache.k_raw, cache.iq_raw,
+        cache.iq, cache.scores, cache.probs, cache.attended]
+    for option in [cache.raw, cache.pooled, cache.staging] {
+        if option is .Some(p) { parts.push(p) }
+    }
+    for p in parts {
+        if fill { s.upload_bytes(p.offset(), Vec.filled(p.len()*4, 37u8))? }
+        else { assert s.download_bytes(p.offset(), p.len()*4)? == Vec.filled(p.len()*4, 0u8) }
+    }
+    for p in [cache.flags, cache.heap] {
+        if fill { s.upload_u32(p.offset(), Vec.filled(p.len(), 13u32))? }
+        else { assert s.download_u32(p.offset(), p.len())? == Vec.filled(p.len(), 0u32) }
+    }
+}

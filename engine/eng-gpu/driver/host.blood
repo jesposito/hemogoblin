@@ -1,0 +1,204 @@
+namespace eng_gpu
+
+/// The session owns the allocation. Tier buffers belong to the session,
+/// independently of the selected device buffer. A reader must finish
+/// before closing either the tier or its session.
+@derive(Copy)
+pub struct HostRegion {
+    priv owner: u64 = 0,
+    priv ticket: u64 = 0,
+    priv pin: u64 = 0,
+    priv start: u64 = 0,
+    priv size: u64 = 0,
+}
+
+pub fn HostRegion.address(r: HostRegion) -> u64 { r.start }
+pub fn HostRegion.len(r: HostRegion) -> u64 { r.size }
+
+priv fn host_room(available_kb: u64, bytes: u64) -> bool {
+    // Reserve six decimal GB. Compare KiB so even an oversized request
+    // cannot wrap either side of the comparison.
+    let reserve: u64 = 5859375
+    available_kb >= reserve && (bytes / 1024 + if bytes % 1024 == 0 { 0 } else { 1 }) <= available_kb - reserve
+}
+
+priv fn check_host_space(bytes: u64) needs { std.sys.Fs } fails { Error } {
+    let info = std.sys.Fs.read_text("/proc/meminfo") catch { _ => fail Error { message: "cannot read host memory availability" } }
+    for line in info.lines() {
+        if line.starts_with("MemAvailable:") {
+            let f = line.split_whitespace()
+            if f.len() != 3 || f[2] != "kB" { break }
+            let available = std.num.parse_u64(f[1]) catch { _ => fail Error { message: "invalid host memory size" } }
+            if host_room(available, bytes) { return }
+            fail Error { message: "host tier would leave less than 6 GB available" }
+        }
+    }
+    fail Error { message: "host memory availability unknown" }
+}
+
+priv fn host_matches(active: HostRegion, r: HostRegion) -> bool {
+    active.pin != 0 && r.owner == active.owner && r.ticket == active.ticket &&
+        r.pin == active.pin && r.start == active.start && r.size == active.size
+}
+
+priv fn host_contains(r: HostRegion, at: u64, len: u64) -> bool {
+    r.pin != 0 && at >= r.start && len > 0 && len <= r.size && at - r.start <= r.size - len
+}
+
+priv struct HostTier {
+    root: HostRegion,
+    wait: u64 = 0,
+    upload: u64 = 0,
+    remaining: u64,
+    pieces: Vec<HostRegion> = [],
+}
+
+priv fn host_index(tiers: [HostTier], root: HostRegion) -> u64 fails { Error } {
+    for i in 0..tiers.len() {
+        if host_matches(tiers[i].root, root) { return i }
+    }
+    fail Error { message: "foreign or stale host buffer" }
+}
+
+priv fn host_budget(remaining: u64, bytes: u64) -> u64 fails { Error } {
+    if bytes > remaining { fail Error { message: "host tier byte limit exceeded" } }
+    remaining - bytes
+}
+
+/// Each nonzero opening creates an independent tier. The optional limit
+/// charges the requested allocation sizes, including any alignment loss.
+pub fn Session.open_tier(mut s: Session, bytes: u64 = 0, limit: u64 = 0) -> HostRegion
+    needs { Driver, std.Unsafe, std.sys.Fs } fails { Error } {
+    if bytes == 0 { return HostRegion {} }
+    let remaining = host_budget(if limit == 0 { std.u64.MAX } else { limit }, bytes)?
+    if s.owner.next_tier == std.u64.MAX { fail Error { message: "host tier tickets exhausted" } }
+    let ticket = s.owner.next_tier
+    let buffer = pin_buffer(mut s, bytes, ticket)?
+    s.owner.next_tier += 1
+    s.owner.tiers.push(HostTier { root: buffer, remaining })
+    buffer
+}
+
+/// Hand the new piece to the reader. Use the original root for copies
+/// and close. Only a session with one tier can omit the root.
+pub fn Session.grow_tier(mut s: Session, bytes: u64, root: HostRegion = HostRegion { ticket: std.u64.MAX }) -> HostRegion
+    needs { Driver, std.Unsafe, std.sys.Fs } fails { Error } {
+    let i = if root.ticket == std.u64.MAX && s.owner.tiers.len() == 1 { 0u64 }
+        else { host_index(s.owner.tiers, root)? }
+    let remaining = host_budget(s.owner.tiers[i].remaining, bytes)?
+    let ticket = s.owner.tiers[i].root.ticket
+    let buffer = pin_buffer(mut s, bytes, ticket)?
+    s.owner.tiers[i].pieces.push(buffer)
+    s.owner.tiers[i].remaining = remaining
+    buffer
+}
+
+priv fn pin_buffer(mut s: Session, bytes: u64, generation: u64) -> HostRegion
+    needs { Driver, std.Unsafe, std.sys.Fs } fails { Error } {
+    outside_capture(s)?
+    if bytes < 4096 { fail Error { message: "host tier smaller than one page" } }
+    check_host_space(bytes)?
+    enter(s)?
+    let raw: u64 = 0
+    errdefer { if raw != 0 { let _ = Driver.release(s.api.unpin, raw) } }
+    let result = try {
+        check_status("allocate host tier", Driver.alloc(s.api.pin, mut raw, bytes))?
+        let start = (raw + 4095) / 4096 * 4096
+        let size = (bytes - (start - raw)) / 4096 * 4096
+        if size == 0 { fail Error { message: "host tier has no aligned page" } }
+        check_host_space(0)?
+        s.owner.unpin = s.api.unpin
+        HostRegion { owner: s.id, ticket: generation, pin: raw, start, size }
+    }
+    leave(s, move result)?
+}
+
+/// Join all readers and close the file before releasing the page-locked
+/// storage. A generation check rejects handles from any previous opening.
+pub fn Session.close_tier(mut s: Session, buffer: HostRegion) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    if buffer.pin == 0 { return }
+    let i = host_index(s.owner.tiers, buffer)?
+    enter(s)?
+    let result = try {
+        if s.owner.tiers[i].wait != 0 {
+            check_status("wait for host tier",Driver.sync(s.api.sync))?
+            s.owner.tiers[i].wait = 0
+            s.counts.syncs += 1
+        }
+        while !s.owner.tiers[i].pieces.is_empty() {
+            let last = s.owner.tiers[i].pieces[s.owner.tiers[i].pieces.len()-1]
+            check_status("release host piece", Driver.release(s.api.unpin, last.pin))?
+            let _ = s.owner.tiers[i].pieces.pop() ?? last
+        }
+        check_status("release host tier", Driver.release(s.api.unpin, buffer.pin))?
+        let _ = s.owner.tiers.remove(i) catch { _ => fail Error { message: "missing host tier" } }
+    }
+    leave(s, move result)?
+}
+
+priv fn tier_pair(root: HostRegion, pieces: [HostRegion], up: u64, a: u64, down: u64, b: u64) -> bool {
+    if host_contains(root,up,a) && host_contains(root,down,b) { return true }
+    for piece in pieces {
+        if host_contains(piece,up,a) && host_contains(piece,down,b) { return true }
+    }
+    false
+}
+
+/// Copy a complete up/down pair from a live page-locked buffer. The source
+/// ranges must remain stable until this call returns. Check all ranges and
+/// the slot before invalidating its former occupant.
+pub fn ExpertPool.load_host(mut p: ExpertPool, mut s: Session, slot: u64, expert: u64,
+    buffer: HostRegion, up: u64, down: u64) needs { Driver, std.Unsafe } fails { Error } {
+    copy_host_pair(mut p,mut s,slot,expert,buffer,up,down,false)?
+}
+
+/// Enqueue a pair on the inference stream. The source must remain
+/// unchanged until Session.sync returns, including across layer calls.
+/// Closing the tier or session also waits for queued copies.
+pub fn ExpertPool.load_host_async(mut p: ExpertPool, mut s: Session, slot: u64, expert: u64,
+    buffer: HostRegion, up: u64, down: u64) needs { Driver, std.Unsafe } fails { Error } {
+    copy_host_pair(mut p,mut s,slot,expert,buffer,up,down,true)?
+}
+
+priv fn copy_host_pair(mut p: ExpertPool, mut s: Session, slot: u64, expert: u64,
+    buffer: HostRegion, up: u64, down: u64, queued: bool) needs { Driver, std.Unsafe } fails { Error } {
+    check_pool(p, s)?
+    validate_slot(p.book, slot, expert)?
+    let (a,b) = p.strides()
+    let i = host_index(s.owner.tiers, buffer)?
+    if p.gate is .Some(_) ||
+       !tier_pair(buffer, s.owner.tiers[i].pieces, up, a, down, b) || overlaps(up, a, down, b) {
+        fail Error { message: "invalid host expert ranges" }
+    }
+    let u = address(s, p.up.data.offset() + slot*a, a, 1)?
+    let d = address(s, p.down.data.offset() + slot*b, b, 1)?
+    if queued && s.owner.tiers[i].upload == 0 {
+        s.owner.tiers[i].upload = required(s.lib,c"cuMemcpyHtoDAsync_v2")?
+    }
+    enter(s)?
+    clear_slot(mut p.book, slot, expert.to_u32())
+    p.dirty = true
+    let outcome = try {
+        if queued {
+            let copy = s.owner.tiers[i].upload
+            s.owner.tiers[i].wait = s.api.sync
+            errdefer { let _ = Driver.sync(s.api.sync) }
+            check_status("queue host expert up",Driver.async_copy(copy,u,up,a,s.api.stream))?
+            s.counts.uploads += 1
+            check_status("queue host expert down",Driver.async_copy(copy,d,down,b,s.api.stream))?
+            s.counts.uploads += 1
+        } else {
+            let start = if s.profiling { std.perf.now_ns() } else { 0 }
+            check_status("upload host expert up", Driver.transfer(s.api.upload, u, up, a))?
+            count_upload(mut s)
+            check_status("upload host expert down", Driver.transfer(s.api.upload, d, down, b))?
+            count_upload(mut s)
+            if s.profiling { s.counts.device_ns += std.perf.now_ns() - start }
+        }
+    }
+    leave(s, move outcome)?
+    s.counts.fetches += 1
+    s.counts.bytes += a+b
+    record_slot(mut p.book, slot, expert)
+}

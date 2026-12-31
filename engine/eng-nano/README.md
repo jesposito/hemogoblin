@@ -29,6 +29,21 @@ Recording defaults to off. Each expert layer adds a block number and its chosen 
 Use `st.routes.trace()` for the ordered choices or `st.routes.histogram()` for counts.
 Cloning the state copies its trace. Resetting the inference caches leaves the trace intact.
 
+## Forgetting a CPU sequence
+
+Call `st.bytes()` before `st.wipe()` to count the live recurrent matrices,
+convolution histories, BF16 keys and values and FP8 index keys. The count
+excludes allocation slack, scratch and optional route traces. An empty state
+still owns its fixed-size recurrent buffers. Drop the state after wiping
+to release those allocations, or reuse it from position zero.
+
+`wipe()` overwrites the live data and clears the sequence's recorded routes.
+It also overwrites the current activations and expert choices. Recording
+keeps its on/off setting. Call it before dropping or resetting a chat.
+Independent forks, earlier exports, caller-owned logits and memory already
+released during growth or reset are outside its reach. Learned loading
+statistics belong to the service and outlive any single sequence.
+
 ## Parity
 
 From the workspace root, after regenerating both synthetic references as described in models/ref-nano and models/ref-nano-quant, run

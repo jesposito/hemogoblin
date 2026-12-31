@@ -30,3 +30,15 @@ test "gather copies every move to its place, up then down per expert, with one w
         gather([up, down], [], 4)
     }
 }
+
+test "ahead accepts any slice, aligned or not, and changes no byte" {
+    provide { std.sys.Host, std.Unsafe, Memory } {
+        let bytes: Vec<u8> = Vec.filled(3 * BLOCK + 17, 7u8)
+        ahead(bytes)
+        ahead(bytes[5..BLOCK + 9])
+        ahead(bytes[0..0])
+        // The kernel refuses an address that is not page aligned, so 0 proves the rounding.
+        assert advised(bytes[5..BLOCK + 9]) == 0 && advised(bytes) == 0
+        for b in bytes { assert b == 7 }
+    }
+}

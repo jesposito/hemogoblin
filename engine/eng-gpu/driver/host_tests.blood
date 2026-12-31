@@ -1,0 +1,108 @@
+namespace eng_gpu
+
+test "host tier enforces the memory reserve, bounds and owner generation" {
+    assert host_room(5859375, 0)
+    assert !host_room(5859375, 1)
+    assert host_room(5859376, 1024)
+    assert !host_room(5859376, 1025)
+    assert !host_room(5859376, std.u64.MAX)
+    let r = HostRegion { owner: 7, ticket: 1, pin: 4096, start: 4096, size: 8192 }
+    let other = r
+    assert host_matches(r, other)
+    other.ticket = 2
+    assert !host_matches(r, other)
+    other.ticket = 1
+    other.owner = 8
+    assert !host_matches(r, other)
+    assert !host_contains(HostRegion {}, 0, 1)
+    assert host_contains(r, 4096, 8192) && host_contains(r, 12287, 1)
+    assert !host_contains(r, 4095, 1) && !host_contains(r, 12287, 2)
+    let part = r
+    part.start = 16384
+    assert tier_pair(r,[part],16384,32,16416,8)
+    assert !tier_pair(r,[part],4096,32,16416,8)
+    assert !tier_pair(r,[part],16382,32,16416,8)
+    assert !host_contains(r, std.u64.MAX, 2)
+    assert !host_contains(r, 4096, std.u64.MAX)
+}
+
+test "host tiers resolve independent roots and budget every piece" {
+    let a = HostRegion { owner: 7, ticket: 1, pin: 4096, start: 4096, size: 4096 }
+    let b = a
+    b.ticket = 2
+    let live = [HostTier { root: a, remaining: 0 }, HostTier { root: b, remaining: 65536 }]
+    assert host_index(live,a)? == 0
+    assert host_index(live,b)? == 1
+    assert (try host_index(live[1..],a)).is_err()
+    assert host_budget(live[1].remaining,65536)? == 0
+    assert (try host_budget(live[0].remaining,1)).is_err()
+    assert (try host_budget(live[1].remaining,std.u64.MAX)).is_err()
+}
+
+test "gpu host tier copies expert pairs and rejects stale or invalid ranges" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Driver, std.Unsafe } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        assert (try s.grow_tier(4096)).is_err()
+        let off = s.open_tier()?
+        assert off.address() == 0 && off.len() == 0
+        s.close_tier(off)?
+        assert (try s.open_tier(std.u64.MAX)) is .Err(_)
+        let p = expert_pool(mut s, 4, 2, 64, 32, 8, 0)?
+        assert (try s.open_tier(1048576, 1048575)).is_err()
+        let r = s.open_tier(1048576, 2097152)?
+        assert r.address()%4096 == 0 && r.len()%4096 == 0 && r.len() <= 1048576
+        let other = s.open_tier(1048576, 2097152)?
+        assert (try s.grow_tier(4096)).is_err()
+        assert (try s.grow_tier(1048577, other)).is_err()
+        let extra = s.grow_tier(1048576, other)?
+        assert (try s.grow_tier(4096, other)).is_err()
+        let (a,b) = p.strides()
+        let up = Vec.filled(a,13u8)
+        let down = Vec.filled(b,42u8)
+        let u = r.address() + 32
+        let d = r.address() + r.len() - b
+        let _ = Driver.stage(u, up, a)
+        let _ = Driver.stage(d, down, b)
+        s.profile(true)
+        p.load_host(mut s, 1, 2, r, u, d)?
+        assert s.stats().uploads == 2 && s.stats().fetches == 1 && s.stats().bytes == a+b
+        assert (try p.load_host(mut s, 1, 3, r, u, d+1)) is .Err(_)
+        assert (try p.load_host(mut s, 1, 3, r, u, u+1)) is .Err(_)
+        assert p.slot(2) == .Some(1)
+        assert s.download_bytes(p.up.data.offset()+a,a)? == up
+        assert s.download_bytes(p.down.data.offset()+b,b)? == down
+        let piece = s.grow_tier(1048576, r)?
+        assert (try s.grow_tier(std.u64.MAX)).is_err()
+        let x = piece.address()
+        let _ = Driver.stage(x,up,a)
+        let _ = Driver.stage(x+a,down,b)
+        assert (try s.close_tier(piece)).is_err()
+        assert (try p.load_host(mut s,0,3,r,u,x+a)).is_err()
+        p.load_host(mut s,0,3,r,x,x+a)?
+        assert s.download_bytes(p.up.data.offset(),a)? == up
+        assert s.download_bytes(p.down.data.offset(),b)? == down
+        let y = extra.address()
+        let _ = Driver.stage(y,up,a)
+        let _ = Driver.stage(y+a,down,b)
+        assert (try p.load_host(mut s,0,1,r,y,y+a)).is_err()
+        assert (try p.load_host(mut s,0,1,other,u,d)).is_err()
+        assert (try p.load_host(mut s,0,1,other,x,x+a)).is_err()
+        assert p.slot(3) == .Some(0)
+        s.close_tier(r)?
+        assert (try s.grow_tier(4096,r)).is_err()
+        assert (try p.load_host(mut s,0,1,r,u,d)).is_err()
+        p.load_host(mut s,0,1,other,y,y+a)?
+        assert p.slot(1) == .Some(0)
+        assert s.download_bytes(p.down.data.offset(),b)? == down
+        s.close_tier(other)?
+        let next = s.open_tier(1048576)?
+        assert next.len() >= a+b
+        let more = s.grow_tier(1048576)?
+        assert more.len() >= a+b
+        assert (try s.close_tier(r)) is .Err(_)
+        assert (try p.load_host(mut s, 1, 3, r, u, d)) is .Err(_)
+        assert p.slot(2) == .Some(1)
+    }
+}

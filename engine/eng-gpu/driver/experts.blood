@@ -120,6 +120,8 @@ pub fn ExpertPool.fetched(p: ExpertPool) -> u64 { p.book.fetched }
 pub fn ExpertPool.evicted(p: ExpertPool) -> u64 { p.book.evicted }
 
 priv fn check_pool(p: ExpertPool, s: Session) fails { Error } {
+    outside_capture(s)?
+    if s.gathering { fail Error { message: "expert gather pending" } }
     if p.gate is .Some(g) {
         if !s.owns(g.data) { fail Error { message: "inactive expert gate" } }
     }
@@ -226,21 +228,25 @@ pub fn ExpertPool.cancel(mut p: ExpertPool, slot: u64) fails { Error } {
 priv fn warm_bank(p: ExpertPool, mut s: Session, slots: [u64], role: u64, src: [u8], stride: u64)
     needs { Driver, std.Unsafe } fails { Error } {
     if src.len() % stride != 0 || src.len() / stride != p.experts() { fail Error { message: "wrong expert bank length" } }
-    s.begin_upload(src)?
-    errdefer { s.batch = Transfers {} }
+    let joined = s.batch.base != 0
+    if !joined { s.begin_upload(src)? }
+    errdefer { if !joined { s.batch = Transfers {} } }
     for slot in slots {
         let start = reserved_id(p.book, slot)? * stride
         s.upload_bytes(p.destination(slot, role)?, src[start..start + stride])?
     }
-    s.finish_upload(src)?
+    if !joined { s.finish_upload(src)? }
 }
 
 /// Prewarm from complete mapped banks, sorting the selected copies by file
-/// offset in each bank. A failed batch leaves all prior residents intact.
+/// offset in each bank. A failed batch leaves all prior residents intact. While a model's
+/// upload is open the copies join it, and its owner sends them with the rest of the weights.
+/// The slots count as filled at once, so after any failure of that upload drop the whole region
+/// and this pool with it.
 pub fn ExpertPool.prewarm(mut p: ExpertPool, mut s: Session, ids: [u32], up: [u8], down: [u8], gate: [u8] = [])
     needs { Driver, std.Unsafe } fails { Error } {
     check_pool(p, s)?
-    if p.book.filling != 0 || s.batch.base != 0 { fail Error { message: "another upload is pending" } }
+    if p.book.filling != 0 { fail Error { message: "another upload is pending" } }
     let slots: Vec<u64> = []
     errdefer {
         for slot in 0..p.slots { if p.book.pending[slot] != MISS { let _ = try p.cancel(slot) } }

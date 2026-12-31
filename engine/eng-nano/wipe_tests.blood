@@ -1,0 +1,41 @@
+namespace nano
+
+priv fn all_zero(row: [f32]) -> bool {
+    for x in row { if x.to_bits() != 0 { return false } }
+    true
+}
+
+test "wipe zeroes the sequence and scratch, preserves forks and replays as fresh" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(root) = fixture()? else { std.test.skip("missing Nano fixture"); return }
+        let ids = tokens(root)?
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = bind(arch.describe(file.metadata()?, file.tensors())?, File { bytes: file.bytes() })?
+        let st = State.new(m)?
+        let c = m.layout.shape
+        let fixed = m.layout.gdp_slots * (3 * c.channels() + c.heads * c.dk * c.dv) * 4
+        let per_token = m.layout.sparse_slots * (4 * m.layout.head_size + m.layout.index_size)
+        assert fixed > 0 && per_token > 0 && st.bytes() == fixed
+        st.routes.on = true
+        let expected = m.prefill(mut st, ids, 2)?
+        let full = fixed + ids.len() * per_token
+        assert st.bytes() == full && st.routes.len() > 0 && !all_zero(st.streams)
+        assert !all_zero(st.memories[0].state) && !all_zero(st.memories[0].history)
+        let fork = st.clone()
+        st.wipe()
+        assert st.len() == 0 && st.bytes() == fixed && st.cache.bytes() == 0
+        assert st.routes.len() == 0 && st.routes.on && st.moe.order.is_empty()
+        assert fork.bytes() == full && fork.len() == ids.len() && fork.routes.len() > 0
+        assert !all_zero(fork.streams)
+        for memory in st.memories { assert all_zero(memory.history) && all_zero(memory.state) }
+        assert all_zero(st.scratch.proj) && all_zero(st.scratch.conv)
+        assert all_zero(st.scratch.heads) && all_zero(st.scratch.gated)
+        assert all_zero(st.streams) && all_zero(st.mixed) && all_zero(st.input)
+        assert all_zero(st.shortcut) && all_zero(st.out) && all_zero(st.dense)
+        st.wipe()
+        let got = m.prefill(mut st, ids, 2)?
+        for i in 0..got.len() { assert got[i].to_bits() == expected[i].to_bits() }
+        assert st.routes.trace() == fork.routes.trace()
+    }
+}

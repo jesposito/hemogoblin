@@ -1,0 +1,71 @@
+namespace q4_ple_gpu
+
+/// Host-owned conversation state. It outlives the session and can be
+/// borrowed for several restores until the caller wipes it.
+pub struct Saved {
+    priv history: Vec<u32>,
+    priv context: q4_ple.Context,
+    priv oldest: u64,
+    priv fresh: bool,
+    priv wiped: bool = false,
+}
+
+priv fn payload(words: u64) -> u64 {
+    words * 4 + std.mem.size_of<q4_ple.Context>() + std.mem.size_of<u64>() + std.mem.size_of<bool>()
+}
+
+pub fn State.saved_bytes(state: State) -> u64 { payload(state.history.len()) }
+pub fn Saved.bytes(saved: Saved) -> u64 { payload(saved.history.len()) }
+
+pub fn State.save(state: State, mut s: eng_gpu.Session) -> Saved
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if state.pending != 0 || !s.owns(state.history) {
+        fail eng_gpu.Error { message: "cannot save PLE during verification or from another session" }
+    }
+    // reset() leaves the card allocation untouched. A fresh conversation
+    // must never export the previous occupant's rows.
+    let history = if state.fresh { Vec.filled(state.history.len(), 0u32) }
+        else { s.download_u32(state.history.offset(), state.history.len())? }
+    Saved { history, context: state.context, oldest: state.oldest, fresh: state.fresh }
+}
+
+/// Check all host-side constraints before the caller writes any layer.
+pub fn State.validate(state: State, saved: Saved) fails { eng_gpu.Error } {
+    if state.pending != 0 || saved.wiped || saved.history.len() != state.history.len() || saved.oldest >= 9 {
+        fail eng_gpu.Error { message: "invalid PLE snapshot or pending verification" }
+    }
+}
+
+pub fn State.restore(mut state: State, mut s: eng_gpu.Session, saved: Saved)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    state.validate(saved)?
+    if !s.owns(state.history) { fail eng_gpu.Error { message: "wrong PLE session" } }
+    s.upload_u32(state.history.offset(), saved.history)?
+    state.context = saved.context
+    state.oldest = saved.oldest
+    state.fresh = saved.fresh
+    clear_ids(mut state)
+    hints_clear(mut state.hints)
+    state.advised = .None
+}
+
+/// Ignore ring rotation, comparing the rows from oldest to newest.
+pub fn Saved.same(a: Saved, b: Saved) -> bool {
+    if a.wiped != b.wiped || a.fresh != b.fresh || !a.context.same(b.context) ||
+        a.history.len() != b.history.len() { return false }
+    let width = a.history.len() / 9
+    for r in 0..9 {
+        let left = (a.oldest + r) % 9 * width
+        let right = (b.oldest + r) % 9 * width
+        if a.history[left..left + width] != b.history[right..right + width] { return false }
+    }
+    true
+}
+
+pub fn Saved.wipe(mut saved: Saved) {
+    std.mem.volatile_zero_slice(mut saved.history)
+    saved.context = q4_ple.Context.new()
+    saved.oldest = 0
+    saved.fresh = true
+    saved.wiped = true
+}

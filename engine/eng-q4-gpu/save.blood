@@ -1,0 +1,74 @@
+/// A conversation's state in host memory, to continue it after its model left the card.
+namespace q4_gpu
+
+/// Everything `State` knows about its tokens. It holds no device memory, so it outlives the
+/// session. It cannot tell which weights made it: the caller must keep that with it.
+pub struct Snapshot {
+    priv dense: Vec<u64>,
+    /// The marks the conversation reached back to; they stay good after `restore`.
+    priv live: Vec<u64>,
+    priv recurrent: recurrent_gpu.Snapshot,
+    priv indexed: q4_attn_gpu.Snapshot,
+    priv ple: q4_ple_gpu.Saved,
+    priv wiped: bool = false,
+}
+
+pub fn Snapshot.bytes(saved: Snapshot) -> u64 {
+    8 * (saved.dense.len() + saved.live.len()) + saved.recurrent.bytes() + saved.indexed.bytes() + saved.ple.bytes()
+}
+
+/// Whether both hold the same tokens' state, bit for bit. Batch sizes and room for more tokens
+/// do not count.
+pub fn Snapshot.same(saved: Snapshot, other: Snapshot) -> bool {
+    saved.wiped == other.wiped && saved.dense == other.dense && saved.recurrent.same(other.recurrent)
+        && saved.indexed.same(other.indexed) && saved.ple.same(other.ple)
+}
+
+/// Overwrites the contents with zeros. `restore` refuses the snapshot from then on.
+pub fn Snapshot.wipe(mut saved: Snapshot) {
+    saved.recurrent.wipe()
+    saved.indexed.wipe()
+    saved.ple.wipe()
+    saved.wiped = true
+}
+
+/// Bytes `save` would return now.
+pub fn State.save_bytes(st: State) -> u64 {
+    8 * (st.dense.len() + st.live.len()) + st.recurrent.snapshot_bytes(0) + st.indexed.snapshot_bytes(0) + st.ple.saved_bytes()
+}
+
+// The attention cache does not know of a pending verification, so it is refused here for all.
+priv fn settled(st: State) fails { eng_gpu.Error } {
+    if st.pending != 0 { fail fault("a verified batch still waits for keep") }
+    if !st.device { fail fault("attention on the host cannot be saved") }
+}
+
+/// Copies the conversation to host memory and changes nothing.
+pub fn State.save(st: State, mut s: eng_gpu.Session) -> Snapshot needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    settled(st)?
+    Snapshot { dense: st.dense.clone(), live: st.live.clone(), recurrent: st.recurrent.snapshot(mut s, 0)?, indexed: st.indexed.snapshot(mut s, 0)?, ple: st.ple.save(mut s)? }
+}
+
+/// Fails if `restore` would refuse `saved`: another model shape, loop or cache format, more
+/// tokens than fit, a wiped snapshot, or a verification still pending.
+pub fn State.validate(st: State, saved: Snapshot) fails { eng_gpu.Error } {
+    settled(st)?
+    if saved.wiped || saved.dense != st.dense { fail fault("the snapshot is wiped or from another model or loop") }
+    st.recurrent.validate(0, saved.recurrent)?
+    st.indexed.validate(0, saved.indexed)?
+    st.ple.validate(saved.ple)?
+}
+
+/// Replaces the conversation with the saved one. A refused snapshot leaves the present one as it
+/// was. If a copy fails after that, the state is empty and the prompt must be read again.
+pub fn State.restore(mut st: State, mut s: eng_gpu.Session, saved: Snapshot) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    st.validate(saved)?
+    let done: Result<(), eng_gpu.Error> = try {
+        st.recurrent.restore(mut s, 0, saved.recurrent)?
+        st.indexed.restore(mut s, 0, saved.indexed)?
+        st.ple.restore(mut s, saved.ple)?
+    }
+    if done.is_err() { st.reset()? }
+    done?
+    st.live = saved.live.clone()
+}

@@ -1,0 +1,98 @@
+namespace eng_gpu
+
+test "exchange victims exclude spares and every hit this round" {
+    let b = ExpertBook.new(8,4)?
+    assert victim_index(b) == .None
+    b.place(0,4)?
+    b.place(2,5)?
+    b.place(3,6)?
+    assert victim_index(b) == .None
+    b.touch([4,5])
+    assert b.coldest() == 1 && victim_index(b) == .Some(3)
+    b.touch([4])
+    assert victim_index(b) == .Some(3)
+    b.touch([6])
+    assert victim_index(b) == .Some(2)
+    b.touch([4,5,6])
+    assert victim_index(b) == .None
+}
+
+test "exchange ranges are disjoint across roles and inside the selected tier" {
+    let t = HostTier { root: HostRegion { owner: 1, ticket: 1, pin: 4096, start: 4096, size: 4096 }, remaining: 0 }
+    let a = [4096u64,4160u64,4224u64]
+    let b = [4288u64,4352u64,4416u64]
+    let n = [64u64,64u64,64u64]
+    assert (try check_exchange(t,a,b,n)) is .Ok(_)
+    assert (try check_exchange(t,a,[4287,4352,4416],n)).is_err()
+    assert (try check_exchange(t,a,[4288,4352,4353],n)).is_err()
+    assert (try check_exchange(t,b,[4096,4160,8192],n)).is_err()
+    assert (try check_exchange(t,b,[4096,4160,std.u64.MAX],n)).is_err()
+    assert (try check_exchange(t,b,[4096,4160],n)).is_err()
+    assert (try check_exchange(t,b,a,[64,64,0])).is_err()
+    assert (try check_exchange(t,[4096,4160,0],[4224,4288,0],[64,64,0])) is .Ok(_)
+}
+
+priv fn exercise_exchange(mut s: Session, r: HostRegion, extra: HostRegion, gated: bool)
+    needs { Driver, std.Unsafe, std.test.Asserts } fails { Error } {
+    let gate: Option<u64> = if gated { .Some(1) } else { .None }
+    let p = expert_pool(mut s,5,2,64,32,8,0,gate)?
+    let (a,b) = p.strides()
+    let g: u64 = if gated { 4096 } else { 0 }
+    let u = Vec.filled(a,11u8)
+    let d = Vec.filled(b,12u8)
+    let h = Vec.filled(g,13u8)
+    let src = r.address()
+    let dst = extra.address()
+    let from = [src,src+a,if gated { src+a+b } else { 0u64 }]
+    let out = [dst,dst+a,if gated { dst+a+b } else { 0u64 }]
+    s.write_host(r,src,Vec.filled(a,21u8))?
+    s.write_host(r,src+a,Vec.filled(b,22u8))?
+    if gated { s.write_host(r,src+a+b,Vec.filled(g,23u8))? }
+    assert (try s.write_host(r,src+r.len()-1,u)).is_err()
+    p.load(mut s,0,2,u,d,h)?
+    p.touch([2])
+    assert (try p.exchange(mut s,1,0,3,r,out,from)).is_err()
+    p.touch([3])
+    assert p.victim() == .Some(0)
+    assert (try p.exchange(mut s,0,1,3,r,out,from)).is_err()
+    assert (try p.exchange(mut s,1,0,3,r,from,from)).is_err()
+    let table = p.device_table(mut s)?
+    for fault in 1..3 {
+        assert (try exchange_one(mut p,mut s,1,0,3,r,out,from,fault)).is_err()
+        assert p.held(0) == .Some(2) && p.held(1) == .None
+        assert p.fetched() == 1 && p.evicted() == 0
+        assert s.download_u32(table.offset(),5)? == [MISS,MISS,0,MISS,MISS]
+        assert s.download_bytes(p.up.data.offset(),a)? == u
+        assert s.download_bytes(p.down.data.offset(),b)? == d
+    }
+    let before = s.stats()
+    p.exchange(mut s,1,0,3,r,out,from)?
+    let after = s.stats()
+    let copies: u64 = if gated { 3 } else { 2 }
+    assert after.bytes == before.bytes+a+b+g
+    assert after.uploads == before.uploads+copies && after.downloads == before.downloads+copies
+    assert p.fetched() == 2 && p.evicted() == 1 && p.held(0) == .None
+    let _ = p.device_table(mut s)?
+    assert s.download_u32(table.offset(),5)? == [MISS,MISS,MISS,1,MISS]
+    assert s.download_bytes(p.up.data.offset()+a,a)? == Vec.filled(a,21u8)
+    assert s.download_bytes(p.down.data.offset()+b,b)? == Vec.filled(b,22u8)
+    if p.gate is .Some(m) { assert s.download_bytes(m.data.offset()+g,g)? == Vec.filled(g,23u8) }
+    p.touch([2])
+    p.exchange(mut s,0,1,2,r,from,out)?
+    assert s.download_bytes(p.up.data.offset(),a)? == u
+    assert s.download_bytes(p.down.data.offset(),b)? == d
+    if p.gate is .Some(m) { assert s.download_bytes(m.data.offset(),g)? == h }
+}
+
+test "gpu exchange preserves both experts on a failed copy and swaps gated pools" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Driver, std.Unsafe } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let r = s.open_tier(65536)?
+        let extra = s.grow_tier(65536,r)?
+        exercise_exchange(mut s,r,extra,false)?
+        exercise_exchange(mut s,r,extra,true)?
+        s.close_tier(r)?
+    }
+}

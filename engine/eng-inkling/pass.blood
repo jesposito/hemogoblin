@@ -1,0 +1,442 @@
+/// The forward pass over a sequence's keys, values and convolution inputs. The order of every sum
+/// follows llama.cpp's CPU build (https://github.com/ggml-org/llama.cpp, MIT) at 4066b9d.
+namespace inkling
+
+/// What one visit of a layer keeps. A looped layer has one for each pass.
+priv struct Slot {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// The last `taps - 1` inputs of the key, value, attention and feed-forward convolutions.
+    past: Vec<Vec<f32>>,
+}
+
+/// One sequence. Every layer keeps all its keys and values, the windowed ones too.
+pub struct State { priv slots: Vec<Slot>, priv len: u64 }
+
+pub fn State.new(m: Model) -> State {
+    let c = m.config
+    let slots: Vec<Slot> = []
+    for _ in 0..m.layers.len() + (c.passes - 1) * (c.end - c.start) {
+        let past: Vec<Vec<f32>> = []
+        for channels in [c.kv_heads * c.head, c.kv_heads * c.head, c.embed, c.embed] { past.push(Vec.filled((c.taps - 1) * channels, 0.0f32)) }
+        slots.push(Slot { k: [], v: [], past })
+    }
+    State { slots, len: 0 }
+}
+
+pub fn State.len(st: State) -> u64 { st.len }
+
+pub fn State.bytes(st: State) -> u64 {
+    let n: u64 = 0
+    for s in st.slots {
+        n += 4 * (s.k.len() + s.v.len())
+        for p in s.past { n += 4 * p.len() }
+    }
+    n
+}
+
+/// Zeroes everything the sequence left and starts it over.
+pub fn State.wipe(mut st: State) {
+    for i in 0..st.slots.len() {
+        std.mem.volatile_zero_slice(mut st.slots[i].k)
+        std.mem.volatile_zero_slice(mut st.slots[i].v)
+        st.slots[i].k.clear()
+        st.slots[i].v.clear()
+        for j in 0..st.slots[i].past.len() { std.mem.volatile_zero_slice(mut st.slots[i].past[j]) }
+    }
+    st.len = 0
+}
+
+/// Named intermediate rows, kept only when a test asks. The names are llama.cpp's.
+priv struct Trace { on: bool, stages: Vec<Stage> }
+priv struct Stage { name: str, rows: Vec<f32> }
+
+priv fn Trace.add(mut t: Trace, name: str, slot: u64, x: [f32]) {
+    if t.on { t.stages.push(Stage { name: "$name-$slot", rows: x.to_vec() }) }
+}
+
+/// `ggml_vec_dot_f32`: whole tiles of 32, then groups of four without fusing, then the rest fused.
+priv fn dot_row(a: [f32], b: [f32]) -> f32 {
+    let tiles = a.len() / 32 * 32
+    let sum = forward.dot_ggml(a[0..tiles], b[0..tiles])
+    for i in tiles..a.len() { sum = if i < a.len() / 4 * 4 { sum + a[i] * b[i] } else { a[i].fma(b[i], sum) } }
+    sum
+}
+
+/// llama.cpp's matrix kernel for two or more columns and a multiple of four rows: one 8-lane sum.
+priv fn dot_tile(a: [f32], b: [f32]) -> f32 {
+    let s: [f32; 8] = [0.0; 8]
+    for i in 0..a.len() { s[i % 8] = a[i].fma(b[i], s[i % 8]) }
+    ((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))
+}
+
+priv fn normed(x: [f32], gain: [f32], eps: f32) -> Vec<f32> {
+    let n = gain.len()
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() / n { forward.rms_norm(x[i * n..(i + 1) * n], gain, eps, mut out[i * n..(i + 1) * n]) }
+    out
+}
+
+/// `w` times each token of `x`, in the sum order of a call with that many tokens.
+priv fn times(w: quant.Matrix, x: [f32], workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cols = w.inputs()
+    let rows = w.outputs()
+    let n = x.len() / cols
+    let out = Vec.filled(n * rows, 0.0f32)
+    for t in 0..n { forward.apply(w.over(n), x[t * cols..(t + 1) * cols], 0, mut out[t * rows..(t + 1) * rows], workers) }
+    out
+}
+
+/// Shortens each `n` wide run of `x` to a length of at most `limit`.
+priv fn clip(mut x: [f32], n: u64, limit: f32) {
+    for i in 0..x.len() / n {
+        let sum: f64 = 0.0
+        for j in i * n..(i + 1) * n { sum += (x[j] * x[j]).to_f64() }
+        let scale = 1.0f32 / std.f32.max(sum.to_f32().sqrt(), limit)
+        for j in i * n..(i + 1) * n { x[j] = x[j] * scale * limit }
+    }
+}
+
+/// Softmax of a row nobody padded: whole groups of eight as `forward.softmax_ggml` has them, and the
+/// rest one by one with the C library's `exp`, as `ggml_vec_soft_max_f32` ends.
+priv fn softmax_short(mut x: [f32]) {
+    let max = std.f32.NEG_INFINITY
+    for v in x { max = std.f32.max(max, v) }
+    let sum: f64 = 0.0
+    let whole = x.len() / 8 * 8
+    for g in 0..whole / 8 {
+        let s: [f32; 8] = [0.0; 8]
+        for j in 0..8 {
+            x[g * 8 + j] = forward.exp_ggml(x[g * 8 + j] - max)
+            s[j] = x[g * 8 + j]
+        }
+        sum += (((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))).to_f64()
+    }
+    for i in whole..x.len() {
+        x[i] = forward.exp_arm(x[i] - max)
+        sum += x[i].to_f64()
+    }
+    let share = (1.0f64 / sum).to_f32()
+    for i in 0..x.len() { x[i] *= share }
+}
+
+/// Attention over depth: each query's mix of the earlier blocks and `cur`. `blocks` are normed,
+/// oldest first; the newest comes first in the sum and `cur` last. One result a query.
+priv fn mix(blocks: [Vec<f32>], cur: [f32], queries: [f32], e: u64) -> Vec<Vec<f32>> {
+    let own = normed(cur, Vec.filled(e, 1.0f32), 0.000001)
+    let m = blocks.len() + 1
+    let asked = queries.len() / e
+    let shrink = 1.0f32 / e.to_f32().sqrt()
+    let out: Vec<Vec<f32>> = []
+    for _ in 0..asked { out.push(Vec.filled(cur.len(), 0.0f32)) }
+    let score = Vec.filled(m, 0.0f32)
+    let column = Vec.filled(m, 0.0f32)
+    for t in 0..cur.len() / e {
+        for q in 0..asked {
+            let query = queries[q * e..(q + 1) * e]
+            for i in 0..m {
+                let row = if i + 1 == m { own[t * e..(t + 1) * e] } else { blocks[m - 2 - i][t * e..(t + 1) * e] }
+                score[i] = (if asked >= 2 && m % 4 == 0 { dot_tile(row, query) } else { dot_row(row, query) }) * shrink
+            }
+            softmax_short(mut score)
+            for j in 0..e {
+                for i in 0..m { column[i] = if i + 1 == m { own[t * e + j] } else { blocks[m - 2 - i][t * e + j] } }
+                out[q][t * e + j] = if asked % 4 == 0 { dot_tile(score, column) } else { dot_row(score, column) }
+            }
+        }
+    }
+    out
+}
+
+/// A causal convolution over the last few inputs of each channel, plus the input itself. `extra`
+/// adds taps for each token and head on top of the learned ones. `past` moves on by the call.
+priv fn convolve(x: [f32], w: [f32], taps: u64, extra: [f32], heads: u64, mut past: Vec<f32>) -> Vec<f32> {
+    let channels = w.len() / taps
+    let n = x.len() / channels
+    let all = past.clone()
+    for v in x { all.push(v) }
+    let out = Vec.filled(x.len(), 0.0f32)
+    let scale = 1.0f32 / ((if extra.is_empty() { taps } else { 2 * taps }) + 1).to_f32().sqrt()
+    for t in 0..n {
+        for c in 0..channels {
+            let sum: f32 = 0.0
+            for i in 0..taps { sum += all[(t + i) * channels + c] * w[c * taps + i] }
+            if !extra.is_empty() {
+                let at = (t * heads + c / (channels / heads)) * taps
+                for lag in 0..taps { sum += all[(t + taps - 1 - lag) * channels + c] * extra[at + lag] }
+            }
+            out[t * channels + c] = (x[t * channels + c] + sum) * scale
+        }
+    }
+    for i in 0..past.len() { past[i] = all[n * channels + i] }
+    out
+}
+
+/// Turns a looped layer's input into `(1 - forget) * x + gain * message`, both gates read from the two.
+priv fn steer(g: Control, x: [f32], message: [f32], e: u64, workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let ones = Vec.filled(e, 1.0f32)
+    let a = normed(x, ones, 0.000001)
+    let b = normed(message, ones, 0.000001)
+    let both: Vec<f32> = Vec.with_capacity(2 * x.len())
+    for t in 0..x.len() / e {
+        for j in t * e..(t + 1) * e { both.push(a[j]) }
+        for j in t * e..(t + 1) * e { both.push(b[j]) }
+    }
+    let low = times(g.down, both, workers)
+    let gain = times(g.gain, low, workers)
+    let forget = times(g.forget, low, workers)
+    let out = Vec.filled(x.len(), 0.0f32)
+    for j in 0..x.len() { out[j] = (x[j] - forward.tanh_c(forget[j]) * x[j]) + forward.tanh_c(gain[j]) * message[j] }
+    out
+}
+
+/// What the heads of one call read.
+priv struct Heads { q: Vec<f32>, r: Vec<f32>, sink: Vec<f32>, new: u64 }
+
+/// One query head. The score of a cell is `q . k / sqrt(head)` plus the bias of its distance less
+/// the head's sink, against a sink of zero. The first cell is a multiple of 32 so that every cell
+/// keeps the lane llama.cpp sums it in.
+priv fn attend_one(c: Config, l: Layer, h: Heads, keys: [f32], values: [f32], i: u64, mut out: [f32]) {
+    let d = c.head
+    let kv = d * c.kv_heads
+    let end = keys.len() / kv - h.new + i / c.heads + 1
+    let from = if l.windowed && end > c.window { end - c.window } else { 0 }
+    let start = from / 32 * 32
+    let at = i % c.heads / (c.heads / c.kv_heads) * d
+    let q = h.q[i * d..(i + 1) * d]
+    let r = h.r[i * c.relative..(i + 1) * c.relative]
+    let extent = l.rel_bias.len() / c.relative
+    let tiled = c.heads >= 2 && (extent + 1) % 4 == 0
+    let scale = 1.0f32 / d.to_f32().sqrt()
+    let p = Vec.filled(end - start, std.f32.NEG_INFINITY)
+    let max: f32 = 0.0
+    for t in from..end {
+        let away = end - 1 - t
+        let bias: f32 = 0.0
+        if away < extent {
+            let row = l.rel_bias[away * c.relative..(away + 1) * c.relative]
+            bias = if tiled { dot_tile(row, r) } else { dot_row(row, r) }
+        }
+        let score = forward.dot_ggml(keys[t * kv + at..t * kv + at + d], q) * scale + (bias - h.sink[i])
+        p[t - start] = score
+        max = std.f32.max(max, score)
+    }
+    let sum: f64 = 0.0
+    let g: u64 = 0
+    while g < p.len() {
+        let s: [f32; 8] = [0.0; 8]
+        for j in 0..std.num.min(8, p.len() - g) {
+            p[g + j] = forward.exp_ggml(p[g + j] - max)
+            s[j] = p[g + j]
+        }
+        sum += (((s[0] + s[4]) + (s[2] + s[6])) + ((s[1] + s[5]) + (s[3] + s[7]))).to_f64()
+        g += 8
+    }
+    sum += forward.exp_arm(0.0f32 - max).to_f64()
+    let share = (1.0f64 / sum).to_f32()
+    for j in 0..p.len() { p[j] *= share }
+    let lanes: u64 = if h.new >= 2 && d % 4 == 0 { 8 } else { 32 }
+    let acc = Vec.filled(lanes * d, 0.0f32)
+    forward.blend_ggml(p, values[start * kv..values.len()], kv, at, lanes, mut acc, mut out)
+}
+
+priv fn attention(m: Model, l: Layer, input: [Vec<f32>], first: u64, mut slot: Slot, index: u64, workers: u64, mut trace: Trace) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let c = m.config
+    let d = c.head
+    let n = input[0].len() / c.embed
+    let q = times(l.q, input[0], workers)
+    let k_taps: Vec<f32> = if l.windowed { [] } else { times(m.taps[l.taps], input[1], workers) }
+    let v_taps: Vec<f32> = if l.windowed { [] } else { times(m.taps[l.taps + 1], input[2], workers) }
+    let k = convolve(times(l.k, input[1], workers), l.k_conv, c.taps, k_taps, c.kv_heads, mut slot.past[0])
+    let v = convolve(times(l.v, input[2], workers), l.v_conv, c.taps, v_taps, c.kv_heads, mut slot.past[1])
+    let r = times(l.rel, input[0], workers)
+    for j in 0..q.len() { q[j] *= l.q_clip[j % l.q_clip.len()] }
+    for j in 0..r.len() { r[j] *= l.rel_clip[j % l.rel_clip.len()] }
+    clip(mut q, d, c.qk_clip)
+    clip(mut k, d, c.qk_clip)
+    clip(mut r, c.relative, c.relative_clip)
+    v = normed(v, Vec.filled(d, 1.0f32), c.eps)
+    if !l.windowed {
+        for t in 0..n {
+            let far = std.f32.max((first + t + 1).to_f32() * (1.0f32 / c.floor.to_f32()), 1.0f32)
+            let grow = forward.log_arm(far).fma(c.alpha, 1.0f32)
+            for j in t * c.heads * d..(t + 1) * c.heads * d { q[j] *= grow }
+            for j in t * c.heads * c.relative..(t + 1) * c.heads * c.relative { r[j] *= grow }
+        }
+    }
+    trace.add("Qcur", index, q)
+    trace.add("Kcur", index, k)
+    trace.add("Vcur", index, v)
+    trace.add("Rcur", index, r)
+    slot.k.append_copy(k)
+    slot.v.append_copy(v)
+    let h = Heads { q, r, sink: times(l.sink, input[0], workers), new: n }
+    let keys = slot.k.view_of()
+    let values = slot.v.view_of()
+    let out = Vec.filled(n * c.heads * d, 0.0f32)
+    if workers <= 1 {
+        for i in 0..n * c.heads { attend_one(c, l, h, keys, values, i, mut out[i * d..(i + 1) * d]) }
+    } else {
+        std.tasks.par_for_chunks_mut(mut out, d, |i: u64, mut row: [f32]| -> () { attend_one(c, l, h, keys, values, i, mut row) })
+    }
+    trace.add("kqv_out", index, out)
+    let gate = times(l.gate, input[0], workers)
+    for j in 0..out.len() { out[j] = out[j] * forward.sigmoid_ggml(gate[j]) }
+    convolve(times(l.output, out, workers), l.attn_conv, c.taps, [], 1, mut slot.past[2])
+}
+
+/// `beta * tanh(gate / beta) * sigmoid(gate) * linear * tanh(up / linear)`, into `gate`.
+priv fn situ(mut gate: [f32], up: [f32], beta: f32, linear: f32) {
+    for j in 0..gate.len() {
+        let a = forward.tanh_c(gate[j] * (1.0f32 / beta)) * beta * forward.sigmoid_ggml(gate[j])
+        gate[j] = a * (forward.tanh_c(up[j] * (1.0f32 / linear)) * linear)
+    }
+}
+
+/// The chosen experts, best first, by sigmoid plus bias. Their shares leave the bias out and add
+/// up to `scale`.
+priv fn choose(logits: [f32], bias: [f32], scale: f32, mut order: [u64], mut share: [f32]) {
+    let taken: Vec<bool> = Vec.filled(logits.len(), false)
+    let sum: f64 = 0.0
+    for i in 0..order.len() {
+        let best = logits.len()
+        let top: f32 = 0.0
+        for e in 0..logits.len() {
+            let v = forward.sigmoid_ggml(logits[e]) + bias[e]
+            if !taken[e] && (best == logits.len() || v > top) {
+                best = e
+                top = v
+            }
+        }
+        taken[best] = true
+        order[i] = best
+        share[i] = forward.sigmoid_ggml(logits[best])
+        sum += share[i].to_f64()
+    }
+    let all = sum.to_f32() + std.f32.from_bits(0x1e3ce508)
+    for i in 0..share.len() { share[i] = share[i] / all * scale }
+}
+
+priv fn mixture(c: Config, l: Experts, x: [f32], index: u64, workers: u64, mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } {
+    let e = c.embed
+    let n = x.len() / e
+    let logits = times(l.router, x, workers)
+    trace.add("ffn_moe_logits", index, logits)
+    let order = Vec.filled(n * c.used, 0u64)
+    let share = Vec.filled(n * c.used, 0.0f32)
+    let routed = Vec.filled(c.experts, 0u64)
+    for t in 0..n {
+        let at = t * c.used
+        choose(logits[t * c.experts..(t + 1) * c.experts], l.router_bias, c.expert_scale, mut order[at..at + c.used], mut share[at..at + c.used])
+        for i in at..at + c.used { routed[order[i]] += 1 }
+    }
+    trace.add("ffn_moe_weights_scaled", index, share)
+    let out = Vec.filled(x.len(), 0.0f32)
+    let both = Vec.filled(2 * c.width, 0.0f32)
+    let y = Vec.filled(e, 0.0f32)
+    let kept: Vec<Vec<f32>> = [[], [], []]
+    for t in 0..n {
+        for i in t * c.used..(t + 1) * c.used {
+            let id = order[i]
+            forward.apply(l.gate_up, x[t * e..(t + 1) * e], id * 2 * c.width, mut both, workers, routed[id])
+            for j in 0..both.len() { both[j] *= l.gate_up_scale[id] }
+            if trace.on { kept[0].append_copy(both) }
+            let up = both[c.width..2 * c.width].to_vec()
+            situ(mut both[0..c.width], up, c.beta, c.linear_beta)
+            if trace.on { kept[1].append_copy(both[0..c.width].to_vec()) }
+            forward.apply(l.down, both[0..c.width], id * e, mut y, workers, routed[id])
+            for j in 0..e { y[j] *= l.down_scale[id] }
+            if trace.on { kept[2].append_copy(y) }
+            for j in 0..e { out[t * e + j] += y[j] * share[i] }
+        }
+    }
+    trace.add("ffn_moe_gate_up", index, kept[0])
+    trace.add("ffn_moe_situ", index, kept[1])
+    trace.add("ffn_moe_down", index, kept[2])
+    out
+}
+
+/// One visit of layer `phys`. `blocks` gains the layer's input when a block starts. `messages` holds
+/// what the last pass tells the query, key, value and feed-forward inputs, or nothing.
+priv fn visit(m: Model, phys: u64, index: u64, mut st: State, x: [f32], mut blocks: Vec<Vec<f32>>, messages: [Vec<f32>], workers: u64, mut trace: Trace) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let c = m.config
+    let e = c.embed
+    let l = m.layers[phys]
+    let input: Vec<Vec<f32>> = []
+    let mixed: Vec<Vec<f32>> = if l.attn_query.is_empty() { [x.to_vec()] } else { mix(blocks, x, l.attn_query, e) }
+    for j in 0..3 {
+        let own = mixed[if mixed.len() == 3 { j } else { 0 }].clone()
+        if !messages.is_empty() { own = steer(m.controls[l.controls + j], own, messages[j], e, workers) }
+        input.push(normed(own, l.norms[if l.windowed { 0 } else { j }], c.eps))
+    }
+    let y = attention(m, l, input, st.len, mut st.slots[index], index, workers, mut trace)
+    trace.add("attn_out", index, y)
+    if phys % c.block == 0 { blocks.push(normed(x, Vec.filled(e, 1.0f32), 0.000001)) }
+    else { for j in 0..y.len() { y[j] = x[j] + y[j] } }
+    trace.add("ffn_inp", index, y)
+    let read = mix(blocks, y, l.ffn_query, e)[0].clone()
+    if !messages.is_empty() { read = steer(m.controls[l.controls + 3], read, messages[3], e, workers) }
+    let z = mixture(c, m.experts[phys], normed(read, l.ffn_norm, c.eps), index, workers, mut trace)
+    z = convolve(z, l.ffn_conv, c.taps, [], 1, mut st.slots[index].past[3])
+    trace.add("ffn_out", index, z)
+    for j in 0..y.len() { y[j] = y[j] + z[j] }
+    trace.add("l_out", index, y)
+    y
+}
+
+/// The rows the head reads, for every token.
+priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let c = m.config
+    let e = c.embed
+    if tokens.is_empty() || st.len > c.context || tokens.len() > c.context - st.len { fail .Context }
+    for id in tokens { if id.to_u64() >= c.vocab { fail .InvalidToken { id } } }
+    let x = Vec.filled(tokens.len() * e, 0.0f32)
+    for t in 0..tokens.len() { m.embedding.row(tokens[t].to_u64(), mut x[t * e..(t + 1) * e]) catch { _ => fail .Config { key: "token_embd" } } }
+    x = normed(x, m.embedding_norm, c.eps)
+    let blocks: Vec<Vec<f32>> = []
+    let none: Vec<Vec<f32>> = []
+    let count = m.layers.len()
+    // Without a loop `end` is 0 and the last range is every layer.
+    for i in 0..c.start { x = visit(m, i, i, mut st, x, mut blocks, none, workers, mut trace) }
+    let entry = x.clone()
+    let kept = blocks.len()
+    let bank: Vec<Vec<f32>> = []
+    for turn in 0..if c.end > c.start { c.passes } else { 0 } {
+        let last = x.clone()
+        if turn > 0 {
+            bank = []
+            for i in kept + 1..blocks.len() { bank.push(blocks[i].clone()) }
+            blocks.truncate(kept)
+            x = entry.clone()
+        }
+        for i in c.start..c.end {
+            if turn == 0 { x = visit(m, i, i, mut st, x, mut blocks, none, workers, mut trace) } else {
+                let told = mix(bank, last, m.layers[i].messages, e)
+                x = visit(m, i, count + (turn - 1) * (c.end - c.start) + i - c.start, mut st, x, mut blocks, told, workers, mut trace)
+            }
+        }
+    }
+    for i in c.end..count { x = visit(m, i, i, mut st, x, mut blocks, none, workers, mut trace) }
+    st.len += tokens.len()
+    normed(mix(blocks, x, m.output_query, e)[0], m.output_norm, c.eps)
+}
+
+/// Logits for each row of `x`, without the rows that only pad the vocabulary.
+priv fn logits(m: Model, x: [f32], workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let c = m.config
+    let all = times(m.head, x, workers)
+    let out: Vec<f32> = Vec.with_capacity(x.len() / c.embed * c.vocab)
+    for t in 0..x.len() / c.embed { for i in 0..c.vocab { out.push(all[t * c.padded + i]) } }
+    if c.softcap > 0.0 { forward.softcap(mut out, c.softcap) }
+    out
+}
+
+/// Appends `tokens` and returns the logits after the last one. Use one `State` a sequence.
+pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let threads = std.num.clamp(workers, 1, forward.MAX_WORKERS)
+    let none = Trace { on: false, stages: [] }
+    let x = pass(m, mut st, tokens, threads, mut none)?
+    logits(m, x[x.len() - m.config.embed..x.len()], threads)
+}

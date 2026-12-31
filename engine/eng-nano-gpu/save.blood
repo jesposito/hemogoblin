@@ -1,0 +1,74 @@
+/// A conversation's state in host memory, to continue it after its model left the card.
+namespace nano_gpu
+
+/// Everything `State` knows about its tokens. It holds no device memory, so it outlives the
+/// session. It cannot tell which weights made it: the caller must keep that with it, and must
+/// wipe it when the conversation is to be forgotten.
+pub struct Snapshot {
+    priv pos: u64,
+    /// The marks the conversation reached back to; they stay good after `restore`.
+    priv live: Vec<u64>,
+    priv delta: nano_delta_gpu.Snapshot,
+    priv cells: Vec<nanoattn_gpu.Snapshot>,
+    priv wiped: bool = false,
+}
+
+/// Bytes of the conversation held, 0 for an empty one; `State.save_bytes` when it was saved.
+pub fn Snapshot.bytes(saved: Snapshot) -> u64 {
+    if saved.pos == 0 { return 0 }
+    let n = saved.delta.bytes()
+    for c in saved.cells { n += c.bytes() }
+    n
+}
+
+/// Whether both hold the same tokens' state, bit for bit. Marks, batch sizes and room for more
+/// tokens do not count.
+pub fn Snapshot.same(saved: Snapshot, other: Snapshot) -> bool {
+    if saved.wiped != other.wiped || saved.pos != other.pos || saved.cells.len() != other.cells.len() || !saved.delta.same(other.delta) { return false }
+    for i in 0..saved.cells.len() { if !saved.cells[i].same(other.cells[i]) { return false } }
+    true
+}
+
+/// Overwrites the contents with zeros. `restore` refuses the snapshot from then on.
+pub fn Snapshot.wipe(mut saved: Snapshot) {
+    std.mem.volatile_zero_slice(mut saved.live)
+    saved.live.clear()
+    saved.delta.wipe()
+    for i in 0..saved.cells.len() { saved.cells[i].wipe() }
+    saved.pos = 0
+    saved.wiped = true
+}
+
+/// Copies the conversation to host memory and changes nothing.
+pub fn State.save(st: State, mut s: eng_gpu.Session) -> Snapshot needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let saved = Snapshot { pos: st.pos, live: st.live.clone(), delta: st.delta.snapshot(mut s, 0)?, cells: [] }
+    errdefer { saved.wipe() }
+    for c in st.cells { saved.cells.push(c.snapshot(mut s)?) }
+    move saved
+}
+
+/// Fails if `restore` would refuse `saved`: another model shape, more tokens than fit, or a
+/// wiped snapshot.
+pub fn State.validate(st: State, saved: Snapshot) fails { eng_gpu.Error } {
+    if saved.wiped || saved.cells.len() != st.cells.len() { fail fault("the snapshot is wiped or from another model") }
+    st.delta.validate(0, saved.delta)?
+    for i in 0..st.cells.len() {
+        if saved.cells[i].len() != saved.pos { fail fault("the snapshot's layers hold different numbers of tokens") }
+        st.cells[i].validate(saved.cells[i])?
+    }
+}
+
+/// Replaces the conversation with the saved one, which is only read and may be used again. A
+/// refused snapshot leaves the present one as it was. If a copy fails after that, the state is
+/// empty and the prompt must be read again.
+pub fn State.restore(mut st: State, mut s: eng_gpu.Session, saved: Snapshot) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    st.validate(saved)?
+    let done: Result<(), eng_gpu.Error> = try {
+        st.delta.restore(mut s, 0, saved.delta)?
+        for i in 0..st.cells.len() { st.cells[i].restore(mut s, saved.cells[i])? }
+    }
+    if done.is_err() { st.reset()? }
+    done?
+    st.pos = saved.pos
+    st.live = saved.live.clone()
+}

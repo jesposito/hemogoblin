@@ -90,3 +90,43 @@ test "no draft, first-token EOS, zero budget, ties and empty prompt" {
     assert (try generate(Counting {}, mut state, CountingDraft {}, mut cache, [], Options { limit: 5 })).is_err()
     assert state.ids.len() == 0 && cache.ids.len() == 0
 }
+
+priv fn stop_at(mut checks: u64, at: u64) -> bool {
+    checks += 1
+    checks == at
+}
+
+test "cancel waits for verification rollback and draft catch-up" {
+    let state = Trace {}
+    let cache = Trace {}
+    let model = Counting {}
+    let draft = CountingDraft { miss: .Some(3) }
+    let checks = 0u64
+    let ready = 0u64
+    let out = try controlled(mut state, mut cache, [0, 1], Options { limit: 7 }, false,
+        { => ready += 1 }, { => stop_at(mut checks, 3) },
+        { st, _dc, ids, picks, w => try model.run(mut st, ids, mut picks, w) },
+        { st, _dc, move marks, kept => try model.keep(mut st, move marks, kept) },
+        { _st, dc, token, row, w => try draft.propose(model, mut dc, token, mut row, w) },
+        { _st, dc, start, ids, rows, w => try draft.sync(model, mut dc, start, ids, rows, w) })
+    assert out is .Err(Error.Backend { message: "cancelled" })
+    assert ready == 1 && checks == 3
+    assert state.ids.view_of() == [0u32, 1, 2, 3]
+    assert cache.ids == state.ids
+}
+
+test "additional stop IDs end only on a target decision and leave both caches there" {
+    // The prompt already contains 1. Only generated stops count.
+    let stops: Vec<u32> = [1, 5, 3]
+    let opts = Options { limit: 8, stop: stops.view_of() }
+    let accepted = count(CountingDraft {}, opts, [2, 3])?
+    assert accepted.proposed == 1 && accepted.accepted == 1
+    let correction = count(CountingDraft { miss: .Some(2) }, opts, [2, 3])?
+    assert correction.proposed == 3 && correction.rollbacks == 1
+    let rejected = count(CountingDraft { miss: .Some(2) },
+        Options { limit: 8, stop: [99, 4] }, [2, 3, 4])?
+    assert rejected.proposed == 2 && rejected.rollbacks == 1 && rejected.accepted == 1
+    assert count(CountingDraft {}, Options { limit: 8, stop: [9, 2] }, [2])?.proposed == 0
+    assert count(CountingDraft {}, Options { limit: 8, stop: [8, 3], lookahead: 0 }, [2, 3])?.proposed == 0
+    assert count(CountingDraft {}, Options { limit: 8, stop: [8], eos: .Some(2) }, [2])?.proposed == 0
+}

@@ -1,0 +1,279 @@
+/// Read the queued first-shard ranges directly into driver-owned pinned
+/// pages. Buffer ownership follows eng-load's linear Chunk contract.
+namespace eng_model
+
+priv const PAGE_BYTES: u64 = 16 * 1048576
+priv const PAGES: u64 = 4
+
+priv fn reads(parts: [eng_gpu.UploadSpan]) -> Vec<load.Read> fails { eng_gpu.Error } {
+    let spans: Vec<load.Span> = []
+    for p in parts {
+        spans.push(load.Span { file_offset: p.file_offset, dst_offset: p.dst_offset, len: p.len })
+    }
+    load.plan(spans, PAGE_BYTES) catch {
+        load.PlanError { message } => fail eng_gpu.Error { message },
+    }
+}
+
+@derive(Copy)
+priv struct Transfer {
+    mode: load.Mode = .Direct,
+    bytes: u64 = 0,
+    wait_ns: u64 = 0,
+    copy_ns: u64 = 0,
+}
+
+priv fn transfer(mut s: eng_gpu.Session, l: load.Loader) -> Transfer
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, load.Error } {
+    let t = Transfer {}
+    while true {
+        let before = std.perf.now_ns()
+        let .Some(chunk) = l.next()? else { break }
+        let start = std.perf.now_ns()
+        t.wait_ns += start - before
+        let copied = try {
+            for p in chunk.pieces {
+                s.upload_staged(chunk.slot, p.src_offset, p.dst_offset, p.len)?
+                t.bytes += p.len
+            }
+            // Wait for just this slot before a reader may write into it again.
+            let _ = s.staging_address(chunk.slot)?
+        }
+        if copied is .Err(e) {
+            chunk.discard()
+            fail e
+        }
+        l.recycle(move chunk)
+        t.copy_ns += std.perf.now_ns() - start
+    }
+    t
+}
+
+/// The mapping must remain immutable. Keep the opening identity for a later
+/// device reload, including both inode words, length and timestamps.
+@derive(Eq)
+pub struct Source {
+    priv path: str,
+    priv stat: std.sys.Stat,
+}
+
+pub fn Source.new(path: str) -> Source needs { std.sys.Fs } fails { Error } {
+    let stat = std.sys.Fs.stat(path) catch { _ => fail Error { message: "cannot stat $path" } }
+    Source { path: path.clone(), stat }
+}
+
+/// Identify one version of a local model without reading its payload.
+pub fn Source.identity(source: Source) -> u64 {
+    let st = source.stat
+    let bytes = std.bytes.of_str("${st.dev}/${st.inode}/${st.inode_hi}/${st.len}/${st.modified.ns}/${st.changed.ns}")
+    std.hash.wyhash(bytes, 0)
+}
+
+pub fn Source.unchanged(source: Source) -> bool needs { std.sys.Fs } {
+    let current = std.sys.Fs.stat(source.path) catch { std.sys.IoError { .. } => return false }
+    current == source.stat
+}
+
+priv fn Source.verify(source: Source, fd: std.os.Fd) needs { std.sys.Fs } fails { eng_gpu.Error } {
+    let current = std.sys.Fs.stat_fd(fd) catch { _ => fail eng_gpu.Error { message: "cannot stat open first shard" } }
+    if current != source.stat || !source.unchanged() {
+        fail eng_gpu.Error { message: "first shard replaced or modified, reopen the model" }
+    }
+}
+
+/// Reopen the original file and verify the descriptor before any direct read.
+pub fn Source.reopen(source: Source) -> std.os.Fd needs { std.sys.Fs } fails { eng_gpu.Error } {
+    let fd = std.sys.Fs.open(source.path, .Read) catch { _ => fail eng_gpu.Error { message: "cannot reopen first shard" } }
+    errdefer { std.sys.Fs.close_quiet(move fd) }
+    source.verify(fd)?
+    move fd
+}
+
+priv fn send_parts(mut s: eng_gpu.Session, path: str, parts: [eng_gpu.UploadSpan], slots: [u64], mode: load.Mode) -> Transfer
+    needs { load.Disk, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { load.Error } {
+    let plan = reads(parts) catch { eng_gpu.Error { message } => fail load.Error { message } }
+    let cfg = load.Config { readers: 2, mode }
+    load.with_loader(path, move plan, slots, PAGE_BYTES, cfg) { l =>
+        transfer(mut s, l) catch {
+            eng_gpu.Error { message } => fail load.Error { message },
+            _ => ?,
+        }
+    }?
+}
+
+/// The loader joins its workers before returning an error. Rebuild the
+/// entire read plan on a filesystem refusal, including a failed first pread.
+priv fn read_modes(send: |load.Mode| -> Result<Transfer, load.Error>) -> Transfer
+    needs { std.sys.Stdio } fails { eng_gpu.Error } {
+    let e = match send(.Direct) {
+        .Ok(sent) => return sent,
+        .Err(problem) => problem,
+    }
+    if !e.direct_unsupported() { fail eng_gpu.Error { message: "direct upload: ${e.message}" } }
+    std.sys.Stdio.eprintln("server: direct reads unsupported (${e.message}), retrying with buffered reads")
+    let outcome = send(.Buffered)
+    match move outcome {
+        .Ok(retry) => { retry.mode = .Buffered; retry },
+        .Err(problem) => fail eng_gpu.Error { message: "buffered upload: ${problem.message}" },
+    }
+}
+
+priv fn direct(mut s: eng_gpu.Session, source: Source, parts: [eng_gpu.UploadSpan]) -> Transfer
+    needs { std.sys.Fs, std.sys.Stdio, load.Disk, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let fd = source.reopen()?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    // Reopen the verified inode with O_DIRECT, even if the path is replaced.
+    let path = "/proc/self/fd/${fd.borrow().raw_fd()}"
+    s.prepare_staging(PAGES, PAGE_BYTES)?
+    let slots: Vec<u64> = []
+    for i in 0..PAGES { slots.push(s.staging_address(i)?) }
+    let sent = read_modes { mode =>
+        try {
+            if mode == .Buffered {
+                // Wait for copies before refilling any previously used page.
+                s.sync() catch { eng_gpu.Error { message } => fail load.Error { message } }
+                source.verify(fd) catch { eng_gpu.Error { message } => fail load.Error { message } }
+            }
+            send_parts(mut s, path, parts, slots, mode)?
+        }
+    }?
+    s.sync()?
+    source.verify(fd)?
+    sent
+}
+
+/// Cut `parts` at every PAGE_BYTES of the file and sort the pieces into (wholly cached, the rest).
+priv fn split(parts: [eng_gpu.UploadSpan], held: |eng_gpu.UploadSpan| -> bool) -> (Vec<eng_gpu.UploadSpan>, Vec<eng_gpu.UploadSpan>) {
+    let warm: Vec<eng_gpu.UploadSpan> = []
+    let cold: Vec<eng_gpu.UploadSpan> = []
+    for p in parts {
+        let done: u64 = 0
+        while done < p.len {
+            let at = p.file_offset + done
+            let len = std.num.min(p.len - done, PAGE_BYTES - at % PAGE_BYTES)
+            let piece = eng_gpu.UploadSpan { file_offset: at, dst_offset: p.dst_offset + done, len }
+            if held(piece) { warm.push(piece) } else { cold.push(piece) }
+            done += len
+        }
+    }
+    (move warm, move cold)
+}
+
+priv fn total(parts: [eng_gpu.UploadSpan]) -> u64 {
+    let n: u64 = 0
+    for p in parts { n += p.len }
+    n
+}
+
+/// Copy cached pieces from the mapping and read the rest straight from the drive. Reading a
+/// missing piece through the mapping is slower and would push other files out of the cache.
+priv fn fill_weights(mut s: eng_gpu.Session, source: Source, bytes: [u8], parts: [eng_gpu.UploadSpan], name: str, trace: bool) -> Transfer
+    needs { std.sys.Fs, std.sys.Stdio, load.Disk, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let began = std.perf.now_ns()
+    let fd = source.reopen()?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    let raw = fd.borrow().raw_fd()
+    let (warm, cold) = split(parts) { p =>
+        load.cached(raw, [load.Span { file_offset: p.file_offset, dst_offset: 0, len: p.len }]) is .Some((held, all)) && held == all
+    }
+    let asked = std.perf.now_ns()
+    if !warm.is_empty() {
+        s.begin_upload(bytes)?
+        // A failed return still needs to save the conversation and wipe
+        // the owner. Neither operation accepts a pending transfer plan.
+        errdefer { let _ = try s.upload_plan(bytes) }
+        for p in warm { s.upload_bytes(p.dst_offset, bytes[p.file_offset..p.file_offset + p.len])? }
+        s.finish_upload(bytes)?
+    }
+    let copied = std.perf.now_ns()
+    let sent = if cold.is_empty() { Transfer {} } else { direct(mut s, source, cold)? }
+    source.verify(fd)?
+    if trace {
+        std.sys.Stdio.eprintln("switch weights=$name cached_bytes=${total(warm)} drive_bytes=${total(cold)} ask_us=${(asked - began) / 1000} cached_us=${(copied - asked) / 1000} drive_us=${(std.perf.now_ns() - copied) / 1000}")
+    }
+    sent.bytes += total(warm)
+    sent
+}
+
+priv fn piece(file_offset: u64, dst_offset: u64, len: u64) -> eng_gpu.UploadSpan { eng_gpu.UploadSpan { file_offset, dst_offset, len } }
+
+/// True when `a` and `b` together hold every byte of `parts` once, at its own place.
+priv fn covers(parts: [eng_gpu.UploadSpan], a: [eng_gpu.UploadSpan], b: [eng_gpu.UploadSpan]) -> bool {
+    let (i, j) = (0u64, 0u64)
+    for p in parts {
+        let done: u64 = 0
+        while done < p.len {
+            let next = piece(p.file_offset + done, p.dst_offset + done, 0)
+            let found: u64 = 0
+            if i < a.len() && a[i].file_offset == next.file_offset && a[i].dst_offset == next.dst_offset { found = a[i].len; i += 1 }
+            else if j < b.len() && b[j].file_offset == next.file_offset && b[j].dst_offset == next.dst_offset { found = b[j].len; j += 1 }
+            if found == 0 || found > PAGE_BYTES || found > p.len - done { return false }
+            done += found
+        }
+    }
+    i == a.len() && j == b.len()
+}
+
+test "each byte is loaded once, from the cache only where the whole piece is cached" {
+    let parts = [piece(100, 7, PAGE_BYTES * 3), piece(PAGE_BYTES * 9, PAGE_BYTES * 5, 10)]
+    let (none, every) = split(parts) { _p => false }
+    assert none.is_empty() && every.len() == 5 && covers(parts, none, every)
+    let (warm, cold) = split(parts) { q => q.file_offset / PAGE_BYTES == 1 }
+    assert warm.len() == 1 && warm[0].len == PAGE_BYTES && cold.len() == 4 && covers(parts, warm, cold)
+    let (full, rest) = split(parts) { _p => true }
+    assert rest.is_empty() && total(full) == PAGE_BYTES * 3 + 10 && covers(parts, full, rest)
+}
+
+test "the upload source rejects a replaced or truncated first shard" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "source-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("shard")?
+        std.sys.Fs.write(path, b"first")?
+        let original = Source.new(path)?
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        original.verify(fd)?
+        std.sys.Fs.write_atomic(path, b"other")?
+        assert std.sys.Fs.read_text("/proc/self/fd/${fd.borrow().raw_fd()}")? == "first"
+        assert std.sys.Fs.read_text(path)? == "other"
+        assert (try original.verify(fd)).is_err()
+        let next = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close_quiet(move next) }
+        assert (try original.verify(next)).is_err()
+        let fresh = Source.new(path)?
+        fresh.verify(next)?
+        std.sys.Fs.write(path, b"x")?
+        assert (try fresh.verify(next)).is_err()
+    }
+}
+
+test "direct reads preserve first shard offsets and device destinations across pages" {
+    let plan = reads([eng_gpu.UploadSpan { file_offset: 19, dst_offset: 256, len: PAGE_BYTES }])?
+    assert plan.len() == 2 && plan[0].file_offset == 0 && plan[1].file_offset == PAGE_BYTES
+    assert plan[0].pieces[0].src_offset == 19 && plan[0].pieces[0].dst_offset == 256
+    assert plan[1].pieces[0].dst_offset == 256 + PAGE_BYTES - 19 && plan[1].pieces[0].len == 19
+    assert (try reads([eng_gpu.UploadSpan { file_offset: std.u64.MAX, dst_offset: 0, len: 10 }])).is_err()
+}
+
+test "direct read fallback retries once and propagates other failures" {
+    provide { std.sys.SystemStdio } {
+        let count: u64 = 0
+        let sent = read_modes { mode =>
+            count += 1
+            if mode == .Direct { .Err(load.Error { message: "unsupported", errno: std.os.EINVAL }) }
+            else { .Ok(Transfer { bytes: 123 }) }
+        }?
+        assert sent.mode == .Buffered && sent.bytes == 123 && count == 2
+        let failed = try read_modes { _mode =>
+            count += 1
+            .Err(load.Error { message: "short read" })
+        }
+        assert failed.is_err() && count == 3
+        let ok = read_modes { _mode =>
+            count += 1
+            .Ok(Transfer { bytes: 7 })
+        }?
+        assert ok.mode == .Direct && count == 4
+    }
+}

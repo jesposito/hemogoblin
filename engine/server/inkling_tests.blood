@@ -1,0 +1,58 @@
+namespace server
+
+test "Inkling streams one or more complete named calls with structured arguments" {
+    let r = tool_reply(false)?
+    let stream = tool_reply(true)?
+    let thought = "<|message_model|><|content_thinking|>plan<|end_message|>"
+    let calls = r#"<|message_model|>read<|content_invoke_tool_json|>{"name":"read","args":{"path":"a,:雪","limit":3,"nested":[false,null,{"x":1}]}}<|end_message|><|message_model|>now<|content_invoke_tool_json|>{"name":"now","args":{}}<|end_message|>"#
+    let text = "$thought$calls"
+    let g = tool_rules(r.asked.tools, .Inkling)?
+    let o = ToolOutput.new(stream, .Inkling, "")
+    let out = ""
+    let pos = 0u64
+    while pos < text.len() {
+        let next = pos + std.text.decode_char_bounded(text, pos, text.len()).len
+        g.accept_piece(0, std.bytes.of_str(text[pos..next]))?
+        out.push(o.push(stream, text[pos..next])?)
+        pos = next
+    }
+    assert g.complete()
+    out.push(o.finish(stream, "", .Stop, eng_api.Usage {})?)
+    assert !out.contains("<|") && out.contains("\"finish_reason\":\"tool_calls\"")
+    let args = assemble(out)?
+    assert args.len() == 2 && args[1] == "{}"
+    let a = std.json.Value.parse(args[0])?
+    assert a.get("path")?.as_str() == .Some("a,:雪") && a.get("limit")?.as_i64() == .Some(3)
+    assert a.get("nested")?.encode() == r#"[false,null,{"x":1}]"#
+    let full = ToolOutput.new(r, .Inkling, "")
+    let bytes = std.bytes.of_str(full.finish(r, text, .Stop, eng_api.Usage {})?)
+    let msg = std.json.Cursor.new(bytes).field("choices")?.index(0)?.field("message")?
+    assert msg.field("reasoning_content")?.as_str()? == "plan"
+    for i in 0..2 { assert msg.field("tool_calls")?.index(i)?.field("function")?.field("arguments")?.as_str()? == args[i] }
+    let wrong = tool_rules(r.asked.tools, .Inkling)?
+    assert (try wrong.accept_piece(0, std.bytes.of_str("<|message_model|>other<|content_invoke_tool_json|>"))).is_err()
+}
+
+test "Inkling refuses mismatched, unknown, malformed and truncated calls without publishing them" {
+    for stream in [false, true] {
+        let r = tool_reply(stream)?
+        for (name, args) in [("unknown", "{}"), ("read", "{}"), ("now", r#"{"name":"read","args":{}}"#),
+                            ("read", r#"{"name":"read","args":{"path":1}}"#), ("read", r#"{"name":"read","args":{}}"#),
+                            ("now", r#"{"name":"now","args":[]}"#), ("now", "{")] {
+            let o = ToolOutput.new(r, .Inkling, "")
+            assert (try o.finish(r, "$MODEL_TAG$name$INVOKE_TAG$args$MESSAGE_END", .Stop, eng_api.Usage {})).is_err()
+        }
+        let cut = ToolOutput.new(r, .Inkling, "")
+        assert !cut.push(r, "<|message_model|>now<|content_invoke_tool_json|>{")?.contains("tool_calls")
+        assert (try cut.finish(r, "", .Length, eng_api.Usage {})).is_err()
+        let plain = ToolOutput.new(r, .Inkling, "")
+        let reply = plain.finish(r, "<|message_model|><|content_text|>ok<|end_message|>", .Stop, eng_api.Usage {})?
+        assert reply.contains("\"content\":\"ok\"") && !reply.contains("reasoning_content") && !reply.contains("<|")
+    }
+}
+
+test "Inkling JSON keeps the message headers outside the JSON grammar" {
+    let g = grammar.Session.new(inkling_rules([])?)
+    g.accept_piece(0, std.bytes.of_str(r#"<|message_model|><|content_thinking|>plan<|end_message|><|message_model|><|content_text|>{"ok":true}<|end_message|>"#))?
+    assert g.complete()
+}

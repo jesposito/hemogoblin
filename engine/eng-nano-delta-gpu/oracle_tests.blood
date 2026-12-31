@@ -134,6 +134,7 @@ priv fn test_layer(mut s: eng_gpu.Session, mut cache: Cache, slot: u64, w: nano.
     cache.eval(mut s, slot, 0, layer, x, y, 12)?
     let batch = s.download(y.offset(), 12*e)?
     let error = diff(batch, floats("$root/taps/$p.u_mix.f32")?)
+    std.sys.Stdio.eprintln("$p GDP output max error $error")
     assert error <= 1.0e-4
     peak = std.f32.max(peak,error)
     for t in 0..12 {
@@ -173,6 +174,20 @@ priv fn test_layer(mut s: eng_gpu.Session, mut cache: Cache, slot: u64, w: nano.
         let b = cache.history.prepare(s, slot, 1, 1)?.state
         assert s.download(a.offset(), a.len())? == s.download(b.offset(), b.len())?
     }
+    let saved = cache.snapshot(mut s, 1)?
+    assert saved.bytes() == cache.snapshot_bytes(1)
+    cache.begin_verify(0, 1)?
+    assert (try cache.restore(mut s, 0, saved)).is_err()
+    cache.wipe(mut s)?
+    for ptr in [cache.projected, cache.gated, cache.history.prepare(s, slot, 0, 1)?.state] {
+        assert s.download_u32(ptr.offset(), ptr.len())? == Vec.filled(ptr.len(), 0u32)
+    }
+    cache.restore(mut s, 0, saved)?
+    assert saved.same(cache.snapshot(mut s, 0)?)
+    saved.wipe()
+    assert (try cache.restore(mut s, 0, saved)).is_err()
+    cache.eval(mut s, slot, 1, layer, x, y, 12)?
+    assert batch == s.download(y.offset(), 12*e)?
     assert s.used() == used
 }
 

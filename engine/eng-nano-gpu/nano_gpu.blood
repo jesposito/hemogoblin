@@ -53,6 +53,10 @@ priv struct Block {
 /// The model's device side. The embedding and the expert banks stay with the bound
 /// `nano.Model`, which must outlive this.
 pub struct Model {
+    /// Arena bytes from `loan_start` to `loan_end` hold weights only: no call writes there, so
+    /// they never hold anything of a conversation.
+    pub loan_start: u64,
+    pub loan_end: u64,
     pub embed: u64,
     pub vocab: u64,
     pub layers: u64,
@@ -69,6 +73,7 @@ pub struct Model {
     priv output: eng_gpu.Matrix,
     priv read_norm: eng_gpu.Kernel,
     priv write_streams: eng_gpu.Kernel,
+    priv argmax: eng_gpu.Kernel,
     priv activate: eng_gpu.Kernel,
     priv attention: Option<nanoattn_gpu.Work>,
     priv experts: Option<nanomoe_gpu.Work>,
@@ -133,6 +138,7 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
     let widest: u64 = 1
     let attention: Option<nanoattn_gpu.Work> = .None
     let experts: Option<nanomoe_gpu.Work> = .None
+    let loan_start = s.used()
     for b in m.blocks {
         let ffn: Branch = match b.ffn {
             .None => .None,
@@ -153,6 +159,7 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
                     }
                 } else {
                     experts = .Some(nanomoe_gpu.Work.new(mut s, shape)?)
+                    loan_start = s.used()
                 }
                 bank.push(Bank { up: w.up.kind().to_u64(), down: w.down.kind().to_u64() })
                 .Experts {
@@ -175,6 +182,7 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
                         embed: d, heads: l.heads, head_size: l.head_size, index_heads: l.index_heads, index_size: l.index_size,
                         top_k: l.top_k, ln_eps: l.ln_eps, tokens: capacity, cells: history, ordered: !fast, fast,
                     })?)
+                    loan_start = s.used()
                 }
                 sparse = .Some(nanoattn_gpu.Weights {
                     q: resident(mut s, w.q)?, k: resident(mut s, w.k)?, v: resident(mut s, w.v)?, output: resident(mut s, w.output)?,
@@ -187,11 +195,12 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
         blocks.push(Block { attn: conn(mut s, b.attn)?, gdp, sparse, ffn: move ffn })
     }
     let module = s.load_module(nano_ptx())?
+    let loan_end = s.used()
     Model {
-        fast,
+        loan_start, loan_end, fast,
         embed: d, vocab: m.vocab, layers: m.layers, capacity, eps: m.route.eps, blocks: move blocks,
         head: m.head.clone(), norm: floats(mut s, m.norm)?, output: resident(mut s, m.output)?,
-        read_norm: s.lookup(module, c"read_norm")?, write_streams: s.lookup(module, c"write_streams")?,
+        read_norm: s.lookup(module, c"read_norm")?, write_streams: s.lookup(module, c"write_streams")?, argmax: s.core_kernel(c"argmax")?,
         activate: s.lookup(module, c"activate")?, attention, experts, bank: move bank, history,
         x: s.alloc_f32(capacity * 3 * d)?, mixed: s.alloc_f32(capacity * d)?, input: s.alloc_f32(capacity * d)?,
         shortcut: s.alloc_f32(capacity * d)?, out: s.alloc_f32(capacity * d)?, hidden: s.alloc_f32(capacity * widest)?,
@@ -205,8 +214,12 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
 /// more than one sequence is served.
 pub struct State {
     priv pos: u64,
+    /// The marks this conversation still reaches back to, oldest first.
+    priv live: Vec<u64>,
     priv delta: nano_delta_gpu.Cache,
     priv cells: Vec<nanoattn_gpu.Cache>,
+    /// Bytes one token fills in each of `cells`.
+    priv cell: u64,
     priv pools: Vec<eng_gpu.ExpertPool>,
     /// The expert ids of the last expert feed-forward run, `used` a token, best first.
     pub experts: Vec<u32>,
@@ -216,7 +229,32 @@ pub struct State {
     /// `scores`, a line a token: the block, then `id score` pairs, best first. Two downloads a
     /// block, so for a trace run only.
     pub score_top: u64,
+    /// Host threads that gather a block's missing experts for one copy; 0 fetches them one by
+    /// one.
+    pub workers: u64,
     pub scores: Vec<str>,
+    /// The open host tier, or none, with the memory it fills and each pool's bank offsets.
+    priv tiers: Vec<tier.HostTier>,
+    priv memory: Vec<eng_gpu.HostRegion>,
+    priv banks: Vec<FileBank>,
+    /// Bytes of one tier slot, of the whole tier, and what the tier may grow to.
+    priv slot: u64,
+    priv held: u64,
+    priv budget: u64,
+    /// The filling of empty card slots under way, or none.
+    priv slot_fillers: Vec<SlotFiller>,
+    /// The filling of the tier under way, or none.
+    priv fillers: Vec<tier.Filler>,
+}
+
+/// One expert block's banks in the model file, and how many bytes an expert has in each.
+@derive(Copy, Eq)
+priv struct FileBank { block: u64, up: u64, down: u64, up_len: u64, down_len: u64 }
+
+/// Where `expert` of this bank lies in the model file.
+priv fn bank_want(b: FileBank, expert: u64, experts: u64) -> tier.Want {
+    tier.Want { key: b.block * experts + expert, up_offset: b.up + expert * b.up_len, up_len: b.up_len,
+        down_offset: b.down + expert * b.down_len, down_len: b.down_len }
 }
 
 /// `slots` is how many experts each expert block keeps resident, at least the number a token
@@ -233,9 +271,213 @@ pub fn State.new(mut s: eng_gpu.Session, g: Model, m: nano.Model, slots: u64) ->
         for b in g.bank { pools.push(nanomoe_gpu.pool(mut s, work.shape, held, b.up, b.down)?) }
     }
     State {
-        pos: 0, delta: nano_delta_gpu.Cache.new(mut s, l.shape, m.route.eps, std.num.max(l.gdp_slots, 1), 1, g.capacity)?,
-        cells: move cells, pools: move pools, experts: [], routes: routing.Recorder.off(), score_top: 0, scores: [],
+        pos: 0, live: [], delta: nano_delta_gpu.Cache.new(mut s, l.shape, m.route.eps, std.num.max(l.gdp_slots, 1), 1, g.capacity)?,
+        // Two-byte keys and values, one-byte index keys.
+        cells: move cells, cell: 4 * l.head_size + l.index_size, pools: move pools, experts: [], routes: routing.Recorder.off(), score_top: 0, workers: 0, scores: [],
+        tiers: [], memory: [], banks: [], slot: 0, held: 0, budget: 0, slot_fillers: [], fillers: [],
     }
+}
+
+/// Lets missing experts be read straight from the model file at `path` into page-locked host
+/// memory, where a repeated expert is found again. Starts with at most 64 slots; `fill` and
+/// `grow_step` may grow it, never past `budget` bytes in all, and a budget of 0 locks nothing. `tensors` is that file's own
+/// table and `m` is bound to it. Returns "" when the tier is open, or why it is not: then
+/// experts keep coming from the mapping. Call `close_tier` before the session closes.
+pub fn State.open_tier(mut st: State, mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], budget: u64) -> str
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs } {
+    if budget == 0 { return "switched off" }
+    if st.tiers.len() > 0 { return "already open" }
+    match planned(m, tensors) {
+        .Ok(p) => { if !fits(st, p.banks, p.experts) { return "the card's pools divide the experts another way than the file" } },
+        .Err(why) => { return why },
+    }
+    match open_held(mut s, m, path, tensors, 0, budget) {
+        .Ok(h) => { adopt(mut st, move h); "" },
+        .Err(why) => why,
+    }
+}
+
+/// Where each block's experts are in the model file, the bytes of one tier slot, and the experts
+/// of a block. From the file alone: the card's pools divide a bank the same way.
+priv struct Plan { banks: Vec<FileBank>, size: u64, experts: u64 }
+
+priv fn planned(m: nano.Model, tensors: [weights.Tensor]) -> Result<Plan, str> {
+    let banks: Vec<FileBank> = []
+    let experts: u64 = 0
+    let up_most: u64 = 0
+    let down_most: u64 = 0
+    for i in 0..m.blocks.len() {
+        let .Experts { w, .. } = m.blocks[i].ffn else { continue }
+        let (up_all, down_all, n) = (w.up.bytes().len(), w.down.bytes().len(), w.router.outputs())
+        if n == 0 { return .Err("block $i has no experts") }
+        let up = found(tensors, "blk.$i.ffn_up_exps.weight", up_all)
+        let down = found(tensors, "blk.$i.ffn_down_exps.weight", down_all)
+        if up is .Some(a) && down is .Some(b) {
+            banks.push(FileBank { block: i, up: a, down: b, up_len: up_all / n, down_len: down_all / n })
+        } else { return .Err("block $i's experts are not in this file") }
+        up_most = std.num.max(up_most, up_all / n)
+        down_most = std.num.max(down_most, down_all / n)
+        experts = std.num.max(experts, n)
+    }
+    if banks.len() == 0 { return .Err("the model has no expert pools") }
+    .Ok(Plan { banks: move banks, size: tier.slot_bytes(up_most, down_most), experts })
+}
+
+/// Whether every pool on the card has its expert as long as `banks` says, and as many.
+priv fn fits(st: State, banks: [FileBank], experts: u64) -> bool {
+    if st.pools.len() != banks.len() { return false }
+    for i in 0..banks.len() {
+        if st.pools[i].strides() != (banks[i].up_len, banks[i].down_len) || st.pools[i].experts() != experts { return false }
+    }
+    true
+}
+
+/// Slots to open with: up to 64, with a page to spare for alignment, inside `budget` bytes.
+priv fn first_slots(budget: u64, size: u64) -> u64 { if budget < size + 4096 { 0 } else { std.num.min((budget - 4096) / size, 64) } }
+
+priv fn found(tensors: [weights.Tensor], name: str, bytes: u64) -> Option<u64> {
+    for t in tensors { if t.name == name && t.byte_len == bytes { return .Some(t.offset) } }
+    .None
+}
+
+/// Closes the tier's file, then frees its memory. Does nothing without an open tier.
+pub fn State.close_tier(mut st: State, mut s: eng_gpu.Session) needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
+    if st.take_tier(mut s, 0)? is .Some(held) { held.close(mut s)? }
+}
+
+/// Slots a full tier grows by at a time. Locking memory takes time, and a request waits for it.
+priv const PIECE: u64 = 8
+
+/// Bytes `grow_step` would lock next: 0 without a tier, or when its budget has no room for more.
+pub fn State.next_piece(st: State) -> u64 { if st.tiers.len() == 0 { 0 } else { piece(st.slot, st.held, st.budget) } }
+
+priv fn piece(slot: u64, held: u64, budget: u64) -> u64 {
+    let bytes = PIECE * slot + 4096
+    if held + bytes <= budget { bytes } else { 0 }
+}
+
+/// Adds one piece of empty memory to the open tier, for later misses to use before any held
+/// expert is pushed out. Reads nothing and ranks nothing. False when the tier did not grow: its
+/// budget is used up, or the machine refused the memory. For idle moments, like `fill_step`.
+pub fn State.grow_step(mut st: State, mut s: eng_gpu.Session) -> bool needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    if st.tiers.len() == 0 { return false }
+    grow(mut st.tiers[0], st.memory[0], st.slot, mut st.held, st.budget, mut s)?
+}
+
+priv fn grow(mut t: tier.HostTier, root: eng_gpu.HostRegion, slot: u64, mut held: u64, budget: u64, mut s: eng_gpu.Session) -> bool
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    let bytes = piece(slot, held, budget)
+    if bytes == 0 { return false }
+    let got: Result<eng_gpu.HostRegion, eng_gpu.Error> = try s.grow_tier(bytes, root)
+    let .Ok(r) = got else { return false }
+    held += bytes
+    t.grow(r.address(), r.len()) catch { tier.Error { message } => fail eng_gpu.Error { message } }
+    true
+}
+
+/// Sets out to fill the open tier with experts named as (block, expert), most used first,
+/// growing it as far as its budget allows. `fill_step` does the work. Pairs the model lacks are
+/// left out. Does nothing without an open tier.
+pub fn State.fill(mut st: State, ranked: [(u64, u64)]) {
+    st.fillers.clear()
+    if st.tiers.len() == 0 { return }
+    st.tiers[0].loosen()
+    st.fillers.push(tier.Filler.new(wanted(ranked, st.banks, st.pools[0].experts())))
+}
+
+priv fn wanted(ranked: [(u64, u64)], banks: [FileBank], experts: u64) -> Vec<tier.Want> {
+    let out: Vec<tier.Want> = []
+    for (block, expert) in ranked {
+        if expert >= experts { continue }
+        for b in banks {
+            if b.block == block { out.push(bank_want(b, expert, experts)) }
+        }
+    }
+    out
+}
+
+/// One short piece of filling, empty card slots first if `fill_slots` was called, then the tier:
+/// reads up to 8 experts, or adds one piece of memory. False when
+/// nothing is left to do. A refused piece ends the growth, not the tier. For idle moments
+/// between calls on this state, never during one.
+pub fn State.fill_step(mut st: State, mut s: eng_gpu.Session) -> bool
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    if slot_step(mut st, mut s)? { return true }
+    if st.tiers.len() == 0 || st.fillers.len() == 0 { return false }
+    // A copy to the card may still be reading a slot that this step would overwrite.
+    s.sync()?
+    fill_some(mut st.tiers[0], mut st.fillers, st.memory[0], st.slot, mut st.held, st.budget, mut s)?
+}
+
+/// One step of the filling in `fillers`, for a tier in a `State` or a `HeldTier`.
+priv fn fill_some(mut t: tier.HostTier, mut fillers: Vec<tier.Filler>, root: eng_gpu.HostRegion, slot: u64, mut held: u64, budget: u64, mut s: eng_gpu.Session) -> bool
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let did: Result<tier.Step, tier.Error> = try fillers[0].step(mut t, 8, 4)
+    match did {
+        .Ok(.More) => { return true },
+        .Ok(.Full) => { if grow(mut t, root, slot, mut held, budget, mut s)? { return true } },
+        .Ok(.Done) => (),
+        .Err(e) => {
+            fillers.clear()
+            fail eng_gpu.Error { message: "filling the host tier: ${e.message}" }
+        },
+    }
+    fillers.clear()
+    false
+}
+
+/// Bytes of host memory the tier has asked for.
+pub fn State.tier_bytes(st: State) -> u64 { if st.tiers.len() == 0 { 0 } else { st.held } }
+
+/// Tier slots that hold an expert, and all its slots.
+pub fn State.tier_slots(st: State) -> (u64, u64) { if st.tiers.len() == 0 { (0, 0) } else { st.tiers[0].taken() } }
+
+/// Experts the tier served from memory and experts it read from the file, so far.
+pub fn State.tier_counts(st: State) -> (u64, u64) { if st.tiers.len() == 0 { (0, 0) } else { (st.tiers[0].hits, st.tiers[0].reads) } }
+
+/// Of the bytes read from the file, those that were already in the page cache.
+pub fn State.tier_cached(st: State) -> u64 { if st.tiers.len() == 0 { 0 } else { st.tiers[0].cached } }
+
+/// A line about the tier for the log, handed out once, if there is something to say.
+pub fn State.tier_notice(mut st: State) -> Option<str> { if st.tiers.len() == 0 { .None } else { st.tiers[0].notice() } }
+
+/// (block, expert, times it was missing from the card) since the tier opened: a ranking for
+/// `fill` once sorted by the last.
+pub fn State.asked(st: State) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    if st.tiers.len() == 0 { return out }
+    let experts = st.pools[0].experts()
+    for (key, count) in st.tiers[0].asked() { out.push((key / experts, key % experts, count)) }
+    out
+}
+
+/// Whether the open tier counts for `asked`; it does at first. Off also zeroes the counts. A
+/// filling goes on, and the choice stays with the tier when it changes hands.
+pub fn State.track_asked(mut st: State, on: bool) { if st.tiers.len() > 0 { st.tiers[0].track_asked(on) } }
+
+/// Overwrites what the host remembers of which experts were used: the tier's counts, recorded
+/// routes, the last ids and scores. A filling under way ends, since its order came from such
+/// counts. The experts held stay. Not during a call on this state.
+pub fn State.wipe_asked(mut st: State) {
+    st.fillers.clear()
+    if st.tiers.len() > 0 { st.tiers[0].wipe_asked() }
+    st.routes.wipe()
+    std.mem.volatile_zero_slice(mut st.experts)
+    st.experts.clear()
+    st.scores.clear()
+}
+
+/// Block `i`'s experts for `n` tokens, through the tier if one is open.
+priv fn expert_call(mut st: State, mut s: eng_gpu.Session, g: Model, work: nanomoe_gpu.Work, moe: nanomoe_gpu.Moe, w: nano.Experts, i: u64, pool: u64,
+    c: nanomoe_gpu.Config, n: u64, mut p: nanomoe_gpu.Profile, timed: bool) -> Vec<u32>
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    if st.tiers.len() > 0 {
+        let b = st.banks[pool]
+        let from = nanomoe_gpu.Source { up: b.up, down: b.down, key: i * work.shape.experts, memory: st.memory[0] }
+        return nanomoe_gpu.moe_tiered(mut s, work, moe, mut st.pools[pool], c, mut st.tiers[0], from, g.shortcut, g.input, g.out, n, mut p, timed)?
+    }
+    if timed { return nanomoe_gpu.moe_timed(mut s, work, moe, mut st.pools[pool], c, w.up.bytes(), w.down.bytes(), g.shortcut, g.input, g.out, n, mut p, st.workers)? }
+    nanomoe_gpu.moe(mut s, work, moe, mut st.pools[pool], c, w.up.bytes(), w.down.bytes(), g.shortcut, g.input, g.out, n, st.workers)?
 }
 
 /// Sparse block `slot`'s cells, for reading what was stored.
@@ -261,6 +503,7 @@ pub fn Model.prewarm(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: St
 
 /// Forgets the sequence. The expert pools keep what they hold.
 pub fn State.reset(mut st: State) fails { eng_gpu.Error } {
+    st.live.clear()
     st.delta.reset_sequence(0)?
     for i in 0..st.cells.len() { st.cells[i].reset() }
     st.pos = 0
@@ -292,7 +535,10 @@ pub fn exact_kinds(m: nano.Model) -> str {
     }
     for (name, w) in all {
         let word = "$name:${w.kind()}"
-        if !eng_gpu.supports_fast_rows(w.kind().to_u64(), w.inputs(), 1) && !seen.contains(word) {
+        let kind = w.kind().to_u64()
+        let dense = eng_gpu.supports_fast_rows(kind, w.inputs(), 1)
+        let fast = if name == "moe.up" || name == "moe.down" { nanomoe_gpu.fast_bank(kind, dense) } else { dense }
+        if !fast && !seen.contains(word) {
             out = if out.is_empty() { word.clone() } else { "$out $word" }
             seen.push(word)
         }
@@ -365,7 +611,7 @@ pub fn Model.mix(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State,
 /// Block `i`'s feed-forward for `n` tokens, if it has one. Experts a token is routed to and
 /// that no pool slot holds are copied from the host's banks first.
 pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64)
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     match g.blocks[i].ffn {
         .None => (),
         .Dense { conn: c, up, down } => {
@@ -379,8 +625,8 @@ pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State
             g.read(mut s, c.read, c.norm, g.input, n)?
             let .Experts { w, .. } = m.blocks[i].ffn else { fail fault("device and host blocks disagree") }
             let .Some(work) = g.experts else { fail fault("model uploaded without experts") }
-            st.experts = nanomoe_gpu.moe(mut s, work, moe, mut st.pools[pool], nanomoe_gpu.Config { scale: m.route.scale, eps: m.route.eps },
-                w.up.bytes(), w.down.bytes(), g.shortcut, g.input, g.out, n)?
+            let p = nanomoe_gpu.Profile {}
+            st.experts = expert_call(mut st, mut s, g, work, moe, w, i, pool, nanomoe_gpu.Config { scale: m.route.scale, eps: m.route.eps }, n, mut p, false)?
             let used = st.experts.len() / n
             for t in 0..n { st.routes.note(i, st.experts[t * used..(t + 1) * used]) }
             if st.score_top > 0 {
@@ -402,7 +648,7 @@ pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State
 
 /// Feeds `tokens` through every block, leaving the finished streams in `g.x`.
 priv fn Model.run(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32])
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     let n = tokens.len()
     if st.pos > m.context || n > m.context - st.pos || n > g.history - st.pos { fail fault("past the model's context or the state's history") }
     g.start(mut s, m, tokens)?
@@ -422,7 +668,7 @@ pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64) needs 
 
 /// Appends `tokens` and returns the last one's logits.
 pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> Vec<f32>
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     g.run(mut s, m, mut st, tokens)?
     g.logits(mut s, tokens.len(), 1)?
     s.download(g.scores.offset(), g.vocab)?
@@ -430,7 +676,7 @@ pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State
 
 /// Appends `tokens` and returns a row of logits for each.
 pub fn Model.prefill(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> Vec<f32>
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     g.run(mut s, m, mut st, tokens)?
     g.logits(mut s, tokens.len(), tokens.len())?
     s.download(g.scores.offset(), tokens.len() * g.vocab)?
@@ -438,9 +684,9 @@ pub fn Model.prefill(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: St
 
 /// `eval` with the likeliest next token chosen on the device: one `u32` comes back.
 pub fn Model.greedy(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> u32
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     g.run(mut s, m, mut st, tokens)?
     g.logits(mut s, tokens.len(), 1)?
-    s.core(c"argmax", [g.scores.arg(), word(g.vocab), g.ids.arg()], 128)?
+    s.dispatch(g.argmax, [g.scores.arg(), word(g.vocab), g.ids.arg()], 128)?
     s.download_u32(g.ids.offset(), 1)?[0]
 }

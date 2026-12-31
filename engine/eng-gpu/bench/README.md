@@ -199,6 +199,15 @@ root. The planning command only reads the model. The benchmark requires a
 reserved GPU window and runs the two Blood modes and llama.cpp in sequence.
 The memory samples come from the child PID and may miss brief peaks.
 
+The probe prints both 512-token arena sizes and the mapped file size.
+Before each stage the runner requires room for the file plus 6 GiB of
+available host memory. On the GPU it requires the planned arena rounded
+up to MiB plus 1,024 MiB, with a minimum of 4,500 MiB free. The runner
+checks the actual Blood mode and arena size against the plan. For
+llama.cpp it uses the larger Blood arena as an estimate and checks the
+log for full layer offload. Run `bash eng-gpu/bench/budget.test.sh` to
+check the limits without a GPU.
+
 ```sh
 blood build gpu_probe.main --release -o "$ref/gpu_probe"
 model=models/SmolLM2-1.7B-Instruct-Q4_K_M.gguf
@@ -243,3 +252,31 @@ prediction 22 (reference ID 4149, fast ID 2779, reference gap 0.0180645).
 The maximum absolute logit error across the 128 teacher-forced rows was
 1.00433 and the 512-token prompt error was 1.36042. Keep the exact mode
 for correctness checks. The fast test still requires all 128 greedy IDs.
+
+## Interleaved comparisons
+
+[Model coverage and card budgets](COVERAGE.md) lists which GGUF files can
+use this probe, which need a different decoder and how to size larger runs.
+
+Use the two release binaries built above. On an exclusive GPU, run
+`bash eng-gpu/bench/compare.sh models/compare.tsv` from the workspace
+root with the window flag supplied by the operator. The script needs
+Bash, Node.js and the same tools as `window.sh`.
+
+Each manifest row contains a GGUF path and an ID fixture path separated
+by a tab. An optional third field labels a row `public model` or
+`small control`. Use the former for the public results table. Rows
+starting with `switch` are skipped so an existing zoo manifest also works.
+The ID file contains a prompt on line one and 32 continuation IDs on line
+two. Each engine repeats the continuation to make the 512-token input.
+The decode rate covers 31 steps after the first token.
+
+Each model runs in three rounds. Exact, fast and llama.cpp CUDA rotate
+through first, second and third position. Each process runs three
+decode trials and three prefill trials. Discard the first trial of each
+metric in each process and take the median of the six remaining rates.
+The report includes all six rates and the positions where the 32 greedy
+IDs differ from llama.cpp. It rejects missing trials, changes to the
+greedy sequence within an implementation and silent mode or replay
+fallback. Run `node eng-gpu/bench/compare.test.cjs` for a device-free
+check of the report.

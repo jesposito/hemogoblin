@@ -52,6 +52,9 @@ pub struct Scratch {
     pub order: Vec<u32>,
     /// Their routing weights.
     pub weights: Vec<f32>,
+    /// Round as llama.cpp's CPU build does (its sum orders, vector SiLU and C library `exp`), to
+    /// compare with it bit for bit. The values computed are the same either way.
+    pub ggml: bool = false,
 }
 
 pub fn Scratch.new() -> Scratch {
@@ -62,13 +65,14 @@ priv fn fit(mut v: Vec<f32>, n: u64) {
     if v.len() != n { v = Vec.filled(n, 0.0f32) }
 }
 
-priv fn sigmoid(x: f32) -> f32 {
+priv fn sigmoid(x: f32, ggml: bool) -> f32 {
+    if ggml { return forward.sigmoid_ggml(x) }
     1.0f32 / (1.0f32 + (-x).exp())
 }
 
 /// `forward.apply` on at most `MAX_WORKERS` threads.
-priv fn apply<M: forward.Mat>(m: M, x: [f32], first: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
-    forward.apply(m, x, first, mut out, std.num.min(workers, MAX_WORKERS))
+priv fn apply<M: forward.Mat>(m: M, x: [f32], first: u64, mut out: [f32], workers: u64, tokens: u64 = 0) needs { std.tasks.Tasks } {
+    forward.apply(m, x, first, mut out, std.num.min(workers, MAX_WORKERS), tokens)
 }
 
 /// The mixer's read side for one token. `x` holds the streams one after another, each
@@ -90,21 +94,25 @@ pub fn mix<M: forward.Mat>(m: Mixer<M>, x: [f32], mut s: Scratch, mut out: [f32]
     apply(m.down, s.u, 0, mut s.lo, workers)
     let share = 1.0f32 / streams.to_f32()
     for k in 0..logits.len() { logits[k] = s.lo[rank + k] * share }
-    for i in 0..rank { s.lo[i] = forward.silu(s.lo[i] * share) }
+    for i in 0..rank { s.lo[i] = if s.ggml { forward.silu_row_ggml(s.lo[i] * share, i, rank) } else { forward.silu(s.lo[i] * share) } }
     apply(m.up, s.lo.view_of()[0..rank], 0, mut s.gate, workers)
     for j in 0..d {
         let sum: f32 = 0.0
-        for k in 0..streams { sum += s.u[k * d + j] * sigmoid(s.gate[k * d + j]) }
+        // llama.cpp gates and sums a block's streams in one fused op, the head's in separate ones.
+        for k in 0..streams {
+            let g = sigmoid(s.gate[k * d + j], s.ggml)
+            sum = if s.ggml && logits.len() > 0 { s.u[k * d + j].fma(g, sum) } else { sum + s.u[k * d + j] * g }
+        }
         out[j] = sum * share
     }
 }
 
 /// The mixer's write side: stream `k` of `x` gains `2 * sigmoid(logits[k]) * branch`. A zero
 /// logit is a plain residual add.
-pub fn inject(mut x: [f32], branch: [f32], logits: [f32]) requires x.len() == branch.len() * logits.len() {
+pub fn inject(mut x: [f32], branch: [f32], logits: [f32], ggml: bool = false) requires x.len() == branch.len() * logits.len() {
     let d = branch.len()
     for k in 0..logits.len() {
-        let w = 2.0f32 * sigmoid(logits[k])
+        let w = 2.0f32 * sigmoid(logits[k], ggml)
         for j in 0..d { x[k * d + j] += branch[j] * w }
     }
 }
@@ -128,8 +136,8 @@ pub fn head<M: forward.Mat>(m: Mixer<M>, output: M, x: [f32], mut s: Scratch, mu
 /// llama.cpp sorts all the probabilities with `std::sort` and keeps the front. That agrees with
 /// this up to 16 experts; past that its order among exact ties is whatever the library's
 /// quicksort leaves, and is not reproduced here.
-pub fn route(mut probs: [f32], mut order: [u32], mut weights: [f32]) requires order.len() == weights.len() && order.len() <= probs.len() {
-    forward.softmax(mut probs)
+pub fn route(mut probs: [f32], mut order: [u32], mut weights: [f32], ggml: bool = false) requires order.len() == weights.len() && order.len() <= probs.len() {
+    if ggml { forward.softmax_ggml(mut probs) } else { forward.softmax(mut probs) }
     let k = order.len()
     let have: u64 = 0
     for i in 0..probs.len() {
@@ -158,22 +166,24 @@ priv fn shares(probs: [f32], order: [u32], mut weights: [f32]) {
 
 /// `y = down rows [dfirst, dfirst + y.len()) . (SiLU(gate rows . x) * up rows . x)`, the gate and
 /// up rows being `[first, first + a.len())`.
-priv fn swiglu<M: forward.Mat>(gate: M, up: M, down: M, first: u64, dfirst: u64, x: [f32], mut a: [f32], mut b: [f32], mut y: [f32], workers: u64) needs { std.tasks.Tasks } {
-    apply(gate, x, first, mut a, workers)
-    apply(up, x, first, mut b, workers)
-    for i in 0..a.len() { a[i] = forward.silu(a[i]) * b[i] }
-    apply(down, a, dfirst, mut y, workers)
+priv fn swiglu<M: forward.Mat>(gate: M, up: M, down: M, first: u64, dfirst: u64, x: [f32], mut a: [f32], mut b: [f32], mut y: [f32], workers: u64, ggml: bool, tokens: u64 = 0) needs { std.tasks.Tasks } {
+    apply(gate, x, first, mut a, workers, tokens)
+    apply(up, x, first, mut b, workers, tokens)
+    for i in 0..a.len() { a[i] = (if ggml { forward.silu_row_ggml(a[i], i, a.len()) } else { forward.silu(a[i]) }) * b[i] }
+    apply(down, a, dfirst, mut y, workers, tokens)
 }
 
 /// The feed-forward for one mixed token `x`: the `used` likeliest of the router's experts, each
 /// a SwiGLU weighted by its share of their probability, plus the shared SwiGLU times
-/// `sigmoid(shared_router . x)`. `s.order` and `s.weights` keep the route taken.
-pub fn moe<M: forward.Mat>(m: Moe<M>, used: u64, x: [f32], mut s: Scratch, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+/// `sigmoid(shared_router . x)`. `s.order` and `s.weights` keep the route taken. `shared[e]` says
+/// how many tokens of the call run expert `e`; it only matters for llama.cpp's sum order.
+pub fn moe<M: forward.Mat>(m: Moe<M>, used: u64, x: [f32], mut s: Scratch, mut out: [f32], workers: u64, shared: [u32] = []) needs { std.tasks.Tasks }
     requires out.len() == x.len() && m.router.inputs() == x.len() && used > 0 && used <= m.router.outputs()
         && m.gate.outputs() % m.router.outputs() == 0 && m.up.outputs() == m.gate.outputs()
         && m.down.outputs() == m.router.outputs() * x.len() && m.down.inputs() * m.router.outputs() == m.gate.outputs()
         && m.shared_router.len() == x.len() && m.shared_up.outputs() == m.shared_gate.outputs()
-        && m.shared_down.inputs() == m.shared_gate.outputs() && m.shared_down.outputs() == x.len() {
+        && m.shared_down.inputs() == m.shared_gate.outputs() && m.shared_down.outputs() == x.len()
+        && (shared.len() == 0 || shared.len() == m.router.outputs()) {
     let d = x.len()
     let n = m.router.outputs()
     let ff = m.down.inputs()
@@ -182,19 +192,20 @@ pub fn moe<M: forward.Mat>(m: Moe<M>, used: u64, x: [f32], mut s: Scratch, mut o
     fit(mut s.y, d)
     if s.order.len() != used { s.order = Vec.filled(used, 0u32) }
     apply(m.router, x, 0, mut s.probs, workers)
-    route(mut s.probs, mut s.order, mut s.weights)
+    route(mut s.probs, mut s.order, mut s.weights, s.ggml)
     for j in 0..d { out[j] = 0.0 }
     fit(mut s.a, ff)
     fit(mut s.b, ff)
     for i in 0..used {
         let e = s.order[i].to_u64()
-        swiglu(m.gate, m.up, m.down, e * ff, e * d, x, mut s.a, mut s.b, mut s.y, workers)
+        let n = if shared.len() == 0 { 0u64 } else { shared[e].to_u64() }
+        swiglu(m.gate, m.up, m.down, e * ff, e * d, x, mut s.a, mut s.b, mut s.y, workers, s.ggml, n)
         for j in 0..d { out[j] += s.y[j] * s.weights[i] }
     }
     fit(mut s.a, m.shared_down.inputs())
     fit(mut s.b, m.shared_down.inputs())
-    swiglu(m.shared_gate, m.shared_up, m.shared_down, 0, 0, x, mut s.a, mut s.b, mut s.y, workers)
-    let g = sigmoid(forward.dot(m.shared_router, x))
+    swiglu(m.shared_gate, m.shared_up, m.shared_down, 0, 0, x, mut s.a, mut s.b, mut s.y, workers, s.ggml)
+    let g = sigmoid(if s.ggml { forward.dot_ggml(m.shared_router, x) } else { forward.dot(m.shared_router, x) }, s.ggml)
     for j in 0..d { out[j] += s.y[j] * g }
 }
 
@@ -226,6 +237,7 @@ pub fn mix_all<M: forward.Mat>(m: Mixer<M>, x: [f32], mut s: Scratch, mut out: [
     fit(mut both, tokens * stride)
     std.tasks.par_for_chunks_mut(mut both, per * stride, |c: u64, mut ch: [f32]| -> () {
         let own = Scratch.new()
+        own.ggml = s.ggml
         let o: Vec<f32> = Vec.filled(d, 0.0f32)
         let j: Vec<f32> = Vec.filled(streams, 0.0f32)
         for k in 0..ch.len() / stride {
@@ -243,12 +255,28 @@ pub fn mix_all<M: forward.Mat>(m: Mixer<M>, x: [f32], mut s: Scratch, mut out: [
 }
 
 /// `inject` for several tokens, one after another in each slice.
-pub fn inject_all(mut x: [f32], branch: [f32], logits: [f32], tokens: u64)
+pub fn inject_all(mut x: [f32], branch: [f32], logits: [f32], tokens: u64, ggml: bool = false)
     requires tokens > 0 && x.len() % tokens == 0 && branch.len() % tokens == 0 && logits.len() % tokens == 0 {
     let wide = x.len() / tokens
     let d = branch.len() / tokens
     let streams = logits.len() / tokens
-    for t in 0..tokens { inject(mut x[t * wide..(t + 1) * wide], branch[t * d..(t + 1) * d], logits[t * streams..(t + 1) * streams]) }
+    for t in 0..tokens { inject(mut x[t * wide..(t + 1) * wide], branch[t * d..(t + 1) * d], logits[t * streams..(t + 1) * streams], ggml) }
+}
+
+// ponytail: routes every token a second time, and only when following llama.cpp's rounding.
+/// How many of the tokens in `x` run each expert.
+priv fn crowd<M: forward.Mat>(router: M, used: u64, x: [f32], mut s: Scratch, workers: u64) -> Vec<u32> needs { std.tasks.Tasks } {
+    let d = router.inputs()
+    let counts = Vec.filled(router.outputs(), 0u32)
+    fit(mut s.probs, router.outputs())
+    fit(mut s.weights, used)
+    if s.order.len() != used { s.order = Vec.filled(used, 0u32) }
+    for t in 0..x.len() / d {
+        apply(router, x[t * d..(t + 1) * d], 0, mut s.probs, workers)
+        route(mut s.probs, mut s.order, mut s.weights, true)
+        for e in s.order { counts[e.to_u64()] += 1 }
+    }
+    counts
 }
 
 /// `moe` for several tokens, `m.router.inputs()` floats each. The routes are not kept.
@@ -257,15 +285,17 @@ pub fn moe_all<M: forward.Mat>(m: Moe<M>, used: u64, x: [f32], mut s: Scratch, m
     let d = m.router.inputs()
     let tokens = x.len() / d
     let per = share_of(tokens, workers)
+    let shared: Vec<u32> = if s.ggml && tokens > 1 { crowd(m.router, used, x, mut s, workers) } else { [] }
     if per == tokens {
-        for t in 0..tokens { moe(m, used, x[t * d..(t + 1) * d], mut s, mut out[t * d..(t + 1) * d], workers) }
+        for t in 0..tokens { moe(m, used, x[t * d..(t + 1) * d], mut s, mut out[t * d..(t + 1) * d], workers, shared) }
         return
     }
     std.tasks.par_for_chunks_mut(mut out, per * d, |c: u64, mut ch: [f32]| -> () {
         let own = Scratch.new()
+        own.ggml = s.ggml
         for k in 0..ch.len() / d {
             let t = c * per + k
-            moe(m, used, x[t * d..(t + 1) * d], mut own, mut ch[k * d..(k + 1) * d], 1)
+            moe(m, used, x[t * d..(t + 1) * d], mut own, mut ch[k * d..(k + 1) * d], 1, shared)
         }
     })
 }
@@ -283,6 +313,7 @@ pub fn head_all<M: forward.Mat>(m: Mixer<M>, output: M, x: [f32], mut s: Scratch
     }
     std.tasks.par_for_chunks_mut(mut logits, per * vocab, |c: u64, mut ch: [f32]| -> () {
         let own = Scratch.new()
+        own.ggml = s.ggml
         for k in 0..ch.len() / vocab {
             let t = c * per + k
             head(m, output, x[t * wide..(t + 1) * wide], mut own, mut ch[k * vocab..(k + 1) * vocab], 1)

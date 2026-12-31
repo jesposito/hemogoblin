@@ -36,3 +36,43 @@ test "gpu dense half panels cover transposed weights and multiple stages" {
         }
     }
 }
+
+test "gpu dense half 64 row tiles match half_gemm bits across stages" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(16 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let module = s.load_module(fast_ptx())?
+        let narrow = s.lookup(module, c"dense_half64")?
+        let reference = s.lookup(module, c"half_gemm")?
+        let seed = 96731u64
+        let x = s.alloc_f32(512 * 1536)?
+        let w = s.alloc_f32(576 * 1536)?
+        let out = s.alloc_f32(512 * 576 + 4)?
+        let actual = out.slice(2, out.len() - 4)?
+        let expected = s.alloc_f32(actual.len())?
+        let data = Vec.filled(w.len(), 0.0f32)
+        for i in 0..x.len() { data[i] = (gg_random(mut seed) % 32749).to_f32() / 16374.0 - 1.0 }
+        s.upload(x.offset(), data[0..x.len()])?
+        let halves = Vec.filled(w.len()*2, 0u8)
+        for i in 0..w.len() {
+            data[i] = (gg_random(mut seed) % 32749).to_f32() / 81917.0 - 0.2
+            halves.put_u16_le(i*2, data[i].to_f16().to_bits())
+        }
+        for kind in [0u64, 1u64] {
+            if kind == 0 { s.upload(w.offset(), data)? } else { s.upload_bytes(w.offset(), halves)? }
+            for (rows, k, n) in [(64u64, 32u64, 64u64), (192, 576, 128), (576, 576, 512), (576, 1536, 512)] {
+                let size = rows*n
+                s.upload(out.offset(), Vec.filled(size+4, -731.0f32))?
+                s.dispatch(reference, [w.arg(), x.arg(), expected.arg(), .Value { bits: rows }, .Value { bits: k },
+                                        .Value { bits: n }, .Value { bits: kind }], size/4)?
+                s.dispatch(narrow, [w.arg(), x.arg(), actual.arg(), .Value { bits: rows }, .Value { bits: k },
+                                     .Value { bits: kind }], size/32)?
+                let bits = s.download_u32(expected.offset(), size)?
+                let got = s.download_u32(out.offset(), size+4)?
+                assert got[1] == (-731.0f32).to_bits() && got[size+2] == got[1]
+                assert got[2..size+2] == bits
+            }
+        }
+    }
+}

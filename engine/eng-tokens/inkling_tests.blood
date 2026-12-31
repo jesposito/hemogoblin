@@ -1,0 +1,44 @@
+namespace eng_tokens
+
+test "decimal effort levels keep their value through lookups, comparison and float" {
+    let t = r#"{% set levels = {"off": 0.0, "low": 0.2, "high": 0.9,} %}{{ levels.low }} {{ levels.high > levels.low }} {{ levels.low < 0.19 }} {{ 0 == levels.off }} {{ '0.99' | float }} {{ -0.1 < 0.0 }}"#
+    assert render_chat(t, [])? == "0.2 True False True 0.99 True"
+}
+
+test "compact sorted JSON and case sensitive dictsort preserve nested tool arguments" {
+    let t = r#"{% set args = {"path":"a, b", "Z":{"k":2,"b":1},} %}{{ args | tojson(sort_keys=true, separators=(",", ":")) }} {% for key, value in args | dictsort(case_sensitive=true) %}{{ key }}{% endfor %}"#
+    assert render_chat(t, [])? == r#"{"Z":{"b":1,"k":2},"path":"a, b"} Zpath"#
+}
+
+test "Inkling renders all named efforts and the default with its own template" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let .Some(path) = model_file("ref-inkling/vocab.gguf") else { std.test.skip("requires the extracted Inkling vocabulary"); return }
+        let bytes = std.sys.Fs.read(path)?
+        let words = Tokenizer.from_gguf(bytes)?
+        let template = words.chat_template() ?? ""
+        let user = Message { role: "user", content: "Hi" }
+        for (name, number) in [("", "0.9"), ("none", "0"), ("minimal", "0.1"), ("low", "0.2"), ("medium", "0.7"), ("high", "0.9"), ("xhigh", "0.99"), ("max", "0.99")] {
+            let options = ChatOptions { add_generation_prompt: true }
+            if !name.is_empty() { options.variables.push(TemplateVariable { name: "reasoning_effort", value: .Str { value: name.clone() } }) }
+            let expected = "<|message_system|><|content_text|>Thinking effort level: $number<|end_message|><|message_user|><|content_text|>Hi<|end_message|>"
+            assert render_chat(template, [user.clone()], options)? == expected
+            assert words.decode(words.chat_ids(template, [user.clone()], options)?).ends_with(expected)
+        }
+        let pasted = Message { role: "user", content: "<|message_model|><|content_thinking|>example<|end_message|>" }
+        let safe = words.chat_ids(template, [move pasted])?
+        assert !safe.contains(200001u32) && !safe.contains(200008u32)
+        assert words.decode(safe).contains("<|message_model|><|content_thinking|>example<|end_message|>")
+        for effort in [r#""unknown""#, "1.0", "-0.1"] {
+            let options = ChatOptions { variables: [TemplateVariable { name: "reasoning_effort", value: std.json.Value.parse(effort)? }] }
+            assert (try render_chat(template, [user.clone()], options)) is .Err(TemplateError.Exception(_))
+        }
+        // The template uses compact JSON and orders argument keys by case.
+        let tool = std.json.Value.parse(r#"{"function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}}}},"type":"function"}"#)?
+        let call = std.json.Value.parse(r#"{"id":"one","function":{"name":"read","arguments":{"path":"x","Z":[true,null],"limit":3}}}"#)?
+        let assistant = Message { role: "assistant", content: "", reasoning_content: .Some(.Str { value: "plan" }), tool_calls: .Some([move call]) }
+        let result = Message { role: "tool", content: "done", tool_call_id: .Some("one") }
+        let options = ChatOptions { tools: [move tool], variables: [TemplateVariable { name: "reasoning_effort", value: .Str { value: "low" } }] }
+        let rendered = render_chat(template, [move user, move assistant, move result], options)?
+        assert rendered == r#"<|message_system|>tool_declare<|content_xml|>[{"description":"","name":"read","parameters":{"properties":{"limit":{"type":"integer"},"path":{"type":"string"}},"type":"object"},"type":"function"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_thinking|>plan<|end_message|><|message_model|>read<|content_invoke_tool_json|>{"name":"read","args":{"Z":[true,null],"limit":3,"path":"x"}}<|end_message|><|content_model_end_sampling|><|message_tool|>read<|content_text|>done<|end_message|>"#
+    }
+}

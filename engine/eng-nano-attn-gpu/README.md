@@ -21,8 +21,12 @@ pub fn Cache.new(mut s, shape, cells) -> Cache     // one sequence of one block
 pub fn Cache.len(c) -> u64
 pub fn Cache.reset(mut c)                          // new prompt
 pub fn Cache.truncate(mut c, len)                  // forget cells from len on
+pub fn Cache.wipe(mut c, mut s)                    // new prompt, and zero the whole cache
+pub fn Work.wipe(w, mut s)                         // zero the working buffers
 pub fn Cache.snapshot(c, mut s) -> Snapshot        // host copy of the filled cells
-pub fn Cache.restore(mut c, mut s, snapshot)
+pub fn Cache.validate(c, snapshot)                 // fails if restore would refuse it
+pub fn Cache.restore(mut c, mut s, snapshot)       // only reads the snapshot
+pub fn Snapshot.bytes / len / same / wipe          // wipe zeroes it
 pub fn eval(mut s, w, m, mut cache, x, out, tokens)
 pub fn selected(mut s, w, t) -> Vec<u32>           // cells token t of the last eval attended
 pub fn Cache.codes(c, mut s) -> Codes              // stored BF16 keys/values and FP8 indexer codes
@@ -36,10 +40,13 @@ the cache must have room for them (`cache.len() + tokens <= cells`); more is ref
 
 `eval` is `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` join the cache and `out` gets
 one `attn_output` row a token. A cell costs `4 * head_size + index_size` bytes (1,152 at the
-real shape). One call is six launches and one matrix product:
+real shape). One call is six launches and two matrix products. `x` must be 16-byte
+aligned, as whole session allocations are; a token then gets the same floats, bit for bit, alone
+or in any batch:
 
 1. `nattn_xnorm`: LayerNorm of `x` for the indexer's query.
-2. `nattn_project`: all six projections, one block a row. Keys and values go straight into the
+2. The query through the driver's `Session.vector_rows`, and `nattn_project` for the other five
+   projections, one block a row. Keys and values go straight into the
    cache as BF16.
 3. `nattn_key`: LayerNorm of the indexer key, stored as FP8.
 4. `nattn_score`: for tokens that see more than `top_k` cells, a score for each cell. Skipped
@@ -48,7 +55,7 @@ real shape). One call is six launches and one matrix product:
    lists the chosen cells lowest first.
 6. `nattn_attend`: per token and query head, softmax over the chosen cells and the weighted sum
    of values.
-7. `attn_output` through the session's matrix product.
+7. `attn_output` through `vector_rows`.
 
 Scratch per token of a call: `4 * cells` bytes of scores and `4 * heads * top_k` of
 probabilities dominate, about 0.4 MB a token at 16 heads, `top_k` 2,048 and 65,536 cells. Keep
@@ -82,6 +89,8 @@ four); real weights over a long context may, rarely.
   oracle's for every token; one token at a time equals prefill bit for bit; a snapshot after 7
   tokens restored into another cache, a truncate to 7 and a reset all replay bit for bit; a
   full cache refuses another token; `top_k` one smaller misses the oracle (negative control).
+- `Cache.wipe` and `Work.wipe`: after a truncate to one cell, every byte of the cache and of the
+  working buffers reads back as zero, and the same prompt gives the same floats.
 - The selector at the real width: 2,060 tokens at `top_k` 2,048 on the boundary fixture
   (`models/ref-build-eng-nano-sparse/boundary`), 64 tokens a call, the last 24 tokens' `u_mix`
   and selected cells against the oracle.
@@ -102,13 +111,18 @@ Regenerate the embedded PTX with `make ptx` (needs `nvcc`; compile only).
 
 ## Not tested
 
-- Real Nano weights, more than 2,060 cells, and speed of any kind.
+- More than 2,060 cells.
 - `nattn_select` lists the chosen cells on one thread and `nattn_attend` walks the cells once
   per value channel; both are plain on purpose and are the first places to look in a profile.
 - Several sequences or blocks sharing one work area (it should work: the cache is a parameter).
+
+## Speed
+
+On an RTX 3090 on 31 December 2026, at the real widths with made-up weights, one block and one
+token with the cache growing to 400 cells: 168 microseconds with `Shape.ordered`, 144 without.
 
 ## Int8 mode
 
 `Shape.fast` (default false) sends the query and output projections through `eng_gpu`'s int8
 rows where they take the matrix's kind. Keys, values and the indexer stay exact, because their
-results are stored as rounded codes. Not yet run on a card.
+results are stored as rounded codes. This package's card tests run the exact mode only.

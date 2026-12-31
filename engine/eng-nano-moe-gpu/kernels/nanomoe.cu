@@ -32,37 +32,55 @@ static __device__ __forceinline__ float row_dot(const void *w, unsigned at, cons
     return v;
 }
 
-// One row of an IQ3_XXS (18) or IQ2_S (22) matrix times x, in every lane of a warp. The row
-// starts on a 256-weight block and k is a multiple of 256. Each lane takes whole 32-weight
-// units, so this adds in another order than dot().
-// `probe` is for the timing test only: 2 reads the unit's bytes and skips the decode, 3 decodes
-// the row's first block every time so no new weight bytes are read, 4 does nothing, 5 uses 1
-// for every input.
+// Rows r0.. of one bank times x, for the formats in iq_units.cuh, k a multiple of 256. A
+// thread owns one 32-value unit of x, reads it once and walks eight rows with it; each row's
+// partial sums are then added in column order. So x is read once a thread, not once a weight.
 template<class D>
-static __device__ __forceinline__ float unit_sum(const Byte *p, U at, const float *x, U k, U probe) {
-    float acc = 0.0f;
-    if (probe == 4) return acc;
-    for (U u = threadIdx.x % 32; u < k / 32; u += 32) {
-        const U i = at + 32 * u;
-        const Byte *item = p + (unsigned long long) D::bytes * ((probe == 3 ? at : i) / 256);
-        float v[32];
-        if (probe == 2) {
-            #pragma unroll
-            for (U m = 0; m < 32; ++m) v[m] = float(item[2 + (8 * ((i / 32) % 8) + m) % (D::bytes - 2)]);
-        } else {
-            D::decode32(item, (i / 32) % 8, v);
-        }
+static __device__ __forceinline__ void cols(const Byte *bank, const float *x, float *y, U k, U rows, U r0, U act_on, float *part) {
+    const U units = k / 32, per = BLOCK / units;
+    const U u = threadIdx.x % units, j = threadIdx.x / units;
+    if (j < per) {
+        float xr[32];
         #pragma unroll
-        for (U m = 0; m < 32; ++m) acc = __fmaf_rn(v[m], probe == 5 ? 1.0f : x[32 * u + m], acc);
+        for (U m = 0; m < 32; ++m) xr[m] = x[32 * u + m];
+        for (U i = 0; i < 8; ++i) {
+            const U lr = j + i * per;
+            if (r0 + lr >= rows) break;
+            const U at = (r0 + lr) * k + 32 * u;
+            float v[32];
+            D::decode32(bank + (unsigned long long) D::bytes * (at / 256), (at / 32) % 8, v);
+            float acc = 0.0f;
+            #pragma unroll
+            for (U m = 0; m < 32; ++m) acc = __fmaf_rn(v[m], xr[m], acc);
+            part[lr * units + u] = acc;
+        }
     }
-    #pragma unroll
-    for (U o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(mask, acc, o);
-    return acc;
+    __syncthreads();
+    const U lr = threadIdx.x;
+    if (lr >= per * 8 || r0 + lr >= rows) return;
+    float acc = 0.0f;
+    for (U c = 0; c < units; ++c) acc += part[lr * units + c];
+    y[r0 + lr] = act_on ? act(acc) : acc;
 }
 
-static __device__ __forceinline__ float unit_dot(const void *w, U at, const float *x, U k, U kind, U probe) {
-    const Byte *p = static_cast<const Byte *>(w);
-    return kind == 18 ? unit_sum<Iq3xxs>(p, at, x, k, probe) : unit_sum<Iq2s>(p, at, x, k, probe);
+// y[g][row] = bank slots[g] row . x[g / fan], through act() when `act_on`. A block takes
+// (128 / (k / 32)) * 8 rows of one route; k is 256 to 4096. A missing route is left alone.
+extern "C" __global__ void nmoe_cols(const void *w, const float *x, const unsigned *slots, float *y, unsigned k, unsigned rows, unsigned routes,
+                                     unsigned fan, unsigned kind, unsigned long long stride, unsigned act_on) {
+    __shared__ float part[1024];
+    if (blockDim.x != BLOCK) return;
+    const U size = (BLOCK / (k / 32)) * 8, nb = (rows + size - 1) / size;
+    const U g = blockIdx.x / nb;
+    if (g >= routes || slots[g] == MISS) return;
+    const Byte *bank = static_cast<const Byte *>(w) + slots[g] * stride;
+    const float *xg = x + (unsigned long long) (g / fan) * k;
+    float *yg = y + (unsigned long long) g * rows;
+    const U r0 = (blockIdx.x % nb) * size;
+    if (kind == 16) cols<Iq2xxs>(bank, xg, yg, k, rows, r0, act_on, part);
+    else if (kind == 17) cols<Iq2xs>(bank, xg, yg, k, rows, r0, act_on, part);
+    else if (kind == 18) cols<Iq3xxs>(bank, xg, yg, k, rows, r0, act_on, part);
+    else if (kind == 21) cols<Iq3s>(bank, xg, yg, k, rows, r0, act_on, part);
+    else cols<Iq2s>(bank, xg, yg, k, rows, r0, act_on, part);
 }
 
 // First launch: one block for each router row, latent row and shared hidden unit of each token.
@@ -119,19 +137,9 @@ extern "C" __global__ void nmoe_pick(const float *probs, const float *bias, unsi
 // Third launch: one block for each hidden unit of each chosen expert.
 // hidden[t][e][r] = act(up row r of the expert's slot . z[t]). A missing expert is left alone.
 extern "C" __global__ void nmoe_hidden(const void *up, const float *z, const unsigned *slots, float *hidden, unsigned latent, unsigned ff,
-                                       unsigned used, unsigned tokens, unsigned split, unsigned kind, unsigned long long stride, unsigned units) {
+                                       unsigned used, unsigned tokens, unsigned split, unsigned kind, unsigned long long stride) {
     __shared__ float part[4];
     if (blockDim.x != BLOCK) return;
-    if (units) {
-        // A warp a row, four rows a block.
-        const unsigned long long row = (unsigned long long) blockIdx.x * 4 + threadIdx.x / 32;
-        const unsigned long long e = row / ff;
-        if (e >= (unsigned long long) tokens * used || slots[e] == MISS) return;
-        const void *bank = (const unsigned char *) up + slots[e] * stride;
-        const float v = unit_dot(bank, (unsigned) (row % ff) * latent, z + (e / used) * latent, latent, kind, units);
-        if (threadIdx.x % 32 == 0) hidden[row] = act(v);
-        return;
-    }
     const unsigned g = blockIdx.x / ff;
     const unsigned r = blockIdx.x % ff;
     if (g >= tokens * used || blockDim.x != BLOCK) return;
@@ -145,8 +153,7 @@ extern "C" __global__ void nmoe_hidden(const void *up, const float *z, const uns
 // Fourth launch: one block for each latent channel of each token. Warp q takes the chosen
 // experts q, q + 4, ... sum[t][l] = sum of weights * (down row l . hidden).
 extern "C" __global__ void nmoe_latent(const void *down, const float *hidden, const unsigned *slots, const float *weights, float *sum,
-                                       unsigned latent, unsigned ff, unsigned used, unsigned tokens, unsigned kind, unsigned long long stride,
-                                       unsigned units) {
+                                       unsigned latent, unsigned ff, unsigned used, unsigned tokens, unsigned kind, unsigned long long stride) {
     __shared__ float part[4];
     const unsigned t = blockIdx.x / latent;
     const unsigned l = blockIdx.x % latent;
@@ -158,7 +165,7 @@ extern "C" __global__ void nmoe_latent(const void *down, const float *hidden, co
         if (slots[g] == MISS) continue;
         const void *bank = (const unsigned char *) down + slots[g] * stride;
         const float *h = hidden + (unsigned long long) g * ff;
-        acc += weights[g] * (units ? unit_dot(bank, l * ff, h, ff, kind, units) : dot(bank, l * ff, h, ff, kind));
+        acc += weights[g] * dot(bank, l * ff, h, ff, kind);
     }
     if (threadIdx.x % 32 == 0) part[q] = acc;
     __syncthreads();
@@ -238,6 +245,12 @@ extern "C" __global__ void nmoe_act(float *hidden, unsigned n) {
     if (i < n) hidden[i] = act(hidden[i]);
 }
 
+// x = sigmoid(x), a thread a value.
+extern "C" __global__ void nmoe_sigmoid(float *x, unsigned n) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) x[i] = sigmoid(x[i]);
+}
+
 // out = a + b, a thread a value.
 extern "C" __global__ void nmoe_add(const float *a, const float *b, float *out, unsigned n) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -245,12 +258,13 @@ extern "C" __global__ void nmoe_add(const float *a, const float *b, float *out, 
 }
 
 // And sum[t][l] = sum over a token's chosen experts of weights * parts[expert][l], added in
-// expert order. A thread a latent channel.
-extern "C" __global__ void nmoe_mix(const float *parts, const float *weights, float *sum, unsigned latent, unsigned used, unsigned tokens) {
+// expert order, a missing expert left out. A thread a latent channel.
+extern "C" __global__ void nmoe_mix(const float *parts, const float *weights, float *sum, unsigned latent, unsigned used, unsigned tokens,
+                                    const unsigned *slots) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned t = i / latent, l = i % latent;
     if (t >= tokens) return;
     float acc = 0.0f;
-    for (unsigned e = 0; e < used; ++e) acc += weights[t * used + e] * parts[(unsigned long long) (t * used + e) * latent + l];
+    for (unsigned e = 0; e < used; ++e) if (slots[t * used + e] != MISS) acc += weights[t * used + e] * parts[(unsigned long long) (t * used + e) * latent + l];
     sum[i] = acc;
 }

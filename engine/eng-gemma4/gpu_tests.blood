@@ -1,0 +1,257 @@
+namespace gemma4
+
+/// Largest difference over the largest expected value.
+priv fn gap(got: [f32], want: [f32]) -> f32 {
+    if got.len() != want.len() { return std.f32.INFINITY }
+    let peak: f32 = 0.0
+    let top: f32 = 0.0
+    for i in 0..got.len() {
+        let d = (got[i] - want[i]).abs()
+        if !(d <= peak) { peak = d }
+        top = std.f32.max(top, want[i].abs())
+    }
+    if peak == 0.0 { 0.0 } else { peak / top }
+}
+
+/// The largest gap over the stages the card kept, naming the worst and the first one over `limit`.
+priv fn stage_gap(what: str, card: Trace, host: Trace, limit: f32) -> f32 needs { std.sys.Stdio } {
+    let worst: f32 = 0.0
+    let name = ""
+    let compared: u64 = 0
+    let told = false
+    for a in card.stages {
+        for b in host.stages {
+            if a.name != b.name { continue }
+            compared += 1
+            let d = gap(a.rows, b.rows)
+            if !(d <= limit) && !told {
+                told = true
+                std.sys.Stdio.eprintln("  $what: first stage over $limit is ${a.name}, $d")
+            }
+            if !(d <= worst) { worst = d; name = a.name.clone() }
+        }
+    }
+    std.sys.Stdio.eprintln("  $what: $compared of ${card.stages.len()} stages, worst $worst at $name")
+    if compared == 0 || compared != card.stages.len() { std.f32.INFINITY } else { worst }
+}
+
+/// The gap allowed. Gemma's GELU rounds its input to half precision, so a change in the last bit
+/// can move a value by a thousandth: raising the feed-forward norms' gains by 5e-7 moves the processor's
+/// own stages by 0.0016 here, and Muse Glimmer's, which uses SiLU, by 1.5e-6.
+priv fn allowed(name: str) -> f32 { if name.starts_with("muse") { 0.00001 } else { 0.003 } }
+
+/// The largest gap over the first layer's stages, where no earlier error is carried along.
+priv fn first_layer(got: Trace, want: Trace) -> f32 {
+    let worst: f32 = 0.0
+    for a in got.stages {
+        for b in want.stages { if a.name == b.name && a.name.ends_with("-0") { worst = std.f32.max(worst, gap(a.rows, b.rows)) } }
+    }
+    worst
+}
+
+/// The long prompt's call `t`.
+priv fn long_part(ids: [u32], t: u64) -> Vec<u32> {
+    let part: Vec<u32> = []
+    for i in 0..7 { part.push(ids[(t * 7 + i * i) % 16]) }
+    part
+}
+
+/// How far rounding alone moves the processor over the tokens `on_card` runs: the first layer's
+/// stages and everything. The fast products round their inputs to int8, as llama.cpp's processor
+/// products do in groups at least as wide, so the card may not drift further than those. No fixed
+/// limit would do: with random weights a small change can make the router choose another expert.
+priv fn drift(file: weights.Model, ids: [u32]) -> (f32, f32) needs { std.tasks.Tasks }
+    fails { Error, weights.Error, quant.Error, arch.Error } {
+    let exact = load(file)?
+    let round = load(file, .Ggml)?
+    let a = State.new(round)
+    let b = State.new(exact)
+    let ta = Trace { on: true, stages: [] }
+    let tb = Trace { on: true, stages: [] }
+    let x = pass(round, mut a, ids, 2, false, mut ta)?
+    let y = pass(exact, mut b, ids, 2, false, mut tb)?
+    let first = first_layer(ta, tb)
+    let worst: f32 = 0.0
+    for i in 0..ta.stages.len() { worst = std.f32.max(worst, gap(ta.stages[i].rows, tb.stages[i].rows)) }
+    let e = exact.config.embed
+    for at in 0..ids.len() { worst = std.f32.max(worst, gap(logits(round, x[at * e..(at + 1) * e], 2), logits(exact, y[at * e..(at + 1) * e], 2))) }
+    a.wipe()
+    b.wipe()
+    for id in ids {
+        ta.stages = []
+        tb.stages = []
+        let u = pass(round, mut a, [id], 2, false, mut ta)?
+        let v = pass(exact, mut b, [id], 2, false, mut tb)?
+        worst = std.f32.max(worst, gap(logits(round, u, 2), logits(exact, v, 2)))
+    }
+    for i in 0..ta.stages.len() { worst = std.f32.max(worst, gap(ta.stages[i].rows, tb.stages[i].rows)) }
+    a.wipe()
+    b.wipe()
+    for t in 0..100u64 / 7 {
+        let part = long_part(ids, t)
+        worst = std.f32.max(worst, gap(round.eval(mut a, part, 2)?, exact.eval(mut b, part, 2)?))
+    }
+    (first, worst)
+}
+
+/// Prompt and steps against the processor with every stage, then a long prompt in calls of 7 that
+/// makes the windowed layers slide, then the refusals. Whether every gap is allowed.
+priv fn on_card(path: str, name: str, fast: bool) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
+    let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+    let file = weights.open("$path/$name.gguf")?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    let (near, limit) = if fast && name.ends_with("_packed") { drift(file, ids)? } else { (allowed(name), allowed(name)) }
+    let need = m.gpu_bytes(256, 16)?
+    let s = eng_gpu.new_session(need + 65536)?
+    defer { assert (try s.close()) is .Ok(_) }
+    s.begin_upload(file.bytes())?
+    let g = m.upload(mut s, 256, 16, fast)?
+    s.finish_upload(file.bytes())?
+    assert s.used() <= need && need - s.used() <= 4096 && g.loan_start < g.loan_end && g.loan_end <= g.keys[0].offset()
+    if name == "experts_packed" {
+        // Otherwise the fast run would compare the exact expert kernels again.
+        for f in g.experts { assert s.supports_fused_experts(f.gate_up, f.down, f.router.rows, f.used, 16 * f.used) }
+        assert g.mixing is .Some(w) && w.scratch is .Some(_)
+    }
+    let host = State.new(m)
+    let a = Trace { on: true, stages: [] }
+    let b = Trace { on: true, stages: [] }
+    let x = pass(m, mut host, ids, 2, false, mut b)?
+    gpu_pass(mut g, mut s, ids, mut a)?
+    let worst = stage_gap("$name prefill", a, b, limit)
+    let first = first_layer(a, b)
+    let e = m.config.embed
+    for at in 0..ids.len() { worst = std.f32.max(worst, gap(gpu_score(g, mut s, at)?, logits(m, x[at * e..(at + 1) * e], 2))) }
+    std.sys.Stdio.eprintln("  $name with the prefill logits: $worst")
+    host.wipe()
+    g.wipe(mut s)?
+    assert g.len() == 0 && s.download_u32(g.x.offset(), g.x.len())? == Vec.filled(g.x.len(), 0u32)
+    for t in 0..ids.len() {
+        a.stages = []
+        b.stages = []
+        let y = pass(m, mut host, [ids[t]], 2, false, mut b)?
+        gpu_pass(mut g, mut s, [ids[t]], mut a)?
+        if t + 1 == ids.len() { worst = std.f32.max(worst, stage_gap("$name step $t", a, b, limit)) }
+        worst = std.f32.max(worst, gap(gpu_score(g, mut s, 0)?, logits(m, y, 2)))
+    }
+    std.sys.Stdio.eprintln("  $name with the steps: $worst")
+    host.wipe()
+    g.reset()
+    // The window is 5 tokens and a call 16, so the windowed layers slide after 26 rows.
+    let agree: u64 = 0
+    for t in 0..100u64 / 7 {
+        let part = long_part(ids, t)
+        let want = m.eval(mut host, part, 2)?
+        let got = g.eval(mut s, part)?
+        worst = std.f32.max(worst, gap(got, want))
+        if forward.greedy(got) == forward.greedy(want) { agree += 1 }
+    }
+    assert g.len() == 98 && g.tail < 26 && g.state_bytes() < host.bytes()
+    std.sys.Stdio.eprintln("  $name fast=$fast with the long prompt: $worst of $limit, first layer $first of $near, $agree of 14 greedy tokens agree")
+    let refused: Option<Vec<f32>> = try g.eval(mut s, [])
+    assert refused.is_none()
+    refused = try g.eval(mut s, Vec.filled(17, 1u32))
+    assert refused.is_none()
+    refused = try g.eval(mut s, [m.config.vocab.to_u32()])
+    assert refused.is_none()
+    assert g.len() == 98
+    worst <= limit && first <= near && agree >= 12
+}
+
+test "the card has the processor's stages and logits" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let gemma = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        let muse = std.sys.Env.var("MUSE_REF") ?? "models/ref-muse"
+        let bad: u64 = 0
+        for fast in [false, true] {
+            for name in ["dense", "experts", "dense_packed", "experts_packed"] { if !on_card(gemma, name, fast)? { bad += 1 } }
+            for name in ["muse", "muse_packed"] { if !on_card(muse, name, fast)? { bad += 1 } }
+        }
+        assert bad == 0
+    }
+}
+
+/// One call of 100 tokens against calls of 32, 32, 32 and 4, to the bit. The slices then match, and
+/// so do the kernels: from 32 queries up another one scores, with sums in another order.
+priv fn long_call(path: str, name: str) needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
+    let ids: Vec<u32> = []
+    for i in 0u32..100u32 { ids.push(i * 37 % 256) }
+    let file = weights.open("$path/$name.gguf")?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    let s = eng_gpu.new_session(m.gpu_bytes(128, 128)? + 65536)?
+    defer { assert (try s.close()) is .Ok(_) }
+    s.begin_upload(file.bytes())?
+    let g = m.upload(mut s, 128, 128)?
+    s.finish_upload(file.bytes())?
+    let none = Trace { on: false, stages: [] }
+    let e = m.config.embed
+    gpu_pass(mut g, mut s, ids, mut none)?
+    let whole = s.download(g.x.offset(), 100 * e)?
+    g.reset()
+    for t in 0..4u64 {
+        let at = 32 * t
+        let n = std.num.min(32, 100 - at)
+        gpu_pass(mut g, mut s, ids[at..at + n], mut none)?
+        let part = s.download(g.x.offset(), n * e)?
+        for i in 0..part.len() { assert part[i].to_bits() == whole[at * e + i].to_bits() }
+    }
+}
+
+test "a call longer than a slice of queries has the bits of short calls" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        for name in ["dense", "experts_packed"] { long_call(std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4", name)? }
+        long_call(std.sys.Env.var("MUSE_REF") ?? "models/ref-muse", "muse_packed")?
+    }
+}
+
+test "interleaving pairs value i of a head with value i plus half" {
+    assert paired_gain([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]) == [0.0f32, 3.0, 1.0, 4.0, 2.0, 5.0]
+}
+
+test "a windowed layer's share of the card stops growing with the context" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        if !std.sys.Fs.exists("$root/experts_packed.gguf")? { std.test.skip("reference files are absent"); return }
+        for name in ["dense_packed", "experts_packed"] {
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file)?
+            let kv: u64 = 0
+            let widest: u64 = 0
+            for l in m.layers {
+                if l.windowed { continue }
+                kv += 8 * l.head * l.kv_heads
+                widest = std.num.max(widest, l.head * l.kv_heads)
+            }
+            // Attention works in the scores of up to 32 tokens, or in packed keys and values.
+            let short = 4 * std.num.max(4 * m.config.heads, widest)
+            let long = 4 * std.num.max(32 * m.config.heads, widest)
+            assert kv > 0 && m.gpu_bytes(128, 4)? - m.gpu_bytes(64, 4)? == 64 * (kv + short)
+            assert m.gpu_bytes(256, 64)? - m.gpu_bytes(128, 64)? == 128 * (kv + long)
+            assert (try m.gpu_bytes(4, 5)) is .Err(.Context)
+            assert (try m.gpu_bytes(m.config.context + 1, 1)) is .Err(.Context)
+        }
+    }
+}
+
+test "rounding alone moves the first layer little" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+        let gemma = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        let muse = std.sys.Env.var("MUSE_REF") ?? "models/ref-muse"
+        if !std.sys.Fs.exists("$gemma/experts_packed.gguf")? { std.test.skip("reference files are absent"); return }
+        for path in ["$gemma/dense_packed", "$gemma/experts_packed", "$muse/muse_packed"] {
+            let file = weights.open("$path.gguf")?
+            defer { file.close() ?? () }
+            let (first, worst) = drift(file, ids)?
+            std.sys.Stdio.eprintln("  $path: first layer $first, all $worst")
+            assert first > 0.0 && first < 0.1 && worst >= first
+        }
+    }
+}

@@ -808,22 +808,23 @@ pool's rule; "prewarmed" starts with this same trace's most-used experts, the be
 
 | Slots a block | Card memory | Misses, empty start | Misses, prewarmed | Fetched per token |
 | ---: | ---: | ---: | ---: | ---: |
-| 10 | 0.64 GB | 68.2 % | 68.2 % | 436 MB |
-| 16 | 1.02 GB | 59.5 % | 59.4 % | 380 MB |
-| 32 | 2.05 GB | 46.0 % | 45.9 % | 294 MB |
-| 64 | 4.09 GB | 35.0 % | 34.8 % | 224 MB |
-| 128 | 8.19 GB | 22.1 % | 21.4 % | 141 MB |
-| 224 | 14.3 GB | 9.9 % | 8.1 % | 63 MB |
-| 256 | 16.4 GB | 8.0 % | 5.7 % | 51 MB |
-| 320 | 20.5 GB | 5.4 % | 2.1 % | 34 MB |
-| 384 | 24.6 GB | 4.6 % | 0.7 % | 30 MB |
-| 512 | 32.7 GB | 4.3 % | 0 | 27 MB |
+| 10 | 0.8 GB | 68.2 % | 68.2 % | 436 MB |
+| 16 | 1.2 GB | 59.5 % | 59.4 % | 380 MB |
+| 32 | 2.4 GB | 46.0 % | 45.9 % | 294 MB |
+| 64 | 4.8 GB | 35.0 % | 34.8 % | 224 MB |
+| 128 | 9.7 GB | 22.1 % | 21.4 % | 141 MB |
+| 224 | 17.0 GB | 9.9 % | 8.1 % | 63 MB |
+| 256 | 19.4 GB | 8.0 % | 5.7 % | 51 MB |
+| 320 | 24.2 GB | 5.4 % | 2.1 % | 34 MB |
+| 384 | 29.1 GB | 4.6 % | 0.7 % | 30 MB |
+| 512 | 38.8 GB | 4.3 % | 0 | 27 MB |
 
-Card memory is slots × 28 blocks × 2.284 MB (one expert's up and down matrices) [C from H].
+Card memory is slots × 28 blocks × 2,703,360 bytes, the measured size of one pool slot [M-gpu].
+It is larger than an expert's own bytes because every slot is sized for the widest block.
 Fetched per token is the empty-start miss rate × 280 picks × 2.284 MB [C].
 
-- 10 % misses needs about 224 slots (14.3 GB), 5 % about 256 to 320, 1 % about 384, which does
-  not fit on the card even alone.
+- 10 % misses needs about 224 slots (17.0 GB) and 8 % about 256 (19.4 GB). 5 % needs more than
+  320 and, with prewarming, 1 % about 384; neither fits on the card even alone.
 - Beside the coder model there is room for roughly 10 to 16 slots. At that size six or seven
   of every ten picks miss, and prewarming changes nothing (59.5 % against 59.4 %): the pool
   turns over within a token or two.
@@ -914,17 +915,17 @@ host afterwards (7.5 GB/s measured). Pools start empty:
 | Slots | Borrowed | Refill after | Misses, first 20 tokens | first 50 | first 100 |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 16 | 0 | 0 | 3,589 (64.1 %), 8.2 GB | 8,467 (60.5 %), 19.3 GB | 16,998 (60.7 %), 38.8 GB |
-| 64 | 3.07 GB | 0.41 s | 2,645 (47.2 %), 6.0 GB | 5,388 (38.5 %), 12.3 GB | 10,435 (37.3 %), 23.8 GB |
-| 128 | 7.16 GB | 0.96 s | 2,567 (45.8 %), 5.9 GB | 4,570 (32.6 %), 10.4 GB | 7,680 (27.4 %), 17.5 GB |
-| 224 | 13.30 GB | 1.77 s | 2,566 (45.8 %), 5.9 GB | 4,268 (30.5 %), 9.7 GB | 5,825 (20.8 %), 13.3 GB |
+| 64 | 3.63 GB | 0.48 s | 2,645 (47.2 %), 6.0 GB | 5,388 (38.5 %), 12.3 GB | 10,435 (37.3 %), 23.8 GB |
+| 128 | 8.48 GB | 1.13 s | 2,567 (45.8 %), 5.9 GB | 4,570 (32.6 %), 10.4 GB | 7,680 (27.4 %), 17.5 GB |
+| 224 | 15.74 GB | 2.10 s | 2,566 (45.8 %), 5.9 GB | 4,268 (30.5 %), 9.7 GB | 5,825 (20.8 %), 13.3 GB |
 
 No turn in the trace is 100 tokens long, so that column runs on into the next prompt.
 
 - Going from 16 to 64 slots is the large step: over 50 tokens it saves 7.0 GB of fetches
-  (about 0.6 s at 11.26 GB/s) for 0.41 s of refill.
+  (about 0.6 s at 11.26 GB/s) for 0.48 s of refill.
 - Beyond 64 the gain is small for a short turn, because a turn that starts empty misses about
   46 % in its first 20 tokens whatever the size. 224 slots saves a further 2.6 GB over 50
-  tokens and costs 1.36 s more refill. It pays only on long turns, or if the borrowed pools
+  tokens and costs 1.62 s more refill. It pays only on long turns, or if the borrowed pools
   survive between voice turns.
 - The refill also stalls the coder model's next request unless its dropped experts are served
   from the host meanwhile. Not measured.
@@ -983,3 +984,132 @@ Gain column: where the expectation comes from.
   CRIUgpu, nvCOMP, TensorRT weight streaming. Triton and the CUDA virtual-memory calls are from
   memory. I did not look for further papers in this family beyond those named in the task.
 - All disk and memory timings are single runs on a machine that was swapping.
+
+## Coder switch: what is left to win
+
+Measured in the server, one run each: 5.54 s (W15), 6.77 s (W6), 7.25 s (W41, no breakdown
+logged, cause unknown). W15 in detail [M-gpu]: 18.57 GB in 5.44 s, 3.41 GB/s; binding 80 ms, loop
+plan 12 ms, state 3 ms. Reads and card copies already overlap, so the drive sets the time. Its
+link runs at PCIe 3.0 x4 (the drive itself could do 4.0), about 3.5 GB/s in practice.
+
+- **Faster reading:** at most about 0.2 s more. Not worth work.
+- **Page cache:** corrected by W52 below. When the file is cached, loading from the cache takes
+  2.1 to 3.4 s instead of 5.3 to 5.9 s.
+- **Reloading less:** the real win. A model's card region is all or nothing today. By the sizes
+  below, a voice turn evicts the whole coder, conversation state included, over a small gap.
+
+Card capacity 23.06 GB. Sizes with F16 cache from a header-only plan run by the server's own
+sizing (W23), 16 voice slots, voice context 512 [C]:
+
+| Coder context | Coder region | Missing beside the voice model |
+| ---: | ---: | ---: |
+| 512 | 19.00 GB | 0, both stay |
+| 8,192 | 19.36 GB | 0.26 GB; both stay with 11 voice slots |
+| 32,768 | 20.65 GB | 1.55 GB |
+| 65,536 | 22.19 GB | 3.09 GB |
+
+**Plan: lend a range.** Put the voice region on top of a contiguous range of coder weights, never
+its state. Before the coder's next turn, read back only what lay under it. The conversation state
+never leaves the card. The bookkeeping is `load.lease`, tested on the CPU. The coder's 40 blocks
+are placed back to back, about 17 GB, but some converted norms between them are not in the file as
+such; they are saved to host memory first. Whether one range of 3.95 GB exists with few such bytes
+has not been checked on the real model.
+
+### Lend a range, or keep 200 of 256 experts?
+
+Coder at 65,536 tokens, F16.
+
+| | Today: unload | Lend a range | 200 of 256 experts on the card |
+| --- | --- | --- | --- |
+| Both on the card | no | in turns | yes, but only with 10 voice slots |
+| Coder back after a voice turn | 5.5 to 7.3 s, conversation read again | about 1.2 s, conversation kept [C] | at once |
+| Voice load for each voice turn | 0.3 s cached, 3.1 s cold; about 0.9 s cold with direct reads [C] | the same | none |
+| Coder writing speed | full | full | about 15 % slower, always; 37.2 tokens/s measured in W41 |
+| Voice experts a block | 16 | 16, more if a longer range is lent | 10, so more misses |
+| Locked host memory | none | the saved gaps | 2.22 GB |
+| Risk | none new | running on foreign bytes, guarded by `usable()` | none new |
+
+With 16 voice slots the coder could keep only about 178 of 256. At 15 %, 200 experts cost about
+4 ms a token, so lending, at about 1.7 s for a round trip, is ahead once the coder writes more
+than about 410 tokens between voice turns [C]. For long coding with a voice question in between,
+lending fits better. The two can be combined later.
+
+### Measured: coder, voice, coder at 65,536 [M-gpu, W46]
+
+One run through the server, F16, 16 voice slots, voice context 8,192, prompts of a few tokens.
+The voice request was 2.90 GB short and evicted the whole coder region, 22.10 GB.
+
+| Request | Load | Prompt | First event |
+| --- | ---: | ---: | ---: |
+| Coder | 5.32 s | 0.23 s | 5.67 s |
+| Voice | 3.06 s | 2.04 s | 5.21 s |
+| Coder again | 5.27 s | 0.23 s | 5.54 s |
+
+The voice load matches the runs of W41 that recorded an uncached file (3.10 to 4.04 s, prompt 2.23
+to 2.38 s with the 64-slot buffer), not the cached ones (0.29 s and 0.85 s). The cache state was not
+logged in this run, so "cold" is inferred. Only about 2.84 GB of the 4.03 GB region is read from
+the file. The voice path still uploads from mapped pages, at about 0.9 GB/s cold, while the loader
+alone read the same part directly in 0.81 s. The 0.5 to 0.8 s quoted earlier was that loader
+figure and a W15 run with an unknown cache state, not a cold server load.
+
+First event, expected [C] except where marked:
+
+| | Voice | Coder again | Both |
+| --- | ---: | ---: | ---: |
+| Today, voice cold [M] | 5.2 s | 5.5 s | 10.8 s |
+| Lending only | 5.2 s | 1.4 s | 6.6 s |
+| Lending, voice weights read directly | 3.0 s | 1.4 s | 4.4 s |
+| Lending, voice weights cached, experts cold | 2.4 s | 1.4 s | 3.8 s |
+| Lending, weights and experts cached | 1.25 s [M, W41, without the coder] | 1.4 s | 2.7 s |
+
+Direct reads do not fill the page cache, so the last two rows need something that reads the file
+into it on purpose. For the 2.84 GB of weights that is cheap; the experts are over 30 GB.
+
+### Measured: cached pieces from the cache, the rest from the drive [M-gpu, W52]
+
+Each 16 MiB piece of the weights goes its own way: from the mapping if wholly cached, else straight
+from the drive. Coder, voice, coder four times in one window, so two coder loads per row, 18.57 GB.
+The script's last check failed because it wanted exactly 0 cached bytes after the drop and found
+0.28 MB, read back in when the model was opened. The limit is now 8 MB, changed after seeing
+this result. All other checks passed, and the replies (16 tokens a turn) were the same in all four runs.
+
+**Quiet repeat [M-gpu, W57], same binary, all checks passed, the same replies in all four runs:**
+
+| Coder file | From the cache | From the drive | Transfer, two loads |
+| --- | ---: | ---: | ---: |
+| all cached | 18.57 GB | 0 | 1.97 s, 1.83 s |
+| half dropped | 9.65 GB | 8.92 GB | 3.68 s, 3.39 s |
+| all dropped | 0 | 18.57 GB | 5.22 s, 5.21 s |
+| read in again, all kept | 18.57 GB | 0 | 1.91 s, 1.81 s |
+
+That is about 9.4 to 10.3 GB/s from the cache and 3.6 GB/s from the drive. The slow first load of W52
+did not come back. The voice's 2.83 GB took 0.80 to 0.84 s, nearly all from the drive.
+
+**The W52 run below was taken on a busy machine.** Another processor benchmark ran on the same cores
+(22:46:51 to 22:55:05). Its bytes, cache figures and replies stand; for times use the table above.
+
+| Coder file | From the cache | From the drive | Transfer |
+| --- | ---: | ---: | ---: |
+| all cached | 18.57 GB | 0 | 3.39 s, 2.09 s |
+| half dropped | 9.65 GB | 8.92 GB | 3.94 s, 3.54 s |
+| all dropped | 0 | 18.57 GB | 5.89 s, 5.65 s |
+| read in again, 91 % kept | 16.98 GB | 1.60 GB | 2.36 s, 2.31 s |
+
+- The coder's own rates: 8.8 to 9.4 GB/s from the cache, except the first load at 5.5 (cause
+  unknown), and 3.1 to 3.5 GB/s from the drive.
+- Loading brings almost nothing into the cache: at most 48 MB of the coder's file over a whole run.
+  The voice file's cached bytes did not fall during any run. They were 55 MB or less, so this does
+  not show what happens to a well cached voice file.
+- An ordinary read of the whole coder file, done by the script and not by the server, did push the
+  voice file's pages out (55 to 10 MB) and kept only 92 % of its own, with 45 GB reported available.
+- **The slow first load is probably not page tables, nor the CPU's clock [M, A].** Every run is a new
+  process, so its first load always maps the file afresh. In the half run that first load copied its
+  9.65 GB at 8.9 GB/s, as fast as the second (9.4), and at 91 % it was 9.0 against 9.1. The clock
+  governor is set to performance. Only the first run of the window was slow, and its voice prompt was
+  too (2.49 s against 1.77 to 1.86 s), so the other benchmark is the likeliest cause.
+  It ran during the later loads too, so this is not proven.
+- **More copy threads could win at most about 0.5 s, huge pages alone nothing certain [C].** One
+  thread copies from the mapping into pinned memory, at about 9 GB/s. The card's link gave 11.5 GB/s
+  at best here, so 18.57 GB can not take less than about 1.6 s, against 2.09 s now. Several readers
+  got 20 GB/s out of the page cache (COLD-WARM.md), so threads would move the limit to the link. With
+  lending only about 3 GB come back, where the same change is worth less than 0.1 s.

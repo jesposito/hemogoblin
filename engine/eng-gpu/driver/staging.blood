@@ -3,6 +3,7 @@ namespace eng_gpu
 /// These pages are reserved for the caller's direct reads. Ordinary uploads
 /// use a separate ring, so a reader may fill another page during a copy.
 pub fn Session.prepare_staging(mut s: Session, slots: u64, slot_bytes: u64) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
     if slots == 0 || slots > 64 || slot_bytes == 0 || slot_bytes % 4096 != 0 || slot_bytes > (std.u64.MAX - 4095) / slots {
         fail Error { message: "expected 1..64 staging slots of whole pages" }
     }
@@ -26,6 +27,7 @@ priv fn staging_slot(s: Session, i: u64) -> (u64, u64, u64) fails { Error } {
 /// Wait for this slot alone. The address is page aligned and is valid until
 /// Session.close. Join all readers before close. Stop writing before submission.
 pub fn Session.staging_address(mut s: Session, i: u64) -> u64 needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
     let (ptr, _, stream) = staging_slot(s, i)?
     enter_upload(s)?
     leave(s, try check_status("recycle staging slot", Driver.release(s.owner.direct[0].sync, stream)))?
@@ -34,6 +36,7 @@ pub fn Session.staging_address(mut s: Session, i: u64) -> u64 needs { Driver, st
 
 /// The caller can recycle a submitted slot when all its copies are complete.
 pub fn Session.staging_idle(mut s: Session, i: u64) -> bool needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
     let (_, _, stream) = staging_slot(s, i)?
     enter_upload(s)?
     let status = Driver.release(s.owner.direct[0].query, stream)
@@ -49,7 +52,7 @@ pub fn Session.upload_staged(mut s: Session, i: u64, src_offset: u64, dst_offset
     let (ptr, bytes, stream) = staging_slot(s, i)?
     check_range(bytes, src_offset, len, 1)?
     let dst = address(s, dst_offset, len, 1)?
-    enter(s)?
+    enter_transfer(s)?
     let status = Driver.async_copy(s.owner.direct[0].copy, dst, ptr + src_offset, len, stream)
     leave(s, try check_status("direct upload", status))?
 }

@@ -1,0 +1,58 @@
+namespace eng_gpu
+
+test "two Q8 blocks require a complete activation panel in scratch" {
+    let size = 17u64*144*512+9216
+    assert gg_space(16,2112,512,size)
+    assert !gg_space(16,2112,512,size-1)
+    assert !gg_space(20,2112,512,size)
+    assert gg_split(82,8,2816,2112,64,size) == 0
+    assert !gg_shape(8,2816,2112,8,false,0)
+    assert !gg_shape(8,2816,2112,9,false,0)
+    assert !gg_shape(8,2816,2112,15,false,0)
+    assert gg_shape(8,2816,2112,16,false,0)
+    assert !gg_shape(8,2816,2112,512,false,1)
+    assert !gg_shape(8,2816,2112,512,true,0)
+    assert !gg_shape(8,2816,2112,513,false,0)
+    assert !gg_shape(8,2816,2144,512,false,0)
+    assert !gg_shape(12,2816,2112,512,false,0)
+}
+
+test "two Q8 blocks ignore poisoned bytes beyond the last row and input" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(48*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let k = 2112u64
+        let rows = 2816u64
+        let size = rows*row_bytes(8,k)?
+        let padding = 274u64
+        let weights = s.alloc_bytes(size+2*padding)?
+        let inputs = s.alloc_f32(512*k+128)?
+        let outputs = s.alloc_f32(512*rows+2)?
+        let m = gg_fixture(mut s,weights.slice(padding,size)?,8,rows,k)?
+        let x = inputs.slice(64,512*k)?
+        s.upload(x.offset(),gg_inputs(x.len()))?
+        for n in [16u64,63,64,65,128,511,512] {
+            let y = outputs.slice(1,n*rows)?
+            assert s.uses_mmq(m,x,n)
+            s.project_matrix(m,x,y,n)?
+            let expected = s.download_u32(y.offset(),n*rows)?
+            for byte in [0u8,255u8] {
+                let poison = Vec.filled(padding,byte)
+                let sentinel = Vec.filled(64,if byte == 0 { 0.0f32 } else { -98173.0f32 })
+                s.upload_bytes(weights.offset(),poison)?
+                s.upload_bytes(m.data.offset()+size,poison)?
+                s.upload(inputs.offset(),sentinel)?
+                s.upload(x.offset()+4*n*k,sentinel)?
+                s.upload(outputs.offset(),Vec.filled(n*rows+2,-131.0f32))?
+                s.fast_rows(m,x,y,n)?
+                let got = s.download_u32(outputs.offset(),n*rows+2)?
+                assert got[0] == (-131.0f32).to_bits() && got[n*rows+1] == got[0]
+                assert got[1..n*rows+1] == expected
+                assert s.download_bytes(weights.offset(),padding)? == poison
+                assert s.download_bytes(m.data.offset()+size,padding)? == poison
+            }
+            if n < 512 { s.upload(x.offset(),gg_inputs(x.len()))? }
+        }
+    }
+}

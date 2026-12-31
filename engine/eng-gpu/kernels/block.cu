@@ -2,18 +2,28 @@
 // scale and minimum operations separate. Only dot products use explicit FMA.
 #include "weight.cuh"
 #include "multi.cuh"
+#include "split.cuh"
+#include "variant.cuh"
+#include "plain.cuh"
 
 // Y[batch,rows] = X[batch,k] * transpose(W[rows,k]).
 __device__ __forceinline__ void run_project(const void *w, const float *x, float *y,
                                     U rows, U k, U batch, U kind) {
     U i = index1() / 32;
     if (i >= rows * batch) return;
-    float s = dot(w, (i % rows) * k, x + (i / rows) * k, k, kind);
+    float s = vector_dot(w, (i % rows) * k, x + (i / rows) * k, k, kind);
     if (threadIdx.x % 32 == 0) y[i] = s;
 }
 
 extern "C" __global__ void project(const void *w, const float *x, float *y,
                                     U rows, U k, U batch, U kind) {
+    U i = index1() / 32;
+    if (i >= rows * batch) return;
+    float a = dot(w, (i % rows) * k, x + (i / rows) * k, k, kind);
+    if (threadIdx.x % 32 == 0) y[i] = a;
+}
+
+extern "C" __global__ void vector_rows(const void *w, const float *x, float *y, U rows, U k, U batch, U kind) {
     run_project(w, x, y, rows, k, batch, kind);
 }
 
@@ -113,6 +123,39 @@ __device__ __forceinline__ void run_rms(const float *x, const void *w, float *ou
 
 extern "C" __global__ void rms(const float *x, const void *w, float *out, U n, float eps, U kind) {
     run_rms(x, w, out, n, eps, kind);
+}
+
+// Fast mode. Reduction order follows ggml-cuda/{norm.cu,common.cuh}
+// at 050ee92d04c2 (MIT, see LICENSE-ggml). One block owns a whole row.
+__device__ __forceinline__ float rms_sum(float v) {
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) v += __shfl_xor_sync(0xffffffff, v, d);
+    return v;
+}
+
+template<U Threads>
+__device__ __forceinline__ void fast_norm(const float *x, const void *w, float *out, U n, float eps, U kind) {
+    if (blockDim.x != Threads) return;
+    __shared__ float sums[Threads / 32];
+    x += blockIdx.x * n;
+    out += blockIdx.x * n;
+    const U t = threadIdx.x, lane = t & 31;
+    float v = 0;
+    for (U i = t; i < n; i += Threads) v = __fmaf_rn(x[i], x[i], v);
+    v = rms_sum(v);
+    if (!lane) sums[t / 32] = v;
+    __syncthreads();
+    const float total = rms_sum(lane < Threads / 32 ? sums[lane] : 0.0f);
+    const float scale = rsqrtf(total / float(n) + eps);
+    for (U i = t; i < n; i += Threads) out[i] = x[i] * scale * weight(w, i, kind == 30 ? 30 : kind == 1);
+}
+
+extern "C" __global__ void rms_fast512(const float *x, const void *w, float *out, U n, float eps, U kind) {
+    fast_norm<512>(x, w, out, n, eps, kind);
+}
+
+extern "C" __global__ void rms_fast1024(const float *x, const void *w, float *out, U n, float eps, U kind) {
+    fast_norm<1024>(x, w, out, n, eps, kind);
 }
 
 __device__ __forceinline__ void run_rotate(float *q, float *key, const float *table,
@@ -215,7 +258,7 @@ __device__ __forceinline__ void run_qkv(const void *wq, const void *wk, const vo
     U row = first ? i : second ? i - e : i - e - kv;
     auto *w = first ? wq : second ? wk : wv;
     auto *out = first ? q : second ? key : value;
-    float s = dot(w, row * e, x, e, first ? tq : second ? tk : tv);
+    float s = vector_dot(w, row * e, x, e, first ? tq : second ? tk : tv);
     if (threadIdx.x % 32 == 0) out[row] = s;
 }
 
@@ -232,7 +275,7 @@ __device__ __forceinline__ void run_gate_up(const void *gate, const void *up, co
     if (i >= 2 * rows) return;
     bool first = i < rows;
     U row = first ? i : i - rows;
-    float s = dot(first ? gate : up, row * k, x, k, first ? tg : tu);
+    float s = vector_dot(first ? gate : up, row * k, x, k, first ? tg : tu);
     if (threadIdx.x % 32 == 0) (first ? g : u)[row] = s;
 }
 
@@ -245,7 +288,7 @@ __device__ __forceinline__ void run_residual(const void *w, const float *x, floa
                                     U rows, U k, U kind) {
     U i = index1() / 32;
     if (i >= rows) return;
-    float s = dot(w, i * k, x, k, kind);
+    float s = vector_dot(w, i * k, x, k, kind);
     if (threadIdx.x % 32 == 0) y[i] += s;
 }
 
@@ -433,3 +476,62 @@ extern "C" __global__ void softmax_warp(float *p, U heads, U seen, U batch) {
 
 #include "group.cuh"
 #include "batched.cuh"
+#include "prompt.cuh"
+
+// The first page contains slot numbers. Each subsequent payload is an
+// up/down pair packed by the host gather. Banks may exceed four GiB.
+extern "C" __global__ void scatter_pairs(const U *buffer, U *up, U *down, U a, U b, U count) {
+    const U i=index1();
+    if (i >= (a+b)*count) return;
+    const U pos=i/(a+b), offset=i%(a+b);
+    const unsigned long long slot=buffer[pos];
+    const U value=buffer[1024+i];
+    if (offset<a) up[slot*a+offset]=value;
+    else down[slot*b+(offset-a)]=value;
+}
+
+// A captured decode step reads position and token on device. The visible
+// prefix controls the same score, softmax and value loops as eager decode.
+extern "C" __global__ void seed_exact(U *cursor, const U *ids, U token, U pos) {
+    if (index1() == 0) {
+        cursor[0] = pos;
+        cursor[1] = token == mask ? ids[0] : token;
+    }
+}
+
+extern "C" __global__ void rotate_exact(float *q, const float *k, const float *v,
+    float *keys, float *values, const float *table, const U *cursor, U head, U e, U kv) {
+    U i = 2 * index1();
+    if (i >= e + kv) return;
+    const bool key = i >= e;
+    if (key) i -= e;
+    const float *src = key ? k : q;
+    const U pos = cursor[0], at = pos * head + i % head;
+    const float c = table[at], s = table[at + 1], a = src[i], b = src[i + 1];
+    float *dest = key ? keys + pos * kv : q;
+    dest[i] = a * c - b * s;
+    dest[i + 1] = a * s + b * c;
+    if (key) {
+        values[pos * kv + i] = v[i];
+        values[pos * kv + i + 1] = v[i + 1];
+    }
+}
+
+extern "C" __global__ void scores_exact(const float *q, const float *keys, float *scores,
+    U heads, U head, U kv_heads, const U *cursor, float scale) {
+    run_scores(q, keys, scores, heads, head, kv_heads, cursor[0] + 1, 1, scale);
+}
+
+extern "C" __global__ void softmax_exact(float *scores, U heads, const U *cursor) {
+    const U seen = cursor[0] + 1;
+    if (seen < 64) run_softmax(scores, heads, seen, 1);
+    else run_softmax_warp(scores, heads, seen, 1);
+}
+
+extern "C" __global__ void attend_exact(const float *scores, const float *values, float *out,
+    U heads, U head, U kv_heads, const U *cursor) {
+    run_attend(scores, values, out, heads, head, kv_heads, cursor[0] + 1, 1);
+}
+
+#include "best.cuh"
+#include "cached.cuh"

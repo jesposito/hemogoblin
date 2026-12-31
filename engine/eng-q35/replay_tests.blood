@@ -1,0 +1,115 @@
+namespace q35
+
+priv fn replay_row(a: [f32], b: [f32], step: u64) needs { std.sys.Stdio } {
+    assert a.len() == b.len() && !a.is_empty()
+    for i in 0..a.len() {
+        if !a[i].is_finite() || a[i].to_bits() != b[i].to_bits() {
+            std.sys.Stdio.eprintln("step $step logit $i eager ${a[i]} replay ${b[i]}")
+            assert false
+        }
+    }
+}
+
+// One resident copy. Use the same eager prompt chunks for the two passes.
+// Resume a batch after the graph, then issue another single-token call.
+priv fn replay_rows(mut s: eng_gpu.Session, mut g: Gpu, prompt: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { Error, eng_gpu.Error } {
+    let expected: Vec<Vec<f32>> = []
+    let ids: Vec<u32> = []
+    let baseline: u64 = 0
+    let replay: u64 = 0
+    let calls: u64 = 0
+    let cold = !g.warm_step
+    let times: Vec<u64> = []
+    let out = g.logits
+    let empty: Vec<f32> = []
+    let n = prompt.len()
+    g.reset()?
+    let at: u64 = 0
+    let first: Vec<f32> = []
+    while at < n {
+        let end = std.num.min(at+512, n)
+        first = gpu_pass(mut g, mut s, prompt[at..end], mut empty, out)?
+        at = end
+    }
+    ids.push(forward.greedy(first))
+    for i in 0..32 {
+        let start = std.perf.now_ns()
+        let row = gpu_pass(mut g, mut s, ids.view_of()[i..i+1], mut empty, out)?
+        let ns = std.perf.now_ns() - start
+        if i >= 2 { baseline += ns }
+        ids.push(forward.greedy(row))
+        expected.push(move row)
+    }
+    let follow = gpu_pass(mut g, mut s, prompt[0..3], mut empty, out)?
+    let tail = gpu_pass(mut g, mut s, [ids[32]], mut empty, out)?
+    let state = g.state.snapshot(mut s, 0)?
+    defer { state.wipe() }
+    let kv = g.kv.snapshot(mut s, 0)?
+    defer { kv.wipe() }
+    g.wipe(mut s)?
+    g.reset()?
+    at = 0
+    while at < n {
+        let end = std.num.min(at+512, n)
+        let result = g.eval(mut s, prompt[at..end])?
+        if end == n { replay_row(first, result, 0) }
+        at = end
+    }
+    for i in 0..32 {
+        let before = s.stats()
+        let start = std.perf.now_ns()
+        let row = g.eval(mut s, ids.view_of()[i..i+1])?
+        let ns = std.perf.now_ns() - start
+        if i < 2 { times.push(ns) } else { replay += ns }
+        let after = s.stats()
+        assert g.len() == n + i + 1
+        assert after.downloads == before.downloads + 1
+        if cold && i == 0 {
+            assert after.launches > before.launches + 1 && g.step_key.is_none()
+        } else {
+            assert after.launches == before.launches + 1
+            let .Some(key) = g.step_key else { fail Error.Config }
+            assert s.has_step(key)
+            calls += 1
+        }
+        replay_row(expected[i], row, i + 1)
+    }
+    replay_row(follow, g.eval(mut s, prompt[0..3])?, 33)
+    let prev = s.stats().launches
+    replay_row(tail, g.eval(mut s, [ids[32]])?, 34)
+    assert s.stats().launches == prev + 1 && g.len() == n + 36
+    let actual_state = g.state.snapshot(mut s, 0)?
+    defer { actual_state.wipe() }
+    let actual_kv = g.kv.snapshot(mut s, 0)?
+    defer { actual_kv.wipe() }
+    assert state.same(actual_state) && kv.same(actual_kv)
+    std.sys.Stdio.eprintln("Q35 replay $n verified 35 logit rows, recurrent and KV bits equal, $calls of 32 graph steps + followup, graph bytes ${s.step_bytes()}")
+    std.sys.Stdio.eprintln("Q35 replay $n first two calls us ${times[0]/1000} ${times[1]/1000}, next 30 mean us eager ${baseline/30000} graph ${replay/30000}")
+}
+
+test "Qwen35 replay against eager real rows and snapshots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        let path = std.sys.Env.var("Q35_REPLAY_FILE") ?? ""
+        let text = std.sys.Env.var("Q35_REPLAY_TEXT") ?? ""
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || path == "" || text == "" {
+            std.test.skip("Requires HEMO_GPU_TEST and the replay model and text")
+            return
+        }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let tokenizer = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+        let ids = tokenizer.encode(std.sys.Fs.read_text(text)?, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+        assert ids.len() >= 4096
+        let m = load(file)?
+        let bytes = m.gpu_bytes(4352, 512)?
+        let s = eng_gpu.new_session(bytes + 256)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let _ = s.reserve(71, bytes)?
+        let g = upload_bound(mut s, m, 4352, 512, true)?
+        for n in [1124u64, 4096] { replay_rows(mut s, mut g, ids.view_of()[0..n])? }
+        let .Some(key) = g.step_key else { fail Error.Config }
+        s.drop_model(71)?
+        assert !s.has_step(key)
+    }
+}

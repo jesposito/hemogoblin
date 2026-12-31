@@ -1,0 +1,52 @@
+namespace eng_gpu
+
+test "bounded exact scores use the whole context as stride" {
+    let c = forward.Config { layers: 36, heads: 32, kv_heads: 8, embed: 2560, ff: 9728, vocab: 151936,
+        head_size: 128, qk_norm: true, rope_split: true, rope_base: 1000000.0, norm_eps: 1.0e-6 }
+    assert chunk_size(513, false, c.heads) == 512
+    assert chunk_size(2049, false, c.heads) == 512
+    assert chunk_size(8193, false, c.heads) == 511
+    assert chunk_size(32768, false, c.heads) == 128
+    assert chunk_size(32769, false, c.heads) == 127
+    assert chunk_size(32768, true, c.heads) == 512
+    let scores = 128 * 32768 * c.heads
+    let context = 32768 * (1 + 2 * c.layers * 1024 + 128)
+    let rows = 128 * 2 * (c.embed + 4096 + c.ff)
+    assert scratch_bytes(c, 32768)? == 4 * (context + rows + c.vocab + scores)
+    assert chunk_size(1048576, false, 128) == 1
+    assert chunk_size(1048576, false, 129) == 0
+}
+
+test "gpu bounded exact scores compare one piece with several and a cached suffix" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver, std.tasks.PoolTasks } {
+        if !enabled() { return }
+        let c = forward.Config { layers: 1, heads: 32, kv_heads: 1, embed: 256, ff: 256, vocab: 32,
+            rope_base: 10000.0, norm_eps: 1.0e-5 }
+        let w = random_model(c, false)
+        let cpu = forward.load(w, c)?
+        let tokens: Vec<u32> = []
+        for i in 0..513 { tokens.push(((i * 7 + 3) % 31).to_u32()) }
+        let prompt = tokens.view_of()[0..512]
+        let whole = upload(cpu, 512, .F32)?
+        defer { assert (try whole.close()) is .Ok(_) }
+        let want = whole.eval(prompt)?
+        let d = upload(cpu, 32768, .F32)?
+        defer { assert (try d.close()) is .Ok(_) }
+        let many = d.eval(prompt)?
+        let next = d.eval([tokens[512]])?
+        d.reset()
+        let _ = d.eval(prompt[0..384])?
+        let suffix = d.eval(prompt[384..512])?
+        let step = d.eval([tokens[512]])?
+        d.reset()
+        let odd = d.eval(tokens)?
+        let cache = forward.Cache.new(c.layers)
+        let expected = cpu.eval(mut cache, prompt)?
+        let gap = difference(want, many)
+        let oracle = difference(expected, many)
+        std.sys.Stdio.eprintln("bounded exact scores one vs four pieces $gap, CPU $oracle, one-token tail ${difference(next, odd)}")
+        assert gap < 1.0e-4 && oracle < 1.0e-4
+        assert many == suffix && next == step
+        assert difference(next, odd) < 1.0e-4 && d.len() == 513
+    }
+}

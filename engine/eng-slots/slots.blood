@@ -158,6 +158,8 @@ pub fn Manager.prepare<S: State + std.Clone>(mut manager: Manager<S>, prompt: [u
     let was_occupied = !manager.slots[choice.slot].tokens.is_empty()
     let keep = manager.rollback(choice)
     if manager.slots[choice.slot].state.len() != keep { fail .StateLength }
+    let old = manager.slots[choice.slot].tokens.len()
+    if keep < old { std.mem.volatile_zero_slice(mut manager.slots[choice.slot].tokens[keep..old]) }
     manager.slots[choice.slot].tokens.truncate(keep)
     let valid: u64 = 0
     for checkpoint in manager.slots[choice.slot].checkpoints {
@@ -254,4 +256,34 @@ pub fn Manager.restore<S: State + std.Clone, T: Store<S>>(mut manager: Manager<S
     if slot >= manager.slots.len() { fail .BadSlot }
     let .Some(saved) = store.restore(path)? else { return }
     manager.install(slot, move saved)?
+}
+
+/// Count live token IDs, active state and saved checkpoint states. The
+/// initial empty state and allocator capacity are excluded.
+pub fn Manager.bytes<S>(manager: Manager<S>, slot: u64, size: |S| -> u64) -> u64 fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    let current: view Slot<S> = manager.slots[slot]
+    if current.tokens.is_empty() { return 0 }
+    let bytes = 4 * current.tokens.len() + size(current.state)
+    for checkpoint in current.checkpoints { bytes += size(checkpoint.state) }
+    bytes
+}
+
+priv fn erase_ids(mut ids: Vec<u32>) {
+    std.mem.volatile_zero_slice(mut ids)
+}
+
+/// Explicitly wipe the slot and all retained snapshots, then install the
+/// original empty state. Other slots and their LRU order stay unchanged.
+pub fn Manager.clear<S: State>(mut manager: Manager<S>, slot: u64, wipe: (mut S) -> ()) fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    erase_ids(mut manager.slots[slot].tokens)
+    manager.slots[slot].tokens.clear()
+    wipe(mut manager.slots[slot].state)
+    for i in 0..manager.slots[slot].checkpoints.len() {
+        wipe(mut manager.slots[slot].checkpoints[i].state)
+    }
+    manager.slots[slot].checkpoints.clear()
+    manager.slots[slot].state = manager.slots[slot].initial.snapshot()
+    manager.slots[slot].last_used = 0
 }

@@ -1,0 +1,70 @@
+/// Tokens known by their text. Files often mark them wrongly, as ordinary tokens, or name only
+/// one of the tokens that end a reply. The names are llama.cpp's (`llama-vocab.cpp`, 4066b9d).
+namespace eng_tokens
+
+priv const USER: i32 = 4
+priv const CONTROL: i32 = 3
+
+/// Any of these ends a reply.
+priv const ENDS: [str; 24] = [
+    "<|eot_id|>", "<|eot|>", "<|im_end|>", "<|end|>", "<|return|>", "<|call|>", "<|flush|>", "<|calls|>",
+    "<end_of_turn>", "<|endoftext|>", "</s>", "<|eom_id|>", "<EOT>", "_<EOT>", "[EOT]", "[EOS]",
+    "<|end_of_text|>", "<end_of_utterance>", "<eos>", "<turn|>", "<|tool_response>",
+    "<｜end▁of▁sentence｜>", "[e~[", "<|ifm|im_end|>",
+]
+
+/// Fill-in-the-middle markers. Of each line the first one present counts; the last three also
+/// end a reply.
+priv fn middles() -> Vec<Vec<str>> {
+    [
+        ["<|fim_prefix|>", "<fim-prefix>", "<fim_prefix>", "<｜fim▁begin｜>", "<PRE>", "▁<PRE>", "<|code_prefix|>", "<|prefix|>", "<|plamo:fim_prefix|>"],
+        ["<|fim_suffix|>", "<fim-suffix>", "<fim_suffix>", "<｜fim▁hole｜>", "<SUF>", "▁<SUF>", "<|code_suffix|>", "<|suffix|>", "<|plamo:fim_suffix|>"],
+        ["<|fim_middle|>", "<fim-middle>", "<fim_middle>", "<｜fim▁end｜>", "<MID>", "▁<MID>", "<|code_middle|>", "<|middle|>", "<|plamo:fim_middle|>"],
+        ["<|fim_pad|>", "<fim-pad>", "<fim_pad>", "<PAD>", "[PAD]"],
+        ["<|fim_repo|>", "<|repo_name|>", "<fim-repo>", "<REPO>", "<reponame>"],
+        ["<|file_sep|>", "<|plamo:file_separator|>"],
+    ]
+}
+
+/// Marks the known names in `types` as control tokens and returns the ids that end a reply,
+/// `named` (the file's own end ids) among them. Unlike llama.cpp, `</s>` counts only when the file
+/// itself marks or names it: Qwen and Gemma have it as the closing tag of HTML's `<s>`. `marked` holds the file's own ids for the lines of
+/// `middles`, which replace the search by name.
+priv fn settle_special(ids: Map<str, u32>, mut types: Vec<i32>, named: [u32], marked: [Option<u32>]) -> Vec<u32> {
+    let ends: Vec<u32> = []
+    let groups = middles()
+    for g in 0..groups.len() {
+        if marked[g] is .Some(id) {
+            if g >= 3 { ends.push(id) }
+            continue
+        }
+        for name in groups[g] {
+            if ids.lookup(name) is .Some(id) {
+                types[id] = CONTROL
+                if g >= 3 { ends.push(id) }
+                break
+            }
+        }
+    }
+    // gpt-oss and solar-open end a message, not the reply, with `<|end|>`.
+    let call = ids.contains("<|call|>") || ids.contains("<|calls|>")
+    let inner = call && (ids.contains("<|return|>") || ids.contains("<|flush|>"))
+    // These families use `</s>` as ordinary text.
+    let plain = ids.contains("<|tool_response>") || ids.contains("<|plamo:eos|>") || ids.contains("<rfl:parameter name=\"")
+    for name in ENDS {
+        let .Some(id) = ids.lookup(name) else { continue }
+        if name == "<|end|>" && inner { types[id] = USER; continue }
+        if name == "</s>" && plain { types[id] = 1; continue }
+        let marked_end = name != "</s>" || types[id] == CONTROL
+        types[id] = CONTROL
+        if marked_end { ends.push(id) }
+    }
+    for name in ["<|channel|>", "<|message|>", "<|start|>", "<|constrain|>"] {
+        if ids.lookup(name) is .Some(id) { types[id] = USER }
+    }
+    for id in named { if !ends.contains(id) { ends.push(id) } }
+    ends
+}
+
+/// Every token that ends a reply, not only the one the file names. Stop on any of them.
+pub fn Tokenizer.ends(t: Tokenizer) -> [u32] { t.ends }

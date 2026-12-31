@@ -59,6 +59,8 @@ test "plan rejects over-budget cache and invalid shapes" {
     let c = tiny_config()
     let large = c
     large.layers = 12
+    large.heads = 256
+    large.embed = 1024
     assert (try plan(large, 1048576, .F32, true)) is .Err(_)
     assert (try plan(c, 0, .F32, true)) is .Err(_)
     let full = plan(c, 8, .F32, false)?

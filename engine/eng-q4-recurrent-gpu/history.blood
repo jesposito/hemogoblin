@@ -32,6 +32,13 @@ pub fn History.new(mut s: eng_gpu.Session, module: eng_gpu.Module,
     }
 }
 
+/// A recorded continuation assumes every state is live and no verify journal.
+pub fn Cache.can_continue(cache: Cache, s: eng_gpu.Session) -> bool {
+    if cache.history.verify_rows != 0 || !s.owns(cache.history.state) { return false }
+    for live in cache.history.active { if !live { return false } }
+    true
+}
+
 priv fn index(cache: History, slot: u64, sequence: u64) -> u64 fails { eng_gpu.Error } {
     if slot >= cache.slots || sequence >= cache.active.len() / cache.slots {
         fail eng_gpu.Error { message: "invalid recurrent slot or sequence" }

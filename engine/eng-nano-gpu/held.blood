@@ -1,0 +1,115 @@
+/// A host tier without its model: kept while another model has the card, so that the next
+/// `State` finds the experts already in memory.
+namespace nano_gpu
+
+/// The tier's file, memory and index. The memory is the session's: `close` this before that.
+/// It holds the model's own bytes, but which experts it holds follows from what was said, so
+/// close it when conversations are to be forgotten.
+pub struct HeldTier {
+    priv tier: tier.HostTier,
+    priv memory: eng_gpu.HostRegion,
+    priv banks: Vec<FileBank>,
+    priv identity: u64,
+    priv experts: u64,
+    priv slot: u64,
+    priv held: u64,
+    priv budget: u64,
+    /// The filling under way, or none.
+    priv fillers: Vec<tier.Filler>,
+}
+
+/// A tier for the model in the file at `path`, with no `State` of it: to be filled before the
+/// model comes to the card. `tensors` is that file's own table and `m` is bound to it; `identity`
+/// is what `give_tier` will ask for. Starts with at most 64 slots, never grows past `budget`.
+/// Or why there is none.
+pub fn open_held(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], identity: u64, budget: u64) -> Result<HeldTier, str>
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs } {
+    let Plan { banks, size, experts } = match planned(m, tensors) { .Ok(p) => p, .Err(why) => { return .Err(move why) } }
+    let slots = first_slots(budget, size)
+    if slots == 0 { return .Err("the budget of $budget bytes holds no expert") }
+    let bytes = slots * size + 4096
+    let made: Result<eng_gpu.HostRegion, eng_gpu.Error> = try s.open_tier(bytes, budget)
+    let r = match made { .Ok(r) => r, .Err(e) => { return .Err(e.message.clone()) } }
+    let opened: Result<tier.HostTier, tier.Error> = try tier.HostTier.open(path, r.address(), r.len(), size, m.blocks.len() * experts)
+    match opened {
+        .Ok(t) => .Ok(HeldTier { tier: move t, memory: r, banks: move banks, identity, experts, slot: size, held: bytes, budget, fillers: [] }),
+        .Err(e) => {
+            let freed: Result<(), eng_gpu.Error> = try s.close_tier(r)
+            match freed { .Ok(_) => .Err(e.message.clone()), .Err(f) => .Err("${e.message}; its memory stays until the session closes: ${f.message}") }
+        },
+    }
+}
+
+/// Like `State.fill`, `fill_step` and `next_piece`, while another model has the card. For moments
+/// in which nothing is asked of any model.
+pub fn HeldTier.fill(mut h: HeldTier, ranked: [(u64, u64)]) {
+    h.fillers.clear()
+    h.tier.loosen()
+    h.fillers.push(tier.Filler.new(wanted(ranked, h.banks, h.experts)))
+}
+pub fn HeldTier.fill_step(mut h: HeldTier, mut s: eng_gpu.Session) -> bool
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    // `take_tier` waited for the card's last copy, so no slot is being read.
+    if h.fillers.len() == 0 { return false }
+    fill_some(mut h.tier, mut h.fillers, h.memory, h.slot, mut h.held, h.budget, mut s)?
+}
+pub fn HeldTier.next_piece(h: HeldTier) -> u64 { piece(h.slot, h.held, h.budget) }
+
+/// As `State.track_asked`.
+pub fn HeldTier.track_asked(mut h: HeldTier, on: bool) { h.tier.track_asked(on) }
+
+/// Slots that hold an expert, and all slots.
+pub fn HeldTier.slots(h: HeldTier) -> (u64, u64) { h.tier.taken() }
+
+/// Bytes of host memory the tier has asked for, and the most it may grow to.
+pub fn HeldTier.bytes(h: HeldTier) -> u64 { h.held }
+pub fn HeldTier.budget(h: HeldTier) -> u64 { h.budget }
+
+/// Zeroes the counts of what was asked for, closes the file, then frees the memory.
+pub fn HeldTier.close(move h: HeldTier, mut s: eng_gpu.Session) needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
+    h.tier.wipe_asked()
+    h.tier.close()
+    s.close_tier(h.memory)?
+}
+
+/// Takes the open tier out; `st` goes on without one. None if none is open. A filling under way
+/// ends, since its order came from what was asked: `fill` the next state anew. For the moment before `st` is dropped. `identity` names the version of the model file.
+/// The counts behind `asked` start again at zero, so read them first.
+pub fn State.take_tier(mut st: State, mut s: eng_gpu.Session, identity: u64) -> Option<HeldTier> needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
+    if st.tiers.len() == 0 { return .None }
+    end_slots(mut st, mut s)?
+    // No copy may still be reading the memory when its next owner writes or frees it.
+    s.sync()?
+    let experts = st.pools[0].experts()
+    let t = st.tiers.pop() catch { std.NotFound { .. } => fail fault("no tier to hand out") }
+    let memory = st.memory.pop() catch { std.NotFound { .. } => fail fault("the tier has no memory") }
+    t.wipe_asked()
+    st.fillers.clear()
+    let out = HeldTier { tier: move t, memory, identity, banks: std.mem.take(mut st.banks), experts, slot: st.slot, held: st.held, budget: st.budget, fillers: [] }
+    st.held = 0
+    .Some(move out)
+}
+
+/// Gives a tier to a `State` of the same model, in place of `open_tier`. It comes back, unchanged
+/// and still open, if `st` has one already, `identity` is another than it was taken with, or
+/// the experts lie elsewhere in this file.
+pub fn State.give_tier(mut st: State, m: nano.Model, tensors: [weights.Tensor], identity: u64, move h: HeldTier) -> Option<HeldTier> {
+    let same = match planned(m, tensors) {
+        .Ok(p) => p.banks == h.banks && p.size == h.slot && p.experts == h.experts && fits(st, h.banks, h.experts),
+        .Err(_) => false,
+    }
+    if !same || h.identity != identity || st.tiers.len() > 0 { return .Some(move h) }
+    adopt(mut st, move h)
+    .None
+}
+
+/// Puts the tier into `st`, which has none. A filling under way ends.
+priv fn adopt(mut st: State, move h: HeldTier) {
+    let HeldTier { tier: t, memory, banks, identity: _, experts: _, slot, held, budget, fillers: _ } = move h
+    st.tiers.push(move t)
+    st.memory.push(memory)
+    st.banks = move banks
+    st.slot = slot
+    st.held = held
+    st.budget = budget
+}

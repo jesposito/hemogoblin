@@ -28,7 +28,7 @@ test "Qwen style uses set indexing branches and whitespace control" {
 test "expressions support loop fields filters concatenation and boolean operators" {
     let template = "{% for message in messages %}{{ loop.index0 }}:{{ message.role | upper }}:{{ loop.first }}:{{ loop.last }};{% endfor %}{{ ['a', 'b'] | join('-') }} {{ 'x' ~ 'y' }} {% if not false and messages | length == 2 %}ok{% endif %}"
     let got = render_chat(template, conversation().view_of())?
-    assert got == "0:SYSTEM:true:false;1:USER:false:true;a-b xy ok"
+    assert got == "0:SYSTEM:True:False;1:USER:False:True;a-b xy ok"
 }
 
 test "elif else and inline if choose the expected text" {
@@ -45,7 +45,7 @@ test "comments disappear and malformed templates report an error" {
 test "additional filters indexing arithmetic and membership render literally" {
     let template = "{{ 'ABC' | lower }} {{ ['a', 'b'] | join }} {{ ['a', 'b'] | first }}{{ ['a', 'b'] | last }} {{ 'abc'[1] }} {{ 'xy' | first }}{{ 'xy' | last }} {{ 'a\"b' | tojson }} {{ 'x' | safe }} {{ 1 + 2 }} {{ 5 - 3 }} {{ 2 >= 2 }} {{ 1 < 2 }} {{ 'ell' in 'Hello' }} {{ 'b' in ['a', 'b'] }} {{ none }}!"
     let got = render_chat(template, conversation().view_of())?
-    assert got == "abc ab ab b xy \"a\\\"b\" x 3 2 true true true true !"
+    assert got == "abc ab ab b xy \"a\\\"b\" x 3 2 True True True True None!"
 }
 
 test "loop index and length and EOS values are available" {
@@ -83,28 +83,53 @@ test "tool calls tools and optional message fields use nested JSON values" {
     ]
     let template = "{{ tools[0].function.name }}|{{ messages[0].tool_calls[0].function.arguments.city }}|{{ 'tool_calls' in messages[0] }}|{{ 'tool_calls' in messages[2] }}|{{ messages[2].missing is defined }}|{{ messages[1].content is mapping }}|{{ messages[1].content is iterable }}"
     let got = render_chat(template, messages, ChatOptions { tools: [tool] })?
-    assert got == "weather|Paris|true|false|false|true|true"
+    assert got == "weather|Paris|True|False|False|True|True"
 }
 
 test "namespace mutation dict items and tuple unpacking render in insertion order" {
     let template = "{% set ns = namespace(found=false) %}{% set ns.found = true %}{% for key, value in dict(b=2, a=1).items() %}{{ key }}={{ value }};{% endfor %}{{ ns.found }}"
-    assert render_chat(template, conversation().view_of())? == "b=2;a=1;true"
+    assert render_chat(template, conversation().view_of())? == "b=2;a=1;True"
 }
 
 test "string methods message slicing and indented tojson match JSON formatting" {
     let tool = std.json.Value.parse("{\"name\":\"weather\",\"arguments\":{\"days\":[1,2]}}")?
     let template = "{{ '  a,b  '.strip().split(',') | join('-') }} {{ 'abc'.startswith('a') }} {{ messages[1:] | length }} {{ tools[0] | tojson(indent=2) }}"
     let got = render_chat(template, conversation().view_of(), ChatOptions { tools: [tool] })?
-    assert got == "a-b true 1 {\n  \"name\": \"weather\",\n  \"arguments\": {\n    \"days\": [\n      1,\n      2\n    ]\n  }\n}"
+    assert got == "a-b True 1 {\n  \"name\": \"weather\",\n  \"arguments\": {\n    \"days\": [\n      1,\n      2\n    ]\n  }\n}"
 }
 
 test "none mapping and iterable tests distinguish JSON values" {
     let template = "{{ none is none }} {{ none is not none }} {{ tools is mapping }} {{ tools is iterable }} {{ messages[0].content is iterable }}"
-    assert render_chat(template, conversation().view_of(), ChatOptions { tools: [std.json.Value.parse("null")?] })? == "true false false true true"
+    assert render_chat(template, conversation().view_of(), ChatOptions { tools: [std.json.Value.parse("null")?] })? == "True False False True True"
 }
 
 test "modulo and multiply, as the Gemma template's role alternation check uses them" {
     let template = "{{ 7 % 2 }} {{ 3 * 4 + 1 }} {{ 1 + 2 * 3 }}{% for m in messages %} {{ (m['role'] == 'user') != (loop.index0 % 2 == 0) }}{% endfor %}"
     assert render_chat(template, conversation().view_of())?.starts_with("1 13 7 ")
     assert (try render_chat("{{ 1 % 0 }}", conversation().view_of())).ok().is_none()
+}
+
+test "the template features of current models render as in Jinja" {
+    let m = [Message { role: "user", content: "hi" }]
+    for (template, want) in [
+        ("{%- set c -%}a{{ 1 }}{%- endset -%}[{{ c }}]", "[a1]"),
+        ("{%- for i in range(3) -%}{{ i }}{%- endfor -%}{%- for i in range(1, 6, 2) -%}{{ i }}{%- endfor -%}{%- for i in range(1, 1) -%}{{ i }}{%- endfor -%}", "012135"),
+        ("{%- for k, v in {'b': 1, 'A': 2, 'c': 3} | dictsort -%}{{ k }}{{ v }}{%- endfor -%}", "A2b1c3"),
+        ("{{ ['a', 'b'] | map('upper') | join(',') }}", "A,B"),
+        ("{{ 'x' if false }}{{ 'y' if true }}", "y"),
+        ("{%- set s = '<é>' -%}{{ s[1:-1] }}{{ s[:1] }}{{ s[-1:] }}", "é<>"),
+        ("{%- macro f(a, b=True) -%}{{ a }}{{ 1 if b else 0 }}{%- endmacro -%}{{ f('x') }}{{ f('y', b=False) }}{{ f('z', False) }}", "x1y0z0"),
+        ("{{ messages[0].get('nope', 'd') }}{{ 'aXb'.replace('X', '-') }}", "da-b"),
+        ("{{ 1 if 'x' is sequence }}{{ 1 if [] is sequence }}{{ 1 if 3 is sequence }}", "11"),
+        ("{%- for k in {'b': 1, 'a': 2} -%}{{ k }}{%- endfor -%}", "ba"),
+        ("{%- for x in [1, 2, 3] -%}{{ loop.previtem }}<{{ x }}>{{ loop.nextitem }};{%- endfor -%}", "<1>2;1<2>3;2<3>;"),
+        ("{{ 'xxabxx'.lstrip('x') }}|{{ 'xxabxx'.rstrip('x') }}|{{ '-+a+-'.strip('+-') }}|{{ ' é '.strip() }}|{{ 'xx'.strip('x') }}", "abxx|xxab|a|é|"),
+        ("{{ 'a<t>b'.split('<t>')[-1] }}{{ ['a', 'b'][-2] }}{{ 'xyz'[-1] }}{{ [1][-2] }}", "baz"),
+        ("{%- for x in ['b', 'A', 'b', 'a'] | unique | sort -%}{{ x }}{%- endfor -%}|{%- for x in ['b', 'A', 'a'] | sort(case_sensitive=true) -%}{{ x }}{%- endfor -%}", "Ab|Aab"),
+        ("{{ 1 if false is sameas false }}{{ 1 if 0 is sameas false }}{{ 1 if nope is not sameas false }}{{ 'aXb' | replace('X', '-') }}", "11a-b"),
+        ("{{ strftime_now('%Y') if strftime_now is defined else 'no clock' }}", "no clock"),
+        ("{{ true }} {{ false | string }} {{ none }} {{ nope }}", "True False None "),
+    ] { assert render_chat(template, m)? == want }
+    assert (try render_chat("{{ range(100001) | length }}", m)).is_err()
+    assert (try render_chat("{{ range(1, 2, 0) | length }}", m)).is_err()
 }

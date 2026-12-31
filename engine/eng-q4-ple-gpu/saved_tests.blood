@@ -1,0 +1,66 @@
+namespace q4_ple_gpu
+
+priv fn token_window() -> q4_ple.Context fails { q4_ple.Error } {
+    let c = q4_ple.Config { eos: 3, offsets: [0,5], sizes: [5,5], multipliers: [1,3,7] }
+    let ctx = q4_ple.Context.new()
+    let rows = [0u64,0u64]
+    ctx.rows(c, 4, mut rows)?
+    ctx.rows(c, 7, mut rows)?
+    ctx
+}
+
+test "saved PLE compares token context and logical rows and wipes raw words" {
+    let a = Saved { context: token_window()?, oldest: 2, fresh: false, history: Vec.filled(72, 0u32) }
+    for i in 0..72 { a.history[i] = (i + 1).to_u32() }
+    let b = a.clone()
+    b.oldest = 0
+    for i in 0..72 { b.history[i] = a.history[(16 + i) % 72] }
+    assert a.same(b)
+    b.context = q4_ple.Context.new()
+    assert !a.same(b)
+    b.wipe()
+    b.wipe()
+    assert b.wiped && b.context.same(q4_ple.Context.new())
+    for v in b.history { assert v == 0 }
+}
+
+test "saved PLE survives device closure and rejects mismatches without writes" {
+    provide { std.sys.SystemEnv, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let bits = Vec.filled(72, 0u32)
+        bits[0] = 2147483648
+        bits[23] = 2143289357
+        bits[71] = 4294967295
+        let saved = {
+            let s = eng_gpu.new_session(1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let st = State.new(mut s, 2)?
+            s.upload_u32(st.history.offset(), bits)?
+            let empty = st.save(mut s)?
+            for word in empty.history { assert word == 0 }
+            st.fresh = false
+            st.oldest = 7
+            st.context = token_window()?
+            st.save(mut s)?
+        }
+        let s = eng_gpu.new_session(1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let st = State.new(mut s, 2)?
+        let wrong = State.new(mut s, 3)?
+        assert st.saved_bytes() == saved.bytes()
+        assert (try wrong.restore(mut s, saved)).is_err()
+        st.begin_verify(mut s, 1)?
+        assert (try st.validate(saved)).is_err()
+        assert (try st.save(mut s)).is_err()
+        assert (try st.restore(mut s, saved)).is_err()
+        st.reset()
+        st.validate(saved)?
+        st.restore(mut s, saved)?
+        let repeated = st.save(mut s)?
+        assert saved.same(repeated) && repeated.history == bits
+        assert st.oldest == 7 && !st.fresh && st.context.same(token_window()?)
+        saved.wipe()
+        assert (try st.restore(mut s, saved)).is_err()
+        assert repeated.same(st.save(mut s)?)
+    }
+}

@@ -16,7 +16,7 @@ priv fn chat_ids(t: eng_tokens.Tokenizer, chat: [eng_tokens.Message]) -> Vec<u32
 /// Each conversation turn by turn: the whole chat so far is rendered again, with the model's
 /// decoded answers as the assistant's messages, the state reset, and `gen` tokens generated.
 priv fn route_run(mut s: eng_gpu.Session, m: nano.Model, t: eng_tokens.Tokenizer, chats: [Vec<str>], capacity: u64, gen: u64, slots: u64, out: str, top: u64)
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
     let g = upload(mut s, m, capacity, capacity + gen + 1)?
     s.sync()?
     let st = State.new(mut s, g, m, slots)?
@@ -59,7 +59,7 @@ priv fn route_run(mut s: eng_gpu.Session, m: nano.Model, t: eng_tokens.Tokenizer
     assert st.routes.len() > 0
 }
 
-priv fn route_window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+priv fn route_window() needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error, eng_tokens.Error } {
     let .Some(out) = std.sys.Env.var("NANO_ROUTE_OUT") else { std.test.skip("NANO_ROUTE_OUT is not set"); return }
     let .Some(path) = std.sys.Env.var("NANO_FILE") else { fail eng_gpu.Error { message: "NANO_FILE is not set" } }
@@ -108,5 +108,5 @@ priv fn route_window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.E
 }
 
 test "GPU Nano, real file: record the expert routing of text prompts" {
-    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { route_window()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { route_window()? }
 }

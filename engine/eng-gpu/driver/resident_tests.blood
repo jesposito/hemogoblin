@@ -1,0 +1,25 @@
+namespace eng_gpu
+
+test "gpu resident model without its weights refuses to run until its caller has filled them" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let file = weights.open("$root/models/SmolLM2-135M-Instruct-Q4_K_M.gguf")?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let s = new_session(plan_gguf(file.bytes(), c, 64)? + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let bytes = s.capacity()
+        let _ = s.reserve(1, bytes)?
+        let sent = resident_gguf(mut s, file.bytes(), c, 64)?
+        let want = sent.eval(mut s, [1, 13, 7])?
+        let _ = s.reserve(2, bytes, true)?
+        let m = resident_gguf(mut s, file.bytes(), c, 64, .Exact, false)?
+        assert (try m.eval(mut s, [1, 13, 7])) is .Err(_)
+        assert (try m.greedy(mut s, [1], 2)) is .Err(_)
+        let p = m.payload()
+        s.upload_bytes(p.dst_offset, file.bytes()[p.file_offset..p.file_offset + p.len])?
+        m.filled()
+        assert m.eval(mut s, [1, 13, 7])? == want
+    }
+}

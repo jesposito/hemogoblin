@@ -1,0 +1,50 @@
+namespace q4_gpu
+
+/// Persistent indexed K, V, raw index keys and pooled keys only.
+@derive(Copy, Eq, Show)
+pub enum CacheFormat { F32, F16 }
+
+/// Maximum attention chunk and default mixer and expert chunk.
+pub const PREFILL_ROWS: u64 = q4moe_gpu.ROWS
+
+/// Maximum batch for the fast experts and compatible Q8_0 block mixers.
+pub const EXPERT_ROWS: u64 = 1024
+
+/// State slots in the same order as Loop.runs, available before upload.
+pub fn loop_runs(m: q4.Model, l: q4.Loop) -> Vec<u64> {
+    let out = runs(m)
+    for _ in 1..l.passes {
+        for i in l.start..l.end { out.push(i) }
+    }
+    out
+}
+
+/// The five additional work buffers in upload_loop. The add-on weights
+/// are already counted by required when passed the add-on tensor list.
+pub fn loop_work_bytes(m: q4.Model, l: q4.Loop, rows: u64) -> u64 {
+    let rank = l.entry_a.outputs()
+    for st in l.steers { rank = std.num.max(rank, st.a.outputs()) }
+    4 * rows * (5 * m.embed * m.streams + rank) + 5 * 15
+}
+
+/// Zero keeps a score row per input, as needed by draft verification.
+priv fn score_elements(vocab: u64, capacity: u64, score_rows: u64) -> u64 fails { eng_gpu.Error } {
+    if score_rows > capacity { fail fault("more score rows than prompt rows") }
+    vocab * (if score_rows == 0 { capacity } else { score_rows })
+}
+
+/// Extra room beyond required(first, addon, layers, 0) for one upload and
+/// one sequence. The n-gram projections are counted here and not in
+/// required, whichever shard lists them. Their table stays mapped on the host.
+/// For a loop pass loop_runs as slots and add loop_work_bytes separately.
+pub fn prefill_bytes(m: q4.Model, rows: u64, slots: [u64], history: u64, score_rows: u64 = 0, format: CacheFormat = .F32) -> u64 fails { eng_gpu.Error } {
+    let elements = score_elements(m.vocab, rows, score_rows)?
+    let bytes = state_bytes(m, rows, slots, history, format)? + work_bytes(m, rows) + q4_ple_gpu.state_bytes(m.embed)?
+    bytes -= 4 * (m.vocab * rows - elements)
+    if m.ple is .Some(p) {
+        bytes += q4_ple_gpu.work_bytes(m.embed, std.num.min(rows, PREFILL_ROWS), p.offsets.len())?
+        bytes += p.key.bytes().len() + p.value.bytes().len() + 6 * 15
+        bytes += 4 * (p.norm_key.len() + p.norm_query.len() + p.norm_conv.len() + p.conv1d.len())
+    }
+    bytes
+}

@@ -54,8 +54,12 @@ test "direct getpid agrees with Blood" {
 
 priv fn config(file: weights.Model) -> forward.Config fails { weights.Error } {
     let meta = file.metadata()?
-    if meta.architecture != "llama" { fail weights.Error.MetadataKey { key: "unsupported architecture ${meta.architecture}" } }
+    if meta.architecture != "llama" && meta.architecture != "qwen2" && meta.architecture != "qwen3" && meta.architecture != "phi3" && meta.architecture != "gemma3" { fail weights.Error.MetadataKey { key: "unsupported architecture ${meta.architecture}" } }
     forward.Config {
+        attn_bias: meta.architecture == "qwen2",
+        qk_norm: meta.architecture == "qwen3" || meta.architecture == "gemma3",
+        rope_split: meta.architecture != "llama",
+        head_size: if meta.key_length is .Some(width) && width.to_u64() * meta.head_count.to_u64() != meta.embedding_length.to_u64() { width } else { 0 },
         layers: meta.block_count.to_u64(),
         heads: meta.head_count.to_u64(),
         kv_heads: meta.head_count_kv.to_u64(),
@@ -85,7 +89,11 @@ priv fn benchmark(args: [str]) -> u8
     let c = config(file)?
     let exact = eng_gpu.plan_gguf(file.bytes(), c, 512)?
     std.sys.Stdio.eprintln("$path ${c.layers} layers, ${c.embed} channels, exact arena $exact bytes")
-    if action == "--plan" { return 0 }
+    if action == "--plan" {
+        let fast = eng_gpu.plan_gguf(file.bytes(), c, 512, .Fast)?
+        std.sys.Stdio.eprintln("plan 512 exact $exact fast $fast file ${file.bytes().len()} bytes")
+        return 0
+    }
     let lines = std.sys.Fs.read_text(fixture)?.lines()
     if lines.len() < 2 { fail eng_gpu.Error { message: "expected prompt and continuation" } }
     let reference: Vec<u8> = if oracle.len() > 0 { std.sys.Fs.read(oracle)? } else { [] }
@@ -99,6 +107,10 @@ priv fn benchmark(args: [str]) -> u8
     for i in 0..512 { batch.push(ids[i % ids.len()]) }
     let mode = if action == "--fast" { eng_gpu.Mode.Fast } else { eng_gpu.Mode.Exact }
     let d = eng_gpu.upload_gguf(file.bytes(), c, 512, .Index { index: 0 }, mode)?
+    if d.mode() != mode {
+        d.close()?
+        fail eng_gpu.Error { message: "benchmark mode unavailable on this adapter" }
+    }
     let result = try measure(mut d, prompt, batch, ids, reference)
     d.close()?
     match move result {
@@ -109,7 +121,7 @@ priv fn benchmark(args: [str]) -> u8
 
 priv fn measure(mut d: eng_gpu.Device, prompt: [u32], batch: [u32], ids: [u32], reference: [u8]) -> u8
     needs { std.sys.Stdio, std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    std.sys.Stdio.eprintln("fast ${d.mode() == .Fast}, arena ${d.resident_bytes()} bytes")
+    std.sys.Stdio.eprintln("fast ${d.mode() == .Fast}, replay ${d.replay_enabled()}, arena ${d.resident_bytes()} bytes")
     let expected = d.greedy(prompt, 32)?
     std.sys.Stdio.eprintln("greedy $expected")
     if reference.len() != 0 {

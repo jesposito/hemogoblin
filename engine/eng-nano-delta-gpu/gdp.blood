@@ -109,6 +109,13 @@ priv fn project(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     if fast && eng_gpu.supports_fast_rows(m.kind, m.k, tokens) {
         s.fast_rows(m, x, out, tokens)?
+    } else if !fast && tokens > 1 {
+        // Match the single-token reduction for exact replay.
+        if x.offset() % 16 != 0 {
+            s.batched_rows(m, x, out, 0, m.rows, tokens)?
+        } else {
+            s.vector_rows(m, x, out, tokens)?
+        }
     } else {
         s.project_matrix(m, x, out, tokens)?
     }
@@ -139,8 +146,12 @@ priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, 
     let first: u64 = 0
     // The resident matrices can use different GGML encodings. Decode all
     // their rows against this token in one launch without repacking.
-    let combined = !fast && batch == 1 && w.inputs.len() > 1 && w.inputs.len() <= 5
-    if combined { s.project_many(w.inputs, x, cache.projected)? }
+    let grouped = w.inputs.len() > 1 && w.inputs.len() <= 5
+    let combined = !fast && batch == 1 && grouped
+    if combined {
+        if x.offset() % 16 == 0 { s.vector_many(w.inputs, x, cache.projected)? }
+        else { s.project_many(w.inputs, x, cache.projected)? }
+    }
     for m in w.inputs {
         let dest = cache.projected.slice(first*batch, m.rows*batch)?
         if !combined { project(mut s, m, x, dest, batch, fast)? }

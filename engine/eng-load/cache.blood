@@ -1,0 +1,30 @@
+/// Asks how much of a file is in the page cache, without reading any of it.
+namespace load
+
+/// Linux 6.5 and later, the same number on x86-64 and aarch64.
+priv const CACHESTAT: i64 = 451
+
+/// (cached pages, all pages) of `spans` of the open file `fd`. A page that two spans share counts
+/// twice. `.None` when the kernel can not say. About 4 microseconds a span.
+pub fn cached(fd: i32, spans: [Span]) -> Option<(u64, u64)> needs { Disk } {
+    let held: u64 = 0
+    let all: u64 = 0
+    for s in spans {
+        if s.len == 0 { continue }
+        if s.len > std.u64.MAX - s.file_offset { return .None }
+        let found: Vec<u64> = Vec.filled(5, 0u64)
+        let asked: Option<i64> = try Disk.cachestat(CACHESTAT, fd.to_i64(), [s.file_offset, s.len], mut found, 0)
+        if asked.is_none() { return .None }
+        held += found[0]
+        all += (s.file_offset + s.len - 1) / BLOCK - s.file_offset / BLOCK + 1
+    }
+    .Some((held, all))
+}
+
+/// Turns off read-ahead for ordinary reads through `fd`: each brings in what it asks for and no
+/// more. Read-ahead was seen to push other cached files out while memory was still free. Advice
+/// only; false when the system refuses.
+pub fn no_read_ahead(fd: i32) -> bool needs { Disk } {
+    // POSIX_FADV_RANDOM for the whole file.
+    Disk.advise_file(fd, 0, 0, 1) == 0
+}

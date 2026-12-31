@@ -1,0 +1,156 @@
+/// Registered expert weights can outlive one device allocation, within
+/// the same session. A held tier never contains a sequence snapshot.
+namespace eng_model
+
+pub struct HostCache {
+    priv saved: Option<nano_gpu.HeldTier> = .None,
+    priv origin: Option<Source> = .None,
+    pub seed_fill: SeedFill = .Pending,
+    priv hits: u64 = 0,
+    priv reads: u64 = 0,
+}
+
+pub fn HostCache.new() -> HostCache { HostCache {} }
+
+pub fn HostCache.usage(h: HostCache) -> (u64, u64, u64) {
+    if h.saved is .Some(t) { (t.bytes(), h.hits, h.reads) } else { (0, 0, 0) }
+}
+
+pub fn HostCache.occupancy(h: HostCache) -> (u64, u64) {
+    if h.saved is .Some(t) { t.slots() } else { (0, 0) }
+}
+
+pub fn Device.occupancy(d: Device) -> (u64, u64) {
+    if d.decoder is .Nano { state, .. } { state.tier_slots() } else { (0, 0) }
+}
+
+pub fn HostCache.budget(h: HostCache) -> u64 {
+    if h.saved is .Some(t) { t.budget() } else { 0 }
+}
+
+pub fn HostCache.valid(h: HostCache, budget: u64) -> bool needs { std.sys.Fs } {
+    if h.saved is .Some(t) {
+        return budget == t.budget() && h.origin is .Some(source) && source.unchanged()
+    }
+    true
+}
+
+pub fn HostCache.close(mut h: HostCache, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe, tier.Disk } fails { eng_gpu.Error } {
+    h.origin = .None
+    h.seed_fill = .Pending
+    h.hits = 0
+    h.reads = 0
+    if std.mem.take(mut h.saved) is .Some(t) { t.close(mut s)? }
+}
+
+/// Fold the live miss counts into the model ranking before this call.
+/// Taking the tier clears those counts for the next incarnation.
+pub fn Device.retain_tier(mut d: Device, mut s: eng_gpu.Session, mut h: HostCache)
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
+    if d.host_budget == 0 || h.saved.is_some() || d.key.sources.is_empty() { return }
+    if !(d.decoder is .Nano { .. }) { return }
+    let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else { return }
+    let (hits, reads) = state.tier_counts()
+    h.seed_fill = .Pending
+    let source = d.key.sources[0]
+    let taken: Result<Option<nano_gpu.HeldTier>, eng_gpu.Error> = try state.take_tier(mut s, source.identity())
+    d.decoder = .Nano { model: move model, state: move state }
+    h.saved = taken?
+    h.origin = .Some(source.clone())
+    h.hits = hits
+    h.reads = reads
+    d.host_budget = 0
+}
+
+pub fn Device.attach_tier(mut d: Device, mut s: eng_gpu.Session, m: Model, mut h: HostCache, budget: u64, track: bool = true)
+    needs { std.sys.Fs, eng_gpu.Driver, std.Unsafe, tier.Disk, std.sys.Stdio } fails { eng_gpu.Error } {
+    if h.saved.is_some() {
+        if h.valid(budget) && h.origin is .Some(source) && source == m.source &&
+            m.decoder is .Nano(host) && d.decoder is .Nano { .. } {
+            if std.mem.take(mut h.saved) is .Some(t) {
+                let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else {
+                    t.close(mut s)?
+                    fail eng_gpu.Error { message: "expected a Nano device" }
+                }
+                h.saved = state.give_tier(host, m.tensors, m.identity(), move t)
+                d.decoder = .Nano { model: move model, state: move state }
+                if h.saved.is_none() { d.host_budget = budget }
+            }
+        }
+        h.close(mut s)?
+    }
+    d.set_tier(mut s, m, budget, track)?
+}
+
+pub fn Device.next_piece(d: Device) -> u64 {
+    if d.decoder is .Nano { state, .. } { state.next_piece() } else { 0 }
+}
+
+pub fn Device.grow_step(mut d: Device, mut s: eng_gpu.Session) -> bool
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    if d.next_piece() == 0 { return false }
+    let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else { return false }
+    let grown: Result<bool, eng_gpu.Error> = try state.grow_step(mut s)
+    d.decoder = .Nano { model: move model, state: move state }
+    grown?
+}
+
+/// Set up each list once for this allocation, then resume the same
+/// cursors on each idle step. A failed prefetch leaves demand reads usable.
+pub fn Device.seed_step(mut d: Device, mut s: eng_gpu.Session, m: Model, slots: [(u64, u64)], host: [(u64, u64)]) -> bool
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } fails { eng_gpu.Error } {
+    if d.seed_fill == .Done || d.host_budget == 0 { return false }
+    let start = d.seed_fill == .Pending
+    d.seed_fill = .Done
+    if start && !slots.is_empty() {
+        let fd = m.source.reopen()?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let path = "/proc/self/fd/${fd.borrow().raw_fd()}"
+        let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else { fail eng_gpu.Error { message: "expected Nano" } }
+        let opened: Result<str, eng_gpu.Error> = try state.fill_slots(mut s, path, slots)
+        d.decoder = .Nano { model: move model, state: move state }
+        let why = opened?
+        if !why.is_empty() { std.sys.Stdio.eprintln("server: card fill unavailable ($why)") }
+    }
+    let more = if start { d.fill_step(mut s, host)? } else { d.fill_step(mut s, [])? }
+    if more { d.seed_fill = .Running }
+    more
+}
+
+pub fn HostCache.next_piece(h: HostCache) -> u64 {
+    if h.saved is .Some(t) { t.next_piece() } else { 0 }
+}
+
+/// An idle server can prime a host cache before a first device upload.
+/// Opening the tier is a separate step so a request can interrupt here.
+pub fn HostCache.seed_step(mut h: HostCache, mut s: eng_gpu.Session, m: Model, budget: u64, ranked: [(u64, u64)]) -> bool
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    if h.seed_fill == .Done || ranked.is_empty() || budget == 0 { return false }
+    let start = h.seed_fill == .Pending
+    h.seed_fill = .Done
+    if h.saved.is_none() {
+        let .Nano(host) = m.decoder else { fail eng_gpu.Error { message: "expected Nano" } }
+        let fd = m.source.reopen()?
+        defer { std.sys.Fs.close_quiet(move fd) }
+        let path = "/proc/self/fd/${fd.borrow().raw_fd()}"
+        match nano_gpu.open_held(mut s, host, path, m.tensors, m.identity(), budget) {
+            .Ok(tier) => {
+                tier.track_asked(false)
+                tier.fill(ranked)
+                h.origin = .Some(m.source.clone())
+                h.saved = .Some(move tier)
+                h.seed_fill = .Running
+                return true
+            },
+            .Err(why) => fail eng_gpu.Error { message: move why },
+        }
+    }
+    let .Some(t) = std.mem.take(mut h.saved) else { return false }
+    if start { t.fill(ranked) }
+    let result: Result<bool, eng_gpu.Error> = try t.fill_step(mut s)
+    h.saved = .Some(move t)
+    let more = result?
+    if more { h.seed_fill = .Running }
+    more
+}

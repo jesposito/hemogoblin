@@ -1,0 +1,102 @@
+namespace eng_gpu
+
+priv fn compare_norm_products(mut s: Session, k: u64, mixed: bool, q8: bool = false)
+    needs { Driver, std.Unsafe, std.sys.Stdio } fails { Error } {
+    let x = s.alloc_f32(k)?
+    let gain = s.alloc_f32(k)?
+    let read = s.alloc_f32(k)?
+    let seed = 123967u64
+    let input: Vec<f32> = []
+    let scales: Vec<f32> = []
+    for i in 0..k {
+        input.push((gg_random(mut seed)%20001).to_f32()*0.0001f32-1.0f32)
+        scales.push((gg_random(mut seed)%30001).to_f32()*0.0001f32-1.5f32)
+    }
+    let weights: Vec<Matrix> = []
+    let outputs: Vec<DevicePtr<f32>> = []
+    let fences: Vec<DevicePtr<f32>> = []
+    let hold = -811.25f32
+    let count = 4u64
+    for i in 0..count {
+        let rows = 79u64 - i*14
+        let kind = if q8 { 8u64 } else if mixed && i == 1 { 14u64 } else { 12u64 }
+        let buf = s.alloc_bytes(row_bytes(kind,k)? * rows)?
+        weights.push(gg_fixture(mut s,buf,kind,rows,k)?)
+        let out = s.alloc_f32(rows+2)?
+        s.upload(out.offset(),Vec.filled(rows+2,hold))?
+        outputs.push(out.slice(1,rows)?)
+        fences.push(out)
+    }
+    let eps = 0.00001f32
+    let before = s.stats().launches
+    assert (try s.fast_norm_products(x,gain,gain,eps,weights,outputs)) is .Err(_)
+    assert (try s.fast_norm_products(x,gain,read,eps,weights,[outputs[0],outputs[1],outputs[2],outputs[0]])) is .Err(_)
+    assert !s.fast_norm_products(x,gain,read,eps,[weights[0]],[outputs[0]])?
+    assert (try s.fast_norm_products(x,gain,read,eps,weights,[outputs[0],outputs[1],outputs[2],read])) is .Err(_)
+    if q8 {
+        let other = Matrix { kind: 12, k, rows: weights[0].rows, data: weights[0].data }
+        assert !s.fast_norm_products(x,gain,read,eps,[weights[0],other],[outputs[0],outputs[1]])?
+    }
+    assert s.stats().launches == before
+    for pass in 0..2 {
+        if pass == 1 {
+            // With x = 1 and eps = 0 the gain sets every activation.
+            // Include zero groups, half-integer ties and half-scale boundaries.
+            eps = 0.0f32
+            for i in 0..k {
+                input[i] = 1.0
+                let scale: f32 = if (i/32)%2 == 0 { 1.0 } else { 1.00048828125 }
+                scales[i] = if i < 32 { 0.0 } else if i%32 == 0 { 127.0f32*scale }
+                    else { (i%32).to_f32()-15.5f32 }
+            }
+        }
+        s.upload(x.offset(),input)?
+        s.upload(gain.offset(),scales)?
+        s.fast_rms(x,gain,read,eps,1)?
+        let normalized = s.download(read.offset(),k)?
+        for i in 0..count { s.fast_rows(weights[i],read,outputs[i],1)? }
+        let base: Vec<Vec<f32>> = []
+        for out in outputs {
+            base.push(s.download(out.offset(),out.len())?)
+            s.upload(out.offset(),Vec.filled(out.len(),hold))?
+        }
+        s.upload(read.offset(),Vec.filled(k,hold))?
+        let prior = s.stats().launches
+        assert s.fast_norm_products(x,gain,read,eps,weights,outputs)?
+        assert s.stats().launches == prior + (if mixed { 3u64 } else { 2u64 })
+        let got = s.download(read.offset(),k)?
+        for i in 0..k { assert normalized[i].to_bits() == got[i].to_bits() }
+        let changed = 0u64
+        for i in 0..outputs.len() {
+            let out = s.download(fences[i].offset(),fences[i].len())?
+            assert out[0] == hold && out[out.len()-1] == hold
+            for j in 0..outputs[i].len() {
+                if base[i][j].to_bits() != out[j+1].to_bits() { changed += 1 }
+            }
+        }
+        std.sys.Stdio.eprintln("pack width=$k q8=$q8 mixed=$mixed pass=$pass changed=$changed")
+        assert changed == 0
+    }
+}
+
+test "one normalization packs several matrix inputs once" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(32*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        compare_norm_products(mut s,2816,false)?
+        compare_norm_products(mut s,3840,true)?
+        compare_norm_products(mut s,6656,false)?
+    }
+}
+
+test "one normalization packs Q8_0 inputs with whole 32-value groups" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(32*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        for k in [2112u64, 2816, 4096] {
+            compare_norm_products(mut s,k,false,true)?
+        }
+    }
+}

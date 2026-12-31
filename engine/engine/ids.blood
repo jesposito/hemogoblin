@@ -21,8 +21,8 @@ pub fn chat_ids(t: eng_tokens.Tokenizer, bytes: [u8], text: str) -> Vec<u32> fai
     let bos = if gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id") is .Some(id) { t.decode([id]) } else { "" }
     let eos = if gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id") is .Some(id) { t.decode([id]) } else { "" }
     let messages = [eng_tokens.Message { role: "user", content: text.clone() }]
-    let rendered = t.render_chat(messages, eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: bos, eos_token: eos }) catch { _ => fail .Tokenizer }
-    let ids = t.encode(rendered, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    let .Some(template) = t.chat_template() else { fail .Tokenizer }
+    let ids = t.chat_ids(template, messages, eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: bos, eos_token: eos }) catch { _ => fail .Tokenizer }
     // A template that writes BOS itself, on a tokenizer that also adds one: keep one, as llama.cpp does.
     if ids.len() >= 2 && ids[0] == ids[1] && gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id") == .Some(ids[0]) {
         return ids.view_of()[1..ids.len()].to_vec()

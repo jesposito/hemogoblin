@@ -1,0 +1,68 @@
+namespace q4_ple_gpu
+
+priv fn check_zero<T>(mut s: eng_gpu.Session, p: eng_gpu.DevicePtr<T>)
+    needs { eng_gpu.Driver, std.Unsafe, std.test.Asserts } fails { eng_gpu.Error } {
+    for word in s.download_u32(p.offset(), p.len())? { assert word == 0 }
+}
+
+test "wipe PLE clears pending and replaced journals, scratch and host context" {
+    provide { std.sys.SystemEnv, eng_gpu.Driver, std.Unsafe } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let s = eng_gpu.new_session(1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let data = Vec.filled(4096, 0u8)
+        for i in 0..1024 { data.put_u32_le(4*i, ((i%41+1).to_f32()/257.0f32).to_bits()) }
+        let table = quant.Matrix.from_bytes(data, 0, 1, 1024)?
+        let offsets = Vec.filled(16, 0u64)
+        for i in 0..16 { offsets[i] = 16 * i }
+        let sizes: [u64; 16] = [13; 16]
+        let c = q4_ple.Config { eos: 7, multipliers: [1,3,5], offsets, sizes }
+        let norm = vector(mut s, Vec.filled(64, 1.0f32))?
+        let layer = Layer {
+            config: c, table: .Host { matrix: table },
+            key: eng_gpu.matrix(mut s, data, 0, 64, 16)?,
+            value: eng_gpu.matrix(mut s, data[0..1024], 0, 16, 16)?,
+            norm_key: norm, norm_query: norm, norm_conv: norm,
+            conv1d: vector(mut s, Vec.filled(256, 0.25f32))?,
+        }
+        let w = Work.new(mut s, 16, 4)?
+        let state = State.new(mut s, 16)?
+        let input = Vec.filled(4 * 64, 0.125f32)
+        let x = vector(mut s, input)?
+        s.upload_u32(w.ids.offset(), Vec.filled(w.ids.len(), 19u32))?
+        apply(mut s, w, layer, mut state, [5u32,7,2,9], x)?
+        let expected = s.download_u32(x.offset(), x.len())?
+        let saved = state.save(mut s)?
+        state.begin_verify(mut s, 1)?
+        let .Some(first) = state.undo else { assert false; return }
+        s.upload(first.offset(), Vec.filled(first.len(), 1.0f32))?
+        state.reset()
+        state.begin_verify(mut s, 3)?
+        let .Some(current) = state.undo else { assert false; return }
+        s.upload(current.offset(), Vec.filled(current.len(), 1.0f32))?
+        apply(mut s, w, layer, mut state, [11u32,12,13], x)?
+        state.advised = .Some(8)
+        hints_prepare(mut state.hints, data)
+        assert hints_claim(mut state.hints, 0)
+        assert state.before.len() == 3 && state.ids.len() == 48
+        state.wipe(mut s)?
+        w.wipe(mut s)?
+        s.sync()?
+        assert state.ids.len() == 0 && state.before.len() == 0 && state.pending == 0
+        assert state.hints.bits.len() == 0
+        assert state.oldest == 0 && state.fresh && state.advised.is_none()
+        assert state.context.same(q4_ple.Context.new())
+        check_zero(mut s, first)?
+        check_zero(mut s, current)?
+        check_zero(mut s, state.history)?
+        check_zero(mut s, w.ids)?
+        check_zero(mut s, w.emb)?
+        check_zero(mut s, w.key)?
+        check_zero(mut s, w.value)?
+        check_zero(mut s, w.normalized)?
+        s.upload(x.offset(), input)?
+        apply(mut s, w, layer, mut state, [5u32,7,2,9], x)?
+        assert expected == s.download_u32(x.offset(), x.len())?
+        assert saved.same(state.save(mut s)?)
+    }
+}

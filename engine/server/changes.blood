@@ -1,0 +1,55 @@
+/// Take a ticket before checking the condition. A change that happens
+/// before the waiter parks is still visible to every holder of that ticket.
+namespace server
+
+pub struct Changes {
+    priv current: std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>,
+}
+
+priv fn fresh_flag() -> std.sync.Shared<std.sync.WaitFlag> {
+    std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new())
+}
+
+pub fn Changes.new() -> Changes {
+    Changes { current: std.sync.Mutex.new<std.sync.Shared<std.sync.WaitFlag>>(fresh_flag()) }
+}
+
+pub fn Changes.close(move changes: Changes) {
+    let Changes { current } = move changes
+    let flag = std.sync.Mutex.into_inner(move current)
+    flag.release()
+}
+
+pub fn Changes.ticket(changes: Changes) -> std.sync.Shared<std.sync.WaitFlag> {
+    changes.current.with { mut current =>
+        if (current.with { f => f.is_set() }) {
+            let old = std.mem.replace(mut current, fresh_flag())
+            old.release()
+        }
+        current.share()
+    }
+}
+
+pub fn Changes.signal(changes: Changes) {
+    changes.current.with { mut current =>
+        if current.strong_count() > 1 { current.with { f => f.notify_all() } }
+    }
+}
+
+test "a change wakes every current waiter even before it parks, and no later waiter" {
+    let changes = Changes.new()
+    defer changes.close()
+    let first = changes.ticket()
+    defer first.release()
+    let other = changes.ticket()
+    defer other.release()
+    assert !(first.with { f => f.wait_timeout(0) })
+    changes.signal()
+    let next = changes.ticket()
+    defer next.release()
+    assert first.with { f => f.wait_timeout(0) }
+    assert other.with { f => f.wait_timeout(0) }
+    assert !(next.with { f => f.wait_timeout(0) })
+    changes.signal()
+    assert next.with { f => f.wait_timeout(0) }
+}

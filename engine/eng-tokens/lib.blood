@@ -14,6 +14,9 @@ pub enum Error {
 pub struct EncodeOptions {
     pub add_special: bool = false,
     pub parse_special: bool = false,
+    /// Length of the mark `chat_ids` broke up typed control tokens with. It is taken out of the
+    /// text once special tokens are found.
+    pub hidden: u64 = 0,
 }
 
 @derive(Copy)
@@ -40,6 +43,7 @@ priv enum PreKind {
     DeepseekCoder,
     Gemma4,
     Nano,
+    Gpt4o,
 }
 
 pub struct Tokenizer {
@@ -48,6 +52,7 @@ pub struct Tokenizer {
     priv tokens: Vec<str>,
     priv scores: Vec<f32>,
     priv token_types: Vec<i32>,
+    priv ends: Vec<u32>,
     priv token_to_id: Map<str, u32>,
     priv merges: Map<str, u32>,
     priv regex_patterns: Vec<regex.PcreMatcher>,
@@ -91,6 +96,7 @@ priv fn pre_kind(name: str) -> PreKind fails { Error } {
         "deepseek-coder" => .DeepseekCoder,
         "gemma4" | "granite-embed-multi-311m" | "sarvam-moe" => .Gemma4,
         "tekken-num3" | "nemochonk" => .Nano,
+        "inkling2" => .Gpt4o,
         _ => fail .UnsupportedPreTokenizer(name.clone()),
     }
 }
@@ -174,6 +180,16 @@ pub fn Tokenizer.from_gguf(buf: [u8]) -> Tokenizer fails { Error } {
     let bos = optional_id(buf, "tokenizer.ggml.bos_token_id", bos_default, tokens.len())
     let eos = optional_id(buf, "tokenizer.ggml.eos_token_id", eos_default, tokens.len())
     let unk = optional_id(buf, "tokenizer.ggml.unknown_token_id", unk_default, tokens.len())
+    let named: Vec<u32> = []
+    if eos is .Some(id) { named.push(id) }
+    for key in ["eot", "eom"] {
+        if optional_id(buf, "tokenizer.ggml.${key}_token_id", .None, tokens.len()) is .Some(id) { named.push(id) }
+    }
+    let marked: Vec<Option<u32>> = []
+    for key in ["pre", "suf", "mid", "pad", "rep", "sep"] {
+        marked.push(optional_id(buf, "tokenizer.ggml.fim_${key}_token_id", .None, tokens.len()))
+    }
+    let ends = settle_special(token_to_id, mut token_types, named, marked)
     let add_space_prefix = gguf.get_bool(buf, "tokenizer.ggml.add_space_prefix") ?? is_spm
     let add_bos = gguf.get_bool(buf, "tokenizer.ggml.add_bos_token") ?? (is_spm || pre == .Llama3)
     Tokenizer {
@@ -182,6 +198,7 @@ pub fn Tokenizer.from_gguf(buf: [u8]) -> Tokenizer fails { Error } {
         tokens,
         scores,
         token_types,
+        ends,
         token_to_id,
         merges,
         regex_patterns: compile_pre_patterns(pre)?,
@@ -192,8 +209,8 @@ pub fn Tokenizer.from_gguf(buf: [u8]) -> Tokenizer fails { Error } {
         spaces: regex.ucd.space_ranges(),
         add_space_prefix,
         escape_whitespaces: pre == .Gemma4,
-        clean_spaces: kind == .Bpe && pre != .Nano && pre != .Qwen2 && pre != .Qwen35 && pre != .DeepseekLlm && pre != .DeepseekCoder && pre_name != "command-r" && pre_name != "smollm" && pre_name != "sarvam-moe",
-        ignore_merges: pre == .Llama3 || pre_name == "qwen4",
+        clean_spaces: kind == .Bpe && pre != .Nano && pre != .Gpt4o && pre != .Qwen2 && pre != .Qwen35 && pre != .DeepseekLlm && pre != .DeepseekCoder && pre_name != "command-r" && pre_name != "smollm" && pre_name != "sarvam-moe",
+        ignore_merges: pre == .Llama3 || pre == .Gpt4o || pre_name == "qwen4",
         add_bos,
         add_eos: gguf.get_bool(buf, "tokenizer.ggml.add_eos_token") ?? false,
         bos,
@@ -238,10 +255,10 @@ priv fn partition_raw(raw: str, token: str, id: u32, mut out: Vec<Fragment>) {
     if at < raw.len() { out.push(.Raw(raw[at..raw.len()].clone())) }
 }
 
-priv fn special_fragments(t: Tokenizer, text: str, parse_special: bool) -> Vec<Fragment> {
+priv fn special_fragments(t: Tokenizer, text: str, options: EncodeOptions) -> Vec<Fragment> {
     if text.is_empty() { return [] }
     let fragments: Vec<Fragment> = [.Raw(text.clone())]
-    for id in special_ids(t, parse_special) {
+    for id in special_ids(t, options.parse_special) {
         let next: Vec<Fragment> = []
         for fragment in fragments {
             match fragment {
@@ -251,7 +268,16 @@ priv fn special_fragments(t: Tokenizer, text: str, parse_special: bool) -> Vec<F
         }
         fragments = next
     }
-    fragments
+    if options.hidden == 0 { return fragments }
+    let mark = HIDE.repeat(options.hidden)
+    let out: Vec<Fragment> = []
+    for fragment in fragments {
+        out.push(match fragment {
+            .Token(id) => Fragment.Token(id),
+            .Raw(raw) => Fragment.Raw(raw.replace(mark, "")),
+        })
+    }
+    out
 }
 
 pub fn Tokenizer.chat_template(t: Tokenizer) -> Option<str> {

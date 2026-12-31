@@ -1,0 +1,48 @@
+namespace q35
+
+test "GPU fast projections select supported matrices and reset both caches" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        assert eng_gpu.supports_fast_rows(12, 256, 16)
+        assert !eng_gpu.supports_fast_rows(0, 256, 16)
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("Set HEMO_GPU_TEST=1 to run the fast GPU oracle")
+            return
+        }
+        let root = std.sys.Env.var("Q35_REF") ?? "../models/ref-qwen35"
+        let ids = tokens()
+        for name in ["tiny", "packed"] {
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file)?
+            let bytes = m.gpu_bytes(32, 16)?
+            let s = eng_gpu.new_session(2 * bytes + 64)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let a = upload_bound(mut s, m, 32, 16)?
+            let b = upload(mut s, file, 32, 16, true)?
+            assert !a.fast && b.fast
+            let gate = b.blocks[0].gate
+            let packed = name == "packed"
+            assert eng_gpu.supports_fast_rows(gate.kind, gate.k, 16) == packed
+            let x = Vec.filled(gate.k * 16, 0.0f32)
+            for i in 0..x.len() { x[i] = (i % 89).to_f32() / 89.0 - 0.5 }
+            s.upload(b.input.offset(), x)?
+            project_dense(mut s, b.fast, gate, b.input, b.gate, 16)?
+            let actual = s.download(b.gate.offset(), 16 * gate.rows)?
+            if packed {
+                s.fast_rows(gate, b.input, b.up, 16)?
+            } else {
+                s.project_matrix(gate, b.input, b.up, 16)?
+            }
+            assert actual == s.download(b.up.offset(), actual.len())?
+            let exact = a.eval(mut s, ids)?
+            let fast = b.eval(mut s, ids)?
+            assert exact.len() == fast.len()
+            for f in fast { assert f.is_finite() }
+            if !packed { assert exact == fast }
+            let next = b.eval(mut s, [forward.greedy(exact)])?
+            b.reset()?
+            assert b.eval(mut s, ids)? == fast
+            assert b.eval(mut s, [forward.greedy(exact)])? == next
+        }
+    }
+}

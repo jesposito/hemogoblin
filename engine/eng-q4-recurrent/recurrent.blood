@@ -109,14 +109,16 @@ pub fn Cache.reset_sequence(mut cache: Cache, sequence: u64) fails { Error } {
     for i in first..first + cache.slots { cache.states[i] = State { history: [], matrix: [] } }
 }
 
-priv fn sigmoid(x: f32) -> f32 { 1.0f32 / (1.0f32 + (-x).exp()) }
+priv fn sigmoid(x: f32, mode: Arithmetic = .Exact) -> f32 {
+    if mode == .Ggml { forward.sigmoid_ggml(x) } else { 1.0f32 / (1.0f32 + (-x).exp()) }
+}
 
 priv fn decay(alpha: f32, dt: f32, a: f32, mode: Arithmetic = .Exact) -> f32 {
     let x = alpha + dt
     let softplus = if mode == .Ggml {
-        if x > 20.0 { x } else { x.exp().log1p() }
+        if x > 20.0 { x } else { forward.log1p_c(forward.exp_arm(x)) }
     } else { std.num.max(x, 0.0f32) + (-x.abs()).exp().log1p() }
-    (a * softplus).exp()
+    if mode == .Ggml { forward.exp_arm(a * softplus) } else { (a * softplus).exp() }
 }
 
 priv fn convolve(raw: [f32], taps: [f32], mut history: [f32], mut out: [f32], mode: Arithmetic = .Exact) {
@@ -135,8 +137,9 @@ priv fn convolve(raw: [f32], taps: [f32], mut history: [f32], mut out: [f32], mo
 priv fn normalize(family: Family, eps: f32, mut x: [f32], mode: Arithmetic = .Exact) {
     let sum: f64 = 0.0
     for i in 0..x.len() { sum += (x[i] * x[i]).to_f64() }
-    if mode == .Ggml && family == .Qwen4Exp {
-        // models/models.h builds L2 as an RMS normalization then a separate scale.
+    if mode == .Ggml {
+        // models/models.h builds L2 as an RMS normalization then a separate scale, for both
+        // families. Builds before that change clamped the norm for .Qwen35, as .Exact does.
         let n = x.len().to_f32()
         let gain = 1.0f32 / ((sum / n.to_f64()).to_f32() + eps / n).sqrt()
         let post = 1.0f32 / n.sqrt()
@@ -175,7 +178,7 @@ priv fn gate(c: Config, x: [f32], norm: [f32], z: [f32], mut out: [f32], mode: A
     forward.rms_norm(x, norm, c.norm_eps, mut out)
     for i in 0..out.len() {
         out[i] *= match c.family {
-            .Qwen4Exp => sigmoid(z[i]),
+            .Qwen4Exp => sigmoid(z[i], mode),
             .Qwen35 => if mode == .Ggml && i < z.len() / 8 * 8 { ggml_silu(z[i]) } else { forward.silu(z[i]) },
         }
     }
@@ -198,7 +201,7 @@ priv fn update(c: Config, kernel: Kernel, mut state: State, qkvz: [f32], ba: [f3
         let at = h * d
         let v = 2 * keys + at
         let keep = decay(ba[c.value_heads + h], kernel.dt[h], kernel.a[h], mode)
-        delta(conv[q..q + d], conv[k..k + d], conv[v..v + d], sigmoid(ba[h]), keep,
+        delta(conv[q..q + d], conv[k..k + d], conv[v..v + d], sigmoid(ba[h], mode), keep,
             mut state.matrix.slice_mut(at * d, (at + d) * d), mut head, mode)
         gate(c, head, kernel.norm, qkvz[n + at..n + at + d], mut out[at..at + d], mode)
     }
@@ -280,6 +283,39 @@ pub fn Cache.eval<M: forward.Mat>(mut cache: Cache, slot: u64, sequence: u64, w:
             mut cache.convolved, mut cache.head, mut cache.gated, cache.arithmetic)
         forward.apply(w.out, cache.gated, 0, mut out[i..i + c.embed], threads)
     }
+}
+
+/// What a slot holds, for comparing with a reference. The matrix is value row by key column,
+/// head after head; empty before the first token.
+pub fn Cache.matrix(cache: Cache, slot: u64, sequence: u64) -> [f32] fails { Error } { cache.states[cache.index(slot, sequence)?].matrix }
+
+/// The convolution's last three inputs, oldest first.
+pub fn Cache.history(cache: Cache, slot: u64, sequence: u64) -> [f32] fails { Error } { cache.states[cache.index(slot, sequence)?].history }
+
+/// Bytes of matrices and histories held by every slot. A slot holds none before its first token.
+pub fn Cache.bytes(cache: Cache) -> u64 {
+    let n: u64 = 0
+    for s in cache.states { n += s.history.len() + s.matrix.len() }
+    n * 4
+}
+
+/// Zeroes every buffer held now, verification snapshots and the one-token scratch included, and
+/// empties every slot. It cannot reach clones or snapshots taken out.
+pub fn Cache.wipe(mut cache: Cache) {
+    for i in 0..cache.states.len() { cache.states[i].wipe() }
+    for i in 0..cache.snapshots.len() { cache.snapshots[i].state.wipe() }
+    cache.cancel_verify()
+    std.mem.volatile_zero_slice(mut cache.qkvz)
+    std.mem.volatile_zero_slice(mut cache.beta_alpha)
+    std.mem.volatile_zero_slice(mut cache.gated)
+    std.mem.volatile_zero_slice(mut cache.convolved)
+    std.mem.volatile_zero_slice(mut cache.head)
+}
+
+priv fn State.wipe(mut s: State) {
+    std.mem.volatile_zero_slice(mut s.history)
+    std.mem.volatile_zero_slice(mut s.matrix)
+    s = State { history: [], matrix: [] }
 }
 
 /// A single recurrent slot, independent of the cache's scratch and other slots.

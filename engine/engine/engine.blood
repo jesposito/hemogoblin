@@ -107,6 +107,10 @@ priv fn features(tensors: [weights.Tensor], meta: weights.Metadata) -> (bool, bo
     }
     if post != 0 && gains == 0 { fail .Feature { name: "blk.0.attn_q_norm.weight" } }
     let variant = block_variant(meta, head, post != 0)?
+    // The fused QKV block in llama.cpp phi3.cpp scales the query before the dot.
+    if (tensors.any { t => t.name == "blk.0.attn_qkv.weight" }) {
+        variant.query_scale = 1.0f32 / head.to_f32().sqrt()
+    }
     (biases != 0, gains != 0, variant)
 }
 
@@ -305,31 +309,31 @@ pub fn mapped_at(file: weights.Model, kernel: quant.Kernel, context: u64) -> Map
 }
 
 /// Shapes were checked when the model was built, so a refusal here is a bug: stop.
-priv fn times(w: quant.Matrix, x: [f32], first: u64, mut out: [f32]) {
-    let done: Option<()> = try w.rows(x, first, out.len(), mut out)
+priv fn times(w: quant.Matrix, x: [f32], first: u64, mut out: [f32], columns: u64) {
+    let done: Option<()> = try w.over(columns).rows(x, first, out.len(), mut out)
     assert done is .Some(_)
 }
 
 impl forward.Rows for Mapped {
-    fn rows(m: Mapped, layer: u64, part: forward.Part, x: [f32], first: u64, mut out: [f32]) {
+    fn rows(m: Mapped, layer: u64, part: forward.Part, x: [f32], first: u64, mut out: [f32], columns: u64) {
         match part {
             .Q => {
-                times(m.layers[layer].q, x, first, mut out)
+                times(m.layers[layer].q, x, first, mut out, columns)
                 forward.add_bias(m.layers[layer].q_bias, first, mut out)
             },
             .K => {
-                times(m.layers[layer].k, x, first, mut out)
+                times(m.layers[layer].k, x, first, mut out, columns)
                 forward.add_bias(m.layers[layer].k_bias, first, mut out)
             },
             .V => {
-                times(m.layers[layer].v, x, first, mut out)
+                times(m.layers[layer].v, x, first, mut out, columns)
                 forward.add_bias(m.layers[layer].v_bias, first, mut out)
             },
-            .O => times(m.layers[layer].o, x, first, mut out),
-            .Gate => times(m.layers[layer].gate, x, first, mut out),
-            .Up => times(m.layers[layer].up, x, first, mut out),
-            .Down => times(m.layers[layer].down, x, first, mut out),
-            .Head => times(m.output ?? m.embd, x, first, mut out),
+            .O => times(m.layers[layer].o, x, first, mut out, columns),
+            .Gate => times(m.layers[layer].gate, x, first, mut out, columns),
+            .Up => times(m.layers[layer].up, x, first, mut out, columns),
+            .Down => times(m.layers[layer].down, x, first, mut out, columns),
+            .Head => times(m.output ?? m.embd, x, first, mut out, columns),
         }
     }
 }
@@ -398,12 +402,24 @@ pub fn resume<W: forward.Rows + forward.Weighted>(m: W, mut cache: forward.Cache
 /// `feed` takes the tokens that follow what it holds and returns the logits after the last of
 /// them, or `.None` to end the run there.
 pub fn drive(prompt: [u32], fed: u64, o: Options, feed: |[u32]| -> Option<Vec<f32>>, emit: |u32| -> bool) -> Vec<u32> requires fed < prompt.len() {
+    drive_predictions(prompt, fed, o, |ids: [u32]| -> Option<forward.Prediction> {
+        let .Some(row) = feed(ids) else { return .None }
+        .Some(.Row(move row))
+    }, emit)
+}
+
+/// All forms use the same history, stop tokens and cancellation points.
+pub fn drive_predictions(prompt: [u32], fed: u64, o: Options, feed: |[u32]| -> Option<forward.Prediction>, emit: |u32| -> bool) -> Vec<u32> requires fed < prompt.len() {
     let history = prompt.to_vec()
     let out: Vec<u32> = []
     let rng = std.rand.seeded(o.seed)
     let .Some(logits) = feed(prompt[fed..prompt.len()]) else { return out }
     while out.len() < o.max_tokens {
-        let t = forward.sample(logits, history, o.sampling, mut rng)
+        let t = match move logits {
+            .Row(row) => forward.sample(row, history, o.sampling, mut rng),
+            .Greedy(id) => id,
+            .Top(c) => forward.sample_top(move c, o.sampling, mut rng),
+        }
         if o.stop.contains(t) { break }
         out.push(t)
         history.push(t)
@@ -412,4 +428,41 @@ pub fn drive(prompt: [u32], fed: u64, o: Options, feed: |[u32]| -> Option<Vec<f3
         logits = next
     }
     out
+}
+
+test "greedy predictions honor history, stopping and cancellation" {
+    let sampling = forward.Sampling.plain()
+    sampling.temperature = 0.0
+    let o = Options { sampling, max_tokens: 5, stop: [3], seed: 42 }
+    let fed: Vec<u32> = []
+    let got = drive_predictions([7, 4], 1, o, |ids: [u32]| -> Option<forward.Prediction> {
+        fed.push(ids[0])
+        if ids[0] == 4 { .Some(.Row([-1.0f32, 2.0, 2.0, 0.0])) }
+        else { .Some(.Greedy(ids[0] + 1)) }
+    }) { _ => true }
+    assert got == [1u32, 2] && fed == [4u32, 1, 2]
+    let calls: u64 = 0
+    let cancelled = drive_predictions([4], 0, o, |_ids: [u32]| -> Option<forward.Prediction> {
+        calls += 1
+        if calls == 1 { .Some(.Row([0.0f32, 1.0])) } else { .Some(.Greedy(2)) }
+    }) { t => t != 2 }
+    assert cancelled == got && calls == 2
+}
+
+test "alternating full rows and sorted top k preserves seeded replies" {
+    let row: Vec<f32> = [1.0, 0.8, 0.9, 1.0, 0.8, 0.8, 0.7]
+    for seed in 0..32 {
+        let sampling = forward.Sampling { temperature: 0.8, top_p: 0.95, top_k: 4, min_p: 0.05, repeat_penalty: 1.0, repeat_last_n: 0 }
+        let o = Options { sampling, max_tokens: 32, stop: [], seed }
+        let reference = drive([1], 0, o, |_ids: [u32]| -> Option<Vec<f32>> { .Some(row.clone()) }) { _ => true }
+        let count: u64 = 0
+        let mixed = drive_predictions([1], 0, o, |_ids: [u32]| -> Option<forward.Prediction> {
+            count += 1
+            if count % 2 == 1 { return .Some(.Row(row.clone())) }
+            let c = forward.candidates(row)
+            forward.top_k(mut c, sampling.top_k)
+            .Some(.Top(move c))
+        }) { _ => true }
+        assert mixed == reference
+    }
 }

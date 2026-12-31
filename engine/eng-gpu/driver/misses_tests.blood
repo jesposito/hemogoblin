@@ -1,0 +1,58 @@
+namespace eng_gpu
+
+test "miss batches preserve touched experts and LRU order across chunks" {
+    let b = ExpertBook.new(8, 4)?
+    for i in 0..3 { b.place(i, i)? }
+    b.touch([2])
+    b.touch([0, 3, 6, 7])
+    let (ids, slots) = victims(b, [0, 6, 6, 3, 7], 3)?
+    assert ids == [6u32, 3, 7] && slots == [3u32, 1, 2]
+    assert (try victims(b, [3, 4, 5, 6], 4)) is .Err(_)
+    assert (try victims(b, [3, 4], 1)) is .Err(_)
+    assert (try victims(b, [8], 1)) is .Err(_)
+    assert b.slot(1) == .Some(1) && b.fetched == 3 && b.evicted == 0
+    b.place(3, 6)?
+    let (_, next) = victims(b, [3, 7], 2)?
+    assert next == [1u32, 2]
+}
+
+test "gpu batched expert misses use one transfer and scatter to nonadjacent slots" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, Driver, std.Unsafe } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let p = expert_pool(mut s, 8, 3, 64, 32, 8, 0)?
+        let (a, b) = p.strides()
+        let up = Vec.filled(a, 10u8)
+        let down = Vec.filled(b, 20u8)
+        for i in 0..3 { p.load(mut s, i, i, up, down)? }
+        p.touch([1, 4, 5])
+        let old = p.begin_misses(mut s, [1, 4, 5])?
+        assert (try s.sync()) is .Err(_)
+        assert (try p.begin_misses(mut s, [4])) is .Err(_)
+        p.cancel_misses(mut s, old)?
+        assert p.held(0) == .Some(0) && p.held(2) == .Some(2)
+        let batch = p.begin_misses(mut s, [4, 1, 4, 5])?
+        assert batch.experts().to_vec() == [4u32, 5]
+        assert (try p.cancel_misses(mut s, old)) is .Err(_)
+        for i in 0..2 {
+            let dst = batch.address() + i*(a+b)
+            let _ = Driver.stage(dst, Vec.filled(a, (11+i).to_u8()), a)
+            let _ = Driver.stage(dst+a, Vec.filled(b, (21+i).to_u8()), b)
+        }
+        let before = s.stats()
+        p.finish_misses(mut s, batch)?
+        assert (try p.finish_misses(mut s, batch)) is .Err(_)
+        let after = s.stats()
+        assert after.uploads == before.uploads + 1 && after.launches == before.launches + 1
+        assert after.fetches == before.fetches + 2 && after.bytes == before.bytes + 2*(a+b)
+        assert p.fetched() == 5 && p.evicted() == 2 && p.slot(1) == .Some(1)
+        let want: Vec<u8> = [11, 10, 12]
+        for i in 0..3 {
+            assert s.download_bytes(p.up.data.offset()+i*a, a)? == Vec.filled(a, want[i])
+            assert s.download_bytes(p.down.data.offset()+i*b, b)? == Vec.filled(b, want[i]+10)
+        }
+        let table = p.device_table(mut s)?
+        assert s.download_u32(table.offset(), 8)? == [MISS, 1, MISS, MISS, 0, 2, MISS, MISS]
+    }
+}

@@ -1,0 +1,109 @@
+namespace gemma4
+
+test "the active parts follow the visible rows and fit both the scratch and join" {
+    for size in [128u64, 256, 512] {
+        let row = 4 * (size + 2)
+        assert part_limit(4, size, row - 1, 1) == 0
+        assert part_limit(4, size, row, 65) == 1
+        assert part_limit(4, size, row * 4, 64) == 1
+        assert part_limit(4, size, row * 4, 65) == 2
+        assert part_limit(4, size, row * 4, 128) == 2
+        assert part_limit(4, size, row * 4, 129) == 3
+        assert part_limit(4, size, row * 256, 8193) == 128
+    }
+}
+
+priv fn same_words(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !a[i].is_finite() || a[i].to_bits() != b[i].to_bits() { return false }
+    }
+    true
+}
+
+priv fn compare_steps(path: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    let bytes = m.gpu_bytes(160, 16)?
+    let s = eng_gpu.new_session(bytes)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let g = m.upload(mut s, 160, 16, true)?
+    assert s.used() <= bytes && !g.replay_enabled(s)
+    let ids: Vec<u32> = []
+    for t in 0u32..161u32 { ids.push((t * 37 + 7) % 256) }
+    let rows: Vec<Vec<f32>> = []
+    // Run the ordinary path directly so this baseline never records.
+    let none = Trace { on: false, stages: [] }
+    for i in 0..160u64 {
+        gpu_pass(mut g, mut s, [ids[i]], mut none)?
+        rows.push(gpu_score(g, mut s, 0)?)
+    }
+    assert !g.replay_enabled(s)
+    g.reset()
+    assert same_words(g.eval(mut s, [ids[0]])?, rows[0])
+    assert g.replay_enabled(s)
+    let .Some(first) = g.step_key else { fail .Config }
+    s.release_step(first)?
+    // Fail deliberately after the attention layers have been enqueued.
+    // A failed recording must neither execute those nodes nor consume a row.
+    g.reset()
+    let k = g.head.k
+    g.head.k = 0
+    assert (try record_step(g, mut s)).is_err()
+    g.head.k = k
+    assert !g.replay_enabled(s) && g.len() == 0
+    assert same_words(g.eval(mut s, [ids[0]])?, rows[0])
+    assert g.replay_enabled(s) && g.len() == 1
+    let .Some(key) = g.step_key else { fail .Config }
+    // Deliberately use row zero instead of row one. Both offsets are in bounds.
+    prepare_step(mut g, mut s, [ids[1]], true)?
+    s.upload_u32(g.ids.offset(), [ids[1], 0, 0])?
+    s.launch_step(key)?
+    let wrong = s.download(g.logits.offset(), m.config.vocab)?
+    for v in wrong { assert v.is_finite() }
+    assert !same_words(wrong, rows[1])
+    g.wipe(mut s)?
+    assert g.replay_enabled(s)
+    let slides: u64 = 0
+    for i in 0..160u64 {
+        let before = g.tail
+        let got = g.eval(mut s, [ids[i]])?
+        if g.tail < before { slides += 1 }
+        assert g.len() == i + 1 && same_words(got, rows[i])
+    }
+    let too_many: Option<Vec<f32>> = try g.eval(mut s, [ids[160]])
+    assert slides > 0 && too_many.is_none()
+    assert g.len() == 160 && g.replay_enabled(s)
+    // The winner reuses the input slot and attention scratch. Verify that
+    // neither write affects the next graph launch, including a window slide.
+    g.reset()
+    for i in 0..160u64 {
+        assert g.greedy(mut s, ids[i])? == forward.greedy(rows[i])
+        assert g.len() == i + 1 && g.replay_enabled(s)
+    }
+    // Prompts keep their normal dispatch on both sides of the tile boundary.
+    for n in [2u64, 15, 16] {
+        g.reset()
+        let prompt = g.eval(mut s, ids.view_of()[0..n])?
+        let row = g.eval(mut s, [ids[n]])?
+        g.reset()
+        gpu_pass(mut g, mut s, ids.view_of()[0..n], mut none)?
+        assert same_words(gpu_score(g, mut s, n - 1)?, prompt)
+        gpu_pass(mut g, mut s, [ids[n]], mut none)?
+        assert same_words(gpu_score(g, mut s, 0)?, row)
+        assert g.replay_enabled(s)
+    }
+    std.sys.Stdio.eprintln("replay $path 160 rows identical, $slides slides, wrong cursor detected, graph delta ${s.step_bytes()} bytes")
+}
+
+test "gpu step graphs match every word across splits and window moves and reject a wrong cursor" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        let root = std.sys.Env.var("GEMMA_REPLAY_REF") ?? ""
+        if root.is_empty() { std.test.skip("requires GEMMA_REPLAY_REF"); return }
+        for name in ["dense", "experts", "muse"] { compare_steps("$root/$name.gguf")? }
+    }
+}

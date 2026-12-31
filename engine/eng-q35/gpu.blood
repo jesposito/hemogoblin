@@ -12,10 +12,18 @@ priv struct GpuBlock {
 }
 
 pub struct Gpu {
+    /// Exclusive byte offset after the immutable block weights, relative
+    /// to this session region. Later allocations include mutable caches.
+    pub loan_end: u64,
+    /// Set at upload. Keep the same mode for the entire cache lifetime.
+    pub fast: bool,
     priv config: Config,
     priv context: u64,
     priv pos: u64,
     priv pending: bool,
+    priv warm_step: bool = false,
+    priv capture_attempted: bool = false,
+    priv step_key: Option<eng_gpu.StepKey> = .None,
     priv embedding: eng_gpu.Matrix,
     priv output_norm: eng_gpu.DevicePtr<f32>,
     priv output: eng_gpu.Matrix,
@@ -63,23 +71,22 @@ priv fn estimate(c: Config, recurrent_layers: u64, full_layers: u64, target_byte
         a.head_size == 0 || c.embed == 0 || c.ffn == 0 { fail .Context }
     let kv = a.kv_heads*a.head_size
     let q = a.heads*a.head_size
-    let inner = d.head_size*d.value_heads
-    let projected = 2*d.key_heads*d.head_size + 2*inner + 2*d.value_heads
-    let state = (d.head_size+9)*inner
     let rec = std.num.max(1u64, recurrent_layers)
     let full = std.num.max(1u64, full_layers)
-    if batch > 134217728 / std.num.max(projected, std.num.max(c.embed, c.ffn)) ||
-        rec > limit / state || context > limit / kv || batch > limit / q / 2 ||
+    if batch > 134217728 / std.num.max(c.embed, c.ffn) ||
+        context > limit / kv || batch > limit / q / 2 ||
         batch > limit / a.heads / context { fail .Context }
-    let delta = rec * state + batch * (projected + inner)
+    let delta = recurrent_gpu.cache_bytes(d, rec, 1, batch) catch { _ => fail .Context }
     let scratch = batch * (1 + 3*c.embed + 2*c.ffn) + c.vocab
-    let attention = batch * (4*q + kv + a.heads*context) + 2 + 2*context
-    let fixed = 4*(delta + attention + scratch) + 16*(bound + 24)
+    // Only K and V are per layer. Count the batch scratch once, including
+    // the score and flag rows allocated even without an indexer.
+    let attention = q4_attn_gpu.cache_bytes(a, .None, context, 1, 1, batch)
+    let fixed = delta + attention + 4*scratch + 16*(bound + 7)
     let per_layer = 8*context*kv
-    if target_bytes > std.u64.MAX - fixed || full > (std.u64.MAX - fixed - target_bytes) / per_layer {
+    if target_bytes > std.u64.MAX - fixed || full - 1 > (std.u64.MAX - fixed - target_bytes) / per_layer {
         fail .Context
     }
-    target_bytes + fixed + full * per_layer
+    target_bytes + fixed + (full - 1) * per_layer
 }
 
 /// Conservative session reservation for one upload including state and scratch.
@@ -91,18 +98,18 @@ pub fn gpu_bytes(file: weights.Model, context: u64, batch: u64) -> u64
 
 /// Upload the target once. Context limits the length of the sequence, batch
 /// limits each append. All returned handles are tied to this session.
-pub fn upload(mut s: eng_gpu.Session, file: weights.Model, context: u64, batch: u64) -> Gpu
+pub fn upload(mut s: eng_gpu.Session, file: weights.Model, context: u64, batch: u64, fast: bool = false) -> Gpu
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error, arch.Error, weights.Error } {
     let m = load(file) catch {
         quant.Error.Shape | quant.Error.UnsupportedType { .. } | quant.Error.PayloadLength |
         quant.Error.InputLength | quant.Error.OutputLength | quant.Error.RowRange => fail .Config,
         _ => ?,
     }
-    upload_bound(mut s, m, context, batch)?
+    upload_bound(mut s, m, context, batch, fast)?
 }
 
 /// Upload from an existing CPU binding. No file handle or additional GGUF parse.
-pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64) -> Gpu
+pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64, fast: bool = false) -> Gpu
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
     let e = m.config.embed
     let f = m.config.ffn
@@ -139,10 +146,11 @@ pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64) 
             gate: matrix(mut s, b.gate)?, up: matrix(mut s, b.up)?, down: matrix(mut s, b.down)?,
         })
     }
+    let loan_end = s.used()
     let state = recurrent_gpu.Cache.new(mut s, m.config.delta, std.num.max(1u64, delta.len()), 1, batch)?
     let kv = q4_attn_gpu.Cache.new(mut s, m.config.full, .None, context, std.num.max(1u64, full.len()), 1, batch)?
     Gpu {
-        context, pos: 0, pending: false, blocks, delta, full, state, kv,
+        loan_end, fast, context, pos: 0, pending: false, blocks, delta, full, state, kv,
         embedding: matrix(mut s, m.embedding)?,
         output_norm: q4_attn_gpu.floats(mut s, m.output_norm)?,
         output: matrix(mut s, m.output)?,
@@ -163,7 +171,8 @@ pub fn Gpu.reset(mut g: Gpu) fails { eng_gpu.Error } {
 }
 
 priv fn norm(mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, w: eng_gpu.DevicePtr<f32>,
-    y: eng_gpu.DevicePtr<f32>, eps: f32, n: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    y: eng_gpu.DevicePtr<f32>, eps: f32, n: u64, fast: bool) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if fast { return s.fast_rms(x, w, y, eps, n)? }
     s.core(c"rms", [x.arg(), w.arg(), y.arg(), .Value { bits: w.len() },
         .Value { bits: eps.to_bits().to_u64() }, .Value { bits: 0 }], n * 128)?
 }
@@ -171,6 +180,18 @@ priv fn norm(mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, w: eng_gpu.Devic
 priv fn combine(mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>,
     n: u64, op: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     s.core(c"combine", [x.arg(), y.arg(), .Value { bits: n }, .Value { bits: op }], n)?
+}
+
+// Each projection has its own storage type. Keep unsupported shapes and
+// floating-point matrices on the original path, even in a mixed block.
+priv fn project_dense(mut s: eng_gpu.Session, fast: bool, m: eng_gpu.Matrix,
+    x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if fast && eng_gpu.supports_fast_rows(m.kind, m.k, n) {
+        s.fast_rows(m, x, y, n)?
+    } else {
+        s.project_matrix(m, x, y, n)?
+    }
 }
 
 // Collect every residual and every logit only when the oracle supplies trace
@@ -184,25 +205,42 @@ priv fn gpu_pass(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], mut trace: [
     if g.pending || !s.owns(g.ids) { fail .Config }
     let ids = g.ids.slice(0, n)?
     s.upload_u32(ids.offset(), tokens)?
+    g.pending = true
+    gpu_layers(mut g, mut s, n, mut trace, out, false)?
+    let rows = if trace.is_empty() { 1u64 } else { n }
+    let logits = s.download(out.offset(), c.vocab * rows)?
+    g.pos += n
+    g.pending = false
+    logits
+}
+
+// The recurrent history is already active during capture. A single step
+// reuses its state address and keeps the same active flag. Attention
+// positions are published on the host only after the graph completes.
+priv fn gpu_layers(mut g: Gpu, mut s: eng_gpu.Session, n: u64, mut trace: [f32],
+    out: eng_gpu.DevicePtr<f32>, recording: bool) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    let ids = g.ids.slice(0, n)?
     let table = g.embedding
     s.lookup_rows(table.kind, table.data, ids, g.x, table.rows, table.k)?
-    // A failed launch can leave only some layers advanced. Require a reset
-    // before accepting another append in that case.
-    g.pending = true
     for i in 0..c.layers {
         let b = g.blocks[i]
-        norm(mut s, g.x, b.attn_norm, g.input, c.eps, n)?
+        norm(mut s, g.x, b.attn_norm, g.input, c.eps, n, g.fast)?
         if b.recurrent {
-            g.state.eval(mut s, b.slot, 0, g.delta[b.slot], g.input, g.branch, n)?
+            g.state.eval(mut s, b.slot, 0, g.delta[b.slot], g.input, g.branch, n, g.fast)?
+        } else if recording {
+            g.kv.record_dense(mut s, b.slot, g.full[b.slot], g.input, g.branch, g.ids.slice(1, 1)?)?
         } else {
-            g.kv.eval(mut s, b.slot, 0, g.full[b.slot], g.input, g.branch, n)?
+            g.kv.eval(mut s, b.slot, 0, g.full[b.slot], g.input, g.branch, n, g.fast)?
         }
         combine(mut s, g.x, g.branch, n * c.embed, 0)?
-        norm(mut s, g.x, b.post_norm, g.input, c.eps, n)?
-        s.project_matrix(b.gate, g.input, g.gate, n)?
-        s.project_matrix(b.up, g.input, g.up, n)?
-        combine(mut s, g.gate, g.up, n * c.ffn, 2)?
-        s.project_matrix(b.down, g.gate, g.branch, n)?
+        norm(mut s, g.x, b.post_norm, g.input, c.eps, n, g.fast)?
+        if !(g.fast && n == 1 && s.fast_swiglu(b.gate, b.up, g.input, g.gate)?) {
+            project_dense(mut s, g.fast, b.gate, g.input, g.gate, n)?
+            project_dense(mut s, g.fast, b.up, g.input, g.up, n)?
+            combine(mut s, g.gate, g.up, n * c.ffn, 2)?
+        }
+        project_dense(mut s, g.fast, b.down, g.gate, g.branch, n)?
         combine(mut s, g.x, g.branch, n * c.embed, 0)?
         if !trace.is_empty() {
             let row = s.download(g.x.offset(), n * c.embed)?
@@ -211,18 +249,50 @@ priv fn gpu_pass(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], mut trace: [
     }
     let rows = if trace.is_empty() { 1u64 } else { n }
     let src = g.x.slice((n - rows) * c.embed, rows * c.embed)?
-    norm(mut s, src, g.output_norm, g.input, c.eps, rows)?
-    s.project_matrix(g.output, g.input, out, rows)?
-    let logits = s.download(out.offset(), c.vocab * rows)?
-    g.pos += n
-    g.pending = false
-    logits
+    norm(mut s, src, g.output_norm, g.input, c.eps, rows, g.fast)?
+    project_dense(mut s, g.fast, g.output, g.input, out, rows)?
 }
 
 /// Append one or more IDs, returning the final token's logits.
 pub fn Gpu.eval(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32]) -> Vec<f32>
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    if tokens.len() == 1 && g.can_replay() {
+        check_tokens(g.config, g.pos, tokens, g.context)?
+        if !s.owns(g.ids) { fail .Config }
+        if !g.capture_attempted {
+            // Recording can fail after a recurrent layer has marked its
+            // history invalid. Require a reset after such an error.
+            g.pending = true
+            g.capture_attempted = true
+            g.step_key = s.capture_step(|mut dst: eng_gpu.Session| { try g.encode_step(mut dst) })?
+            g.pending = false
+        }
+        if g.step_key is .Some(key) && s.has_step(key) {
+            g.pending = true
+            s.upload_u32(g.ids.offset(), [tokens[0], g.pos.to_u32()])?
+            s.launch_step(key)?
+            let values = s.download(g.logits.offset(), g.config.vocab)?
+            g.kv.commit_replay(g.pos)?
+            g.pos += 1
+            g.pending = false
+            return values
+        }
+    }
     let empty: Vec<f32> = []
     let out = g.logits
-    gpu_pass(mut g, mut s, tokens, mut empty, out)?
+    let values = gpu_pass(mut g, mut s, tokens, mut empty, out)?
+    if tokens.len() == 1 && g.fast { g.warm_step = true }
+    values
+}
+
+priv fn Gpu.can_replay(g: Gpu) -> bool {
+    g.fast && g.warm_step && !g.pending && g.ids.len() >= 2 &&
+        g.pos < g.context && !g.full.is_empty() && g.kv.can_replay(g.pos)
+}
+
+priv fn Gpu.encode_step(mut g: Gpu, mut s: eng_gpu.Session)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let empty: Vec<f32> = []
+    let out = g.logits
+    gpu_layers(mut g, mut s, 1, mut empty, out, true)?
 }

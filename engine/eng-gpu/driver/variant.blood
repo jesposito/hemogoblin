@@ -1,0 +1,58 @@
+namespace eng_gpu
+
+// Use the reserved context, never the current prompt length, for LongRoPE.
+// An entire cache must share one frequency table from the first token.
+@derive(Copy)
+priv struct Rotation {
+    variant: forward.Variant = forward.Variant {},
+    multiplier: f32 = 1.0,
+    long: bool = false,
+}
+
+priv fn gpu_float(bytes: [u8], key: str, fallback: f32) -> f32 fails { Error } {
+    if gguf.find_kv(bytes, key).is_none() { return fallback }
+    let value = gguf.get_f32(bytes, key) ?? fail Error { message: "expected F32 $key" }
+    if !value.is_finite() || value <= 0.0 { fail Error { message: "invalid $key" } }
+    value
+}
+
+priv fn gpu_integer(bytes: [u8], key: str, fallback: u32) -> u64 fails { Error } {
+    if gguf.find_kv(bytes, key).is_none() { return fallback.to_u64() }
+    let n = gguf.get_u32(bytes, key) ?? fail Error { message: "expected U32 $key" }
+    n.to_u64()
+}
+
+priv fn rotation_plan(bytes: [u8], c: forward.Config, capacity: u64) -> Rotation fails { Error } {
+    let arch = gguf.get_str(bytes, "general.architecture") ?? ""
+    let post = arch == "gemma3"
+    if !post && arch != "phi3" { return Rotation {} }
+    let head = head_width(c)
+    let width = if post && c.layers == 62 { c.embed / c.heads } else { head }
+    if width == 0 { fail Error { message: "zero query divisor" } }
+    let window = gpu_integer(bytes, "$arch.attention.sliding_window", 0)?
+    let period = gpu_integer(bytes, "$arch.attention.sliding_window_pattern", if post && window > 0 { 6 } else { 0 })?
+    if window == 0 && (period != 0 || gguf.find_kv(bytes, "$arch.rope.freq_base_swa").is_some()) {
+        fail Error { message: "local rotation without a sliding window" }
+    }
+    let base = if window > 0 { gpu_float(bytes, "$arch.rope.freq_base_swa", if post { 10000.0 } else { c.rope_base })? } else { 0.0 }
+    let original = gpu_integer(bytes, "$arch.rope.scaling.original_context_length", 0)?
+    let variant = forward.Variant {
+        post_attn_norm: post, post_ffn_norm: post, gelu: post,
+        embedding_scale: if post { c.embed.to_f32().sqrt() } else { 1.0 },
+        query_scale: 1.0f32 / width.to_f32().sqrt(),
+        sliding_window: window, window_period: period, window_rope_base: base,
+        logit_softcap: gpu_float(bytes, "$arch.final_logit_softcapping", 0.0)?,
+    }
+    Rotation { variant, long: capacity > original, multiplier: gpu_float(bytes, "$arch.rope.scaling.attn_factor", 1.0)? }
+}
+
+priv fn separate_angles(r: Rotation, c: forward.Config) -> bool {
+    r.variant.window_rope_base > 0.0 && r.variant.window_rope_base != c.rope_base
+}
+
+// Fused tensors contain complete rows. packed_matrix checks both dimensions,
+// block alignment and total bytes before any device offset is computed.
+priv fn row_slice(m: RawMatrix, k: u64, first: u64) -> RawMatrix fails { Error } {
+    let layout = gguf.block_layout(m.kind.to_u32()) ?? fail Error { message: "invalid row format" }
+    RawMatrix { ptr: m.ptr + first * (k / layout.elements) * layout.bytes, kind: m.kind }
+}

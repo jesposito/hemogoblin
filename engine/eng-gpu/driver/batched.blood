@@ -101,6 +101,12 @@ pub fn Session.batched_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: Dev
     let w = m.data.slice(first * bytes, count * bytes)?
     check_range(s.bytes, w.start, count * bytes, if m.kind == 0 { 4 } else { 2 })?
     let step = if routes.is_some() { rows * bytes } else { 0u64 }
+    if parts == 4 && routes.is_none() && m.kind == 0 && m.k % 128 == 0 &&
+        count % 4 == 0 && batch % 8 == 0 && xs == m.k && ys == count {
+        s.core(c"quarter_rows", [w.arg(), x.arg(), y.arg(), .Value { bits: count },
+            .Value { bits: m.k }, .Value { bits: batch }], count * batch / 32 * 128)?
+        return
+    }
     if parts == 0 && routes.is_none() && count % 128 == 0 && batch % 64 == 0 &&
         m.k % 32 == 0 && xs % 4 == 0 && x.start % 16 == 0 {
         s.core(c"serial_tiles", [w.arg(), x.arg(), y.arg(), .Value { bits: count }, .Value { bits: m.k },

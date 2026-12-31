@@ -1,0 +1,111 @@
+namespace q4_attn_gpu
+
+priv fn dense_config(h: u64) -> attention.Config {
+    attention.Config { embed: 4096, heads: h, kv_heads: 4, head_size: 256, rope_dim: 64,
+        rope_base: 1.0e7, norm_eps: 1.0e-6 }
+}
+
+test "dense attention scratch bounds and dispatch" {
+    let c = dense_config(16)
+    assert dense_shape(c) && dense_shape(dense_config(24)) && !dense_shape(dense_config(8))
+    assert !dense_fits(c, 1024*512, 512, 15)
+    assert !dense_fits(c, 1024*512 - 1, 512, 16)
+    assert dense_fits(c, 1024*512, 512, 16)
+    assert dense_parts(258*16*3, 16, 4096) == 3
+    assert dense_parts(258*16*512, 16, 65536) == 128
+    assert !dense_fits(c, 258*16*2 - 1, 65, 1)
+    assert dense_fits(c, 258*16*2, 65, 1)
+}
+
+priv fn dense_data(mut s: eng_gpu.Session, size: u64, seed: u64) -> eng_gpu.DevicePtr<f32>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let rng = std.rand.seeded(seed)
+    let data: Vec<f32> = Vec.with_capacity(262139)
+    for _ in 0..262139 { data.push(rng.range_i32(-16000, 16000).to_f32() / 16000.0f32) }
+    let buf = s.alloc_f32(size)?
+    let at: u64 = 0
+    while at < size {
+        let n = std.num.min(size - at, data.len())
+        s.upload(buf.offset() + at * 4, data.view_of()[0..n])?
+        at += n
+    }
+    buf
+}
+
+test "dense attention panels and split prefix versus attend" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(416 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let original = s.load_module(attn_ptx())?
+        let old = s.lookup(original, c"attend")?
+        let q = dense_data(mut s, 512*24*256, 17)?
+        let gates = dense_data(mut s, 512*24*512, 23)?
+        let k = dense_data(mut s, 8201*1024, 37)?
+        let v = dense_data(mut s, 8201*1024, 41)?
+        let guard = s.alloc_f32(512*24*256 + 8)?
+        let probs = s.alloc_f32(512*24*4608)?
+        let flags = s.alloc_u32(512)?
+        let panel = s.load_module(dense_ptx())?
+        for h in [16u64, 24] {
+            let c = dense_config(h)
+            let ops = load_dense(mut s, c)?
+            for (past, n) in [(0u64, 16u64), (17, 17), (63, 33), (0, 512), (4096, 512),
+                              (64, 1), (510, 1), (511, 1), (512, 1), (4096, 1), (8200, 1)] {
+                let seen = past + n
+                let size = n * h * 256
+                let out = guard.slice(4, size)?
+                ops.prompt = s.lookup(panel, if h == 16 { c"dense_4_16" } else { c"dense_2_16" })?
+                let expected: Vec<f32> = []
+                for mode in 0..(if n == 1 { 2u64 } else { 3u64 }) {
+                    if mode == 2 {
+                        let name = if h == 16 { c"dense_4_32" } else { c"dense_2_32" }
+                        ops.prompt = s.lookup(panel, name)?
+                    }
+                    s.upload(guard.offset(), Vec.filled(size + 8, -27.0f32))?
+                    let args: Vec<eng_gpu.Arg> = [q.arg(), k.arg(), v.arg(), flags.arg(), gates.arg(), probs.arg(), out.arg(),
+                        word(h), word(4), word(256), word(past), word(n), real(0.0625f32), word(1), word(1), word(4),
+                        word(0), word(0), flags.arg(), word(0)]
+                    let reps = if mode == 0 { 2u64 } else if n == 1 { 64u64 } else { 8u64 }
+                    let start: u64 = 0
+                    for j in 0..(reps + 1) {
+                        if j == 1 { s.sync()?; start = std.perf.now_ns() }
+                        if mode == 0 { s.dispatch(old, args, n*h*128)? }
+                        else { dense_attend(ops, mut s, c, q, k, v, gates, probs, out, seen, n)? }
+                    }
+                    s.sync()?
+                    let us = (std.perf.now_ns() - start).to_f64() / reps.to_f64() / 1000.0
+                    let got = s.download(guard.offset(), size + 8)?
+                    for j in 0..4 { assert got[j] == -27.0 && got[size + 4 + j] == -27.0 }
+                    if n == 1 && mode == 1 && seen >= 512 {
+                        let parts = dense_parts(probs.len(), h, seen)
+                        s.dispatch(ops.part, [q.arg(), k.arg(), v.arg(), probs.arg(), word(h), word(4),
+                            word(seen), word(parts)], h * parts * 128)?
+                        s.dispatch(ops.join, [probs.arg(), gates.arg(), out.arg(), word(h), word(parts)], h * 128)?
+                        let previous = s.download(guard.offset(), size + 8)?
+                        for j in 0..got.len() { assert got[j].to_bits() == previous[j].to_bits() }
+                    }
+                    if mode == 0 {
+                        std.sys.Stdio.eprintln("dense h $h past $past n $n reference us $us")
+                        expected = move got
+                    } else {
+                        let peak = 0.0f32
+                        let error = 0.0f64
+                        let energy = 0.0f64
+                        for j in 4..(size + 4) {
+                            let delta = (got[j] - expected[j]).abs()
+                            assert delta.is_finite()
+                            peak = std.f32.max(peak, delta)
+                            error += delta.to_f64() * delta.to_f64()
+                            energy += expected[j].to_f64() * expected[j].to_f64()
+                        }
+                        let rel = (error / energy).sqrt()
+                        std.sys.Stdio.eprintln("dense h $h past $past n $n mode $mode us $us max $peak rel $rel")
+                        if n == 1 { assert peak < 1.0e-5 && rel < 1.0e-5 }
+                        else { assert peak < 0.001 && rel < 0.002 }
+                    }
+                }
+            }
+        }
+    }
+}

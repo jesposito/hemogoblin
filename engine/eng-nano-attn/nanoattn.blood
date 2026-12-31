@@ -103,11 +103,7 @@ pub fn Cache.len(cache: Cache, slot: u64, sequence: u64) -> u64 fails { Error } 
 pub fn Cache.truncate(mut cache: Cache, slot: u64, sequence: u64, len: u64) fails { Error } {
     let i = cache.at(slot, sequence)?
     if len > cache.states[i].len { fail .BadIndex }
-    cache.states[i].k.truncate(len * cache.config.head_size)
-    cache.states[i].v.truncate(len * cache.config.head_size)
-    cache.states[i].index.truncate(len * cache.config.index_size)
-    cache.states[i].selected.clear()
-    cache.states[i].len = len
+    trim_state(mut cache.states[i], cache.config, len)
 }
 
 /// Copy one slot of one sequence, to put back later with `restore`.

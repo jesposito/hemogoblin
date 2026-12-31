@@ -1,0 +1,171 @@
+/// What the server has to keep true once a model's memory can be lent.
+namespace server
+
+priv fn message(result: Result<Vec<f32>, eng_gpu.Error>) -> str {
+    match result { .Ok(_) => "", .Err(eng_gpu.Error { message }) => message.clone() }
+}
+
+priv fn bits(rows: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in rows { out.push(x.to_bits()) }
+    out
+}
+
+/// Every way to run a lent model fails and says why, and it stays on the card.
+priv fn refuses(mut c: Card, m: eng_model.Model, ids: [u32])
+    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, load.Memory, tier.Disk } {
+    assert message(try c.eval(0, m, ids)).contains("lent")
+    let entered: Result<(), eng_gpu.Error> = try c.session.activate(0)
+    assert entered.is_err() && c.session.contains(0)
+}
+
+priv fn lent_chat(mut c: Card, models: [eng_model.Model], path: str)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let ids = [12u32, 34, 11, 9, 22, 43, 67, 12]
+    let prefix = ids[0..6]
+    let m = models[0]
+    let start = std.sys.Clock.now() / 1000000000
+    let first = c.acquire(0, m, 64, prefix, start, false, 0)? ?? fail eng_gpu.Error { message: "unexpected wait" }
+    assert first.fed == 0
+    let _ = c.eval(0, m, prefix)?
+    // A model in the middle of a reply can not be lent.
+    assert (try c.lend(0, 4096)).is_err()
+    let want = bits(c.eval(0, m, ids[6..8])?)
+    c.finish(0, true)?
+    let again = c.acquire(0, m, 64, prefix, start, false, 0)? ?? fail eng_gpu.Error { message: "unexpected wait" }
+    assert again.resident_hit
+    let _ = c.eval(0, m, prefix)?
+    c.finish(0, true)?
+
+    // Still selected, so that the test can write foreign bytes into the range.
+    c.session.activate(0)?
+    let (at, len) = c.lend(0, 4096)?
+    assert len >= 4096
+    c.session.wipe_bytes(at, len)?
+    refuses(mut c, m, ids[6..8])
+    // A second borrower that gives up halfway through its own load.
+    assert c.lend(0, 4096)? == (at, len)
+    c.session.reserve_lent(0, 99, 4096)?
+    let part = c.session.alloc_bytes(1000)?
+    c.session.upload_bytes(part.offset(), Vec.filled(1000, 0xABu8))?
+    refuses(mut c, m, ids[6..8])
+    c.session.drop_model(99)?
+    refuses(mut c, m, ids[6..8])
+
+    // The normal way in brings the bytes back first. The conversation never left the card.
+    let back = c.acquire(0, m, 64, ids, start, false, 0)? ?? fail eng_gpu.Error { message: "unexpected wait" }
+    assert back.resident_hit && back.fed == prefix.len()
+    assert bits(c.eval(0, m, ids[6..8])?) == want
+    c.finish(0, true)?
+
+    // A reset may wipe the chat while a borrower is active. None of its
+    // bytes may be erased or restored with the owner's transfer buffers.
+    let original = c.session.download_bytes(at, len)?
+    assert c.lend(0, 4096)? == (at, len)
+    c.session.reserve_lent(0, 99, 4096)?
+    let space = c.session.alloc_bytes(4096)?
+    let contents = Vec.filled(4096, 0xABu8)
+    c.session.upload_bytes(space.offset(), contents)?
+    assert c.erase(0, Erase { cpu: false, gpu: true, counts: true })?
+    c.session.activate(99)?
+    assert c.session.download_bytes(space.offset(), 4096)? == contents
+    c.session.drop_model(99)?
+    let fresh = enter_chat(mut c, m, 0, 64, prefix)?
+    assert fresh.resident_hit && fresh.fed == 0
+    assert c.session.download_bytes(at, len)? == original
+    let _ = c.eval(0, m, prefix)?
+    assert c.session.download_bytes(at, len)? == original
+    c.finish(0, true)?
+
+    // The source is still valid. Inject a transfer failure after a
+    // partial overwrite. No snapshot was made for the loan. Read all
+    // tokens again with the same call boundaries as the reference.
+    let (offset, amount) = c.lend(0, 4096)?
+    c.session.wipe_bytes(offset, amount)?
+    assert c.returned(0, false, amount, 0, .Err(eng_gpu.Error { message: "injected read failure" }))?
+    assert !c.session.contains(0) && c.session.reserved() == 0
+    assert c.loans[0].held.is_none() && c.loans[0].borrower.is_none()
+    assert c.suspended.bytes_for(0) == 0
+    let loaded = enter_chat(mut c, m, 0, 64, ids)?
+    assert !loaded.resident_hit && loaded.fed == 0
+    let _ = c.eval(0, m, prefix)?
+    assert bits(c.eval(0, m, ids[6..8])?) == want
+    c.finish(0, true)?
+
+    // With a host image already available, a failed return must leave
+    // it intact. Only the test saves this prefix ahead of the loan.
+    let _ = enter_chat(mut c, m, 0, 64, prefix)?
+    let _ = c.eval(0, m, prefix)?
+    c.finish(0, true)?
+    let .Idle { device, .. } = c.holders[0] else { fail eng_gpu.Error { message: "missing idle owner" } }
+    let saved = device.suspend(mut c.session, mut c.suspended, 0)?
+    assert saved > 0 && c.suspended.bytes_for(0) == saved
+    let (pos, n) = c.lend(0, 4096)?
+    c.session.wipe_bytes(pos, n)?
+    assert c.returned(0, true, n, 0, .Err(eng_gpu.Error { message: "injected idle failure" }))?
+    assert !c.session.contains(0) && c.session.reserved() == 0 && c.loans[0].held.is_none()
+    assert c.suspended.bytes_for(0) == saved
+    let restored = enter_chat(mut c, m, 0, 64, ids)?
+    assert !restored.resident_hit && restored.fed == prefix.len()
+    assert bits(c.eval(0, m, ids[6..8])?) == want
+    c.finish(0, true)?
+
+    // Occupy the remaining arena. Normal admission must now borrow, wait
+    // while the borrower is busy and reclaim immediately when it is idle.
+    let remaining = c.session.capacity() - aligned(c.session.model_bytes(0))
+    let _ = c.session.reserve(100, remaining)?
+    let _ = enter_chat(mut c, m, 0, 64, prefix)?
+    let _ = c.eval(0, m, prefix)?
+    c.finish(0, true)?
+    let _ = enter_chat(mut c, models[1], 1, 8, [7, 8])?
+    assert c.loans[0].borrower == .Some(1) && c.session.contains(0)
+    assert c.acquire(0, m, 64, ids, std.sys.Clock.now() / 1000000000, false, 0)?.is_none()
+    let _ = c.eval(1, models[1], [7, 8])?
+    c.finish(1, true)?
+    let reclaimed = enter_chat(mut c, m, 0, 64, ids)?
+    assert reclaimed.resident_hit && reclaimed.fed == prefix.len()
+    assert !c.session.contains(1) && c.suspended.bytes_for(1) > 0
+    assert bits(c.eval(0, m, ids[6..8])?) == want
+    c.finish(0, true)?
+    c.session.drop_model(100)?
+    c.session.activate(0)?
+
+    // A new file under the old name: the bytes can not be brought back, so the model has to go.
+    // The mapping keeps the old file, nothing mapped changes.
+    let (again_at, again_len) = c.lend(0, 4096)?
+    c.session.wipe_bytes(again_at, again_len)?
+    std.sys.Fs.write_atomic(path, b"another file") catch { _ => fail eng_gpu.Error { message: "cannot replace the copy" } }
+    let failed: Option<Option<Admission>> = try c.acquire(0, m, 64, ids, start, false, 0)
+    assert failed.is_none() && !c.session.contains(0)
+    let other = c.acquire(1, models[1], 8, [7, 8], start, false, 0)? ?? fail eng_gpu.Error { message: "unexpected wait" }
+    assert other.gpu
+    let _ = c.eval(1, models[1], [7, 8])?
+    c.finish(1, true)?
+    std.sys.Stdio.eprintln("lent model refused to run, came back bit for bit, and left when it could not")
+}
+
+test "GPU a lent model refuses to run, comes back bit for bit, or leaves" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        // A throwaway copy, because the last step replaces it.
+        let dir = std.r#test.TempDir.new_in("/tmp", "lent-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("coder.gguf")?
+        std.sys.Fs.write(path, std.sys.Fs.read(rooted("models/ref-qwen4/tiny.gguf")?)?)?
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([path.clone()])?)
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let c = Card.open(models, [64, 8], Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try lent_chat(mut c, models, path)
+                c.close()?
+                result?
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}

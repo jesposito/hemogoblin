@@ -239,6 +239,45 @@ priv fn snapshot() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     gap("hidden", x, floats_at("$r/plain/prefill/l_last-3.f32")?)
 }
 
+/// Three passes: a state moved elsewhere after 8 tokens goes on as if it had stayed.
+priv fn moved() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.NotFound, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/quant/tiny.gguf")?
+    defer { file.close() ?? () }
+    let addon = weights.open("$r/quant/loop.gguf")?
+    defer { addon.close() ?? () }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let f = Files { first: file.bytes(), addon: addon.bytes() }
+    let l = bind_loop(arch.loop_plan(a, addon, .Some(3))?, f)?
+    let m = bind(a, f)?
+    let tokens = ids("$r/quant/")?
+    let stays = State.new(m, l.slots)?
+    let goes = State.new(m, l.slots)?
+    let none = stays.bytes()?
+    assert stays.same(goes)?
+    let _ = m.looped(l, mut stays, tokens[0..8], 2)?
+    let _ = m.looped(l, mut goes, tokens[0..8], 2)?
+    let held = stays.bytes()?
+    assert held > none && stays.same(goes)?
+    let shelf: Vec<State> = [move goes]
+    let back = shelf.pop()?
+    for t in 8..tokens.len() {
+        let x = m.looped(l, mut stays, tokens[t..t + 1], 2)?
+        assert m.looped(l, mut back, tokens[t..t + 1], 2)? == x
+        assert stays.same(back)?
+    }
+    let _ = m.looped(l, mut back, tokens[0..1], 2)?
+    assert stays.bytes()? > held && !stays.same(back)?
+    back.wipe()
+    assert back.bytes()? == none && back.same(State.new(m, l.slots)?)?
+    let fresh = State.new(m, l.slots)?
+    assert m.looped(l, mut back, tokens[0..4], 2)? == m.looped(l, mut fresh, tokens[0..4], 2)? && back.same(fresh)?
+}
+
+test "a looped state can be moved, measured, compared and wiped" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { moved()? }
+}
+
 test "a cloned state replays to the same logits, and hidden is the last block's residual" {
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
         snapshot()?
@@ -275,6 +314,154 @@ priv fn native() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
 test "bound with llama.cpp's rounding, block 0 of the quantised model is exact and the logits land closer" {
     provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
         native()?
+    }
+}
+
+/// Every logit of 16 one-token calls and of one 16-token call, compared by bits. The exact mode
+/// must differ somewhere, so the comparison is shown to notice the last bit.
+/// Bits that differ between the end of `got` and the values llama.cpp wrote to `path`.
+priv fn wrong_bits(got: [f32], path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = floats_at(path)?
+    assert want.len() > 0 && got.len() >= want.len()
+    let from = got.len() - want.len()
+    let wrong: u64 = 0
+    for i in 0..want.len() { if got[from + i].to_bits() != want[i].to_bits() { wrong += 1 } }
+    wrong
+}
+
+/// Equal logits do not prove equal state: the output products round to 8 bits and hide small
+/// errors. Compares what every slot holds after a call with llama.cpp's dumps of that call:
+/// recurrent matrix and convolution history, keys, values and raw index keys. The n-gram
+/// block's own history and the pooled index keys are not compared.
+priv fn state_bits(st: State, slots: u64, dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let wrong: u64 = 0
+    let seen: u64 = 0
+    for s in 0..slots {
+        if std.sys.Fs.exists("$dir/new_state-$s.f32")? {
+            let matrix = st.recurrent.matrix(s, 0) catch { cause => fail .Recurrent { cause } }
+            wrong += wrong_bits(matrix, "$dir/new_state-$s.f32")?
+            // The convolution keeps its last three inputs; a call of one token shows the newest.
+            let inputs = floats_at("$dir/linear_attn_qkv_mixed-$s.f32")?
+            let history = st.recurrent.history(s, 0) catch { cause => fail .Recurrent { cause } }
+            let n = std.num.min(inputs.len(), history.len())
+            assert n >= history.len() / 3
+            for i in 1..n + 1 { if history[history.len() - i].to_bits() != inputs[inputs.len() - i].to_bits() { wrong += 1 } }
+            seen += 1
+        }
+        if std.sys.Fs.exists("$dir/Kcur-$s.2.f32")? {
+            let keys = st.attention.keys(s, 0) catch { cause => fail .Attention { cause } }
+            wrong += wrong_bits(keys, "$dir/Kcur-$s.2.f32")?
+            let values = st.attention.values(s, 0) catch { cause => fail .Attention { cause } }
+            wrong += wrong_bits(values, "$dir/Vcur-$s.f32")?
+            let index = st.attention.index_keys(s, 0) catch { cause => fail .Attention { cause } }
+            wrong += wrong_bits(index, "$dir/indexer_k_raw-$s.f32")?
+            seen += 1
+        }
+    }
+    assert seen == slots
+    wrong
+}
+
+priv fn step_bits() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/quant/tiny.gguf")?
+    defer { file.close() ?? () }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let tokens = ids("$r/quant/")?
+    let want = floats_at("$r/quant/plain/step/logits.f32")?
+    let batch = floats_at("$r/quant/plain/prefill/logits.f32")?
+    for ggml in [false, true] {
+        let m = bind(a, Files { first: file.bytes(), ggml })?
+        assert want.len() == tokens.len() * m.vocab
+        let st = State.new(m, m.layers)?
+        let wrong: u64 = 0
+        let held: u64 = 0
+        for t in 0..tokens.len() {
+            let row = m.eval(mut st, tokens[t..t + 1], 2)?
+            held += state_bits(st, m.layers, "$r/quant/plain/step/$t")?
+            for i in 0..m.vocab { if row[i].to_bits() != want[t * m.vocab + i].to_bits() { wrong += 1 } }
+        }
+        std.sys.Stdio.eprintln("one token a call, ggml $ggml: $wrong of ${want.len()} logits and $held state values differ in some bit")
+        assert (wrong == 0) == ggml && (held == 0) == ggml
+        let fresh = State.new(m, m.layers)?
+        let x = m.hidden(mut fresh, tokens, 2)?
+        let rows = Vec.filled(batch.len(), 0.0f32)
+        m.logits(mut fresh, x, mut rows, 2)
+        held = state_bits(fresh, m.layers, "$r/quant/plain/prefill")?
+        wrong = 0
+        for i in 0..rows.len() { if rows[i].to_bits() != batch[i].to_bits() { wrong += 1 } }
+        std.sys.Stdio.eprintln("16 tokens in one call, ggml $ggml: $wrong of ${batch.len()} logits and $held state values differ in some bit")
+        assert (wrong == 0) == ggml && (held == 0) == ggml
+    }
+}
+
+/// Loop passes one token a call, and a prefill that asks for the last row only, where llama.cpp
+/// drops the other tokens before the last block's experts.
+priv fn more_bits() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/quant/tiny.gguf")?
+    defer { file.close() ?? () }
+    let addon = weights.open("$r/quant/loop.gguf")?
+    defer { addon.close() ?? () }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let f = Files { first: file.bytes(), addon: addon.bytes(), ggml: true }
+    let m = bind(a, f)?
+    let tokens = ids("$r/quant/")?
+    for passes in [2u32, 3] {
+        let l = bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?
+        let want = floats_at("$r/quant/loop$passes/step/logits.f32")?
+        let st = State.new(m, l.slots)?
+        for t in 0..tokens.len() {
+            let row = m.looped(l, mut st, tokens[t..t + 1], 2)?
+            for i in 0..m.vocab { assert row[i].to_bits() == want[t * m.vocab + i].to_bits() }
+            assert state_bits(st, l.slots, "$r/quant/loop$passes/step/$t")? == 0
+        }
+    }
+    // Prompts of 2 to 16 tokens, one stored row each.
+    let want = floats_at("$r/quant/last-row/logits.f32")?
+    assert want.len() == 15 * m.vocab
+    let wrong: u64 = 0
+    for n in 2..17 {
+        let st = State.new(m, m.layers)?
+        let row = m.eval(mut st, tokens[0..n], 2)?
+        for i in 0..m.vocab { if row[i].to_bits() != want[(n - 2) * m.vocab + i].to_bits() { wrong += 1 } }
+    }
+    std.sys.Stdio.eprintln("last row of 15 prefills: $wrong of ${want.len()} logits differ in some bit")
+    assert wrong == 0
+}
+
+/// A 64-token prefill, enough for some experts to run eight tokens or more, where llama.cpp
+/// changes to its kernel for many columns.
+priv fn crowded_bits() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/quant/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes(), ggml: true })?
+    let tokens = ids("$r/quant/long/")?
+    let want = floats_at("$r/quant/long/logits.f32")?
+    assert tokens.len() == 64 && want.len() == 64 * m.vocab
+    let st = State.new(m, m.layers)?
+    let x = m.hidden(mut st, tokens, 2)?
+    let got = Vec.filled(want.len(), 0.0f32)
+    m.logits(mut st, x, mut got, 2)
+    let wrong: u64 = 0
+    for i in 0..got.len() { if got[i].to_bits() != want[i].to_bits() { wrong += 1 } }
+    std.sys.Stdio.eprintln("64-token prefill: $wrong of ${want.len()} logits differ in some bit")
+    assert wrong == 0
+}
+
+test "bound with llama.cpp's rounding, a prefill with busy experts matches bit for bit" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { crowded_bits()? }
+}
+
+test "bound with llama.cpp's rounding, loop passes and a last-row prefill match bit for bit" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { more_bits()? }
+}
+
+test "bound with llama.cpp's rounding, single steps and a prefill give llama.cpp's logits bit for bit" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        step_bits()?
     }
 }
 

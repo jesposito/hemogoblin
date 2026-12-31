@@ -29,6 +29,10 @@ pub struct Candidate {
     pub logit: f32,
 }
 
+/// A full vocabulary row, the unfiltered greedy choice or the leading
+/// candidates ordered by decreasing logit and then increasing token id.
+pub enum Prediction { Row(Vec<f32>), Greedy(u32), Top(Vec<Candidate>) }
+
 /// The most likely token; the lowest id wins a tie.
 pub fn greedy(logits: [f32]) -> u32 requires logits.len() > 0 {
     let best: u64 = 0
@@ -51,10 +55,14 @@ pub fn penalize(mut logits: [f32], history: [u32], penalty: f32, last_n: u64) {
 pub fn candidates(logits: [f32]) -> Vec<Candidate> {
     let c: Vec<Candidate> = Vec.with_capacity(logits.len())
     for i in 0..logits.len() { c.push(Candidate { token: i.to_u32(), logit: logits[i] }) }
+    order(mut c)
+    c
+}
+
+priv fn order(mut c: Vec<Candidate>) {
     c.sort_by { (a: Candidate, b: Candidate) -> Ordering =>
         if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.token.cmp(b.token) }
     }
-    c
 }
 
 /// Probabilities of sorted candidates at `temperature`.
@@ -101,15 +109,152 @@ pub fn pick(probs: [f32], u: f32) -> u64 requires probs.len() > 0 {
     probs.len() - 1
 }
 
+/// Worst retained candidate first. A later token never wins an equal
+/// logit against one already in the heap.
+priv fn worse(a: Candidate, b: Candidate) -> bool {
+    a.logit < b.logit || (a.logit == b.logit && a.token > b.token)
+}
+
+priv fn sift(mut heap: [Candidate], at: u64) {
+    let i = at
+    while 2 * i + 1 < heap.len() {
+        let j = 2 * i + 1
+        if j + 1 < heap.len() && worse(heap[j + 1], heap[j]) { j += 1 }
+        if !worse(heap[j], heap[i]) { break }
+        heap.swap(i, j)
+        i = j
+    }
+}
+
+priv fn best(logits: [f32], k: u64) -> Vec<Candidate> requires k > 0 && k < logits.len() {
+    let heap: Vec<Candidate> = Vec.with_capacity(k)
+    for i in 0..k { heap.push(Candidate { token: i.to_u32(), logit: logits[i] }) }
+    let n = k / 2
+    while n > 0 { n -= 1; sift(mut heap, n) }
+    for i in k..logits.len() {
+        if logits[i] <= heap[0].logit { continue }
+        heap[0] = Candidate { token: i.to_u32(), logit: logits[i] }
+        sift(mut heap, 0)
+    }
+    n = k
+    while n > 1 {
+        n -= 1
+        heap.swap(0, n)
+        sift(mut heap[0..n], 0)
+    }
+    heap
+}
+
+/// What `softmax` over `n` sorted logits multiplies by, given their sum in any order. Two orders
+/// differ by less than `2 n / 2^53` of the sum, and twice that is allowed for. `None` when the
+/// sorted sum could give another f32.
+priv fn settled(sum: f64, n: u64) -> Option<f32> {
+    let slack = sum * n.to_f64() / 2251799813685248.0
+    let low = (1.0 / (sum + slack)).to_f32()
+    let high = (1.0 / (sum - slack)).to_f32()
+    if low == high { .Some(low) } else { .None }
+}
+
+/// The start of `candidates(logits)`, up to where the running sum of probabilities reaches `goal`,
+/// or with `past` first exceeds it. Bit for bit what the full sort gives, without it. `None` when
+/// that is not certain or would take too long a run.
+priv fn leading(logits: [f32], temperature: f32, goal: f32, past: bool) -> Option<Vec<Candidate>> {
+    let most = logits[greedy(logits).to_u64()] / temperature
+    let total: f64 = 0.0
+    for x in logits { total += (x / temperature - most).exp().to_f64() }
+    let .Some(scale) = settled(total, logits.len()) else { return .None }
+    let k: u64 = 64
+    while k < logits.len() / 4 {
+        let c = best(logits, k)
+        let sum: f32 = 0.0
+        for i in 0..k {
+            sum += (c[i].logit / temperature - most).exp() * scale
+            if if past { goal < sum } else { sum >= goal } {
+                c.truncate(i + 1)
+                return .Some(c)
+            }
+        }
+        k *= 4
+    }
+    .None
+}
+
+/// With no k limit, nucleus sampling takes the full ordering only where `leading` cannot tell.
+/// A min-p threshold alone is relative to the best logit, independent of
+/// the discarded tail, so it is safe to apply before sorting.
+priv fn unrestricted(logits: [f32], s: Sampling, u: f32) -> u32 requires logits.len() > 0 {
+    let c = if s.top_p >= 1.0 && s.min_p > 0.0 && s.min_p <= 1.0 {
+        let high = logits[greedy(logits).to_u64()]
+        let floor = high + s.min_p.ln()
+        let kept: Vec<Candidate> = []
+        for i in 0..logits.len() {
+            if logits[i] >= floor { kept.push(Candidate { token: i.to_u32(), logit: logits[i] }) }
+        }
+        if kept.is_empty() { return draw(candidates(logits), s, u) }
+        order(mut kept)
+        return draw(kept, s, u)
+    } else {
+        if s.top_p < 1.0 && leading(logits, 1.0, s.top_p, false) is .Some(run) {
+            min_p(mut run, s.min_p)
+            return draw(run, s, u)
+        }
+        candidates(logits)
+    }
+    finish_sample(move c, s, u)
+}
+
+priv fn draw(c: [Candidate], s: Sampling, u: f32) -> u32 requires c.len() > 0 && s.temperature > 0.0 {
+    c[pick(probabilities(c, s.temperature), u)].token
+}
+
+priv fn finish_sample(move c: Vec<Candidate>, s: Sampling, u: f32) -> u32 requires c.len() > 0 && s.temperature > 0.0 {
+    top_p(mut c, s.top_p)
+    min_p(mut c, s.min_p)
+    draw(c, s, u)
+}
+
+/// Sample a sorted prefix of the penalized row. Truncate before computing
+/// nucleus probabilities, which depend on the sum over precisely k entries.
+pub fn sample_top(move c: Vec<Candidate>, s: Sampling, mut rng: std.rand.Rng) -> u32
+    requires s.temperature > 0.0 && s.top_k > 0 && c.len() >= s.top_k {
+    c.truncate(s.top_k)
+    finish_sample(move c, s, rng.unit_f32())
+}
+
 /// The next token for `logits`, given the tokens so far in `history`. The same `rng` state
 /// (`std.rand.seeded(seed)`) gives the same token.
 pub fn sample(logits: [f32], history: [u32], s: Sampling, mut rng: std.rand.Rng) -> u32 requires logits.len() > 0 {
-    let l = logits.to_vec()
-    penalize(mut l, history, s.repeat_penalty, s.repeat_last_n)
-    let c = candidates(l)
-    top_k(mut c, s.top_k)
-    top_p(mut c, s.top_p)
-    min_p(mut c, s.min_p)
-    if s.temperature <= 0.0 { return c[0].token }
-    c[pick(probabilities(c, s.temperature), rng.unit_f32())].token
+    let l: Vec<f32> = []
+    if s.repeat_last_n > 0 && s.repeat_penalty != 1.0 && !history.is_empty() {
+        l = logits.to_vec()
+        penalize(mut l, history, s.repeat_penalty, s.repeat_last_n)
+    }
+    let row = if l.is_empty() { logits } else { l.view_of() }
+    if s.temperature <= 0.0 { return greedy(row) }
+    if s.top_k > 0 && s.top_k < row.len() { return sample_top(best(row, s.top_k), s, mut rng) }
+    let u = rng.unit_f32()
+    let all = (s.top_k == 0 || s.top_k >= row.len()) && s.top_p >= 1.0 && s.min_p <= 0.0
+    if all && leading(row, s.temperature, u, true) is .Some(run) { return run[run.len() - 1].token }
+    unrestricted(row, s, u)
+}
+
+test "sorted top k has the full row's draws and rng state on a tie at the cut" {
+    let row = Vec.filled(257, -1.0f32)
+    for i in 0..row.len() { if i % 13 == 0 { row[i] = 1.5 } }
+    let ranked = candidates(row)
+    for seed in 0..32 {
+        let a = std.rand.seeded(seed)
+        let b = std.rand.seeded(seed)
+        for k in [1u64, 8, 32, 40, 64] {
+            for p in [0.5f32, 0.95, 1.0] {
+                for temp in [0.35f32, 0.8, 1.6] {
+                    let s = Sampling { temperature: temp, top_k: k, top_p: p, min_p: if seed % 2 == 0 { 0.05 } else { 0.0 },
+                        repeat_penalty: 1.0, repeat_last_n: 0 }
+                    let prefix = ranked.view_of()[0..k + 1].to_vec()
+                    assert sample(row, [], s, mut a) == sample_top(move prefix, s, mut b)
+                    assert a.unit_f32() == b.unit_f32()
+                }
+            }
+        }
+    }
 }

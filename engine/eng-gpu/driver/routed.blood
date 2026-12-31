@@ -1,0 +1,145 @@
+namespace eng_gpu
+
+// Function handles belong to the session and survive arena reuse.
+priv struct Routed {
+    sort: u64, pack: u64, q4: u64, q5: u64, q6: u64, iq3: u64, iq4: u64, glu: u64,
+    q51: u64, q8: u64, geglu: u64,
+}
+
+priv fn routed_tile(r: Routed, kind: u64) -> u64 {
+    match kind { 7 => r.q51, 8 => r.q8, 12 => r.q4, 13 => r.q5, 14 => r.q6, 21 => r.iq3, _ => r.iq4 }
+}
+
+priv fn routed_kernels(mut s: Session) -> Option<Routed> needs { Driver, std.Unsafe } fails { Error } {
+    if s.routed.is_some() { return s.routed.clone() }
+    let major: i32 = 0
+    check_status("cuDeviceGetAttribute", Driver.attribute(s.api.attribute, mut major, 75, s.adapter))?
+    if !supported(.Fast, major) { return .None }
+    let module = s.load_module(routed_ptx())?
+    let kernels = Routed {
+        sort: s.lookup(module, c"sort_routes")?.handle, pack: s.lookup(module, c"pack_routes")?.handle,
+        iq3: s.lookup(module, c"tile_21")?.handle, iq4: s.lookup(module, c"tile_23")?.handle,
+        q4: s.lookup(module, c"tile_12")?.handle, q5: s.lookup(module, c"tile_13")?.handle, q6: s.lookup(module, c"tile_14")?.handle,
+        glu: s.lookup(module, c"routed_swiglu")?.handle,
+        q51: s.lookup(module, c"tile_7")?.handle, q8: s.lookup(module, c"tile_8")?.handle,
+        geglu: s.lookup(module, c"routed_geglu")?.handle,
+    }
+    s.routed = .Some(kernels)
+    s.routed.clone()
+}
+
+// First tile per active bank, then another tile per 32 further slots.
+priv fn routed_bound(n: u64, banks: u64) -> u64 {
+    let first = std.num.min(n, banks)
+    first + (n - first) / 32
+}
+
+priv fn routed_meta(n: u64, banks: u64) -> u64 {
+    let words = 2 + 2 * n + 3 * routed_bound(n, banks)
+    (words + 3) / 4 * 16
+}
+
+priv fn routed_shape(d: u64, ff: u64, banks: u64, used: u64, slots: u64) -> bool {
+    banks > 0 && banks <= 256 && used > 0 && used <= 256 && slots > 0 && slots <= 8192 &&
+        slots % used == 0 && slots / used > 8 && slots / used <= 1024 &&
+        d > 0 && d <= 8192 && d % 256 == 0 && ff > 0 && ff <= 8192 && ff % 256 == 0
+}
+
+/// Required f32 elements of scratch. Reuse the pack across the two stages.
+/// MMQ reads an entire final tile even when only one column will be stored.
+pub fn fast_expert_scratch(d: u64, ff: u64, banks: u64, used: u64, slots: u64) -> u64 fails { Error } {
+    if !routed_shape(d, ff, banks, used, slots) { fail Error { message: "invalid routed MMQ shape" } }
+    (routed_meta(slots, banks) + slots * std.num.max(d, ff) / 32 * 36 + 9216) / 4
+}
+
+priv fn routed_weight(s: Session, m: Matrix, banks: u64, rows: u64, k: u64) -> bool {
+    if m.rows != banks * rows || m.k != k || !s.owns(m.data) { return false }
+    let .Ok(stride) = try row_bytes(m.kind, k) else { return false }
+    m.data.start % (if m.kind == 8 || m.kind == 14 || m.kind == 21 { 2u64 } else { 4u64 }) == 0 && m.data.len() >= m.rows * stride
+}
+
+/// Matrix and batch eligibility, assuming a fast-capable device. A bank
+/// indexes a physical slot in a pooled model, or an expert in a resident one.
+pub fn Session.supports_fast_experts(s: Session, gate: Matrix, up: Matrix, down: Matrix,
+        banks: u64, used: u64, slots: u64) -> bool {
+    let d = gate.k
+    let ff = down.k
+    routed_shape(d, ff, banks, used, slots) && (affine_group(gate.kind) || gate.kind == 21 || gate.kind == 23) &&
+        gate.kind == up.kind && (affine_group(down.kind) || down.kind == 14) &&
+        routed_weight(s, gate, banks, ff, d) && routed_weight(s, up, banks, ff, d) &&
+        routed_weight(s, down, banks, d, ff)
+}
+
+@derive(Copy)
+priv struct ExpertRange { start: u64, bytes: u64 }
+
+priv fn routed_output(s: Session, p: DevicePtr<f32>, n: u64) -> ExpertRange fails { Error } {
+    if !fits(s, p, n * 4) { fail Error { message: "short or inactive expert output" } }
+    ExpertRange { start: p.start, bytes: n * 4 }
+}
+
+priv fn separate(inputs: [ExpertRange], outputs: [ExpertRange]) fails { Error } {
+    for i in 0..outputs.len() {
+        let a = outputs[i]
+        for b in inputs {
+            if overlaps(a.start, a.bytes, b.start, b.bytes) { fail Error { message: "expert output overlaps input" } }
+        }
+        for j in 0..i {
+            let b = outputs[j]
+            if overlaps(a.start, a.bytes, b.start, b.bytes) { fail Error { message: "overlapping expert outputs" } }
+        }
+    }
+}
+
+priv fn routed_mm(api: Api, kernel: u64, base: u64, m: Matrix, q: u64, dst: u64, meta: u64,
+        slots: u64, banks: u64) needs { Driver, std.Unsafe } fails { Error } {
+    let rows = m.rows / banks
+    let stride = rows * row_bytes(m.kind, m.k)?
+    gg_launch(api, kernel, [base + m.data.start, q, dst, meta, rows, m.k, slots, stride],
+        rows / 128, routed_bound(slots, banks), 32, 8, 48384)?
+}
+
+/// Opt-in SwiGLU bank product. Slot i reads x[i / used] and writes a[i]
+/// (hidden), b[i] (up) and y[i] (down). Missing or invalid ids leave all
+/// three rows untouched, allowing disjoint pool rounds. No reduction or
+/// routing decision is made here. A false result queues no work and lets
+/// the caller choose its ordinary kernels. All scratch is caller owned.
+pub fn Session.fast_experts(mut s: Session, gate: Matrix, up: Matrix, down: Matrix, x: DevicePtr<f32>,
+        ids: DevicePtr<u32>, banks: u64, used: u64, a: DevicePtr<f32>, b: DevicePtr<f32>, y: DevicePtr<f32>,
+        scratch: DevicePtr<f32>) -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let n = ids.len()
+    if !s.supports_fast_experts(gate, up, down, banks, used, n) { return false }
+    let d = gate.k
+    let ff = down.k
+    let size = fast_expert_scratch(d, ff, banks, used, n)?
+    let input = n / used * d * 4
+    if !s.owns(ids) || !fits(s, x, input) || (x.start | a.start | scratch.start) % 16 != 0 {
+        fail Error { message: "invalid routed MMQ buffers or alignment" }
+    }
+    separate([ExpertRange { start: x.start, bytes: input }, ExpertRange { start: ids.start, bytes: n * 4 },
+        ExpertRange { start: gate.data.start, bytes: gate.data.len() }, ExpertRange { start: up.data.start, bytes: up.data.len() },
+        ExpertRange { start: down.data.start, bytes: down.data.len() }],
+        [routed_output(s, a, n * ff)?, routed_output(s, b, n * ff)?, routed_output(s, y, n * d)?,
+         routed_output(s, scratch, size)?])?
+    let .Some(r) = routed_kernels(mut s)? else { return false }
+    let base = s.base
+    let meta = base + scratch.start
+    let q = meta + routed_meta(n, banks)
+    let kernel = routed_tile(r, gate.kind)
+    let sums: u64 = if affine_group(gate.kind) { 1 } else { 0 }
+    let down_sums: u64 = if affine_group(down.kind) { 1 } else { 0 }
+    let api = s.api
+    enter(s)?
+    let result = try {
+        gg_launch(api, r.sort, [base + ids.start, meta, n, banks, used], 1, 1, 256, 1)?
+        gg_launch(api, r.pack, [base + x.start, meta, q, d, d, n, 0, sums], n, (d + 511) / 512, 128, 1)?
+        routed_mm(api, kernel, base, gate, q, base + a.start, meta, n, banks)?
+        routed_mm(api, kernel, base, up, q, base + b.start, meta, n, banks)?
+        gg_launch(api, r.glu, [base + a.start, base + b.start, base + ids.start, banks, ff, n], n * ff / 128, 1, 128, 1)?
+        gg_launch(api, r.pack, [base + a.start, meta, q, ff, ff, n, 1, down_sums], n, (ff + 511) / 512, 128, 1)?
+        routed_mm(api, routed_tile(r, down.kind), base, down, q, base + y.start, meta, n, banks)?
+    }
+    leave(s, move result)?
+    s.counts.launches += 7
+    true
+}

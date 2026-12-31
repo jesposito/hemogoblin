@@ -57,7 +57,7 @@ priv fn verify_slot(mut s: eng_gpu.Session, mut rig: Rig, model: weights.Model, 
     let prefill = "$dir/prefill"
     let x = tap(prefill, "attn_mix", slot)?
     let expected: Vec<f32> = Vec.filled(x.len(), 0.0f32)
-    rig.cpu.eval(slot, 0, cpu_w, x, mut expected, 4)?
+    rig.cpu.eval(slot, 0, cpu_w, x, mut expected, 2)?
     s.upload(rig.x.offset(), x)?
     rig.cache.eval(mut s, slot, 0, w, rig.x, rig.y, 16)?
     let batch = s.download(rig.y.offset(), x.len())?
@@ -68,7 +68,7 @@ priv fn verify_slot(mut s: eng_gpu.Session, mut rig: Rig, model: weights.Model, 
     for t in 0..16 {
         let path = "$dir/step/$t"
         let input = tap(path, "attn_mix", slot)?
-        rig.cpu.eval(slot, 1, cpu_w, input, mut one, 4)?
+        rig.cpu.eval(slot, 1, cpu_w, input, mut one, 2)?
         s.upload(rig.x.offset(), input)?
         rig.cache.eval(mut s, slot, 1, w, rig.x, rig.y, 1)?
         let actual = s.download(rig.y.offset(), 64)?
@@ -137,6 +137,8 @@ test "resident indexed attention matches CPU and llama.cpp on plain and repeated
         let s = eng_gpu.new_session(8 * 1024 * 1024)?
         defer { assert (try s.close()) is .Ok(_) }
         halo_checks(mut s)?
+        replay_pools(mut s)?
+        threshold_masks(mut s)?
         oracle(mut s, root)?
         selector_boundary(mut s)?
         std.sys.Stdio.eprintln("Arena used ${s.used()} of ${s.capacity()} bytes")
@@ -187,8 +189,8 @@ priv fn selector_boundary(mut s: eng_gpu.Session)
     let dense_expected: Vec<f32> = Vec.filled(2052, 0.0f32)
     let sparse_cpu = attention.Cache.new(c, 1, 1)?
     let dense_cpu = attention.Cache.new(c, 1, 1)?
-    sparse_cpu.eval(0, 0, cpu_w, input, mut sparse_expected, 4)?
-    dense_cpu.eval(0, 0, dense_w, input, mut dense_expected, 4)?
+    sparse_cpu.eval(0, 0, cpu_w, input, mut sparse_expected, 2)?
+    dense_cpu.eval(0, 0, dense_w, input, mut dense_expected, 2)?
     s.upload(x_device.offset(), input)?
     cache.eval(mut s, 0, 0, w, x_device, y_device, 2052)?
     let actual = s.download(y_device.offset(), 2052)?

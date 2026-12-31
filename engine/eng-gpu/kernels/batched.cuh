@@ -188,3 +188,44 @@ extern "C" __global__ __launch_bounds__(128,4) void serial_tiles(const void *w, 
     else if (kind == 8) serial_panel<8>(w,x,y,rows,k,xs,ys,kind,a,b);
     else serial_panel<-1>(w,x,y,rows,k,xs,ys,kind,a,b);
 }
+
+// Reuse R weight rows across T tokens. The four warps still take one
+// quarter each. Keep the lane FMA sequence, finish_dot and final three
+// additions identical to the general .Four path.
+extern "C" __global__ void quarter_rows(const float *w, const float *x, float *y,
+        U rows, U k, U tokens) {
+    constexpr U R = 4, T = 8;
+    if (blockDim.x != 128 || !rows || rows % R || tokens % T || k % 128) return;
+    const U tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
+    const U row = blockIdx.x % (rows/R) * R, first = blockIdx.x / (rows/R) * T;
+    if (first >= tokens) return;
+    const U part = k / 4;
+    float sum[R][T] = {};
+    #pragma unroll 2
+    for (U j = lane; j < part; j += 32) {
+        float a[R], b[T];
+        #pragma unroll
+        for (U r = 0; r < R; ++r) a[r] = w[(row+r)*k + part*warp + j];
+        #pragma unroll
+        for (U t = 0; t < T; ++t) b[t] = x[(first+t)*k + part*warp + j];
+        #pragma unroll
+        for (U r = 0; r < R; ++r) {
+            #pragma unroll
+            for (U t = 0; t < T; ++t) sum[r][t] = __fmaf_rn(a[r], b[t], sum[r][t]);
+        }
+    }
+    __shared__ float subtotal[4][R*T];
+    #pragma unroll
+    for (U r = 0; r < R; ++r) {
+        #pragma unroll
+        for (U t = 0; t < T; ++t) {
+            const float v = finish_dot(sum[r][t]);
+            if (!lane) subtotal[warp][t*R+r] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < R*T) {
+        y[(first + tid/R)*rows + row + tid%R] =
+            subtotal[0][tid] + subtotal[1][tid] + subtotal[2][tid] + subtotal[3][tid];
+    }
+}

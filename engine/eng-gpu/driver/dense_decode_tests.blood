@@ -1,0 +1,72 @@
+namespace eng_gpu
+
+priv fn plain_fixture(mut s: Session, rows: u64, k: u64, kind: u64, seed: u64) -> Matrix
+    needs { Driver, std.Unsafe } fails { Error } {
+    let width = if kind == 0 { 4u64 } else { 2u64 }
+    let raw = Vec.filled(width * rows * k, 0u8)
+    let state = seed
+    for i in 0..rows*k {
+        let f = (gg_random(mut state) % 32749).to_f32() / 115721.0 - 0.14
+        if kind == 0 { raw.put_u32_le(i*4, f.to_bits()) }
+        else { raw.put_u16_le(i*2, f.to_f16().to_bits()) }
+    }
+    matrix(mut s, raw, kind, rows, k)?
+}
+
+test "plain decode keeps the full-warp dot order through SwiGLU and residual" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(12 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let zero = Arg.Value { bits: 0 }
+        for kind in [0u64, 1u64] {
+            let kernel = s.core_kernel(if kind == 0 { c"plain_f32" } else { c"plain_f16" })?
+            for k in [32u64, 96, 256, 480, 512, 576, 960, 1152, 1536, 2304, 3584] {
+                let x = s.alloc_f32(k)?
+                s.upload(x.offset(), gg_inputs(k))?
+                let q = plain_fixture(mut s, 19, k, kind, 41)?
+                let a = plain_fixture(mut s, 13, k, kind, 11)?
+                let b = plain_fixture(mut s, 13, k, kind, 42)?
+                let out = s.alloc_f32(45)?
+                let ref = s.alloc_f32(45)?
+                let g = ref.slice(19, 13)?
+                let u = ref.slice(32, 13)?
+                let dim = Arg.Value { bits: k }
+                let n = Arg.Value { bits: 13 }
+                let rows = Arg.Value { bits: 19 }
+                s.project_matrix(q, x, ref, 1)?
+                s.project_matrix(a, x, g, 1)?
+                s.project_matrix(b, x, u, 1)?
+                s.dispatch(kernel, [q.data.arg(), a.data.arg(), b.data.arg(), x.arg(),
+                    out.arg(), out.slice(19, 13)?.arg(), out.slice(32, 13)?.arg(), rows, dim, n, .Value { bits: 2 }], 45*32)?
+                assert s.download_u32(ref.offset(), 45)? == s.download_u32(out.offset(), 45)?
+                s.core(c"combine", [g.arg(), u.arg(), n, .Value { bits: 2 }], 13)?
+                s.dispatch(kernel, [a.data.arg(), b.data.arg(), zero, x.arg(), out.arg(), zero, zero,
+                    n, dim, zero, .Value { bits: 3 }], 13*32)?
+                assert s.download_u32(g.offset(), 13)? == s.download_u32(out.offset(), 13)?
+                s.dispatch(kernel, [q.data.arg(), zero, zero, x.arg(), out.arg(), zero, zero,
+                    rows, dim, zero, zero], 19*32)?
+                assert s.download_u32(ref.offset(), 19)? == s.download_u32(out.offset(), 19)?
+                s.dispatch(kernel, [b.data.arg(), zero, zero, x.arg(), out.arg(), zero, zero,
+                    n, dim, zero, .Value { bits: 1 }], 13*32)?
+                s.core(c"combine", [ref.arg(), u.arg(), n, zero], 13)?
+                assert s.download_u32(ref.offset(), 19)? == s.download_u32(out.offset(), 19)?
+            }
+        }
+    }
+}
+
+test "plain cast borrows only unused aligned activation space" {
+    let s = Scratch { x: 0, h: 2000000, q: 4000000, a: 5500000, g: 8000000, u: 12000000,
+                      logits: 0, temp_k: 0, temp_v: 0, ids: 0, scores: 0, keys: 0, values: 0, angles: 0 }
+    assert cast_space(s, s.h, s.q, 576, 576, 512) == s.g
+    assert cast_space(s, s.h, s.u, 1536, 576, 512) == s.q
+    assert cast_space(s, s.g, s.h, 576, 1536, 512) == s.q
+    assert cast_space(s, s.a, s.h, 576, 1152, 512) == s.g
+    assert cast_space(s, s.h, s.g, 4096, 576, 512) == 0
+    assert cast_space(s, s.q, s.g, 1536, 576, 512) == 0
+    assert cast_space(s, s.h, s.g+4, 576, 576, 512) == 0
+    assert cast_space(s, s.h, s.q, 576, 576, 128) == 0
+    s.g += 4
+    assert cast_space(s, s.h, s.q, 576, 576, 512) == 0
+}

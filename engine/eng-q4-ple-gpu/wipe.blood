@@ -1,0 +1,32 @@
+namespace q4_ple_gpu
+
+// Clear the live prefix before shortening a vector. A shorter batch must
+// not leave token data outside the length a later wipe can reach.
+priv fn clear_ids(mut state: State) {
+    std.mem.volatile_zero_slice(mut state.ids)
+    state.ids.clear()
+}
+
+priv fn clear_before(mut state: State) {
+    for i in 0..state.before.len() { state.before[i] = q4_ple.Context.new() }
+    state.before.clear()
+}
+
+/// Discard the live sequence and any pending verification. Queue fills
+/// for both device allocations. The model waits once after all layers.
+pub fn State.wipe(mut state: State, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    state.reset()
+    s.wipe(state.history)?
+    if state.undo is .Some(journal) { s.wipe(journal)? }
+}
+
+/// Clear the full capacity, including scratch outside the most recent batch.
+pub fn Work.wipe(w: Work, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.wipe(w.ids)?
+    s.wipe(w.emb)?
+    s.wipe(w.key)?
+    s.wipe(w.value)?
+    s.wipe(w.normalized)?
+}

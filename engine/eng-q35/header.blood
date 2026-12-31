@@ -75,6 +75,10 @@ priv struct Check {
     bytes: u64,
 }
 
+/// GGML matrix types with a decoder on both the CPU and the card: F32, Q8_0, Q3_K, Q4_K, Q5_K,
+/// Q6_K, IQ4_NL, IQ3_S and IQ4_XS.
+priv const MATRIX_TYPES: [u32; 9] = [0, 8, 11, 12, 13, 14, 20, 21, 23]
+
 // GGUF order, with zero rows denoting a rank-one vector.
 priv fn need(mut check: Check, a: arch.Arch, name: str, cols: u64, rows: u64 = 0, dense: bool = false)
     fails { Error } {
@@ -83,7 +87,7 @@ priv fn need(mut check: Check, a: arch.Arch, name: str, cols: u64, rows: u64 = 0
     let count = std.num.max(rows, 1u64)
     if t.source != .First || t.dims[0] != cols || cols == 0 || cols % format.elements != 0 ||
         (if rows == 0 { t.n_dims != 1 } else { t.n_dims != 2 || t.dims[1] != rows }) ||
-        (if dense || rows == 0 { t.elem_type != 0 } else { t.elem_type != 0 && t.elem_type != 12 && t.elem_type != 14 }) ||
+        (if dense || rows == 0 { t.elem_type != 0 } else { !(MATRIX_TYPES.any({ k => k == t.elem_type })) }) ||
         t.offset > check.size || t.byte_len > check.size - t.offset ||
         t.byte_len % count != 0 || t.byte_len / count != cols / format.elements * format.bytes {
         fail .Shape { name: name.clone() }

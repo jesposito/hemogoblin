@@ -1,0 +1,20 @@
+namespace nanomoe
+
+test "wipe overwrites expert activations and removes the last route" {
+    let s = Scratch {
+        probs: [1.0], z: [2.0], h: [3.0], o: [4.0], sum: [5.0], y: [6.0],
+        order: [7, 9], weights: [0.4, 0.6], moved: 1, resident: [true], lean: 0.02, keep: 2,
+    }
+    let copy = s.clone()
+    clear_activations(mut copy)
+    assert copy.order == [0u32, 0] && copy.weights == [0.0f32, 0.0]
+    assert s.order[0] == 7 && s.weights[0] > 0.0
+    s.wipe()
+    assert s.probs[0].to_bits() == 0 && s.z[0].to_bits() == 0
+    assert s.h[0].to_bits() == 0 && s.o[0].to_bits() == 0
+    assert s.sum[0].to_bits() == 0 && s.y[0].to_bits() == 0
+    assert s.order.is_empty() && s.weights.is_empty() && s.moved == 0
+    assert s.resident[0] && s.keep == 2 && s.lean == 0.02
+    s.wipe()
+    assert s.order.is_empty()
+}

@@ -1,0 +1,65 @@
+namespace eng_gpu
+
+test "gpu forget protects other regions and restores the initial sequence" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(8 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let _ = s.reserve(1, 1024)?
+        let old = s.alloc_f32(4)?
+        s.upload(old.offset(), [1.0, 2.0, 3.0, 4.0])?
+        s.wipe(old.slice(1, 2)?)?
+        s.sync()?
+        assert s.download(old.offset(), 4)? == [1.0, 0.0, 0.0, 4.0]
+        let _ = s.reserve(2, 4 * 1024 * 1024)?
+        assert (try s.wipe(old)).is_err()
+        assert (try s.wipe_bytes(4 * 1024 * 1024 - 1, 2)).is_err()
+        let c = tiny_config()
+        let m = tiny_resident(mut s, c, forward.load(random_model(c, true), c)?, .F32)?
+        let before = m.eval(mut s, [1, 2, 3])?
+        let len = m.state_bytes()
+        let state = s.download_bytes(0, len)?
+        assert state.any { byte => byte != 0 }
+        let rest = s.download_bytes(len, s.used() - len)?
+        s.prepare_staging(2, 4096)?
+        let p = s.staging_address(1)?
+        let _ = Driver.stage(p, [7u8, 8, 9], 3)
+        let sent = s.alloc_bytes(3)?
+        s.upload_staged(1, 0, sent.offset(), 3)?
+        m.forget(mut s)?
+        assert m.len() == 0
+        assert s.download_bytes(sent.offset(), 3)? == [7, 8, 9]
+        s.upload_staged(1, 0, sent.offset(), 3)?
+        s.sync()?
+        assert s.download_bytes(sent.offset(), 3)? == [0, 0, 0]
+        assert s.download_bytes(0, len)? == Vec.filled(len, 0u8)
+        assert s.download_bytes(len, rest.len())? == rest
+        assert m.eval(mut s, [1, 2, 3])? == before
+        s.activate(1)?
+        assert (try m.forget(mut s)).is_err()
+        assert s.download(old.offset(), 4)? == [1.0, 0.0, 0.0, 4.0]
+    }
+}
+
+test "gpu forget direct snapshot restore avoids the staging ring" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let n = 1048577u64
+        let s = new_session(n + 64)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let src = Vec.filled(n, 211u8)
+        s.begin_upload(src)?
+        assert (try s.upload_bytes_direct(0, src)).is_err()
+        assert s.upload_plan(src)?.is_empty()
+        assert (try s.upload_bytes_direct(65, src)).is_err()
+        s.upload_bytes_direct(1, src)?
+        assert s.owner.rings.is_empty() && s.stats().uploads == 1
+        for i in 0..src.len() { src[i] = 0 }
+        s.download_bytes_into(1, mut src)?
+        assert src == Vec.filled(n, 211u8)
+        s.wipe_bytes(1, n)?
+        s.sync()?
+        s.download_bytes_into(1, mut src)?
+        assert src == Vec.filled(n, 0u8)
+    }
+}

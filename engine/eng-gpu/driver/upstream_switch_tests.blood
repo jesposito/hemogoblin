@@ -1,0 +1,90 @@
+namespace eng_gpu
+
+// The ordinary group allocation fits exactly. The imported product also
+// needs right-edge padding. Force the old MMQ path and guard its boundary.
+priv fn check_short_groups(mut s: Session, mut d: ResidentModel) -> f32
+    needs { Driver, std.Unsafe, std.test.Asserts } fails { Error } {
+    let rows = 128u64
+    let k = 256u64
+    let n = 64u64
+    let x = s.alloc_f32(n * k)?
+    let y = s.alloc_f32(n * rows)?
+    let w = s.alloc_bytes(rows * 144)?
+    let mat = gg_fixture(mut s, w, 12, rows, k)?
+    let bytes = n * k / 32 * 40
+    let groups = s.alloc_bytes(bytes + 9216)?
+    let guard = Vec.filled(9216, 165u8)
+    s.upload_bytes(groups.offset() + bytes, guard)?
+    s.upload(x.offset(), gg_inputs(n * k))?
+    s.project_matrix(mat, x, y, n)?
+    let expected = s.download(y.offset(), n * rows)?
+    let save_ptr = d.model.fast.groups
+    let save_bytes = d.model.fast.bytes
+    d.model.fast.groups = s.base + groups.offset()
+    d.model.fast.bytes = bytes
+    let raw = RawMatrix { ptr: s.base + w.offset(), kind: 12 }
+    let input = s.base + x.offset()
+    assert gg_shape(12, rows, k, n, false, raw.ptr)
+    assert !gg_space(input, k, n, bytes)
+    enter(s)?
+    let result = try project(s.api, d.model, raw, input, s.base + y.offset(), rows, k, n)
+    d.model.fast.groups = save_ptr
+    d.model.fast.bytes = save_bytes
+    leave(s, move result)?
+    let actual = s.download(y.offset(), n * rows)?
+    assert s.download_bytes(groups.offset() + bytes, 9216)? == guard
+    gg_delta(expected, actual)
+}
+
+test "fast module handles survive region changes and short MMQ workspace" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let s = new_session(256 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let capacity = s.capacity()
+        let _ = s.reserve(1, capacity)?
+        let w = s.alloc_bytes(128 * 210)?
+        let x = s.alloc_f32(256)?
+        let y = s.alloc_f32(128)?
+        s.upload(x.offset(), gg_inputs(256))?
+        let m = gg_fixture(mut s, w, 14, 128, 256)?
+        // Session products load the upstream module after the fast module.
+        // The last loaded handle therefore cannot identify fast.cu.
+        s.fast_rows(m, x, y, 1)?
+        let first = s.download(y.offset(), 128)?
+        let module = s.fast_module
+        let pack = s.owner.gg.pack_mv
+        let count = s.owner.modules.len()
+        assert module != 0 && pack != 0 && count >= 2
+        s.drop_model(1)?
+        let variants = ["Q4_K_M", "Q8_0"]
+        let expected: Vec<Vec<f32>> = []
+        let peak = 0.0f32
+        for i in 0u64..4u64 {
+            let suffix = variants[i % 2]
+            let file = weights.open("$root/models/SmolLM2-135M-Instruct-$suffix.gguf")?
+            defer { file.close() ?? () }
+            let c = config(file)?
+            let _ = s.reserve(i + 2, capacity)?
+            let model = resident_gguf(mut s, file.bytes(), c, 64, .Fast)?
+            assert model.model.fast.module == module && model.model.fast.gg.pack_mv == pack
+            let err = check_short_groups(mut s, mut model)?
+            peak = std.f32.max(peak, err)
+            let logits = model.eval(mut s, [504, 3575, 282, 4649, 314])?
+            if i < 2 { expected.push(move logits) }
+            else { assert logits == expected[i % 2] }
+            let buf = s.alloc_bytes(128 * 210)?
+            let input = s.alloc_f32(256)?
+            let output = s.alloc_f32(128)?
+            s.upload(input.offset(), gg_inputs(256))?
+            let mat = gg_fixture(mut s, buf, 14, 128, 256)?
+            s.fast_rows(mat, input, output, 1)?
+            assert s.download(output.offset(), 128)? == first
+            assert s.owner.modules.len() == count && s.fast_module == module
+            s.drop_model(i + 2)?
+        }
+        std.sys.Stdio.eprintln("fast modules $count, four uploads, short workspace peak $peak")
+        assert peak < 0.0001
+    }
+}

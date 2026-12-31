@@ -1,0 +1,135 @@
+/// Lends a range of a loaded model's memory to something else, and says what to read back
+/// before the model may run again. Pure bookkeeping: the caller does every copy.
+namespace load
+
+/// Bytes inside a lent range that the file spans do not cover: converted tensors, padding.
+@derive(Copy, Eq, Show)
+pub struct Gap { pub dst_offset: u64, pub len: u64 }
+
+/// Some of the reads that fill a lent range again. Its `first`, the number of reads and
+/// `turn` go back to `Lease.landed`; the reads themselves go to `with_loader`.
+pub struct Batch { pub reads: Vec<Read>, pub first: u64, pub turn: u64 }
+
+/// One range that can be lent again and again. Usable until the first `lend`.
+pub struct Lease {
+    pub start: u64,
+    pub len: u64,
+    pub gaps: Vec<Gap>,
+    priv reads: Vec<Read>,
+    priv back: Vec<bool>,
+    priv gaps_back: bool = true,
+    priv turn: u64 = 0,
+}
+
+/// The part of each span whose destination lies in `start..start + len`, by destination.
+priv fn clip(sorted: [Span], start: u64, len: u64) -> Vec<Span> {
+    let out: Vec<Span> = []
+    let end = start + len
+    for s in sorted {
+        let from = std.num.max(s.dst_offset, start)
+        let to = std.num.min(s.dst_offset + s.len, end)
+        if from < to {
+            out.push(Span { file_offset: s.file_offset + (from - s.dst_offset), len: to - from, dst_offset: from })
+        }
+    }
+    out
+}
+
+priv fn by_destination(spans: [Span]) -> Vec<Span> fails { PlanError } {
+    let sorted = spans.to_vec()
+    sorted.sort_by(|a, b| a.dst_offset.cmp(b.dst_offset))
+    let end: u64 = 0
+    for s in sorted {
+        if s.len > std.u64.MAX - s.dst_offset || s.len > std.u64.MAX - s.file_offset { fail PlanError { message: "span end overflows" } }
+        if s.dst_offset < end { fail PlanError { message: "spans overlap in the destination" } }
+        end = s.dst_offset + s.len
+    }
+    sorted
+}
+
+/// Find `len` bytes to lend, starting at a multiple of `align` and lying between the first and
+/// the last byte that `spans` fill, with as few gap bytes as possible. `.None` when no such range
+/// has at most `most_gaps` of them. `slot_bytes` is the size of a read, as for `plan`.
+pub fn lease(spans: [Span], len: u64, align: u64, most_gaps: u64, slot_bytes: u64) -> Option<Lease> fails { PlanError } {
+    if len == 0 || align == 0 { fail PlanError { message: "a lease needs a length and an alignment" } }
+    let sorted = by_destination(spans)?
+    if sorted.is_empty() { return .None }
+    let last = sorted[sorted.len() - 1]
+    let end = last.dst_offset + last.len
+    let best: Option<(u64, u64)> = .None
+    for s in sorted {
+        if s.dst_offset > std.u64.MAX - align { break }
+        let start = (s.dst_offset + align - 1) / align * align
+        if start > end || len > end - start { break }
+        let covered: u64 = 0
+        for c in clip(sorted, start, len) { covered += c.len }
+        let missing = len - covered
+        let better = if best is .Some((_, least)) { missing < least } else { missing <= most_gaps }
+        if better { best = .Some((start, missing)) }
+    }
+    let .Some((start, _)) = best else { return .None }
+    let inside = clip(sorted, start, len)
+    let gaps: Vec<Gap> = []
+    let at = start
+    for c in inside {
+        if c.dst_offset > at { gaps.push(Gap { dst_offset: at, len: c.dst_offset - at }) }
+        at = c.dst_offset + c.len
+    }
+    if at < start + len { gaps.push(Gap { dst_offset: at, len: start + len - at }) }
+    inside.sort_by(|a, b| a.file_offset.cmp(b.file_offset))
+    let reads = plan(inside, slot_bytes)?
+    let back = Vec.filled(reads.len(), true)
+    .Some(Lease { start, len, gaps: move gaps, reads: move reads, back: move back })
+}
+
+/// Whether every byte of the range is the model's own. Check it before each run of the model.
+pub fn Lease.usable(l: Lease) -> bool { l.gaps_back && !l.back.contains(false) }
+
+/// Fails, naming what is missing, unless the model may run. Call it before every run.
+pub fn Lease.require(l: Lease) fails { Error } {
+    if l.usable() { return }
+    let done: u64 = 0
+    for b in l.back { if b { done += 1 } }
+    let gaps = if l.gaps_back { "" } else { ", saved bytes not restored" }
+    fail Error { message: "model memory is lent: $done of ${l.back.len()} reads back$gaps" }
+}
+
+/// Give the range away. Call this before the first foreign byte can be written. `true` means the
+/// gaps still hold the model's bytes: save them now. `false` means an earlier borrower was there
+/// already: keep the copy saved then.
+pub fn Lease.lend(mut l: Lease) -> bool {
+    let whole = l.gaps_back
+    l.turn += 1
+    l.gaps_back = false
+    for i in 0..l.back.len() { l.back[i] = false }
+    whole
+}
+
+/// Up to `count` neighbouring reads that are still to do, or `.None`. A batch that failed or was
+/// dropped is handed out again, so returning a range can stop after any batch and go on later.
+pub fn Lease.next(l: Lease, count: u64) -> Option<Batch> {
+    let first: u64 = 0
+    while first < l.back.len() && l.back[first] { first += 1 }
+    let reads: Vec<Read> = []
+    let i = first
+    while i < l.back.len() && !l.back[i] && reads.len() < std.num.max(count, 1) {
+        reads.push(l.reads[i].clone())
+        i += 1
+    }
+    if reads.is_empty() { .None } else { .Some(Batch { reads: move reads, first, turn: l.turn }) }
+}
+
+/// The batch's bytes are in place, copies included. Refused if the range was lent again since.
+pub fn Lease.landed(mut l: Lease, first: u64, count: u64, turn: u64) fails { PlanError } {
+    if turn != l.turn { fail PlanError { message: "the range was lent again" } }
+    if count > l.back.len() || first > l.back.len() - count { fail PlanError { message: "no such reads" } }
+    for i in first..first + count { l.back[i] = true }
+}
+
+/// The saved gap bytes are in place again. Refused if the range was lent again since.
+pub fn Lease.gaps_landed(mut l: Lease, turn: u64) fails { PlanError } {
+    if turn != l.turn { fail PlanError { message: "the range was lent again" } }
+    l.gaps_back = true
+}
+
+pub fn Lease.turn(l: Lease) -> u64 { l.turn }

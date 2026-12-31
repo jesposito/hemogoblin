@@ -53,26 +53,45 @@ priv fn packed_parameters(mut arena: Arena, c: forward.Config, bytes: [u8], info
     params
 }
 
+priv fn split_param(r: Region, name: str, count: u64) -> u64 fails { Error } {
+    let vector = packed_matrix(r, name, count, 0)?
+    if vector.kind != 0 { fail Error { message: "expected F32 $name" } }
+    vector.ptr
+}
+
 priv fn bind(c: forward.Config, bytes: [u8], info: gguf.Info, base: u64) -> Parameters fails { Error } {
     let r = Region { base, bytes, info: info.clone() }
     let e = c.embed
-    let kv = e / c.heads * c.kv_heads
+    let head = head_width(c)
+    let query = c.heads * head
+    let kv = c.kv_heads * head
     let embedding = packed_matrix(r, "token_embd.weight", e, c.vocab)?
     let norm = packed_matrix(r, "output_norm.weight", e, 0)?
     let output = if gguf.find_tensor(bytes, info, "output.weight") is .Some(_) {
         packed_matrix(r, "output.weight", e, c.vocab)?
     } else { embedding }
+    let fused = c.rope_split && !c.qk_norm && !c.attn_bias
+    let post = gguf.get_str(bytes, "general.architecture") == .Some("gemma3")
     let blocks: Vec<Block> = []
     for i in 0..c.layers {
+        let q = if fused { packed_matrix(r, "blk.$i.attn_qkv.weight", e, query + 2 * kv)? }
+            else { packed_matrix(r, "blk.$i.attn_q.weight", e, query)? }
+        let gate = if fused { packed_matrix(r, "blk.$i.ffn_up.weight", e, c.ff * 2)? }
+            else { packed_matrix(r, "blk.$i.ffn_gate.weight", e, c.ff)? }
         blocks.push(Block {
+            post_a: if post { split_param(r, "blk.$i.post_attention_norm.weight", e)? } else { 0 },
+            post_f: if post { split_param(r, "blk.$i.post_ffw_norm.weight", e)? } else { 0 },
+            q_param: if c.attn_bias { split_param(r, "blk.$i.attn_q.bias", query)? } else if c.qk_norm { split_param(r, "blk.$i.attn_q_norm.weight", head)? } else { 0 },
+            k_param: if c.attn_bias { split_param(r, "blk.$i.attn_k.bias", kv)? } else if c.qk_norm { split_param(r, "blk.$i.attn_k_norm.weight", head)? } else { 0 },
+            v_bias: if c.attn_bias { split_param(r, "blk.$i.attn_v.bias", kv)? } else { 0 },
             attn_norm: packed_matrix(r, "blk.$i.attn_norm.weight", e, 0)?,
-            q: packed_matrix(r, "blk.$i.attn_q.weight", e, e)?,
-            k: packed_matrix(r, "blk.$i.attn_k.weight", e, kv)?,
-            v: packed_matrix(r, "blk.$i.attn_v.weight", e, kv)?,
-            o: packed_matrix(r, "blk.$i.attn_output.weight", e, e)?,
+            q,
+            k: if fused { row_slice(q, e, query)? } else { packed_matrix(r, "blk.$i.attn_k.weight", e, kv)? },
+            v: if fused { row_slice(q, e, query + kv)? } else { packed_matrix(r, "blk.$i.attn_v.weight", e, kv)? },
+            o: packed_matrix(r, "blk.$i.attn_output.weight", query, e)?,
             ffn_norm: packed_matrix(r, "blk.$i.ffn_norm.weight", e, 0)?,
-            gate: packed_matrix(r, "blk.$i.ffn_gate.weight", e, c.ff)?,
-            up: packed_matrix(r, "blk.$i.ffn_up.weight", e, c.ff)?,
+            gate,
+            up: if fused { row_slice(gate, e, c.ff)? } else { packed_matrix(r, "blk.$i.ffn_up.weight", e, c.ff)? },
             down: packed_matrix(r, "blk.$i.ffn_down.weight", c.ff, e)?,
         })
     }
@@ -93,21 +112,54 @@ priv fn inspect_plan(bytes: [u8], c: forward.Config, capacity: u64, mode: Mode) 
     let extra = if mode == .Fast { group_bytes(c, capacity, flash) } else { 0 }
     let info = gguf.inspect_strict(bytes, bytes.len())
     if !info.is_ok() || info.data_offset >= bytes.len() { fail Error { message: "invalid GGUF" } }
-    if gguf.get_str(bytes, "general.architecture") != .Some("llama") { fail Error { message: "unsupported GPU forward architecture" } }
-    for key in ["llama.rope.scaling.attn_factor", "llama.attention.sliding_window", "llama.final_logit_softcapping"] {
-        if gguf.find_kv(bytes, key) is .Some(_) { fail Error { message: "unsupported GPU metadata $key" } }
+    let arch = gguf.get_str(bytes, "general.architecture") ?? fail Error { message: "missing architecture" }
+    let post = arch == "gemma3"
+    let fused = arch == "phi3"
+    let expected = if c.attn_bias { "qwen2" } else if c.qk_norm {
+        if post { "gemma3" } else { "qwen3" }
+    } else if c.rope_split { "phi3" } else { "llama" }
+    if arch != expected { fail Error { message: "unsupported GPU architecture or incompatible attention configuration" } }
+    let rplan = rotation_plan(bytes, c, capacity)?
+    if flash && rplan.variant.query_scale > 0.0 {
+        fail Error { message: "use exact attention for this pre-scaled head width" }
+    }
+    if separate_angles(rplan, c) { work += capacity * head_width(c) * 4 }
+    if c.rope_split {
+        for suffix in ["attention.key_length", "attention.value_length", "rope.dimension_count",
+                       "attention.key_length_swa", "attention.value_length_swa", "rope.dimension_count_swa"] {
+            let key = "$arch.$suffix"
+            if gguf.find_kv(bytes, key).is_some() && gguf.get_u32(bytes, key) != .Some(head_width(c).to_u32()) {
+                fail Error { message: "incompatible GPU metadata $key" }
+            }
+        }
+        if gguf.find_kv(bytes, "$arch.rope.scaling.type").is_some() &&
+            gguf.get_str(bytes, "$arch.rope.scaling.type") != .Some("none") {
+            fail Error { message: "unsupported RoPE scaling" }
+        }
+    }
+    for key in ["$arch.rope.scaling.attn_factor", "$arch.attention.sliding_window", "$arch.final_logit_softcapping"] {
+        if !post && !fused && gguf.find_kv(bytes, key) is .Some(_) { fail Error { message: "unsupported GPU metadata $key" } }
     }
     for name in ["rope_factors_long.weight", "rope_factors_short.weight"] {
-        if gguf.find_tensor(bytes, info, name) is .Some(_) { fail Error { message: "unsupported GPU tensor $name" } }
+        if gguf.find_tensor(bytes, info, name).is_some() != fused { fail Error { message: "unexpected or missing GPU tensor $name" } }
     }
     for i in 0..c.layers {
+        if c.rope_split {
+            for suffix in ["attn_q.bias", "attn_k.bias", "attn_v.bias", "attn_q_norm.weight", "attn_k_norm.weight"] {
+                let required = if suffix.ends_with(".bias") { c.attn_bias } else { c.qk_norm }
+                if gguf.find_tensor(bytes, info, "blk.$i.$suffix").is_some() != required {
+                    fail Error { message: "incompatible attention parameter blk.$i.$suffix" }
+                }
+            }
+        }
         for suffix in ["attn_qkv", "post_attention_norm", "post_ffw_norm"] {
-            if gguf.find_tensor(bytes, info, "blk.$i.$suffix.weight") is .Some(_) {
+            let required = if suffix == "attn_qkv" { fused } else { post }
+            if gguf.find_tensor(bytes, info, "blk.$i.$suffix.weight").is_some() != required {
                 fail Error { message: "unsupported GPU block tensor $suffix" }
             }
         }
     }
-    let _ = packed_factors(bytes, info, c)?
+    let _ = packed_factors(bytes, info, c, rplan.long)?
     let payload = bytes.len() - info.data_offset
     if payload > std.u64.MAX - work - extra - 3 { fail Error { message: "GGUF device arena exceeds budget" } }
     (info, work + (payload + 3) / 4 * 4)
@@ -123,15 +175,18 @@ pub fn plan_gguf(bytes: [u8], c: forward.Config, capacity: u64, mode: Mode = .Ex
 
 priv fn validate_factors(values: [f32], c: forward.Config) fails { Error } {
     if values.len() == 0 { return }
-    if values.len() != c.embed / c.heads / 2 { fail Error { message: "invalid RoPE factor count" } }
+    if values.len() != head_width(c) / 2 { fail Error { message: "invalid RoPE factor count" } }
     for x in values {
         if !x.is_finite() || x <= 0.0 { fail Error { message: "invalid RoPE divisor" } }
     }
 }
 
-priv fn packed_factors(bytes: [u8], info: gguf.Info, c: forward.Config) -> Vec<f32> fails { Error } {
-    let .Some(t) = gguf.find_tensor(bytes, info, "rope_freqs.weight") else { return [] }
-    if t.elem_type != 0 || t.n_dims != 1 || t.dims[0] != c.embed / c.heads / 2 {
+priv fn packed_factors(bytes: [u8], info: gguf.Info, c: forward.Config, long: bool = false) -> Vec<f32> fails { Error } {
+    let name = if c.rope_split && !c.qk_norm && !c.attn_bias {
+        if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }
+    } else { "rope_freqs.weight" }
+    let .Some(t) = gguf.find_tensor(bytes, info, name) else { return [] }
+    if t.elem_type != 0 || t.n_dims != 1 || t.dims[0] != head_width(c) / 2 {
         fail Error { message: "expected one F32 RoPE divisor per pair" }
     }
     let span = gguf.tensor_data_span(info, t) ?? fail Error { message: "invalid RoPE tensor range" }

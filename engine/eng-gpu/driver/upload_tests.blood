@@ -132,6 +132,20 @@ test "upload plan orders file ranges and joins only contiguous destinations" {
     check_destination(t, 4, 16)?
 }
 
+test "ranges queued in file order grow one part, and others start a new one" {
+    provide { std.Unsafe, Driver } {
+        let file: Vec<u8> = Vec.filled(4096, 1)
+        let all = file.view_of()
+        let t = Transfers { base: identity(all), size: 4096 }
+        for i in 0..3 { assert queue_bytes(mut t, 100 + i * 64, all[i * 64..(i + 1) * 64])? }
+        assert t.parts.len() == 1 && t.parts[0].src == 0 && t.parts[0].dst == 100 && t.parts[0].len == 192
+        // Next in the file but elsewhere on the device, then the reverse.
+        assert queue_bytes(mut t, 1000, all[192..256])? && queue_bytes(mut t, 1064, all[512..576])?
+        assert t.parts.len() == 3 && t.parts[0].len == 192
+        assert (try queue_bytes(mut t, 291, all[576..580])) is .Err(_)
+    }
+}
+
 test "gpu ring staging and file upload round trip" {
     assert SLOT_BYTES % 4096 == 0
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {

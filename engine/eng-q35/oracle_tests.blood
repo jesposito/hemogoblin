@@ -151,6 +151,13 @@ test "unknown names and wrong shapes fail closed" {
         let c = arch.describe(file.metadata()?, file.tensors())?
         let _ = c.names.remove("blk.0.ssm_beta.weight")
         assert (try validate(move c, size)) is .Err(.Missing { .. })
+        // I32 has the size of F32, so only the list of types can refuse it.
+        let d = arch.describe(file.metadata()?, file.tensors())?
+        let gate = d.names.get("blk.0.ffn_gate.weight")?
+        assert gate.elem_type == 0
+        gate.elem_type = 26
+        d.names.insert("blk.0.ffn_gate.weight", gate)
+        assert (try validate(move d, size)) is .Err(.Shape { name: "blk.0.ffn_gate.weight" })
     }
 }
 
@@ -177,8 +184,16 @@ test "packed Q4_K and Q6_K target gives the same logits in chunks" {
         let rounded = State.new(other)?
         let q = other.eval(mut rounded, ids, 2)?
         assert q != last
+        // Rounded sums depend on the call sizes, as llama.cpp's do, so only equal calls must agree.
         rounded.reset()?
-        let _ = other.eval(mut rounded, ids.view_of()[0..15])?
-        assert q == other.eval(mut rounded, [ids[15]])?
+        assert q == other.eval(mut rounded, ids, 2)?
+        let kept = rounded.clone()
+        // Three recurrent blocks: 2 heads of 128 x 128, and 3 rows of 512 channels. One full
+        // block: keys and values of 16 tokens, 256 wide.
+        assert rounded.bytes() == 4 * (3 * (2 * 128 * 128 + 3 * 512) + 2 * 16 * 256)
+        rounded.wipe()
+        assert rounded.bytes() == 0 && rounded.len() == 0
+        assert kept.bytes() > 0 && kept.len() == 16
+        assert q == other.eval(mut rounded, ids, 2)?
     }
 }

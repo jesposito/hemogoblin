@@ -1,0 +1,68 @@
+/// A place in the present conversation to come back to, for a next prompt that shares only its
+/// beginning with this one.
+namespace q4_gpu
+
+/// The state that a later token overwrites, copied to host memory. Keys and values stay on the
+/// card, since later tokens only add to them, so a mark is as large after 60,000 tokens as after
+/// ten. It is good for the `State` that made it, or one that restored a later save of it.
+pub struct Mark {
+    priv serial: u64,
+    priv lens: Vec<u64>,
+    priv recurrent: recurrent_gpu.Snapshot,
+    priv ple: q4_ple_gpu.Saved,
+}
+
+pub fn Mark.bytes(at: Mark) -> u64 { 8 * at.lens.len() + at.recurrent.bytes() + at.ple.bytes() }
+
+/// Overwrites the contents with zeros. `rewind` refuses the mark from then on.
+pub fn Mark.wipe(mut at: Mark) {
+    at.serial = 0
+    std.mem.volatile_zero_slice(mut at.lens)
+    at.recurrent.wipe()
+    at.ple.wipe()
+}
+
+/// Bytes `mark` would return now.
+pub fn State.mark_bytes(st: State) -> u64 { 8 * st.indexed_slots + st.recurrent.snapshot_bytes(0) + st.ple.saved_bytes() }
+
+/// Notes the present place. Any number of marks may be held at once.
+pub fn State.mark(mut st: State, mut s: eng_gpu.Session) -> Mark needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    settled(st)?
+    let lens: Vec<u64> = []
+    for slot in 0..st.indexed_slots { lens.push(st.indexed.len(slot, 0)?) }
+    let recurrent = st.recurrent.snapshot(mut s, 0)?
+    errdefer { recurrent.wipe() }
+    let ple = st.ple.save(mut s)?
+    // Later than every mark before it, in this state and in any other.
+    let serial = std.perf.now_ns()
+    st.live.push(serial)
+    Mark { serial, lens: move lens, recurrent: move recurrent, ple: move ple }
+}
+
+/// Whether `rewind` would take `at`: not after a reset, another conversation's restore, or a
+/// rewind to an earlier mark.
+pub fn State.reaches(st: State, at: Mark) -> bool { at.serial != 0 && st.live.contains(at.serial) }
+
+/// Goes back to `at` and forgets every token read since, with the marks made since. A refused
+/// mark changes nothing. If a copy fails after that, the state is empty and the prompt must be
+/// read again.
+pub fn State.rewind(mut st: State, mut s: eng_gpu.Session, at: Mark) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    settled(st)?
+    if !st.reaches(at) { fail fault("the conversation no longer reaches back to this mark") }
+    if at.lens.len() != st.indexed_slots { fail fault("the mark is from another model or loop") }
+    for slot in 0..at.lens.len() {
+        if at.lens[slot] > st.indexed.len(slot, 0)? { fail fault("the mark lies past the end of the conversation") }
+    }
+    st.recurrent.validate(0, at.recurrent)?
+    st.ple.validate(at.ple)?
+    let done: Result<(), eng_gpu.Error> = try {
+        st.recurrent.restore(mut s, 0, at.recurrent)?
+        st.ple.restore(mut s, at.ple)?
+        for slot in 0..at.lens.len() { st.indexed.truncate(slot, 0, at.lens[slot])? }
+    }
+    if done.is_err() { st.reset()? }
+    done?
+    let live: Vec<u64> = []
+    for serial in st.live { if serial <= at.serial { live.push(serial) } }
+    st.live = move live
+}

@@ -9,6 +9,8 @@ This is in development. It has run on one machine: Linux, an Intel i9-10850K and
 
 ## Build it
 
+For one walkthrough from download to first answer, use the [quick start](../README.md#quick-start).
+
 You need Blood 0.0.28 and Clang 16 or newer. The GPU path also needs an NVIDIA driver. The compiled
 GPU code is in the repo, so you do not need the CUDA toolkit.
 
@@ -33,7 +35,8 @@ curl -N http://127.0.0.1:8095/v1/chat/completions \
 ```
 
 Add `--gpu` to use the card. A model the GPU path does not support is refused with an error.
-GPU conversations in the server are limited to 512 tokens for now. All the flags are in
+On the card the server allows 512 tokens for the prompt and answer together unless you set
+`--context`. `--fast` turns on the faster mode for models that support it. All the flags are in
 [server/README.md](server/README.md).
 
 ## Find your way around
@@ -46,7 +49,10 @@ GPU conversations in the server are limited to 512 tokens for now. All the flags
 | `eng-forward` | The CPU decoder for LLaMA-style models, Qwen 2.5, Qwen 3, Phi-3 and Gemma 3 |
 | `eng-gpu` | The NVIDIA driver layer and its kernels |
 | `eng-load`, `eng-stage`, `eng-routing` | Fast loading from disk, load order, and expert-routing traces |
-| `eng-q35` | Qwen3.6 |
+| `eng-gemma4` | Gemma 4 and Muse Glimmer |
+| `eng-inkling` | Inkling 2 |
+| `eng-tier` | Keeps experts in memory when they do not all fit on the card |
+| `eng-q35` | Qwen3.5, Qwen3.6, Qwen3.8 and Ornith |
 | `eng-q4*` | Qwen4, one package per part, with `-gpu` twins |
 | `eng-nano*` | The Nano hybrid mixture-of-experts model, laid out the same way |
 

@@ -1,0 +1,10 @@
+namespace nano_delta_gpu
+
+/// Queue erasure of all histories and token-dependent scratch. The model
+/// owner synchronizes once after clearing every component.
+pub fn Cache.wipe(mut cache: Cache, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    cache.history.wipe(mut s)?
+    s.wipe(cache.projected)?
+    s.wipe(cache.gated)?
+}

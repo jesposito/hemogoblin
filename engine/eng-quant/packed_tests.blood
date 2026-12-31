@@ -111,3 +111,12 @@ test "packed ggml kind 7 matches all reference bits" {
             [0x40431fbc, 0xc0b32685, 0xc0222df0, 0xc0bf8726, 0x4123f6d6, 0xc19318cf, 0xc107a269, 0xc1967ad8])?
     }
 }
+
+// The made-up blocks hold all 256 scale bytes, with the two that mean zero.
+test "packed ggml kind 40 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(40,"ce24152358c5a806510b485c3dbdabc3438cfabd641ac7f76ba77f99317330e0",
+            [0xc55a6fd5, 0xc57de77a, 0xc62bf2e7, 0x460eed98, 0x43fd0eaa, 0xc5b754d9, 0xc601e6e3, 0x4466ceac],
+            [0xc559d792, 0xc57da835, 0xc62c0cc7, 0x460ecdd4, 0x440d7d40, 0xc5b59bb6, 0xc602ae7c, 0x44621d2e])?
+    }
+}

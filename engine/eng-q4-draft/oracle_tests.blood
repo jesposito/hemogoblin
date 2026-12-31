@@ -24,6 +24,15 @@ test "Qwen4 greedy continuation and caches match target-only decode" {
         defer { model.close() ?? () }
         let target = q4.bind(arch.describe(model.metadata()?, model.tensors())?, q4.Files { first: model.bytes() })?
         with_layer(model, target, { layer => check_oracle(target, layer, prompt)? })?
+        with_mapped(model.bytes(), model.tensors(), target, { layer =>
+            check_control(target, layer)?
+        })?
+        let short: Option<quant.Matrix> = try mapped_matrix(Mapped { bytes: model.bytes()[0..1], tensors: model.tensors() }, "output.weight")
+        assert short.is_none()
+        let full = Mapped { bytes: model.bytes(), tensors: model.tensors() }
+        let rank: Option<quant.Matrix> = try mapped_matrix(full, "output.weight", 3)
+        let absent: Option<quant.Matrix> = try mapped_matrix(full, "absent.weight")
+        assert rank.is_none() && absent.is_none()
     }
 }
 
@@ -45,6 +54,19 @@ priv fn check_oracle(target: q4.Model, layer: nextn.Layer<quant.Matrix>, prompt:
         assert hit.stats.rollbacks == (if depth == 2 { 1 } else { 0 })
         assert ds.len()? == (if depth == 0 { 0 } else { 5 })
     }
+    // 56 also occurs in the prompt. Its generated occurrence must
+    // stop the accepted draft before a speculative third token.
+    let stopped = q4.State.new(target, target.layers)?
+    let draft = nextn.State.new(config, 1)?
+    let short = qwen(target, mut stopped, layer, mut draft, [56, 226],
+        Options { limit: 8, lookahead: 3, stop: [91, 56] })?
+    assert short.tokens.view_of() == [109u32, 56]
+    assert short.stats.proposed == 1 && short.stats.accepted == 1
+    assert draft.len()? == 4
+    let direct = q4.State.new(target, target.layers)?
+    let _ = target.eval(mut direct, [56, 226, 109, 56], 1)?
+    assert target.eval(mut stopped, [91], 1)? == target.eval(mut direct, [91], 1)?
+    check_control(target, layer)?
     let baseline = q4.State.new(target, target.layers)?
     let logits = target.eval(mut baseline, prompt, 1)?
     for id in EXPECTED {
@@ -76,4 +98,33 @@ priv fn check_oracle(target: q4.Model, layer: nextn.Layer<quant.Matrix>, prompt:
     let row = seed.clone()
     assert proposal(layer, target, mut cache, id, mut seed, 1)? == proposal(layer, target, mut reference, id, mut row, 1)?
     assert row == seed
+}
+
+priv fn check_control(target: q4.Model, layer: nextn.Layer<quant.Matrix>)
+    needs { std.tasks.Tasks } fails { Error, q4.Error, nextn.Error, attention.Error } {
+    for stop in [1u64, 2, 3, 0] {
+        let ts = q4.State.new(target, target.layers)?
+        let ds = nextn.State.new(target.softmax, 1)?
+        let checks = 0u64
+        let calls = 0u64
+        let result = try qwen_controlled(target, mut ts, layer, mut ds, [56, 226],
+            Options { limit: 3, lookahead: 2 }, { => calls += 1 }, { => stop_at(mut checks, stop) })
+        assert calls == (if stop == 1 { 0 } else { 1 })
+        if stop == 0 {
+            let out = result?
+            assert out.tokens.view_of() == [109u32, 56, 91]
+            assert checks == 4 && ds.len()? == 5
+        } else {
+            assert result is .Err(Error.Backend { message: "cancelled" })
+            assert checks == stop
+            // The first verification rejects the second draft. Only
+            // prompt + pending + first proposal may remain committed.
+            assert ds.len()? == 2 * (stop - 1)
+            if stop == 3 {
+                let clean = q4.State.new(target, target.layers)?
+                let _ = target.hidden(mut clean, [56, 226, 109, 56], 1)?
+                assert target.eval(mut ts, [91], 1)? == target.eval(mut clean, [91], 1)?
+            }
+        }
+    }
 }

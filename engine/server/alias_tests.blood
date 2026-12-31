@@ -1,0 +1,17 @@
+namespace server
+
+test "request names identify one model regardless of declaration order" {
+    let names = ["coder", "voice"]
+    let store = Store { path: "", saved: [
+        Settings { model: "voice", aliases: ["talk", "speak"] },
+        Settings { model: "coder", aliases: ["edit"] },
+    ] }
+    let routes = store.routes(names)?
+    assert routes.lookup("coder") == .Some(0) && routes.lookup("edit") == .Some(0)
+    assert routes.lookup("voice") == .Some(1) && routes.lookup("talk") == .Some(1)
+    assert routes.lookup("speak") == .Some(1) && routes.lookup("unknown").is_none()
+    for bad in ["", "coder", "voice", "edit", "talk"] {
+        store.saved[1].aliases = ["edit", bad.clone()]
+        assert (try store.routes(names)).is_err()
+    }
+}

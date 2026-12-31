@@ -1,0 +1,190 @@
+/// A suspended chat owns its saved buffers and the exact evaluated prefix.
+/// This storage never serializes a request or a token history.
+namespace eng_model
+
+@derive(Eq)
+pub struct SequenceKey {
+    sources: Vec<Source> = [],
+    passes: u64 = 0,
+    cache: Cache = .F32,
+    fast: bool = false,
+    ggml: bool = false,
+}
+
+pub fn SequenceKey.current(key: SequenceKey) -> bool needs { std.sys.Fs } {
+    if key.sources.is_empty() { return false }
+    for source in key.sources { if !source.unchanged() { return false } }
+    true
+}
+
+pub trait Image {
+    fn bytes(image: Self) -> u64
+    fn wipe(mut image: Self)
+}
+
+pub struct Saved<T> {
+    priv owner: u64,
+    priv key: SequenceKey,
+    pub ids: Vec<u32>,
+    pub image: T,
+}
+
+pub fn Saved.wipe<T: Image>(mut saved: Saved<T>) {
+    std.mem.volatile_zero_slice(mut saved.ids)
+    saved.image.wipe()
+}
+
+pub struct Shelf<T> {
+    priv budget: u64,
+    pub used: u64 = 0,
+    priv chats: Vec<Saved<T>> = [],
+}
+
+pub fn Shelf.limit<T>(shelf: Shelf<T>) -> u64 { shelf.budget }
+
+pub fn Shelf.new<T>(budget: u64) -> Shelf<T> { Shelf { budget } }
+
+pub fn Shelf.bytes_for<T: Image>(shelf: Shelf<T>, owner: u64) -> u64 {
+    for chat in shelf.chats {
+        if chat.owner == owner { return chat.image.bytes() + 4 * chat.ids.len() }
+    }
+    0
+}
+
+priv fn Shelf.remove<T: Image>(mut shelf: Shelf<T>, at: u64) -> Option<Saved<T>> {
+    let chat = shelf.chats.remove(at) catch { std.NotFound { .. } => return .None }
+    shelf.used -= chat.image.bytes() + 4 * chat.ids.len()
+    .Some(move chat)
+}
+
+pub fn Shelf.forget<T: Image>(mut shelf: Shelf<T>, owner: u64) {
+    for i in 0..shelf.chats.len() {
+        if shelf.chats[i].owner == owner {
+            if shelf.remove(i) is .Some(old) { old.wipe() }
+            return
+        }
+    }
+}
+
+pub fn Shelf.clear<T: Image>(mut shelf: Shelf<T>) {
+    for i in 0..shelf.chats.len() { shelf.chats[i].wipe() }
+    shelf.chats.clear()
+    shelf.used = 0
+}
+
+/// Run before allocating host memory. Only complete chats are evicted.
+pub fn Shelf.reserve<T: Image>(mut shelf: Shelf<T>, owner: u64, bytes: u64) -> bool {
+    if bytes == 0 || bytes > shelf.budget { return false }
+    shelf.forget(owner)
+    while shelf.used > shelf.budget - bytes {
+        let .Some(old) = shelf.remove(0) else { return false }
+        old.wipe()
+    }
+    true
+}
+
+pub fn Shelf.put<T: Image>(mut shelf: Shelf<T>, owner: u64, key: SequenceKey, ids: [u32], move image: T) -> bool {
+    let bytes = image.bytes() + 4 * ids.len()
+    if ids.is_empty() || bytes > shelf.budget - shelf.used || shelf.bytes_for(owner) != 0 {
+        image.wipe()
+        return false
+    }
+    shelf.chats.push(Saved { owner, key: key.clone(), ids: ids.to_vec(), image: move image })
+    shelf.used += bytes
+    true
+}
+
+/// We need one new token for fresh logits. A recurrent state cannot
+/// rewind to a different branch, including a shorter prompt.
+pub fn Shelf.take<T: Image>(mut shelf: Shelf<T>, owner: u64, key: SequenceKey, prompt: [u32], context: u64, rewind: u64 = 0) -> Option<Saved<T>> {
+    for i in 0..shelf.chats.len() {
+        if shelf.chats[i].owner != owner { continue }
+        let .Some(chat) = shelf.remove(i) else { return .None }
+        let common = slots.common_prefix(chat.ids, prompt)
+        let extend = chat.ids.len() < prompt.len() && common == chat.ids.len()
+        let branch = rewind != 0 && rewind < prompt.len() && rewind <= common
+        if chat.key == key && chat.ids.len() <= context && prompt.len() <= context && (extend || branch) {
+            return .Some(move chat)
+        }
+        chat.wipe()
+        break
+    }
+    .None
+}
+
+priv fn enough(kib: u64, bytes: u64) -> bool {
+    let floor: u64 = 5859375
+    kib >= floor && bytes / 1024 + (if bytes % 1024 != 0 { 1u64 } else { 0u64 }) <= kib - floor
+}
+
+/// Keep the same six decimal GB reserve as the driver. If memory
+/// availability cannot be established, leave the request on the cold path.
+pub fn host_room(bytes: u64) -> bool needs { std.sys.Fs } {
+    enough(host_available_kib(), bytes)
+}
+
+pub fn host_available_kib() -> u64 needs { std.sys.Fs } {
+    let data = std.sys.Fs.read_text("/proc/meminfo") catch { std.sys.IoError { .. } => return 0, std.Malformed { .. } => return 0 }
+    for line in data.lines() {
+        if !line.starts_with("MemAvailable:") { continue }
+        let fields = line.split_whitespace()
+        if fields.len() != 3 || fields[2] != "kB" { return 0 }
+        return std.num.parse_u64(fields[1]) ?? 0
+    }
+    0
+}
+
+test "host guard leaves six GB even for non-page-aligned snapshots" {
+    assert !enough(5859374, 0) && !enough(5859375, 1)
+    assert enough(5859376, 1024) && !enough(5859376, 1025)
+    assert !enough(5859376, std.u64.MAX)
+}
+
+priv struct Example { data: Vec<u32> }
+
+impl Image for Example {
+    fn bytes(image: Example) -> u64 { 4 * image.data.len() }
+    fn wipe(mut image: Example) { std.mem.volatile_zero_slice(mut image.data) }
+}
+
+test "oldest chat goes first, key and every prefix token must match, copies are wiped" {
+    let shelf = Shelf.new<Example>(24)
+    let key = SequenceKey { passes: 3 }
+    for owner in 0..3 {
+        assert shelf.reserve(owner, 12)
+        assert shelf.put(owner, key, [1, 2], Example { data: [99] })
+    }
+    assert shelf.used == 24 && shelf.bytes_for(0) == 0 && shelf.bytes_for(1) == 12
+    assert !shelf.reserve(3, 25) && shelf.used == 24
+    assert shelf.take(1, key, [1, 3, 4], 4).is_none()
+    let .Some(chat) = shelf.take(2, key, [1, 2, 4], 3) else { assert false; return }
+    assert chat.image.data[0] == 99 && chat.ids.len() == 2 && shelf.used == 0
+    chat.wipe()
+    assert chat.image.data[0] == 0 && chat.ids[0] == 0 && chat.ids[1] == 0
+    for other in [SequenceKey { passes: 1 }, SequenceKey { passes: 3, cache: .F16 }, SequenceKey { passes: 3, fast: true }, SequenceKey { passes: 3, ggml: true }] {
+        assert shelf.put(0, key, [1, 2], Example { data: [99] })
+        assert shelf.take(0, other, [1, 2, 3], 4).is_none()
+    }
+    assert shelf.put(0, key, [1, 2], Example { data: [99] })
+    assert shelf.take(0, key, [1, 2, 3], 2).is_none()
+    assert shelf.put(0, key, [1, 2], Example { data: [99] })
+    assert shelf.take(0, key, [1, 2], 3).is_none()
+    let disabled = Shelf.new<Example>(0)
+    assert !disabled.reserve(0, 4)
+    shelf.clear()
+    assert shelf.used == 0
+}
+
+test "forget targets one owner and releases its entire saved budget" {
+    let shelf = Shelf.new<Example>(24)
+    for i in 0..2 {
+        assert shelf.put(i, SequenceKey {}, [1, 2], Example { data: [27] })
+    }
+    shelf.forget(0)
+    shelf.forget(0)
+    assert shelf.used == 12 && shelf.bytes_for(0) == 0 && shelf.bytes_for(1) == 12
+    assert shelf.take(0, SequenceKey {}, [1, 2, 3], 4).is_none()
+    let .Some(chat) = shelf.take(1, SequenceKey {}, [1, 2, 3], 4) else { assert false; return }
+    assert chat.image.data[0] == 27 && shelf.used == 0
+    chat.wipe()
+}

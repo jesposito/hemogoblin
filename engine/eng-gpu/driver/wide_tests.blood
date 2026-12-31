@@ -1,0 +1,93 @@
+namespace eng_gpu
+
+test "wide products preserve a full final tile without growing scratch" {
+    assert supports_fast_rows(23, 17408, 512)
+    assert !supports_fast_rows(23, 17408, 513)
+    assert !supports_fast_rows(23, 33024, 512)
+    assert fast_piece(17408, 512) == 240
+    assert fast_piece(17408, 272) == 208
+    assert fast_piece(17408, 64) == 64
+    assert fast_piece(2048, 2048) == 2048
+    for k in [8448u64, 9728, 17408, 32768] {
+        for n in (MV_LIMIT / k + 1)..513 {
+            let left = n
+            while left > 0 {
+                let piece = fast_piece(k, left)
+                assert piece >= 64 && piece <= left && piece * k <= MV_LIMIT
+                assert gg_space(16, k, piece, MV_LIMIT / 32 * 40)
+                left -= piece
+            }
+        }
+    }
+}
+
+test "gpu wide products match one full MMQ launch and preserve guards" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(224 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let k = 17408u64
+        let rows = 5120u64
+        let n = 512u64
+        let w = s.alloc_bytes(row_bytes(23, k)? * rows)?
+        let m = gg_fixture(mut s, w, 23, rows, k)?
+        let x = s.alloc_f32(n * k)?
+        let y = s.alloc_f32(n * rows + 2)?
+        let reference = s.alloc_f32(n * rows)?
+        // Only the one-shot test oracle allocates a full pack.
+        let q = s.alloc_bytes(n * k / 32 * 36 + 9216)?
+        let input = gg_inputs(k * n)
+        for i in 0..input.len() { input[i] *= 1.001f32 + (i % 19).to_f32() / 77.0f32 }
+        s.upload(x.offset(), input)?
+        for count in [241u64, 512] {
+            let size = count * rows
+            s.upload(y.offset(), Vec.filled(size+2, -19.0f32))?
+            let out = y.slice(1, size)?
+            assert s.uses_mmq(m, x, count)
+            assert !s.uses_mmq(m, x.slice(0, k * count - 1)?, count)
+            assert (try s.fast_rows(m, x, out.slice(0, size - 1)?, count)) is .Err(_)
+            s.fast_rows(m, x, out, count)?
+            enter(s)?
+            let result = try gg_rows(s.api, s.owner.gg, s.base + q.offset(), s.base + w.offset(),
+                s.base + x.offset(), s.base + reference.offset(), 23, rows, k, count)
+            leave(s, move result)?
+            let want = s.download(reference.offset(), size)?
+            let actual = s.download(y.offset(), size + 2)?
+            assert actual[0] == -19.0 && actual[size+1] == -19.0
+            assert want[0] != want[size-1]
+            for i in 0..size { assert want[i].to_bits() == actual[i+1].to_bits() }
+            std.sys.Stdio.eprintln("wide products IQ4_XS 5120 x 17408 count $count, all $size outputs bit-equal")
+        }
+    }
+}
+
+test "gpu wide products keep routed IDs and output offsets across pieces" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let n = 257u64
+        let k = 17408u64
+        let rows = 128u64
+        let w = s.alloc_bytes(3 * rows * row_bytes(23, k)?)?
+        let m = gg_fixture(mut s, w, 23, 3 * rows, k)?
+        let ids = s.alloc_u32(n * 2)?
+        let x = s.alloc_f32(k * n)?
+        let y = s.alloc_f32(2 * rows * n)?
+        let want = s.alloc_f32(y.len())?
+        let routes: Vec<u32> = []
+        for i in 0..ids.len() { routes.push(if i % 7 == 0 { MISS } else { (i % 3).to_u32() }) }
+        s.upload_u32(ids.offset(), routes)?
+        s.upload(x.offset(), gg_inputs(k * n))?
+        s.upload(y.offset(), Vec.filled(y.len(), -21.0f32))?
+        s.upload(want.offset(), Vec.filled(want.len(), -21.0f32))?
+        s.fast_rows(m, x, y, n, .Some(ids), 3, 2)?
+        for (first, count) in [(0u64, 128u64), (128, 129)] {
+            s.fast_rows(m, x.slice(first * k, count * k)?, want.slice(first * 2 * rows, count * 2 * rows)?,
+                count, .Some(ids.slice(2 * first, 2 * count)?), 3, 2)?
+        }
+        let got = s.download(y.offset(), y.len())?
+        assert got == s.download(want.offset(), want.len())?
+        for i in 0..ids.len() { assert (got[i * rows] == -21.0) == (routes[i] == MISS) }
+    }
+}

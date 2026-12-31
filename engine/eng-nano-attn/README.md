@@ -27,6 +27,8 @@ let cache = nanoattn.Cache.new(c, slots, sequences)?      // slot = which attent
 cache.eval(slot, sequence, w, x, mut out, workers)?        // x, out: tokens * embed
 let ids = cache.selected(slot, sequence)?                  // Vec<u32>, lowest position first
 cache.truncate(slot, sequence, len)?                       // keep the first len cells
+cache.bytes()                                              // live keys, values and index keys, every slot
+cache.wipe()                                               // empty every slot and zero its rows; not memory freed earlier
 let snap = cache.snapshot(slot, sequence)?
 cache.restore(other_slot, other_sequence, snap)?
 cache.reset(slot, sequence)?                               // or reset_sequence(sequence)

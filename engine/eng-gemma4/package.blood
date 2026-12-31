@@ -1,0 +1,18 @@
+/// Text decoder for Gemma 4, dense or with experts beside the dense feed-forward, and Muse Glimmer.
+Package {
+    name: "gemma4"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "arch", caps: [.Fs] }
+        Dep { name: "forward" }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "q4moe" }
+        Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "q4moe_gpu", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Stdio, .Env, .Fs]
+}

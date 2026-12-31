@@ -1,0 +1,24 @@
+namespace recurrent_gpu
+
+/// Discard speculative work and clear all sequences, including unused slots.
+pub fn History.wipe(mut cache: History, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    cache.verify_rows = 0
+    cache.verify_sequence = 0
+    for i in 0..cache.active.len() { cache.active[i] = false }
+    for i in 0..cache.recorded.len() {
+        cache.recorded[i] = false
+        cache.before[i] = false
+    }
+    s.wipe(cache.state)?
+    if cache.marks is .Some(p) { s.wipe(p)? }
+}
+
+/// Queue erasure of all histories and token-dependent scratch. The model
+/// owner synchronizes once after clearing every component.
+pub fn Cache.wipe(mut cache: Cache, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    cache.history.wipe(mut s)?
+    s.wipe(cache.projected)?
+    s.wipe(cache.gated)?
+}

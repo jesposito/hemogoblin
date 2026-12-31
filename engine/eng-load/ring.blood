@@ -6,6 +6,8 @@ pub shareable extern service Disk {
     priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
     priv fn pread(fd: i32, address: u64, count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread";
     priv fn close(fd: i32) -> i32 = "close";
+    priv fn advise_file(fd: i32, offset: i64, len: i64, advice: i32) -> i32 = "posix_fadvise";
+    priv fn cachestat(number: i64, fd: i64, @ptr range: [u64], @ptr mut found: [u64], flags: i64) -> i64 fails { std.os.Errno } = "syscall";
 }
 
 // ponytail: Linux x86-64 value; aarch64 uses 65536.
@@ -22,7 +24,14 @@ pub enum Mode {
 @derive(Copy)
 pub struct Config { pub readers: u64 = 8, pub mode: Mode = .Direct, pub checksum: bool = false }
 
-pub struct Error { pub message: str }
+/// `errno` is the system error behind an open or read failure, 0 for every other failure.
+pub struct Error { pub message: str, pub errno: i32 = 0 }
+
+/// True when the file or its filesystem refused direct I/O; a caller can retry with `.Buffered`.
+pub fn Error.direct_unsupported(e: Error) -> bool { e.errno == std.os.EINVAL || e.errno == EOPNOTSUPP }
+
+// ponytail: Linux value (the same on x86-64 and aarch64); the standard library does not name it.
+pub const EOPNOTSUPP: i32 = 95
 
 /// One filled slot. `address` holds `len` valid bytes of the file starting at `file_offset`;
 /// `index` is the position of its read in the plan. Give it back with `Loader.recycle`.
@@ -80,7 +89,8 @@ priv fn fill(fd: i32, address: u64, r: Read) -> (u64, i32) needs { Disk } {
         match n {
             .Ok(k) => {
                 got = got + k.to_u64()
-                if k.to_u64() % BLOCK != 0 { break }
+                // Zero is the end of the file, also when the file ends on a block.
+                if k == 0 || k.to_u64() % BLOCK != 0 { break }
             },
             .Err(e) => { if e.code != std.os.EINTR { return (got, e.code) } },
         }
@@ -118,7 +128,7 @@ pub fn Loader.next(l: Loader) -> Option<Chunk> fails { Error } {
     let r = l.reads[d.index]
     if d.errno != 0 {
         let name = std.os.Errno { code: d.errno }.name()
-        fail Error { message: "read at ${r.file_offset} failed: $name" }
+        fail Error { message: "read at ${r.file_offset} failed: $name", errno: d.errno }
     }
     if d.got < need(r) {
         fail Error { message: "short read at ${r.file_offset}: got ${d.got} of ${need(r)} bytes" }
@@ -183,7 +193,7 @@ pub fn with_loader<R: ?Discard>(
     cpath.push_str(path)
     cpath.push_byte(0)
     let fd = Disk.open(cpath.view_of(), flags, 0u32) catch {
-        std.os.Errno { code } => fail Error { message: "could not open $path: ${std.os.Errno { code }.name()}" }
+        std.os.Errno { code } => fail Error { message: "could not open $path: ${std.os.Errno { code }.name()}", errno: code }
     }
     defer { let _ = Disk.close(fd) }
     let l = Loader {

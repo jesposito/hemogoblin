@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Uneven expert slots per block. Usage: splits.py <trace>
+"""Uneven expert slots per block. Usage: splits.py <trace> [--chat]
 
 For each total, hands out slots one at a time to the block whose misses drop most (floor 10 a
 block), chosen on half the prompts, and scores the split on the other half against the equal
@@ -9,7 +9,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from predict import prompts_of, read
+from predict import load
 from tiers import PAIR, Lru
 
 FLOOR, EXPERTS = 10, 512
@@ -48,7 +48,7 @@ def score(prompts, split):
 
 
 def main(path):
-    prompts = prompts_of(read(path))
+    prompts = load(path, '--chat' in sys.argv)
     blocks = sorted(prompts[0][0])
     halves = [[p for i, p in enumerate(prompts) if i % 2 == f] for f in (0, 1)]
     curves = [{b: curve(h, b) for b in blocks} for h in halves]

@@ -1,0 +1,57 @@
+namespace eng_gpu
+
+test "Q8 mixer down has two complete pieces and a bounded 64 column split" {
+    assert supports_fast_rows(8, 8192, 1024)
+    assert !supports_fast_rows(8, 8192, 1023)
+    assert !supports_fast_rows(8, 8192, 1025)
+    assert !supports_fast_rows(12, 8192, 1024)
+    assert fast_piece(8192, 1024, 8) == 512
+    let g = Upstream { sm: 82, wide8: 1, wide_tail8: 2, fix128: 3 }
+    let need = gg_packed(8192, 1024) + 82 * 32768
+    assert tile_policy(g, 8, 260, 8192, 1024, need, true) == (82u64, 0u64)
+    assert tile_policy(g, 8, 260, 8192, 1024, need-1, true) == (0u64, 0u64)
+    assert tile_policy(g, 8, 260, 8192, 1024, need, false) == (0u64, 0u64)
+    assert gg_wide_kernel(g, 8, 8192, 256, 1024, 0) == 0
+}
+
+test "Q8 mixer down falls back to two half calls when scratch is short" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(40 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let weights = s.alloc_bytes(4 * 1024 * 1024)?
+        let m = gg_fixture(mut s, weights, 8, 260, 8192)?
+        let x = s.alloc_f32(1024 * 8192)?
+        let out = s.alloc_f32(1024 * 260 + 2)?
+        let y = out.slice(1, 1024 * 260)?
+        let values = gg_inputs(x.len())
+        for i in 0..values.len() { values[i] *= 1.0f32 + (i/32%701).to_f32()/701.0f32 }
+        s.upload(x.offset(), values)?
+        let guard = -411.0f32
+        s.upload(out.offset(), Vec.filled(out.len(), guard))?
+        for i in 0..2 {
+            s.fast_rows(m, x.slice(i * 512 * 8192, 512 * 8192)?, y.slice(i * 512 * 260, 512 * 260)?, 512)?
+        }
+        let ref = s.download(y.offset(), y.len())?
+        let bytes = s.mv_bytes
+        let sm = s.owner.gg.sm
+        let need = gg_packed(8192, 1024) + sm * 32768
+        for short in [false, true] {
+            s.mv_bytes = if short { std.num.min(bytes, need-1) } else { bytes }
+            s.upload(y.offset(), Vec.filled(y.len(), guard))?
+            let before = s.stats().launches
+            s.fast_rows(m, x, y, 1024)?
+            let count = s.stats().launches - before
+            let got = s.download(out.offset(), out.len())?
+            assert got[0] == guard && got[out.len()-1] == guard
+            if gg_split(sm, 8, 260, 8192, 1024, s.mv_bytes) == 0 {
+                assert count >= 4
+                for i in 0..y.len() { assert got[i+1].to_bits() == ref[i].to_bits() }
+            } else {
+                assert count == 3
+                assert gg_delta(got.view_of()[1..out.len()-1], ref) < 0.0001
+            }
+        }
+        s.mv_bytes = bytes
+    }
+}

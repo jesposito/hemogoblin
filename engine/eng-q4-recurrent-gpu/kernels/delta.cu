@@ -147,7 +147,8 @@ extern "C" __global__ void delta_prepare(float *qkv, const float *z, float *beta
     if (!i) {
         const float *a = params + 4*(2*keys+heads)*128;
         const float u = alpha[t*sa+h] + a[heads+h];
-        alpha[t*sa+h] = expf(a[h] * (fmaxf(u, 0.f) + log1pf(expf(-fabsf(u)))));
+        const float g = a[h] * (fmaxf(u, 0.f) + log1pf(expf(-fabsf(u))));
+        alpha[t*sa+h] = flags&4 ? g : expf(g);
         beta[t*sb+h] = sigmoid(beta[t*sb+h]);
     }
     if (h >= 2*keys) return;

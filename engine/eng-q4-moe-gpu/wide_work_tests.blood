@@ -1,0 +1,155 @@
+namespace q4moe_gpu
+
+priv fn wide_shape(tokens: u64) -> Shape {
+    Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens }
+}
+
+test "buffers for wide calls share memory and narrow calls keep theirs" {
+    let narrow = wide_shape(512)
+    let wide = wide_shape(1024)
+    // Doubling every buffer and adding the scratch would take 80 MB more.
+    let more = work_bytes(wide) + branch_bytes(wide) - work_bytes(narrow) - branch_bytes(narrow)
+    assert more > 30_000_000 && more < 38_000_000
+    assert packed(narrow) == 512 * 4 * 2048 && packed(wide) > packed(narrow)
+    assert !branch_inside(narrow) && branch_inside(wide)
+    // Experts too narrow to hold a branch leave it a buffer of its own.
+    assert !branch_inside(Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 2, ff: 512, shared_ff: 512, tokens: 1024 })
+}
+
+priv fn equal_bits(what: str, got: [f32], want: [f32]) needs { std.sys.Stdio } {
+    assert got.len() == want.len()
+    let other: u64 = 0
+    let apart: f32 = 0.0
+    for i in 0..got.len() {
+        assert got[i].is_finite()
+        if got[i].to_bits() != want[i].to_bits() { other += 1 }
+        apart = std.f32.max(apart, (got[i] - want[i]).abs())
+    }
+    std.sys.Stdio.eprintln("wide step, $what: $other of ${got.len()} values differ, by $apart at most")
+    assert other == 0
+}
+
+/// The driver's int8 codes of `x`, and the size of a step: each 32 values over their largest, in 127 steps.
+priv fn int8_codes(x: [f32]) -> (Vec<i32>, Vec<f32>) {
+    let codes: Vec<i32> = Vec.with_capacity(x.len())
+    let steps: Vec<f32> = Vec.with_capacity(x.len() / 32)
+    for b in 0..x.len() / 32 {
+        let most = 0.0f32
+        for i in 0..32 { most = std.num.max(most, x[b * 32 + i].abs()) }
+        let inverse = 127.0f32 / most
+        steps.push(if most == 0.0 { 0.0 } else { 1.0 / inverse })
+        for i in 0..32 { codes.push(if most == 0.0 { 0 } else { (x[b * 32 + i] * inverse).round().to_i32() }) }
+    }
+    (codes, steps)
+}
+
+/// A joined call against two narrow ones. The shared expert's gate and up sum in another order, so
+/// a hidden value near the border of two int8 steps may land on the other one. That moves a down
+/// row by the step times its weight there; nothing else may move a value by more than 1e-6 of the
+/// largest. `weights[j * d + r]` is down row `r`'s weight for hidden value `j`.
+priv fn joined_bits(got: [f32], want: [f32], hidden: [f32], before: [f32], weights: [f32], d: u64) needs { std.sys.Stdio } {
+    let ff = weights.len() / d
+    let moved = apart(hidden, before)
+    let (codes, _) = int8_codes(hidden)
+    let (old, steps) = int8_codes(before)
+    let most: f32 = 0.0
+    for v in want { most = std.num.max(most, v.abs()) }
+    let flips: u64 = 0
+    let calm: f32 = 0.0
+    let jumped: f32 = 0.0
+    for t in 0..want.len() / d {
+        let due = Vec.filled(d, 0.0f32)
+        let any = false
+        for j in 0..ff {
+            let i = t * ff + j
+            if codes[i] == old[i] { continue }
+            any = true
+            flips += 1
+            let size = (codes[i] - old[i]).abs().to_f32() * steps[i / 32]
+            for r in 0..d { due[r] += size * weights[j * d + r].abs() }
+        }
+        for r in 0..d {
+            assert got[t * d + r].is_finite()
+            let gap = (got[t * d + r] - want[t * d + r]).abs()
+            assert gap <= due[r] + 1.0e-6 * most
+            if any { jumped = std.num.max(jumped, gap) } else { calm = std.num.max(calm, gap) }
+        }
+    }
+    std.sys.Stdio.eprintln("wide step, experts: hidden apart by $moved, $flips int8 values took another step; rows apart by ${calm / most} without one, ${jumped / most} with one")
+    // A fault where the driver joins a product's pieces would show here first.
+    assert most > 0.0 && moved < 1.0e-6
+}
+
+priv fn wide_run(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let seed: u64 = 1024
+    let d: u64 = 2048
+    let narrow = Work.new(mut s, wide_shape(512), true)?
+    let before = s.used()
+    let wide = Work.new(mut s, wide_shape(1024), true)?
+    let branch = wide.branch(mut s)?
+    assert s.used() - before <= work_bytes(wide.shape) + branch_bytes(wide.shape)
+    let x = floats(mut s, random_floats(1024 * d, mut seed))?
+    let out = s.alloc_f32(1024 * d)?
+    let m = Moe {
+        router: dense(mut s, 256, d, 12)?, shared_router: dense(mut s, 1, d, 33)?,
+        gate: bank(mut s, 12, 256 * 512, d, mut seed)?, up: bank(mut s, 12, 256 * 512, d, mut seed)?, down: bank(mut s, 13, 256 * d, 512, mut seed)?,
+        shared_gate: bank(mut s, 8, 512, d, mut seed)?, shared_up: bank(mut s, 8, 512, d, mut seed)?, shared_down: bank(mut s, 8, d, 512, mut seed)?,
+    }
+    assert joins(s, wide, m, 1024) && !joins(s, narrow, m, 1024)
+    let want: Vec<f32> = []
+    let rows: Vec<f32> = []
+    let shares: Vec<f32> = []
+    let gates: Vec<f32> = []
+    let before: Vec<f32> = []
+    for half in 0..2 {
+        moe(mut s, narrow, m, x.slice(half * 512 * d, 512 * d)?, out, 512)?
+        for v in s.download(out.offset(), 512 * d)? { want.push(v) }
+        for v in s.download(narrow.y.offset(), 512 * 8 * d)? { rows.push(v) }
+        for v in s.download(narrow.weights.offset(), 512 * 8)? { shares.push(v) }
+        for v in s.download(narrow.shared_gate.offset(), 512)? { gates.push(v) }
+        for v in s.download(narrow.shared_a.offset(), 512 * 512)? { before.push(v) }
+    }
+    // Poison what the wide call writes, then let the result land in the experts' own buffer.
+    s.upload(branch.offset(), Vec.filled(1024 * d, -112.0f32))?
+    s.upload(wide.y.offset(), Vec.filled(1024 * 8 * d, -112.0f32))?
+    moe(mut s, wide, m, x, branch, 1024)?
+    equal_bits("routed rows", s.download(wide.y.offset(), 1024 * 8 * d)?, rows)
+    equal_bits("expert weights", s.download(wide.weights.offset(), 1024 * 8)?, shares)
+    equal_bits("shared gate", s.download(wide.shared_gate.offset(), 1024)?, gates)
+    let got = s.download(branch.offset(), 1024 * d)?
+    let hidden = s.download(wide.shared_a.offset(), 1024 * 512)?
+    // One hidden value at a time reads out the down rows' weights.
+    let single = Vec.filled(512 * 512, 0.0f32)
+    for j in 0..512 { single[j * 513] = 1.0 }
+    s.batched_rows(m.shared_down, floats(mut s, single)?, out, 0, d, 512, 0, 0, .None, .Warp)?
+    joined_bits(got, want, hidden, before, s.download(out.offset(), 512 * d)?, d)
+    // The mixers' buffers inside `y` give what buffers of their own give.
+    let wider = floats(mut s, random_floats(512 * 4 * d, mut seed))?
+    let mixer = Mixer { norm: floats(mut s, Vec.filled(4 * d, 1.0f32))?, down: dense(mut s, 260, 4 * d, 5)?, up: dense(mut s, 4 * d, 256, 7)? }
+    let logits = s.alloc_f32(512 * 4)?
+    mix(mut s, narrow, mixer, wider, out, logits, 512)?
+    let mean = s.download(out.offset(), 512 * d)?
+    let gains = s.download(logits.offset(), 512 * 4)?
+    mix(mut s, wide, mixer, wider, out, logits, 512)?
+    equal_bits("mixer mean", s.download(out.offset(), 512 * d)?, mean)
+    equal_bits("mixer logits", s.download(logits.offset(), 512 * 4)?, gains)
+    // Exact experts and the mixers refuse what they cannot take at once.
+    wide.fast = false
+    let exact: Result<(), eng_gpu.Error> = try moe(mut s, wide, m, x, branch, 1024)
+    assert exact.is_err()
+    let mixed: Result<(), eng_gpu.Error> = try mix(mut s, wide, mixer, x, out, logits, 513)
+    assert mixed.is_err()
+}
+
+test "GPU a wide expert call equals two narrow ones up to int8 steps, in shared buffers" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.r#test.skip("requires a reserved GPU slot")
+            return
+        }
+        let s = eng_gpu.new_session(1536 * 1024 * 1024)?
+        let result: Result<(), eng_gpu.Error> = try wide_run(mut s)
+        s.close()?
+        result?
+    }
+}

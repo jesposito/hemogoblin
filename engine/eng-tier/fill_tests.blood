@@ -1,0 +1,64 @@
+namespace tier
+
+test "filling goes in steps, survives fetches in between, and goes on after the tier grows" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let size = slot_bytes(UP, DOWN)
+        let more = Mem.alloc(BLOCK, 4 * size)
+        defer { Mem.free(more) }
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            // Popularity order 11, 10, 9, ...
+            let ranked: Vec<Want> = []
+            for i in 0..EXPERTS { ranked.push(want(EXPERTS - 1 - i)) }
+            let f = Filler.new(move ranked)
+            assert f.step(mut t, 2, 2)? == .More
+            assert t.slots() == 2 && t.reads == 0
+            // A request cuts in and brings an expert of its own.
+            let own = t.fetch([want(0), want(11)], 2)?
+            assert !own[0].hit && own[1].hit && same(data, want(0), own[0]) && same(data, want(11), own[1])
+            assert f.step(mut t, 2, 2)? == .More && t.slots() == 1
+            // 11, 10 and 9 are kept and the request's own expert has the last slot.
+            assert f.step(mut t, 2, 2)? == .Full
+            assert t.fetch([want(0)], 1)?[0].hit
+            t.grow(more, 4 * size)?
+            let steps: u64 = 0
+            while f.step(mut t, 2, 2)? == .More { steps += 1 }
+            assert steps == 3 && t.slots() == 2
+            for e in [11u64, 10, 9, 8, 7, 6, 5, 0] {
+                let g = t.fetch([want(e)], 1)?[0]
+                assert g.hit && same(data, want(e), g)
+            }
+        })?
+    }
+}
+
+test "filling ends when the ranking does" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(8, |mut t: HostTier, _data: [u8]| {
+            let f = Filler.new([want(3), want(4)])
+            assert f.step(mut t, 5, 2)? == .More && f.step(mut t, 5, 2)? == .Done
+            assert t.slots() == 6 && t.fetch([want(4)], 1)?[0].hit
+            let none: Result<Step, Error> = try f.step(mut t, 0, 1)
+            assert none is .Err(_)
+        })?
+    }
+}
+
+test "a tier told not to count forgets what it counted, and a filling goes on" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            let _ = t.fetch([want(5)], 1)?
+            assert t.asked() == [(5, 1)]
+            let f = Filler.new([want(1), want(2), want(3)])
+            assert f.step(mut t, 1, 1)? is .More
+            t.track_asked(false)
+            assert t.asked().is_empty()
+            assert f.step(mut t, 1, 1)? is .More
+            let got = t.fetch([want(1), want(2), want(7)], 1)?
+            assert got[0].hit && got[1].hit && !got[2].hit && same(data, want(7), got[2])
+            assert t.asked().is_empty() && t.hits == 2 && t.reads == 2
+            t.track_asked(true)
+            let _ = t.fetch([want(1)], 1)?
+            assert t.asked() == [(1, 1)]
+        })?
+    }
+}

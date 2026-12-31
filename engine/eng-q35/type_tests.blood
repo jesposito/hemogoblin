@@ -1,0 +1,32 @@
+namespace q35
+
+/// models/ref-qwen35/types holds one small file for each packed type, which every matrix but the
+/// embedding and the head uses, and llama.cpp's rows for it.
+priv const TYPES: [str; 8] = ["Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "IQ3_S", "IQ4_XS"]
+
+test "every matrix type gives llama.cpp's bits, a token a call and in one call" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let root = "${std.sys.Env.var("Q35_REF") ?? "../models/ref-qwen35"}/types"
+        if !std.sys.Fs.exists(root)? { std.test.skip("reference files are absent"); return }
+        let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209, 11, 48, 85, 122]
+        let wrong: u64 = 0
+        for kind in TYPES {
+            let file = weights.open("$root/$kind.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file, .Ggml)?
+            let v = m.config.vocab
+            for name in ["step", "prefill"] {
+                let want = tap("$root/$kind/$name.f32")?
+                let st = State.new(m)?
+                let y: Vec<f32> = []
+                if name == "prefill" { y = m.eval(mut st, ids, 2)? } else { for id in ids { y = m.eval(mut st, [id], 2)? } }
+                for i in 0..4 {
+                    let row = want.view_of()[i * v..(i + 1) * v]
+                    if !row_bits("$kind $name", i, y, row) { wrong += 1 }
+                    if i < 3 { y = m.eval(mut st, [forward.greedy(row)], 2)? }
+                }
+            }
+        }
+        assert wrong == 0
+    }
+}

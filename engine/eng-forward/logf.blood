@@ -1,0 +1,44 @@
+// Single-precision natural logarithm, ported from Arm Optimized Routines
+// (https://github.com/ARM-software/optimized-routines, commit
+// bf55a9a4002b30ff1b74ecfd13133704c72cda58: math/scalar/ha/logf.c and
+// math/scalar/ha/logf_data.c).
+// Copyright (c) 2017-2026, Arm Limited.
+// SPDX-License-Identifier: MIT OR Apache-2.0 WITH LLVM-exception
+// Used here under the MIT licence: see LICENSE.arm-optimized-routines in this directory.
+namespace forward
+
+/// `1 / c` and `ln c` for a `c` near the middle of each sixteenth.
+priv const LOG_TAB: [(u64, u64); 16] = [
+    (0x3ff661ec79f8f3be, 0xbfd57bf7808caade),
+    (0x3ff571ed4aaf883d, 0xbfd2bef0a7c06ddb),
+    (0x3ff49539f0f010b0, 0xbfd01eae7f513a67),
+    (0x3ff3c995b0b80385, 0xbfcb31d8a68224e9),
+    (0x3ff30d190c8864a5, 0xbfc6574f0ac07758),
+    (0x3ff25e227b0b8ea0, 0xbfc1aa2bc79c8100),
+    (0x3ff1bb4a4a1a343f, 0xbfba4e76ce8c0e5e),
+    (0x3ff12358f08ae5ba, 0xbfb1973c5a611ccc),
+    (0x3ff0953f419900a7, 0xbfa252f438e10c1e),
+    (0x3ff0000000000000, 0x0000000000000000),
+    (0x3fee608cfd9a47ac, 0x3faaa5aa5df25984),
+    (0x3feca4b31f026aa0, 0x3fbc5e53aa362eb4),
+    (0x3feb2036576afce6, 0x3fc526e57720db08),
+    (0x3fe9c2d163a1aa2d, 0x3fcbc2860d224770),
+    (0x3fe886e6037841ed, 0x3fd1058bc8a07ee1),
+    (0x3fe767dcf5534862, 0x3fd4043057b6ee09),
+]
+
+/// `ln x` with the bits of Arm's `logf`, for finite `x` of at least 1.
+pub fn log_arm(x: f32) -> f32 requires x >= 1.0 && x <= std.f32.MAX {
+    let ix = x.to_bits()
+    let tmp = ix.wrapping_sub(0x3f330000)
+    let (inverse, log) = LOG_TAB[((tmp >> 19) % 16).to_u64()]
+    let top = tmp & 0xff800000
+    let k = (top >> 23).to_f64()
+    let z = std.f32.from_bits(ix.wrapping_sub(top)).to_f64()
+    let r = z * std.f64.from_bits(inverse) - 1.0f64
+    let y0 = std.f64.from_bits(log) + k * std.f64.from_bits(0x3fe62e42fefa39ef)
+    let r2 = r * r
+    let y = std.f64.from_bits(0x3fd5575b0be00b6a) * r + std.f64.from_bits(0xbfdffffef20a4123)
+    y = std.f64.from_bits(0xbfd00ea348b88334) * r2 + y
+    (y * r2 + (y0 + r)).to_f32()
+}

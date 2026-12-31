@@ -1,0 +1,64 @@
+namespace eng_tokens
+
+// `texts.bin` holds a length and the bytes per text, `ids.u32` llama.cpp 4066b9d's count and ids.
+test "Muse Glimmer's vocabulary splits text as llama.cpp does" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let .Some(dir) = model_file("ref-muse/ids.u32") else {
+            std.test.skip("models/ref-muse/ids.u32 is absent")
+            return
+        }
+        let root = dir[0..dir.len() - "/ids.u32".len()]
+        let vocab = std.sys.Fs.read("$root/vocab.gguf")?
+        let tokenizer = Tokenizer.from_gguf(vocab)?
+        let texts = std.sys.Fs.read("$root/texts.bin")?
+        let want = std.sys.Fs.read(dir)?
+        let at: u64 = 0
+        let w: u64 = 0
+        let bad: u64 = 0
+        let n: u64 = 0
+        while at < texts.len() {
+            let size = std.bytes.load_u32_le(texts, at).to_u64()
+            let text = std.text.from_utf8_lossy(texts[at + 4..at + 4 + size])
+            at += 4 + size
+            let count = std.bytes.load_u32_le(want, w).to_u64()
+            let ids: Vec<u32> = []
+            for i in 0..count { ids.push(std.bytes.load_u32_le(want, w + 4 + 4 * i)) }
+            w += 4 + 4 * count
+            if tokenizer.encode(text, EncodeOptions { add_special: false, parse_special: false }) != ids { bad += 1; std.sys.Stdio.eprintln("text $n differs") }
+            n += 1
+        }
+        assert n == 76 && w == want.len() && bad == 0
+    }
+}
+
+priv fn cases_list(v: std.json.Value, key: str) -> Vec<std.json.Value> { nano_list(v.get(key) ?? std.json.Value.Null) }
+
+// `cases.json` holds Jinja's own output with a clock at 2027-01-01 09:05:07.
+test "Muse Glimmer's chat template renders as in Jinja" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let .Some(path) = model_file("ref-muse/cases.json") else {
+            std.test.skip("models/ref-muse/cases.json is absent")
+            return
+        }
+        let root = path[0..path.len() - "/cases.json".len()]
+        let template = std.sys.Fs.read_text("$root/template.jinja")?
+        let now = std.time.at_offset(std.time.Timestamp { ns: 1798794307000000000 }, 0)
+        let cases = nano_list(std.json.Value.parse(std.sys.Fs.read_text(path)?)?)
+        let bad: u64 = 0
+        for c in cases {
+            let messages: Vec<Message> = []
+            for m in cases_list(c, "messages") {
+                let calls = cases_list(m, "tool_calls")
+                let content = m.get("content")?
+                messages.push(Message {
+                    role: nano_text(m.get("role")?), content: nano_text(content), content_value: .Some(content),
+                    reasoning_content: try m.get("reasoning_content"), tool_calls: if calls.is_empty() { .None } else { .Some(calls) },
+                    tool_call_id: (m.get("tool_call_id") ?? std.json.Value.Null).as_str(),
+                })
+            }
+            let got = render_chat(template, messages, ChatOptions { bos_token: "<bos>", eos_token: "<eos>", add_generation_prompt: true, tools: cases_list(c, "tools"), now: .Some(now) })?
+            if got != nano_text(c.get("text")?) { bad += 1; std.sys.Stdio.eprintln("${nano_text(c.get("name")?)} differs") }
+        }
+        assert cases.len() == 33 && bad == 0
+    }
+}

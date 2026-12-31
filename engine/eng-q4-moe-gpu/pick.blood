@@ -1,0 +1,63 @@
+/// The expert choice and the weighted sum for decoders whose sizes are not Qwen4's.
+namespace q4moe_gpu
+
+pub struct Pick {
+    priv choose: eng_gpu.Kernel,
+    priv sum: eng_gpu.Kernel,
+    priv tile: eng_gpu.Kernel,
+    priv tile_sum: eng_gpu.Kernel,
+}
+
+pub fn Pick.new(mut s: eng_gpu.Session) -> Pick needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(q4moe_ptx())?
+    let router = s.load_module(router_ptx())?
+    Pick {
+        choose: s.lookup(module, c"moe_pick")?, sum: s.lookup(module, c"group_sum")?,
+        tile: s.lookup(router, c"router_tile")?, tile_sum: s.lookup(router, c"router_sum")?,
+    }
+}
+
+/// The pieces a row of `k` values is cut into: the fewest equal ones of whole 16s, up to 768 values.
+priv fn router_pieces(k: u64) -> Option<u64> {
+    if k == 0 || k % 16 != 0 { return .None }
+    let pieces = (k + 767) / 768
+    while k / 16 % pieces != 0 { pieces += 1 }
+    .Some(pieces)
+}
+
+/// Fast mode's router for a prompt: the F32 rows of `m` times each token's `x`, with both factors
+/// rounded to TF32. `scratch` holds the pieces of the sums. False leaves `y` untouched, for shapes
+/// the tile does not take and calls too short to gain from it.
+pub fn Pick.router(p: Pick, mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>,
+    scratch: eng_gpu.DevicePtr<f32>, tokens: u64) -> bool needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let .Some(pieces) = router_pieces(m.k) else { return false }
+    let count = tokens * m.rows
+    if tokens < ROUTER_LEAST || m.kind != 0 || m.rows == 0 || m.rows % 64 != 0 || m.data.offset() % 16 != 0 || x.offset() % 16 != 0 || scratch.len() < pieces * count { return false }
+    if !s.owns(m.data) || !s.owns(x) || m.data.len() < 4 * m.rows * m.k || x.len() < tokens * m.k || y.len() < count { fail eng_gpu.Error { message: "invalid router buffers" } }
+    s.dispatch(p.tile, [m.data.arg(), x.arg(), scratch.arg(), value(m.rows), value(m.k), value(tokens), value(m.k / pieces)],
+        pieces * (m.rows / 64) * ((tokens + 63) / 64) * 128)?
+    s.dispatch(p.tile_sum, [scratch.arg(), y.arg(), value(count), value(pieces)], count)?
+    true
+}
+
+/// Turns `probs` (`experts` logits a token) into their softmax in place, and puts the `used`
+/// likeliest experts of each token in `ids` with their shares of the chosen probability in
+/// `weights`, likeliest first. A tie goes to the lower id. Takes at most 1,024 experts and 128 choices.
+pub fn Pick.route(p: Pick, mut s: eng_gpu.Session, probs: eng_gpu.DevicePtr<f32>, ids: eng_gpu.DevicePtr<u32>,
+    weights: eng_gpu.DevicePtr<f32>, experts: u64, used: u64, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if tokens == 0 || used == 0 || used > experts || used > 128 || experts > PICK_MOST || probs.len() < tokens * experts || ids.len() < tokens * used || weights.len() < tokens * used {
+        fail eng_gpu.Error { message: "invalid expert choice buffers" }
+    }
+    s.dispatch(p.choose, [probs.arg(), ids.arg(), weights.arg(), value(experts), value(used), value(tokens), real(MIN_SUM)], tokens * 128)?
+}
+
+/// `out = sum of weights * y + sigmoid(gate) * shared` for each token's `d` values, with one gate
+/// a token and `used` rows of `y` a token. With `used` 0 and `d` 1 it is `sigmoid(gate) * shared`
+/// value by value. `out` may be `shared`, but not `y`.
+pub fn Pick.weighted(p: Pick, mut s: eng_gpu.Session, y: eng_gpu.DevicePtr<f32>, shared: eng_gpu.DevicePtr<f32>, weights: eng_gpu.DevicePtr<f32>,
+    gate: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, d: u64, used: u64, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if tokens == 0 || d == 0 || y.len() < tokens * used * d || weights.len() < tokens * used || shared.len() < tokens * d || gate.len() < tokens || out.len() < tokens * d {
+        fail eng_gpu.Error { message: "invalid weighted sum buffers" }
+    }
+    s.dispatch(p.sum, [y.arg(), shared.arg(), weights.arg(), gate.arg(), out.arg(), value(d), value(used), value(tokens)], tokens * d)?
+}

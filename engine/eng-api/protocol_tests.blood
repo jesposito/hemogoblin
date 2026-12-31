@@ -199,8 +199,41 @@ test "timings are opt-in for whole replies and final OpenAI stream events" {
     let encoded = std.json.encode(u)
     assert encoded.contains("\"timings\":{\"device\":\"gpu\",\"resident_hit\":true,\"load_us\":12")
     assert encoded.contains("\"prompt_tokens_per_second\":40.5") && encoded.contains("\"decode_tokens_per_second\":12.5")
-    assert chat_sse("a", "b", 0, "", .Some(.Stop), .Some(u)).contains(encoded)
-    assert completion_sse("a", "b", 0, "", .Some(.Stop), .Some(u)).contains(encoded)
+    assert chat_sse("a", "b", 0, "", .Some(.Stop), .Some(u.clone())).contains(encoded)
+    assert completion_sse("a", "b", 0, "", .Some(.Stop), .Some(u.clone())).contains(encoded)
     assert std.json.decode<Usage>(encoded)? == u
     assert (try std.json.decode<Device>("\"disk\"")).is_err()
+}
+
+priv fn timing_sample() -> Timings {
+    Timings { device: .Gpu, resident_hit: true, load_us: 0, prompt_us: 1, first_sample_us: 2, first_decode_us: 3, prompt_tokens_per_second: 4.0, decode_tokens_per_second: 5.0 }
+}
+
+test "timing class is optional and accepts only exact, int8 or biased" {
+    let t = timing_sample()
+    assert !std.json.encode(t).contains("\"class\"")
+    for p in [Precision.Exact, Precision.Int8, Precision.Biased] {
+        t.class = .Some(p)
+        let encoded = std.json.encode(t)
+        assert encoded.contains("\"class\":") && std.json.decode<Timings>(encoded)? == t
+    }
+    assert (try std.json.decode<Precision>("\"unknown\"")).is_err()
+}
+
+test "timings distinguish a zero substitution count from an omitted count" {
+    let t = timing_sample()
+    assert !std.json.encode(t).contains("substituted_experts")
+    t.substituted_experts = .Some(0)
+    assert std.json.encode(t).contains("\"substituted_experts\":0")
+    t.substituted_experts = .Some(17)
+    assert std.json.decode<Timings>(std.json.encode(t))? == t
+}
+
+test "wall writing speed is optional and independent of model throughput" {
+    let t = timing_sample()
+    assert !std.json.encode(t).contains("write_tokens_per_second")
+    t.write_tokens_per_second = .Some(2.5)
+    let encoded = std.json.encode(t)
+    assert encoded.contains("\"write_tokens_per_second\":2.5") && std.json.decode<Timings>(encoded)? == t
+    assert t.decode_tokens_per_second == 5.0
 }

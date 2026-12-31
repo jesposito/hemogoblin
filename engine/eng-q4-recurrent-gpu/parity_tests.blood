@@ -61,6 +61,24 @@ priv struct Run {
     y: eng_gpu.DevicePtr<f32>,
 }
 
+// The device keeps Q and K histories separately for each value head.
+// Rebuild that layout directly from the three latest raw llama.cpp rows.
+priv fn state_gap(saved: [f32], history: [f32], matrix: [f32]) -> f32 {
+    assert saved.len() == 1600 && history.len() == 3*128 && matrix.len() == 1024
+    let peak = difference(saved[576..], matrix)
+    for h in 0u64..4u64 {
+        for part in 0u64..3u64 {
+            let src = if part == 2 { 64 + h*16 } else { part*32 + (h%2)*16 }
+            for t in 0u64..3u64 {
+                let first = (h*9 + part*3 + t)*16
+                let row = t*128 + src
+                peak = std.f32.max(peak, difference(saved[first..first+16], history[row..row+16]))
+            }
+        }
+    }
+    peak
+}
+
 priv fn check_slot(mut s: eng_gpu.Session, mut run: Run, model: weights.Model, w: Layer,
     dir: str, slot: u64, layer: u64)
     needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver }
@@ -92,7 +110,12 @@ priv fn check_slot(mut s: eng_gpu.Session, mut run: Run, model: weights.Model, w
     let pre = difference(batch, expected)
     let oracle = difference(batch, read_tap(prefill, "linear_attn_out", slot)?)
     let step: f32 = 0.0
-    let state_error: f32 = 0.0
+    let saved = run.cache.history.state.slice(slot * 1600, 1600)?
+    let batch_state = s.download(saved.offset(), 1600)?
+    assert run.cache.state(mut s, slot, 0)? == batch_state.view_of()[576..]
+    let raw = read_tap(prefill, "linear_attn_qkv_mixed", slot)?
+    let state_error = state_gap(batch_state, raw.view_of()[13*128..], read_tap(prefill, "new_state", slot)?)
+    let history = Vec.filled(3*128, 0.0f32)
     let one = Vec.filled(64, 0.0f32)
     for t in 0..16 {
         let path = "$dir/step/$t"
@@ -104,11 +127,16 @@ priv fn check_slot(mut s: eng_gpu.Session, mut run: Run, model: weights.Model, w
         let actual = s.download(run.y.offset(), 64)?
         step = std.f32.max(step, difference(actual, one))
         oracle = std.f32.max(oracle, difference(actual, read_tap(path, "linear_attn_out", slot)?))
-        let matrix = run.cache.history.state.slice((8 + slot) * 1600 + 576, 1024)?
-        state_error = std.f32.max(state_error, difference(s.download(matrix.offset(), 1024)?, read_tap(path, "new_state", slot)?))
+        let row = read_tap(path, "linear_attn_qkv_mixed", slot)?
+        assert row.len() == 128
+        for i in 0..256 { history[i] = history[i+128] }
+        for i in 0..128 { history[i+256] = row[i] }
+        let state = run.cache.history.state.slice((8 + slot) * 1600, 1600)?
+        state_error = std.f32.max(state_error, state_gap(s.download(state.offset(), 1600)?, history, read_tap(path, "new_state", slot)?))
     }
     // Replay the *same* prefill inputs token by token after a single-slot reset.
     run.cache.reset(slot, 0)?
+    assert run.cache.state(mut s, slot, 0)?.len() == 0
     s.upload(run.x.offset(), x)?
     for t in 0..16 {
         let src = run.x.slice(t * 64, 64)?
@@ -116,6 +144,7 @@ priv fn check_slot(mut s: eng_gpu.Session, mut run: Run, model: weights.Model, w
         run.cache.eval(mut s, slot, 0, w, src, dst, 1)?
     }
     assert s.download(run.y.offset(), x.len())? == batch
+    assert s.download(saved.offset(), 1600)? == batch_state
     std.sys.Stdio.eprintln("$dir slot $slot CPU prefill $pre step $step llama.cpp output $oracle state $state_error")
 }
 
@@ -177,7 +206,7 @@ test "resident delta matches CPU and llama.cpp on plain and repeated slots" {
             std.test.skip("HEMO_GPU_TEST is not 1")
             return
         }
-        let root = std.sys.Env.var("RECURRENT_REF") ?? "../models/ref-qwen4"
+        let root = std.sys.Env.var("RECURRENT_REF") ?? (std.sys.Env.var("QWEN4_REF") ?? "../models/ref-qwen4")
         let s = eng_gpu.new_session(8 * 1024 * 1024)?
         defer { assert (try s.close()) is .Ok(_) }
         oracle(mut s, root)?

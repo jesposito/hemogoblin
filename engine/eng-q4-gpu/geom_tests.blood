@@ -5,10 +5,13 @@
 namespace q4_gpu
 
 /// 2105 tokens in llama.cpp's batches, every row of logits.
-priv fn long_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32], dir: str)
+priv fn long_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32], dir: str, format: CacheFormat)
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
     let g = upload(mut s, m, first, 128)?
-    let st = State.new(mut s, g, m, g.slots(), tokens.len() + 8)?
+    let base = s.used()
+    let st = State.new(mut s, g, m, g.slots(), tokens.len(), format)?
+    let bound = state_bytes(m, 128, g.slots(), tokens.len(), format)? + q4_ple_gpu.state_bytes(m.embed)?
+    assert s.used() - base <= bound
     let want = floats_at("$dir/long/prefill/logits.f32")?
     assert want.len() == tokens.len() * g.vocab
     let most: f32 = 0.0
@@ -18,7 +21,9 @@ priv fn long_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32]
     let at: u64 = 0
     let began = std.perf.now_ns()
     while at < tokens.len() {
-        let n = std.num.min(128, tokens.len() - at)
+        // Finish with one decode call, after the pool budget has been crossed.
+        let left = tokens.len() - at
+        let n = if left == 1 { 1u64 } else { std.num.min(128, left - 1) }
         let batch = tokens[at..at + n]
         g.start(mut s, batch)?
         for i in 0..g.layers { g.block(mut s, m, mut st, i, i, batch, 2)? }
@@ -26,7 +31,11 @@ priv fn long_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32]
         let got = s.download(g.scores.offset(), n * g.vocab)?
         for t in 0..n {
             let row: f32 = 0.0
-            for i in 0..g.vocab { row = std.f32.max(row, (got[t * g.vocab + i] - want[(at + t) * g.vocab + i]).abs()) }
+            for i in 0..g.vocab {
+                let d = (got[t * g.vocab + i] - want[(at + t) * g.vocab + i]).abs()
+                assert d.is_finite()
+                row = std.f32.max(row, d)
+            }
             if row > TOL && first_over.is_none() { first_over = .Some(at + t) }
             if row > most {
                 most = row
@@ -37,12 +46,12 @@ priv fn long_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32]
         at += n
     }
     let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
-    std.sys.Stdio.eprintln("geom long: ${tokens.len()} tokens, all logits max abs diff $most, largest at token $worst, first token over the bar ${first_over ?? tokens.len()}, $wrong rows with another argmax, $took s, ${s.used()} arena bytes")
+    std.sys.Stdio.eprintln("geom long $format, ${tokens.len()} tokens, all logits max abs diff $most, largest at token $worst, first token over the bar ${first_over ?? tokens.len()}, $wrong rows with another argmax, $took s, ${s.used()} arena bytes")
     assert most <= TOL
     assert wrong == 0
 }
 
-priv fn geom_long(r: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+priv fn geom_long(r: str, oracle_dir: str, format: CacheFormat) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
     let file = weights.open("$r/tiny.gguf")?
     defer { file.close() ?? () }
@@ -50,7 +59,7 @@ priv fn geom_long(r: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sy
     let tokens = ids("$r/long.txt")?
     let s = eng_gpu.new_session(arena())?
     let result: Result<(), eng_gpu.Error> = try {
-        long_run(mut s, m, file.bytes(), tokens, r) catch {
+        long_run(mut s, m, file.bytes(), tokens, oracle_dir, format) catch {
             eng_gpu.Error { message } => fail eng_gpu.Error { message },
             _ => fail eng_gpu.Error { message: "a dump file is missing" },
         }
@@ -70,7 +79,10 @@ priv fn geom() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs,
     let r = "${std.sys.Env.var("QWEN4_REF") ?? local}/geom"
     oracle(r, r)?
     for passes in [2u32, 3] { looped(r, r, passes)? }
-    geom_long(r)?
+    geom_long(r, r, .F32)?
+    if std.sys.Env.var("QWEN4_HALF") is .Some(other) {
+        geom_long(r, "$other/geom", .F16)?
+    }
 }
 
 test "GPU Qwen4Exp at real widths: plain, looped and 2105 tokens equal llama.cpp's to 1e-4" {

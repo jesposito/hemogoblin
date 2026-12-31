@@ -1,0 +1,496 @@
+namespace tier
+
+pub shareable extern service Disk {
+    priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn pread(fd: i32, address: u64, count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    priv fn preadv2(fd: i32, @ptr parts: [u64], count: i32, offset: i64, flags: i32) -> i64 fails { std.os.Errno } = "preadv2";
+    priv fn cachestat(number: i64, fd: i64, @ptr range: [u64], @ptr mut found: [u64], flags: i64) -> i64 fails { std.os.Errno } = "syscall";
+    priv fn close(fd: i32) -> i32 = "close";
+}
+
+// ponytail: Linux x86-64 value, as in the loader; aarch64 uses 65536.
+priv const O_DIRECT: i32 = 16384
+priv const BLOCK: u64 = 4096
+/// Do not wait for the drive.
+priv const RWF_NOWAIT: i32 = 8
+/// Linux 6.5 and later, the same number on x86-64 and aarch64.
+priv const CACHESTAT: i64 = 451
+priv const NONE: u32 = 0xffffffff
+
+pub struct Error { pub message: str }
+
+/// One expert: `key` names it (below the `keys` given to `open`); the two ranges are file offsets.
+@derive(Copy)
+pub struct Want { pub key: u64, pub up_offset: u64, pub up_len: u64, pub down_offset: u64, pub down_len: u64 }
+
+/// Where a wanted expert's two ranges are in the region, until the next `fetch`.
+@derive(Copy)
+pub struct Got { pub up: u64, pub down: u64, pub hit: bool }
+
+@derive(Copy)
+priv struct Job { address: u64, offset: u64, len: u64, need: u64, part: u64 = 0 }
+
+/// Bytes a range takes in a slot: read from the block boundary below it to the one above.
+priv fn room(offset: u64, len: u64) -> u64 { (offset % BLOCK + len + BLOCK - 1) / BLOCK * BLOCK }
+
+/// A slot size that holds any expert with ranges of these lengths, wherever they start.
+pub fn slot_bytes(up_len: u64, down_len: u64) -> u64 { room(BLOCK - 1, up_len) + room(BLOCK - 1, down_len) }
+
+pub struct HostTier {
+    priv fd: i32,
+    /// The same file opened without direct I/O, for reads the page cache can serve.
+    priv buffered: i32,
+    priv slot_bytes: u64,
+    priv index: Vec<u32>,
+    priv at: Vec<u64> = Vec.new<u64>(),
+    priv held: Vec<u32> = Vec.new<u32>(),
+    /// How often `fetch` was asked for each key.
+    priv asked: Vec<u32>,
+    priv ups: Vec<u64> = Vec.new<u64>(),
+    priv downs: Vec<u64> = Vec.new<u64>(),
+    priv stamp: Vec<u64> = Vec.new<u64>(),
+    priv newer: Vec<u32> = Vec.new<u32>(),
+    priv older: Vec<u32> = Vec.new<u32>(),
+    /// Slots `keep` took out of the order of use.
+    priv kept: Vec<bool> = Vec.new<bool>(),
+    priv loose: u64 = 0,
+    priv newest: u32 = NONE,
+    priv oldest: u32 = NONE,
+    priv clock: u64 = 0,
+    /// Whether `asked` counts. Hits and reads are totals and count either way.
+    priv track: bool = true,
+    /// Filling in the background: count nothing.
+    priv quiet: bool = false,
+    /// The most bytes one read asks for; a longer range is read in pieces, by several tasks at
+    /// once. A multiple of 4096.
+    pub split: u64 = 2097152,
+    /// Take what the page cache holds before reading the drive. Changes timing only.
+    pub peek: bool = true,
+    /// The call number asked with; a test puts one here that no kernel has.
+    priv ask: i64 = CACHESTAT,
+    /// Why the system would not say what is cached, once it has refused; 0 before.
+    priv refused: i32 = 0,
+    priv told: bool = false,
+    /// Bytes the page cache served.
+    pub cached: u64 = 0,
+    pub hits: u64 = 0,
+    pub reads: u64 = 0,
+}
+
+/// A tier over `bytes` of memory at `base` (block aligned, owned by the caller for the tier's
+/// life), cut into slots of `slot_bytes`, for keys below `keys`, reading `path` directly.
+pub fn HostTier.open(path: str, base: u64, bytes: u64, slot_bytes: u64, keys: u64) -> HostTier needs { Disk } fails { Error } {
+    if base % BLOCK != 0 || slot_bytes == 0 || slot_bytes % BLOCK != 0 || bytes < slot_bytes || keys >= NONE.to_u64() {
+        fail Error { message: "tier needs a block-aligned region of at least one block-aligned slot" }
+    }
+    let cpath = std.bytes.Bytes.new()
+    cpath.push_str(path)
+    cpath.push_byte(0)
+    let fd = Disk.open(cpath.view_of(), std.os.O_RDONLY | std.os.O_CLOEXEC | O_DIRECT, 0u32) catch {
+        std.os.Errno { code } => fail Error { message: "could not open $path: ${std.os.Errno { code }.name()}" }
+    }
+    let buffered = Disk.open(cpath.view_of(), std.os.O_RDONLY | std.os.O_CLOEXEC, 0u32) catch {
+        std.os.Errno { code } => {
+            let _ = Disk.close(fd)
+            fail Error { message: "could not open $path: ${std.os.Errno { code }.name()}" }
+        }
+    }
+    let t = HostTier { fd, buffered, slot_bytes, index: Vec.filled(keys, NONE), asked: Vec.filled(keys, 0u32) }
+    t.add(base, bytes / slot_bytes)
+    t
+}
+
+/// Adds the slots that fit in `bytes` more memory at `base`, under the same terms as `open`'s
+/// region. They are used before any held expert is pushed out.
+pub fn HostTier.grow(mut t: HostTier, base: u64, bytes: u64) fails { Error } {
+    if base % BLOCK != 0 || bytes < t.slot_bytes { fail Error { message: "tier can only grow by a block-aligned region of at least one slot" } }
+    t.add(base, bytes / t.slot_bytes)
+}
+
+priv fn HostTier.add(mut t: HostTier, base: u64, n: u64) {
+    for i in 0..n {
+        let s = t.at.len().to_u32()
+        t.at.push(base + i * t.slot_bytes)
+        t.held.push(NONE)
+        t.ups.push(0)
+        t.downs.push(0)
+        t.stamp.push(0)
+        t.newer.push(NONE)
+        t.older.push(NONE)
+        t.kept.push(false)
+        t.loose += 1
+        t.back(s)
+    }
+}
+
+/// Reads `wants` as `fetch` does and keeps them until `loosen` or until the tier closes. At least one slot must
+/// stay for the rest. Counts neither hits nor reads. Do not call between a `fetch` and the
+/// last use of its addresses.
+pub fn HostTier.keep(mut t: HostTier, wants: [Want], workers: u64) needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if wants.len() >= t.loose { fail Error { message: "keeping ${wants.len()} experts would leave no slot for others (${t.loose} left)" } }
+    t.fill(wants, workers)?
+    for w in wants {
+        let s = t.index[w.key]
+        if !t.kept[s.to_u64()] {
+            t.unlink(s)
+            t.kept[s.to_u64()] = true
+            t.loose -= 1
+        }
+    }
+}
+
+/// Puts every slot `keep` took back into the order of use, as the most recent. The experts stay.
+/// For a new ranking: without it each one would keep its own on top of the last one's.
+pub fn HostTier.loosen(mut t: HostTier) {
+    for s in 0..t.kept.len() {
+        if !t.kept[s] { continue }
+        t.kept[s] = false
+        t.front(s.to_u32())
+        t.loose += 1
+    }
+}
+
+pub fn HostTier.close(t: HostTier) needs { Disk } {
+    let _ = Disk.close(t.fd)
+    let _ = Disk.close(t.buffered)
+}
+
+/// Slots that hold an expert, and all slots.
+pub fn HostTier.taken(t: HostTier) -> (u64, u64) {
+    let n: u64 = 0
+    for k in t.held { if k != NONE { n += 1 } }
+    (n, t.held.len())
+}
+
+/// The most different experts one `fetch` may want: every slot not taken by `keep`.
+pub fn HostTier.slots(t: HostTier) -> u64 { t.loose }
+
+priv fn HostTier.unlink(mut t: HostTier, s: u32) {
+    let (a, b) = (t.newer[s.to_u64()], t.older[s.to_u64()])
+    if a == NONE { t.newest = b } else { t.older[a.to_u64()] = b }
+    if b == NONE { t.oldest = a } else { t.newer[b.to_u64()] = a }
+}
+
+priv fn HostTier.front(mut t: HostTier, s: u32) {
+    t.newer[s.to_u64()] = NONE
+    t.older[s.to_u64()] = t.newest
+    if t.newest == NONE { t.oldest = s } else { t.newer[t.newest.to_u64()] = s }
+    t.newest = s
+}
+
+priv fn HostTier.back(mut t: HostTier, s: u32) {
+    t.newer[s.to_u64()] = t.oldest
+    t.older[s.to_u64()] = NONE
+    if t.oldest == NONE { t.newest = s } else { t.older[t.oldest.to_u64()] = s }
+    t.oldest = s
+}
+
+priv fn HostTier.touch(mut t: HostTier, s: u32) {
+    if !t.kept[s.to_u64()] {
+        t.unlink(s)
+        t.front(s)
+    }
+    t.stamp[s.to_u64()] = t.clock
+}
+
+priv fn HostTier.drop_slot(mut t: HostTier, s: u64) {
+    if t.held[s] != NONE { t.index[t.held[s].to_u64()] = NONE }
+    t.held[s] = NONE
+}
+
+/// Empties the slots a failed call filled and makes them the next to be reused.
+priv fn HostTier.undo(mut t: HostTier, filled: [u64]) {
+    for s in filled {
+        t.drop_slot(s)
+        t.unlink(s.to_u32())
+        t.back(s.to_u32())
+        t.stamp[s] = 0
+    }
+}
+
+/// Whether the page cache holds all of `j`. Asked first because even a read that may not wait
+/// makes the kernel start reading ahead, which competes with the direct reads. A refusal (an
+/// older kernel, a container that forbids the call) is left in `refused` and counts as no.
+priv fn in_cache(fd: i32, ask: i64, j: Job, refused: std.sync.Atomic<u64>) -> bool needs { Disk } {
+    if refused.load(.Relaxed) != 0 { return false }
+    let found: Vec<u64> = Vec.filled(5, 0u64)
+    match try Disk.cachestat(ask, fd.to_i64(), [j.offset, j.need], mut found, 0) {
+        .Ok(_) => found[0] >= (j.need + BLOCK - 1) / BLOCK,
+        .Err(e) => {
+            refused.store(e.code.to_u64(), .Relaxed)
+            false
+        },
+    }
+}
+
+/// Copies `j` out of the page cache and returns how many bytes came; fewer than needed when
+/// pages left it meanwhile, and the drive read follows.
+priv fn copied(fd: i32, j: Job) -> u64 needs { Disk } {
+    let got: u64 = 0
+    while got < j.need {
+        let n = (try Disk.preadv2(fd, [j.address + got, j.len - got], 1, (j.offset + got).to_i64(), RWF_NOWAIT)).ok() ?? 0
+        if n <= 0 { break }
+        got += n.to_u64()
+    }
+    got
+}
+
+/// Read until `need` bytes are in, of which the first `have` are. Returns 0 or an errno; a
+/// file that ends early is EIO.
+priv fn pull(fd: i32, j: Job, have: u64) -> i32 needs { Disk } {
+    if have >= j.need { return 0 }
+    let got = have / BLOCK * BLOCK
+    while got < j.need {
+        let n = try Disk.pread(fd, j.address + got, j.len - got, (j.offset + got).to_i64())
+        match n {
+            .Ok(k) => {
+                if k == 0 { return std.os.EIO }
+                got = got + k.to_u64()
+            },
+            .Err(e) => { if e.code != std.os.EINTR { return e.code } },
+        }
+    }
+    0
+}
+
+/// Queues the read of `len` bytes at file `offset` to `address`, in block-aligned pieces.
+priv fn queue(mut jobs: Vec<Job>, part: u64, address: u64, offset: u64, len: u64, split: u64) {
+    let below = offset % BLOCK
+    let whole = room(offset, len)
+    let at: u64 = 0
+    while at < whole {
+        let n = std.num.min(split, whole - at)
+        jobs.push(Job { address: address + at, offset: offset - below + at, len: n, need: std.num.min(n, below + len - at), part })
+        at += n
+    }
+}
+
+/// One call's reads, shared by the tasks that do them and the caller that waits for them.
+priv struct Run {
+    jobs: Vec<Job>,
+    fd: i32,
+    buffered: Option<i32>,
+    ask: i64,
+    next: std.sync.Atomic<u64>,
+    cached: std.sync.Atomic<u64>,
+    refused: std.sync.Atomic<u64>,
+    /// `part` of each finished job, or FAILED plus an errno. Holds them all, so sending never waits.
+    done: std.sync.Channel<u64>,
+}
+
+priv const FAILED: u64 = 1 << 32
+
+/// Takes jobs in order until none is left or one of its own has failed.
+priv fn work(r: Run) needs { Disk } {
+    while true {
+        let i = r.next.fetch_add(1, .Relaxed)
+        if i >= r.jobs.len() { return }
+        let j = r.jobs[i]
+        let have = if r.buffered is .Some(b) && in_cache(b, r.ask, j, r.refused) { copied(b, j) } else { 0 }
+        if have > 0 { let _ = r.cached.fetch_add(std.num.min(have, j.need), .Relaxed) }
+        let e = pull(r.fd, j, have)
+        let _ = r.done.send(if e == 0 { j.part } else { FAILED + e.to_u64() })
+        if e != 0 { return }
+    }
+}
+
+priv fn join_all(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+}
+
+priv fn release(move r: Run) {
+    let Run { done, .. } = move r
+    std.sync.Channel.release(move done)
+}
+
+/// Waits until every read of `part` is in. `left` counts what is still out for each part.
+priv fn await_part(r: Run, mut left: Vec<u64>, part: u64) fails { Error } {
+    while left[part] > 0 {
+        let .Ok(d) = try r.done.recv() else { fail Error { message: "tier reads stopped" } }
+        if d >= FAILED { fail Error { message: "tier read failed: ${std.os.Errno { code: (d - FAILED).to_i32() }.name()}" } }
+        left[d] -= 1
+    }
+}
+
+/// One `Got` per want, in order. Wants already held are touched; the others are read from the
+/// file straight into the least recently used slots not named in this call, over `workers`
+/// tasks. A failed call leaves none of its new experts in the tier.
+pub fn HostTier.fetch(mut t: HostTier, wants: [Want], workers: u64) -> Vec<Got> needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    let out: Vec<Got> = Vec.filled(wants.len(), Got { up: 0, down: 0, hit: false })
+    t.fetch_each<Error>(wants, workers) { i, g => out[i] = g }?
+    out
+}
+
+/// `fetch`, but hands each expert to `body(index in wants, where it is)` as soon as it is in
+/// memory, while later ones are still being read. `body` runs on the calling thread, once per
+/// want: the ones already held first, then the others, both in the order of `wants`. When a
+/// read or `body` fails, `body` is not called again, all reads have ended before this returns,
+/// and none of the call's new experts stays in the tier. Either way the bytes behind every `Got`
+/// handed over stay as they are until the next `fetch`, `fetch_each`, `keep` or `Filler.step`,
+/// or `close`.
+@inline
+pub fn HostTier.fetch_each<E>(mut t: HostTier, wants: [Want], workers: u64, body: (u64, Got) -> () from { body } fails E)
+    needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error, E } {
+    let plan = t.place(wants)?
+    let Plan { out, part, jobs, filled } = move plan
+    errdefer { t.undo(filled) }
+    let order: Vec<u64> = []
+    for i in 0..out.len() { if part[i] == HELD { order.push(i) } }
+    for i in 0..out.len() { if part[i] != HELD { order.push(i) } }
+    let left: Vec<u64> = Vec.filled(filled.len(), 0u64)
+    for j in jobs { left[j.part] += 1 }
+    // No task is started when everything is held already.
+    let n = std.num.min(std.num.max(1, workers), jobs.len())
+    let run = Run {
+        done: std.sync.Channel.new<u64>(std.num.max(1, jobs.len())),
+        jobs: move jobs, fd: t.fd, ask: t.ask,
+        buffered: if t.peek && t.refused == 0 { Option.Some(t.buffered) } else { Option.None },
+        next: std.sync.Atomic.new<u64>(0), cached: std.sync.Atomic.new<u64>(0), refused: std.sync.Atomic.new<u64>(0),
+    }
+    defer { release(move run) }
+    defer {
+        t.cached += run.cached.load(.Relaxed)
+        if t.refused == 0 { t.refused = run.refused.load(.Relaxed).to_i32() }
+    }
+    scope {
+        let readers: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { work(run) }
+            readers.push_linear(move task)
+        }
+        defer {
+            run.next.store(run.jobs.len(), .Relaxed)
+            join_all(move readers)
+        }
+        for i in order {
+            if part[i] != HELD { await_part(run, mut left, part[i])? }
+            body(i, out[i])?
+            if !t.quiet {
+                if out[i].hit { t.hits += 1 } else { t.reads += 1 }
+                if t.track { t.asked[wants[i].key] += 1 }
+            }
+        }
+    }
+}
+
+/// Overwrites the counts behind `asked` with zeros. The experts held stay: they are the model's
+/// own bytes.
+pub fn HostTier.wipe_asked(mut t: HostTier) { std.mem.volatile_zero_slice(mut t.asked) }
+
+/// Whether to count which experts are asked for; on at first. Off also zeroes what was counted.
+pub fn HostTier.track_asked(mut t: HostTier, on: bool) {
+    t.track = on
+    if !on { t.wipe_asked() }
+}
+
+priv fn HostTier.fill(mut t: HostTier, wants: [Want], workers: u64) needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    t.quiet = true
+    defer { t.quiet = false }
+    let _ = t.fetch(wants, workers)?
+}
+
+/// Something the log should say, handed out once: that this system does not tell what the page
+/// cache holds, so every expert is read from the drive.
+pub fn HostTier.notice(mut t: HostTier) -> Option<str> {
+    if t.refused == 0 || t.told { return .None }
+    t.told = true
+    .Some("cachestat refused (${std.os.Errno { code: t.refused }.name()}): the page cache is not used for missing experts, they are read from the drive")
+}
+
+/// (key, times asked for) of every expert `fetch` was asked for: what the card was missing,
+/// which is the ranking a `Filler` wants.
+pub fn HostTier.asked(t: HostTier) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for k in 0..t.asked.len() { if t.asked[k] > 0 { out.push((k, t.asked[k].to_u64())) } }
+    out
+}
+
+/// Where a call's wants go: `part[i]` is the place in `filled` of the slot want `i` is read
+/// into, or HELD.
+priv struct Plan { out: Vec<Got>, part: Vec<u64>, jobs: Vec<Job>, filled: Vec<u64> }
+
+priv const HELD: u64 = std.u64.MAX
+
+priv fn HostTier.place(mut t: HostTier, wants: [Want]) -> Plan fails { Error } {
+    if t.split == 0 || t.split % BLOCK != 0 { fail Error { message: "split must be a positive multiple of 4096" } }
+    t.clock += 1
+    for w in wants {
+        if w.key >= t.index.len() { fail Error { message: "tier key ${w.key} is out of range" } }
+        if room(w.up_offset, w.up_len) + room(w.down_offset, w.down_len) > t.slot_bytes {
+            fail Error { message: "expert ${w.key} does not fit a tier slot" }
+        }
+        if t.index[w.key] != NONE { t.touch(t.index[w.key]) }
+    }
+    let p = Plan { out: [], part: [], jobs: [], filled: [] }
+    for w in wants {
+        let hit = t.index[w.key] != NONE
+        if !hit {
+            let s = t.oldest
+            if s == NONE || t.stamp[s.to_u64()] == t.clock {
+                t.undo(p.filled)
+                fail Error { message: "one call wants more experts than the tier has slots (${t.loose})" }
+            }
+            t.drop_slot(s.to_u64())
+            t.touch(s)
+            let at = t.at[s.to_u64()]
+            let below = at + room(w.up_offset, w.up_len)
+            t.ups[s.to_u64()] = at + w.up_offset % BLOCK
+            t.downs[s.to_u64()] = below + w.down_offset % BLOCK
+            queue(mut p.jobs, p.filled.len(), at, w.up_offset, w.up_len, t.split)
+            queue(mut p.jobs, p.filled.len(), below, w.down_offset, w.down_len, t.split)
+            t.held[s.to_u64()] = w.key.to_u32()
+            t.index[w.key] = s
+            p.filled.push(s.to_u64())
+        }
+        let s = t.index[w.key].to_u64()
+        // A key wanted twice in one call waits for the same read.
+        let part = HELD
+        for k in 0..p.filled.len() { if p.filled[k] == s { part = k } }
+        p.out.push(Got { up: t.ups[s], down: t.downs[s], hit })
+        p.part.push(part)
+    }
+    p
+}
+
+/// Fills a tier with popular experts a little at a time, so that the caller can stop between
+/// any two steps: three quarters of the slots are kept for the most popular, the rest gets the
+/// next ones and then runs least recently used.
+pub struct Filler {
+    /// Most popular first.
+    priv ranked: Vec<Want>,
+    /// How many of `ranked`, from the front, are kept.
+    priv kept: u64 = 0,
+    /// The next of `ranked` to put in a slot that is not kept.
+    priv spare: u64 = 0,
+}
+
+/// What a step did. `Full` means every slot is taken: grow the tier and go on, or stop.
+@derive(Copy, Eq)
+pub enum Step { More, Full, Done }
+
+pub fn Filler.new(move ranked: Vec<Want>) -> Filler { Filler { ranked: move ranked } }
+
+/// Brings in at most `count` experts and returns. Never pushes out an expert the caller
+/// fetched while a slot is empty, and counts neither hits nor reads. Like `keep`, not between
+/// a `fetch` and the last use of its addresses.
+pub fn Filler.step(mut f: Filler, mut t: HostTier, count: u64, workers: u64) -> Step
+    needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error } {
+    if count == 0 { fail Error { message: "a filling step needs at least one expert" } }
+    let all = f.ranked.len()
+    let share = std.num.min(all, t.held.len() * 3 / 4)
+    if f.kept < share {
+        let n = std.num.min(count, share - f.kept)
+        t.keep(f.ranked[f.kept..f.kept + n], workers)?
+        f.kept += n
+        return .More
+    }
+    f.spare = std.num.max(f.spare, f.kept)
+    if f.spare == all { return .Done }
+    let empty: u64 = 0
+    for k in t.held { if k == NONE { empty += 1 } }
+    if empty == 0 { return .Full }
+    let n = std.num.min(std.num.min(count, empty), all - f.spare)
+    t.fill(f.ranked[f.spare..f.spare + n], workers)?
+    f.spare += n
+    .More
+}

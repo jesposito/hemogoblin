@@ -1,0 +1,77 @@
+namespace eng_gpu
+
+test "variant GGUF checks fused rows, context selection and local angles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = split_root()?
+        for name in ["phi3_short", "phi3_long", "gemma3"] {
+            let file = weights.open("$root/engine/testdata/$name.gguf")?
+            defer { file.close() ?? () }
+            let c = config(file)?
+            let (info, bytes) = inspect_plan(file.bytes(), c, 256, .Exact)?
+            assert bytes == plan_gguf(file.bytes(), c, 256)?
+            let plan = rotation_plan(file.bytes(), c, 256)?
+            let params = bind(c, file.bytes(), info, 16)?
+            let w = params.blocks[0]
+            if name == "gemma3" {
+                assert plan.variant.window_period == 6 && plan.variant.sliding_window == 3
+                assert plan.variant.window_rope_base == 500.0 && plan.variant.logit_softcap == 1.5
+                assert separate_angles(plan, c) && w.post_a != 0 && w.post_f != 0
+            } else {
+                assert plan.long == (name == "phi3_long") && plan.multiplier == 1.19f32
+                assert w.k.ptr == w.q.ptr + 4 * c.embed * c.embed
+                assert w.v.ptr == w.k.ptr + 4 * c.embed * c.embed
+                assert w.up.ptr == w.gate.ptr + 4 * c.embed * c.ff
+                let at = gpu_integer(file.bytes(), "phi3.rope.scaling.original_context_length", 0)?
+                let before = rotation_plan(file.bytes(), c, at)?
+                let after = rotation_plan(file.bytes(), c, at + 1)?
+                assert !before.long && after.long
+                assert packed_factors(file.bytes(), info, c, before.long)? != packed_factors(file.bytes(), info, c, after.long)?
+            }
+            let bad = c
+            bad.qk_norm = !c.qk_norm
+            assert (try plan_gguf(file.bytes(), bad, 256)).is_err()
+        }
+    }
+}
+
+test "gpu variant GGUF matches llama.cpp with local masks and both factor tables" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+              std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = split_root()?
+        let ids: Vec<u32> = [1,7,19,4,8,13,3,27,13,25,1,29]
+        for name in ["phi3_short", "phi3_long", "gemma3"] {
+            let file = weights.open("$root/engine/testdata/$name.gguf")?
+            defer { file.close() ?? () }
+            let c = config(file)?
+            let ref = std.sys.Fs.read("$root/engine/testdata/$name.f32")?
+            assert ref.len() == 4 * c.vocab * ids.len()
+            let d = upload_gguf(file.bytes(), c, 256)?
+            defer { assert (try d.close()) is .Ok(_) }
+            let worst: f32 = 0.0
+            for i in 0..ids.len() {
+                let row = d.eval(ids[i..i+1])?
+                worst = std.f32.max(worst, difference(row, split_row(ref, i, c.vocab)))
+            }
+            let last = split_row(ref, ids.len() - 1, c.vocab)
+            d.reset()
+            let batch = difference(d.eval(ids)?, last)
+            d.reset()
+            let _ = d.eval(ids[0..2])?
+            let continued = difference(d.eval(ids[2..ids.len()])?, last)
+            d.reset()
+            d.replay(false)?
+            let _ = d.eval(ids[0..11])?
+            let step = difference(d.eval(ids[11..ids.len()])?, last)
+            std.sys.Stdio.eprintln("$name max logit error $worst, batch $batch, continuation $continued, eager $step")
+            assert worst < 1.0e-4 && batch < 1.0e-4 && continued < 1.0e-4 && step < 1.0e-4
+            if name != "gemma3" {
+                let wrong = upload_gguf(file.bytes(), c, if name == "phi3_short" { 513 } else { 64 })?
+                defer { assert (try wrong.close()) is .Ok(_) }
+                let gap = difference(wrong.eval(ids)?, last)
+                std.sys.Stdio.eprintln("$name wrong context error $gap")
+                assert gap > 1.0e-2
+            }
+        }
+    }
+}

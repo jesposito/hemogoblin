@@ -48,7 +48,7 @@ test "replies and stream chunks take the OpenAI shapes" {
     let opening = chat.chunk(true, "Hi", .None, .None)
     assert opening.starts_with("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":5,\"model\":\"m\"") && opening.contains("\"role\":\"assistant\",\"content\":\"Hi\"") && opening.ends_with("\n\n")
     assert !chat.chunk(false, "Hi", .None, .None).contains("role")
-    assert chat.chunk(false, "", .Some(.Stop), .Some(usage)).contains("\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":1}}")
+    assert chat.chunk(false, "", .Some(.Stop), .Some(usage.clone())).contains("\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":1}}")
     let whole = chat.whole("Hi \"you\"", .Length, usage)
     assert whole.contains("\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\"") && whole.contains("\"content\":\"Hi \\\"you\\\"\"") && whole.contains("\"finish_reason\":\"length\"")
     let text = Reply { chat: false, id: "cmpl-1", model: "m", created: 5, asked: decode(std.bytes.of_str("{\"prompt\":\"x\"}"), false)? }
@@ -118,7 +118,7 @@ priv fn exercise(base: str) needs { http.Client } fails { http.ClientError, std.
 }
 
 /// Starts a real server on a free port and runs `exercise` against it.
-priv fn round_trip(gpu: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+priv fn round_trip(gpu: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk }
     fails { std.sys.IoError, eng_model.Error } {
     let files = Vec.new_linear<eng_model.Files>()
     defer { files.drain_with { move f => f.close() } }
@@ -130,10 +130,11 @@ priv fn round_trip(gpu: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, st
     assert ok
 }
 
-priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool, keyed: bool = false)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk }
     fails { std.sys.IoError, Bad } {
     let ctx = Context.new(models, names, limit, if gpu { .Gpu } else { .Cpu })?
+    if keyed { ctx.key = std.bytes.of_str("test-local") }
     let (srv, handle) = bind(0) catch {
         e => {
             ctx.close()
@@ -146,7 +147,17 @@ priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool)
         scope {
             let asking = fork {
                 let found: str = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
-                    try { if models.len() == 1 { exercise(base)? } else { swarm(base, handle.port(), models, names, ctx)? }; "" } catch { std.json.Bad { .. } => "unexpected JSON", e => "$e" }
+                    try {
+                        if keyed { exercise_forget(base)? }
+                        else if models.len() == 1 { exercise(base)? }
+                        else { swarm(base, handle.port(), models, names, ctx)? }
+                        ""
+                    } catch {
+                        std.json.Bad { .. } => "unexpected JSON",
+                        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } |
+                        http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => "invalid test header",
+                        e => "$e",
+                    }
                 }
                 fault.with { mut f => f = found.clone() }
                 handle.shutdown()
@@ -165,14 +176,14 @@ priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool)
 }
 
 test "the server answers health, models, chat (whole and streamed), completions, and refuses what it cannot serve" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
         if no_models() { return }
         round_trip(false)?
     }
 }
 
 test "the same answers come back when generation runs on the graphics card (HEMO_GPU_TEST=1)" {
-    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
         if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" {
             std.sys.Stdio.eprintln("skipped: HEMO_GPU_TEST is not 1")
             return
@@ -202,7 +213,7 @@ priv fn disconnect(port: u16, name: str) needs { std.sys.Net } fails { std.sys.I
     let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None)?
     defer std.sys.Net.close_quiet(move fd)
     let body = "{\"model\":\"$name\",\"prompt\":\"Once\",\"max_tokens\":96,\"temperature\":0,\"stream\":true}"
-    std.sys.Net.send(fd, "POST $TEXT HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    std.sys.Net.send(fd, "POST $TEXT HTTP/1.1\r\nHost: localhost:$port\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
     let buf = std.bytes.Bytes.new()
     while !std.text.from_utf8_lossy(buf.view_of()).contains("data: ") {
         let n = std.sys.Net.recv_upto(fd, mut buf, 2048)?
@@ -217,7 +228,9 @@ priv fn client(base: str, port: u16, name: str, m: eng_model.Model, ctx: Context
     let sse = event.text()?
     assert event.status == 200 && sse.ends_with("data: [DONE]\n\n") && sse.contains("\"cached_tokens\":0")
     assert event.header("X-Engine-Device") == .Some("cpu")
+    assert sse.contains("\"write_tokens_per_second\":")
     assert sse.contains("\"timings\":{\"device\":\"cpu\",\"resident_hit\":false")
+    assert sse.contains("\"class\":\"exact\"") && sse.contains("\"substituted_experts\":0")
     assert stages(sse)?.contains("acquire_us=0 prompt_us=") && stages("data: [DONE]")?.is_empty()
     let prompt = m.text.chat([eng_tokens.Message { role: "user", content: "Hi" }])?
     let expected = direct(m, prompt, 4)?
@@ -244,6 +257,8 @@ priv fn client(base: str, port: u16, name: str, m: eng_model.Model, ctx: Context
     let reply = std.json.Cursor.new(more.bytes())
     let once = reply.field("usage")?.field("timings")?
     assert once.field("first_decode_us")?.as_u64()? == 0
+    assert once.field("decode_tokens_per_second")?.as_f64()? == 0.0
+    assert once.field("write_tokens_per_second")?.as_f64()? > 0.0
     assert reply.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == prefix.len()
     assert ctx.counts(i).0 - before == longer.len() - prefix.len()
     assert reply.field("choices")?.index(0)?.field("text")?.as_str()? == direct(m, longer, 1)?
@@ -257,12 +272,21 @@ priv fn client(base: str, port: u16, name: str, m: eng_model.Model, ctx: Context
     assert after.status == 200 && ctx.counts(i).1 - prior < 95
     let health = http.Client.execute(http.ClientRequest.get("$base/health/models"))?
     let stats = std.json.Cursor.new(health.bytes()).index(i)?
+    assert !stats.field("idle_load")?.as_bool()? && !stats.field("fast")?.as_bool()?
+    assert stats.field("prefill_batch")?.as_u64()? == 0 && stats.field("nano_slots")?.as_u64()? == 0
     assert stats.field("cancelled")?.as_u64()? == 1 && stats.field("last_device")?.as_str()? == "cpu"
     assert std.json.Cursor.new(after.bytes()).field("choices")?.index(0)?.field("text")?.as_str()? == direct(m, longer, 1)?
 }
 
 priv fn swarm(base: str, port: u16, models: [eng_model.Model], names: [str], ctx: Context)
     needs { http.Client, std.tasks.Tasks, std.sys.Net } fails { http.ClientError } {
+    let admin = "$base/admin/models/settings"
+    let unknown = http.Client.execute(http.ClientRequest.post(admin).with_json_body(r#"{"model":"absent","idle_load":true}"#))?
+    assert unknown.status == 404
+    let missing = http.Client.execute(http.ClientRequest.post(admin).with_json_body("{}"))?
+    assert missing.status == 400
+    let plain = http.Client.execute(http.ClientRequest.post(admin).with_text_body(r#"{"model":"absent","idle_load":true}"#))?
+    assert plain.status == 400
     let absent = post(base, TEXT, r#"{"model":"unknown","prompt":"hi"}"#)?
     assert absent.status == 404
     let listed = http.Client.execute(http.ClientRequest.get("$base/v1/models"))?
@@ -274,7 +298,7 @@ priv fn swarm(base: str, port: u16, models: [eng_model.Model], names: [str], ctx
 }
 
 test "three concurrent HTTP streams equal solo greedy, count prefill, handle overflow and cancel on each model" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
         if no_models() { return }
         let files = Vec.new_linear<eng_model.Files>()
         defer { files.drain_with { move f => f.close() } }
@@ -290,7 +314,7 @@ test "three concurrent HTTP streams equal solo greedy, count prefill, handle ove
 }
 
 test "Nano voice and two-pass Qwen4 coder keep independent histories and serve concurrent streams" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
         if no_models() { return }
         let files = Vec.new_linear<eng_model.Files>()
         defer { files.drain_with { move f => f.close() } }
@@ -302,4 +326,80 @@ test "Nano voice and two-pass Qwen4 coder keep independent histories and serve c
         }?
         assert ok
     }
+}
+
+priv fn authorized(move req: http.ClientRequest) -> http.ClientResponse
+    needs { http.Client } fails { http.InvalidHeader, http.ClientError } {
+    http.Client.execute(req.with_bearer("test-local")?)?
+}
+
+priv fn exercise_forget(base: str) needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
+    for path in ["/health", "/health/models", "/chats", "/v1/models"] {
+        assert http.Client.execute(http.ClientRequest.get("$base$path"))?.status == 401
+        assert http.Client.execute(http.ClientRequest.get("$base$path").with_bearer("bad")?)?.status == 401
+        assert authorized(http.ClientRequest.get("$base$path"))?.status == 200
+    }
+    for path in ["/forget", "/admin/models/settings", "/v1/chat/completions", "/v1/completions"] {
+        assert http.Client.execute(http.ClientRequest.post("$base$path").with_json_body("{}"))?.status == 401
+        let request = http.ClientRequest.post("$base$path").with_json_body("{}").with_header("Origin", "null")?
+        assert authorized(move request)?.status == 403
+    }
+    let body = r#"{"model":"coder","messages":[{"role":"user","content":"test message"}],"temperature":0,"max_tokens":4}"#
+    let found = ""
+    let last = 0u64
+    for i in 0..3 {
+        let reply = authorized(http.ClientRequest.post("$base/v1/chat/completions").with_json_body(body))?
+        assert reply.status == 200
+        let doc = std.json.Cursor.new(reply.bytes())
+        let words = doc.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()?
+        let reused = doc.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()?
+        if i == 0 { found = words.clone() }
+        assert words == found
+        if i == 1 { assert reused > 0 } else { assert reused == 0 }
+        let response = authorized(http.ClientRequest.get("$base/chats"))?
+        let chat = std.json.Cursor.new(response.bytes()).index(0)?
+        let id = chat.field("chat")?.as_u64()?
+        assert id > 0 && chat.field("model")?.as_str()? == "coder"
+        assert chat.field("bytes")?.as_u64()? > 0 && chat.field("tokens")?.as_u64()? > 0
+        assert !response.text()?.contains("test message")
+        if i == 1 {
+            assert last == id
+            let forget = "{\"chat\":$id,\"wait_ms\":1000}"
+            assert authorized(http.ClientRequest.post("$base/forget").with_json_body(forget))?.status == 200
+            assert authorized(http.ClientRequest.get("$base/chats"))?.text()? == "[]"
+            assert authorized(http.ClientRequest.post("$base/forget").with_json_body(forget))?.status == 404
+        } else { assert last != id }
+        last = id
+    }
+    let clear = r#"{"model":"coder","wait_ms":1000}"#
+    assert authorized(http.ClientRequest.post("$base/forget").with_json_body(clear))?.status == 200
+    assert authorized(http.ClientRequest.get("$base/chats"))?.text()? == "[]"
+    assert authorized(http.ClientRequest.post("$base/forget").with_json_body(r#"{"all":true}"#))?.status == 200
+}
+
+test "keyed loopback requests can list and forget the looped model then start cold" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?, rooted("models/ref-qwen4/loop.gguf")?], 3)?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, ["coder"], 256, false, true)
+            done.is_some()
+        }?
+        assert success
+    }
+}
+
+test "model sampling inherits missing fields and requests can explicitly select zero" {
+    let defaults = Params { temp: 0.7, top_p: 0.8, top_k: 20, min_p: 0.0 }
+    let plain = decode(std.bytes.of_str(r#"{"prompt":"x"}"#), false)?
+    let a = sampling(plain, defaults)
+    assert a.temperature == 0.7 && a.top_p == 0.8 && a.top_k == 20 && a.min_p == 0.0
+    let chat = decode(std.bytes.of_str(r#"{"messages":[{"role":"user","content":"x"}],"temperature":0,"top_k":0,"min_p":0.3}"#), true)?
+    let b = sampling(chat, defaults)
+    assert b.temperature == 0.0 && b.top_p == 0.8 && b.top_k == 0 && b.min_p == 0.3
+    let explicit = decode(std.bytes.of_str(r#"{"prompt":"x","top_p":1,"min_p":0}"#), false)?
+    let c = sampling(explicit, Params {})
+    assert c.temperature == 0.8 && c.top_p == 1.0 && c.top_k == 40 && c.min_p == 0.0
 }

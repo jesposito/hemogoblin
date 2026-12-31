@@ -1,0 +1,43 @@
+namespace eng_gpu
+
+test "upstream Q3_K and IQ4_NL dense tiles agree with exact products and protect output tails" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let weights = s.alloc_bytes(2 * 1024 * 1024)?
+        let input = s.alloc_f32(17408 * 512 + 1)?
+        let output = s.alloc_f32(1024 * 512 + 2)?
+        s.upload(input.offset(), gg_inputs(input.len()))?
+        let ids = s.alloc_u32(1)?
+        s.upload_u32(ids.offset(), [0u32])?
+        for kind in [11u64, 20] {
+            let peak = 0.0f32
+            for (rows, k, n, tile) in [
+                (128u64, 768u64, 1u64, false), (128, 768, 8, false), (128, 768, 9, false),
+                (1024, 768, 9, true), (128, 768, 64, true), (128, 768, 129, true),
+                (129, 768, 64, false), (128, 17408, 512, true),
+            ] {
+                let bytes = row_bytes(kind, k)? * rows
+                let m = gg_fixture(mut s, weights.slice(2, bytes)?, kind, rows, k)?
+                let x = input.slice(0, k * n)?
+                let count = rows * n
+                let y = output.slice(1, count)?
+                assert s.uses_mmq(m, x, n) == tile
+                assert !s.uses_mmq(m, input.slice(1, k * n)?, n)
+                if kind == 11 {
+                    assert (try s.fast_rows(m, x, y, 1, .Some(ids))) is .Err(_)
+                }
+                s.project_matrix(m, x, y, n)?
+                let expected = s.download(y.offset(), count)?
+                s.upload(output.offset(), Vec.filled(count + 2, -97.0f32))?
+                s.fast_rows(m, x, y, n)?
+                let got = s.download(output.offset(), count + 2)?
+                assert got[0] == -97.0 && got[count + 1] == -97.0
+                peak = std.f32.max(peak, gg_delta(expected, got[1..count + 1]))
+            }
+            std.sys.Stdio.eprintln("dense kind $kind max error $peak")
+            assert peak < 0.0001
+        }
+    }
+}

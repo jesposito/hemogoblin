@@ -24,10 +24,9 @@ priv fn iq_fixture(kind: u32, bytes: u64, blocks: u64) -> Vec<u8> {
     data
 }
 
-priv fn check_iq(mut s: Session, kind: u32)
+priv fn check_iq(mut s: Session, kind: u32, blocks: u64)
     needs { std.Unsafe, Driver, std.r#test.Asserts } fails { Error, quant.Error } {
     let .Some(layout) = gguf.block_layout(kind) else { fail quant.Error.Shape }
-    let blocks: u64 = if kind == 30 { 67 } else { 8 }
     let k = blocks * layout.elements
     let source = iq_fixture(kind, layout.bytes, 4 * blocks)
     let m = quant.Matrix.from_bytes(source, kind, k, 4)?
@@ -68,6 +67,17 @@ priv fn check_iq(mut s: Session, kind: u32)
         assert difference(result.view_of()[2..4], expected.view_of()[0..2]) < 0.0001
         assert result[4] == 0.0 && result[5] == 0.0
     }
+    // Experts take this path: input i goes to bank ids[i], and an invalid ID leaves its output alone.
+    let tiles = s.alloc_u32(route_words(3, 2)?)?
+    let routes = s.route_tiles(ids, 2, 1, tiles)?
+    s.upload(y.offset(), Vec.filled(6, -13.0f32))?
+    s.batched_rows(resident, x, y, 0, 2, 3, 0, 0, .Some(move routes))?
+    let routed = s.download(y.offset(), 6)?
+    m.matvec(v.view_of()[0..k], mut expected)?
+    assert difference(routed.view_of()[0..2], expected.view_of()[2..4]) < 0.0001
+    m.matvec(v.view_of()[k..2 * k], mut expected)?
+    assert difference(routed.view_of()[2..4], expected.view_of()[0..2]) < 0.0001
+    assert routed[4] == -13.0 && routed[5] == -13.0
 }
 
 test "gpu IQ and BF16 exact rows and routed matvec" {
@@ -80,10 +90,14 @@ test "gpu IQ and BF16 exact rows and routed matvec" {
         assert row_bytes(21, 256)? == 110
         assert row_bytes(23, 256)? == 136
         assert row_bytes(30, 67)? == 134
+        assert row_bytes(40, 64)? == 36
         if enabled() {
             let s = new_session(524288)?
             defer { assert (try s.close()) is .Ok(_) }
-            for kind in [16u32, 17u32, 18u32, 20u32, 21u32, 22u32, 23u32, 30u32] { check_iq(mut s, kind)? }
+            for kind in [16u32, 17u32, 18u32, 20u32, 21u32, 22u32, 23u32] { check_iq(mut s, kind, 8)? }
+            check_iq(mut s, 30, 67)?
+            // Whole groups of 256 take the unrolled path, other widths the general one.
+            for blocks in [8u64, 9] { check_iq(mut s, 40, blocks)? }
         }
     }
 }

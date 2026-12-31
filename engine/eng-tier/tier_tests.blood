@@ -1,0 +1,391 @@
+namespace tier
+
+priv shareable extern service Mem {
+    fn alloc(align: u64, bytes: u64) -> u64 = "aligned_alloc";
+    fn free(address: u64) = "free";
+    fn differs(@ptr a: [u8], b: u64, n: u64) -> i32 = "memcmp";
+    fn advise(fd: i32, offset: i64, len: i64, advice: i32) -> i32 = "posix_fadvise";
+    fn sync(fd: i32) -> i32 = "fdatasync";
+}
+
+/// Drops the tier's own file from the page cache from `offset` on (DONTNEED). A filesystem that
+/// lives in memory ignores it.
+priv fn evict(t: HostTier, offset: u64) needs { Mem } {
+    let _ = Mem.sync(t.buffered)
+    let _ = Mem.advise(t.buffered, offset.to_i64(), 0, 4)
+}
+
+priv const UP: u64 = 5000
+priv const DOWN: u64 = 3000
+priv const FIRST: u64 = 777
+priv const EXPERTS: u64 = 12
+
+priv fn pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push(((i * 31 + i / 251 + 7) % 256).to_u8()) }
+    v
+}
+
+/// Expert `e` of a made-up file: all up ranges first, from an unaligned offset, then all down ranges.
+priv fn want(e: u64) -> Want {
+    Want { key: e, up_offset: FIRST + e * UP, up_len: UP, down_offset: FIRST + EXPERTS * UP + e * DOWN, down_len: DOWN }
+}
+
+priv fn same(data: [u8], w: Want, g: Got) -> bool needs { Mem, std.Unsafe } {
+    Mem.differs(data[w.up_offset..w.up_offset + w.up_len], g.up, w.up_len) == 0
+        && Mem.differs(data[w.down_offset..w.down_offset + w.down_len], g.down, w.down_len) == 0
+}
+
+/// Runs `body` with a tier of `slots` slots over a fresh file holding EXPERTS experts.
+@inline
+priv fn with_tier<E>(slots: u64, body: (mut HostTier, [u8]) -> () from { body } fails E)
+    needs { std.sys.Env, std.sys.Fs, Disk, Mem, std.Unsafe } fails { std.sys.IoError, Error, E } {
+    let dir = std.r#test.TempDir.new_in(std.os.env("ENG_TIER_TEST_DIR") ?? "/tmp", "eng-tier-")?
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let path = dir.join("bank.bin")?
+    let data = pattern(FIRST + EXPERTS * (UP + DOWN))
+    std.sys.Fs.write(path, data)?
+    let size = slot_bytes(UP, DOWN)
+    let memory = Mem.alloc(BLOCK, slots * size)
+    defer { Mem.free(memory) }
+    let t = HostTier.open(path, memory, slots * size, size, EXPERTS)?
+    defer { t.close() }
+    body(mut t, data)?
+}
+
+test "a fetched expert's two ranges hold the file's bytes, and a second fetch is a hit at the same place" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            let wants = [want(3), want(11), want(0)]
+            let first = t.fetch(wants, 2)?
+            for i in 0..wants.len() { assert !first[i].hit && same(data, wants[i], first[i]) }
+            assert t.reads == 3 && t.hits == 0
+            let again = t.fetch([want(11), want(7)], 1)?
+            assert again[0].hit && again[0].up == first[1].up && again[0].down == first[1].down
+            assert !again[1].hit && same(data, want(7), again[1]) && same(data, want(11), again[0])
+            assert t.reads == 4 && t.hits == 1
+        })?
+    }
+}
+
+test "the least recently used expert leaves first and experts of the current call are never pushed out" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(3, |mut t: HostTier, data: [u8]| {
+            let _ = t.fetch([want(1), want(2), want(3)], 3)?
+            let _ = t.fetch([want(1)], 1)?
+            // 2 is now the oldest: 4 takes its slot, 1 and 3 stay.
+            let got = t.fetch([want(4), want(1), want(3)], 2)?
+            assert !got[0].hit && got[1].hit && got[2].hit && same(data, want(4), got[0]) && same(data, want(1), got[1])
+            let back = t.fetch([want(2)], 1)?
+            assert !back[0].hit && same(data, want(2), back[0])
+            assert t.reads == 5 && t.hits == 3
+            assert t.asked() == [(1, 3), (2, 2), (3, 2), (4, 1)]
+            t.wipe_asked()
+            assert t.asked().is_empty()
+            let _ = t.fetch([want(2)], 1)?
+            assert t.asked() == [(2, 1)]
+        })?
+    }
+}
+
+test "a call that cannot be served is refused and leaves the tier as it was" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(2, |mut t: HostTier, data: [u8]| {
+            let _ = t.fetch([want(5)], 1)?
+            let many: Result<Vec<Got>, Error> = try t.fetch([want(5), want(6), want(7)], 2)
+            assert many is .Err(_)
+            let wide: Result<Vec<Got>, Error> = try t.fetch([Want { key: 1, up_offset: 0, up_len: UP * 4, down_offset: 0, down_len: DOWN }], 1)
+            assert wide is .Err(_)
+            let far: Result<Vec<Got>, Error> = try t.fetch([Want { key: EXPERTS, up_offset: 0, up_len: UP, down_offset: 0, down_len: DOWN }], 1)
+            assert far is .Err(_)
+            // Past the end of the file: the read fails and the expert is not kept.
+            let gone = Want { key: 9, up_offset: FIRST + EXPERTS * (UP + DOWN) + BLOCK * 4, up_len: UP, down_offset: FIRST, down_len: DOWN }
+            let short: Result<Vec<Got>, Error> = try t.fetch([gone], 1)
+            assert short is .Err(_)
+            assert t.reads == 1
+            let ok = t.fetch([want(5), want(9)], 2)?
+            assert ok[0].hit && !ok[1].hit && same(data, want(5), ok[0]) && same(data, want(9), ok[1])
+        })?
+    }
+}
+
+test "open refuses a memory or slot size that is not block aligned" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem } {
+        let bad: Result<HostTier, Error> = try HostTier.open("/dev/null", 4097, BLOCK * 4, BLOCK, 4)
+        assert bad is .Err(_)
+        let odd: Result<HostTier, Error> = try HostTier.open("/dev/null", BLOCK, BLOCK * 4, BLOCK + 1, 4)
+        assert odd is .Err(_)
+        assert slot_bytes(UP, DOWN) % BLOCK == 0 && slot_bytes(UP, DOWN) >= UP + DOWN + 2 * (BLOCK - 1)
+    }
+}
+
+test "splitting the reads into single blocks gives the same bytes" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            t.split = BLOCK
+            let wants = [want(2), want(8), want(5), want(11)]
+            let got = t.fetch(wants, 3)?
+            for i in 0..wants.len() { assert same(data, wants[i], got[i]) }
+            t.split = 100
+            let odd: Result<Vec<Got>, Error> = try t.fetch([want(1)], 1)
+            assert odd is .Err(_)
+        })?
+    }
+}
+
+test "kept experts are never pushed out and one slot always stays for others" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            let all: Result<(), Error> = try t.keep([want(0), want(1), want(2), want(3)], 2)
+            assert all is .Err(_) && t.slots() == 4
+            t.keep([want(1), want(2)], 2)?
+            t.keep([want(2)], 1)?
+            assert t.asked().is_empty()
+            assert t.slots() == 2 && t.reads == 0 && t.hits == 0
+            for e in 3..9 { let _ = t.fetch([want(e), want(e + 1)], 2)? }
+            let got = t.fetch([want(1), want(10), want(2), want(11)], 2)?
+            assert got[0].hit && !got[1].hit && got[2].hit && !got[3].hit
+            for (w, g) in [(want(1), got[0]), (want(10), got[1]), (want(2), got[2]), (want(11), got[3])] { assert same(data, w, g) }
+            let many: Result<Vec<Got>, Error> = try t.fetch([want(4), want(5), want(6)], 1)
+            assert many is .Err(_)
+            assert t.fetch([want(1)], 1)?[0].hit
+        })?
+    }
+}
+
+test "loosened experts stay in memory, and a tier takes one new ranking after another" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            t.keep([want(0), want(1), want(2)], 2)?
+            let more: Result<(), Error> = try t.keep([want(3)], 1)
+            assert more is .Err(_) && t.slots() == 1
+            t.loosen()
+            assert t.slots() == 4
+            let got = t.fetch([want(0), want(1), want(2)], 2)?
+            for e in 0..3 { assert got[e].hit && same(data, want(e), got[e]) }
+            for first in 0..8 {
+                t.loosen()
+                let f = Filler.new([want(first), want(first + 1), want(first + 2), want(first + 3)])
+                while f.step(mut t, 2, 1)? == .More {}
+                assert t.slots() == 1 && t.fetch([want(first)], 1)?[0].hit
+            }
+            // Loosened slots are pushed out again like any other.
+            t.loosen()
+            for e in 0..4 { let _ = t.fetch([want(e)], 1)? }
+            assert !t.fetch([want(8)], 1)?[0].hit
+        })?
+    }
+}
+
+test "a tier grows by a second region and keeps what it holds" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let size = slot_bytes(UP, DOWN)
+        let more = Mem.alloc(BLOCK, 2 * size)
+        defer { Mem.free(more) }
+        with_tier<Error>(2, |mut t: HostTier, data: [u8]| {
+            assert t.taken() == (0, 2)
+            let _ = t.fetch([want(0), want(1)], 2)?
+            assert t.taken() == (2, 2)
+            let odd: Result<(), Error> = try t.grow(more + 1, 2 * size)
+            assert odd is .Err(_) && t.slots() == 2
+            t.grow(more, 2 * size)?
+            assert t.slots() == 4 && t.taken() == (2, 4)
+            let wants = [want(2), want(0), want(3), want(1)]
+            let got = t.fetch(wants, 2)?
+            assert !got[0].hit && got[1].hit && !got[2].hit && got[3].hit
+            for i in 0..wants.len() { assert same(data, wants[i], got[i]) }
+            assert got[0].up >= more && got[0].up < more + 2 * size && got[2].up >= more && got[2].up < more + 2 * size
+        })?
+    }
+}
+
+test "bytes are the file's whether the page cache holds all, some or none of them" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            // From everything cached to nothing, in steps of a block; key 0 is pushed out each time.
+            let blocks = data.len() / BLOCK + 1
+            for keep in 0..blocks + 1 {
+                let _ = t.fetch([want(8), want(9), want(10), want(11)], 1)?
+                evict(t, (blocks - keep) * BLOCK)
+                let wants = [want(0), want(4), want(7)]
+                let got = t.fetch(wants, 2)?
+                for i in 0..wants.len() { assert !got[i].hit && same(data, wants[i], got[i]) }
+            }
+            t.peek = false
+            let before = t.cached
+            let got = t.fetch([want(5), want(6)], 2)?
+            assert t.cached == before && same(data, want(5), got[0]) && same(data, want(6), got[1])
+        })?
+    }
+}
+
+@derive(Copy)
+priv struct Stop { at: u64 }
+
+test "each expert is handed over when its bytes are in, held ones first, then in the order wanted" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(6, |mut t: HostTier, data: [u8]| {
+            let _ = t.fetch([want(4), want(9)], 2)?
+            t.split = BLOCK
+            let wants = [want(7), want(4), want(1), want(9), want(3), want(7)]
+            let order: Vec<u64> = []
+            t.fetch_each<Error>(wants, 4) { i, g =>
+                assert same(data, wants[i], g) && g.hit == (i == 1 || i == 3 || i == 5)
+                order.push(i)
+            }?
+            assert order == [1, 3, 0, 2, 4, 5]
+            assert t.reads == 5 && t.hits == 3
+        })?
+    }
+}
+
+test "one failed read among others ends the call, and the tier forgets that call only" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(8, |mut t: HostTier, data: [u8]| {
+            let _ = t.fetch([want(0)], 1)?
+            t.split = BLOCK
+            // Expert 11's down range is moved past the end of the file.
+            let lost = Want { key: 11, up_offset: want(11).up_offset, up_len: UP, down_offset: data.len() + BLOCK, down_len: DOWN }
+            for round in 0..20 {
+                let wants = [want(0), want(1), want(2), lost, want(3), want(4), want(5)]
+                let seen: Vec<u64> = []
+                let r: Result<(), Error> = try t.fetch_each<Error>(wants, 1 + round % 4) { i, g =>
+                    assert same(data, wants[i], g)
+                    seen.push(i)
+                }
+                let .Err(e) = r else { fail Error { message: "the lost read went unnoticed" } }
+                assert e.message.contains("EIO")
+                // Whatever came before it in order may have been handed over, nothing after it.
+                assert seen.len() >= 1 && seen.len() <= 3 && seen[0] == 0
+                for k in 0..seen.len() { assert seen[k] == k }
+            }
+            let after = t.fetch([want(0), want(1), want(2), want(5)], 3)?
+            assert after[0].hit && !after[1].hit && !after[2].hit && !after[3].hit
+            for (e, g) in [(0u64, after[0]), (1, after[1]), (2, after[2]), (5, after[3])] { assert same(data, want(e), g) }
+        })?
+    }
+}
+
+priv struct Card { loaded: Vec<u64> }
+
+/// Stands for a card upload: changes both of its receivers and fails with its own error.
+priv fn Card.load(mut c: Card, mut spent: u64, e: u64, g: Got) needs { Mem, std.Unsafe } fails { Stop } {
+    if e == 6 { fail Stop { at: e } }
+    c.loaded.push(e)
+    spent += g.down - g.up
+}
+
+test "the step may change the caller's own things and stay valid after the call" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(6, |mut t: HostTier, data: [u8]| {
+            let card = Card { loaded: [] }
+            let spent: u64 = 0
+            let kept: Vec<Got> = []
+            let wants = [want(3), want(8), want(6), want(2)]
+            let stopped = try {
+                t.fetch_each<Stop>(wants, 2) { i, g =>
+                    card.load(mut spent, wants[i].key, g)?
+                    kept.push(g)
+                }?
+                0u64
+            } catch { Stop { at } => at, Error { .. } => 99 }
+            assert stopped == 6 && card.loaded == [3, 8] && spent > 0
+            // Handed over before the failure, still there after it.
+            for k in 0..2 { assert same(data, wants[k], kept[k]) }
+        })?
+    }
+}
+
+test "when the caller's own step fails it gets its own error and the reads have ended" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(6, |mut t: HostTier, data: [u8]| {
+            let wants = [want(1), want(2), want(3), want(4), want(5)]
+            let stopped = try {
+                t.fetch_each<Stop>(wants, 3) { i, _g => if i == 2 { fail Stop { at: i } } }?
+                99u64
+            } catch { Stop { at } => at, Error { .. } => 98 }
+            assert stopped == 2
+            let again = t.fetch(wants, 3)?
+            for i in 0..wants.len() { assert !again[i].hit && same(data, wants[i], again[i]) }
+        })?
+    }
+}
+
+test "a system that does not say what is cached gets direct reads and one notice" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            assert t.notice().is_none()
+            t.ask = 1000000
+            let wants = [want(2), want(6), want(9)]
+            let got = t.fetch(wants, 2)?
+            for i in 0..wants.len() { assert !got[i].hit && same(data, wants[i], got[i]) }
+            assert t.refused == std.os.ENOSYS && t.cached == 0
+            let said = t.notice() ?? ""
+            assert said.contains("ENOSYS") && t.notice().is_none()
+            // It is not asked again, even if it would answer now.
+            t.ask = CACHESTAT
+            let more = t.fetch([want(1)], 1)?
+            assert same(data, want(1), more[0]) && t.cached == 0 && t.notice().is_none()
+        })?
+    }
+}
+
+test "a read goes on from the last whole block the cache gave, and past the end is an error" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            let memory = Mem.alloc(BLOCK, 3 * BLOCK)
+            defer { Mem.free(memory) }
+            for have in [0u64, 1, 4096, 5000, 8192] {
+                let j = Job { address: memory, offset: BLOCK, len: 3 * BLOCK, need: 10000 }
+                assert pull(t.fd, j, 0) == 0
+                // What a cache read of `have` bytes leaves: right up to there, stale after.
+                let wrong = Job { address: memory + std.num.min(have + BLOCK - 1, 2 * BLOCK) / BLOCK * BLOCK, offset: 0, len: BLOCK, need: BLOCK }
+                assert pull(t.fd, wrong, 0) == 0
+                assert pull(t.fd, j, have) == 0 && Mem.differs(data[BLOCK..BLOCK + 10000], memory, 10000) == 0
+            }
+            let end = Job { address: memory, offset: data.len() / BLOCK * BLOCK, len: BLOCK, need: BLOCK }
+            assert pull(t.fd, end, 0) != 0
+        })?
+    }
+}
+
+/// For a quiet machine only. TIER_BENCH_FILE is a file larger than TIER_BENCH_MIB (default 1024);
+/// it reads that much of it as 2.25 MB experts, five a call, spread over the file, with and
+/// without looking in the page cache first. It leaves the page cache as it finds it.
+test "read speed on TIER_BENCH_FILE" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let path = std.os.env("TIER_BENCH_FILE") ?? ""
+        if path == "" { std.test.skip("TIER_BENCH_FILE is not set"); return }
+        let up: u64 = 1204224
+        let down: u64 = 1007616
+        let total = std.num.parse_u64(std.os.env("TIER_BENCH_MIB") ?? "1024")? * 1048576
+        let experts = std.sys.Fs.lstat(path)?.len / (up + down)
+        let calls = std.num.min(total / (up + down), experts) / 10
+        let size = slot_bytes(up, down)
+        let memory = Mem.alloc(BLOCK, 5 * size)
+        defer { Mem.free(memory) }
+        for split in [262144u64, 524288, 2097152] {
+            for workers in [4u64, 8] {
+                for peek in [false, true] {
+                    let t = HostTier.open(path, memory, 5 * size, size, experts)?
+                    defer { t.close() }
+                    t.split = split
+                    t.peek = peek
+                    let began = std.perf.now_ns()
+                    for c in 0..calls * 2 {
+                        let wants: Vec<Want> = []
+                        for k in 0..5 {
+                            let e = (c + k * calls * 2) % experts
+                            wants.push(Want { key: e, up_offset: e * (up + down), up_len: up, down_offset: e * (up + down) + up, down_len: down })
+                        }
+                        let _ = t.fetch(wants, workers)?
+                    }
+                    let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+                    let bytes = (calls * 10 * (up + down)).to_f64()
+                    std.sys.Stdio.eprintln("tier bench: split $split, $workers workers, cache first $peek: ${bytes / 1.0e9 / took} GB/s, ${t.cached.to_f64() * 100.0 / bytes} % from the page cache")
+                    assert t.reads == calls * 10
+                }
+            }
+        }
+    }
+}

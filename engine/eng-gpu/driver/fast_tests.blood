@@ -173,13 +173,13 @@ test "fast KV size is linear beyond a 512 token chunk" {
                              rope_base: 10000.0, norm_eps: 1.0e-5 }
     assert fused_heads(c, .Fast)
     assert !fused_heads(c, .Exact)
-    assert (try scratch_bytes(c, 38000)) is .Err(_)
+    assert scratch_bytes(c, 38000)? > scratch_bytes(c, 38000, true)?
     let bytes = scratch_bytes(c, 38000, true)?
     assert bytes - scratch_bytes(c, 37999, true)? == 4 * (24 * 2048 + 64 + 1)
     assert group_bytes(c, 38000, true) == group_bytes(c, 512, true)
     assert bytes < 8_000_000_000
-    assert chunk_size(513, true) == 512
-    assert chunk_size(1, true) == 1
+    assert chunk_size(513, true, c.heads) == 512
+    assert chunk_size(1, true, c.heads) == 1
 }
 
 test "gpu fast grouped attention across chunk boundaries" {

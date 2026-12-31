@@ -42,7 +42,7 @@ test "full-width recurrent block retains llama.cpp and baseline parity" {
             std.test.skip("HEMO_GPU_GEOM is not 1")
             return
         }
-        let root = std.sys.Env.var("RECURRENT_REF") ?? "../models/ref-qwen4"
+        let root = std.sys.Env.var("RECURRENT_REF") ?? (std.sys.Env.var("QWEN4_REF") ?? "../models/ref-qwen4")
         let s = eng_gpu.new_session(172 * 1024 * 1024)?
         defer { assert (try s.close()) is .Ok(_) }
         geom(mut s, root)?

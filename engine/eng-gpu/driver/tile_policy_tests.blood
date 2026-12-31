@@ -1,0 +1,76 @@
+namespace eng_gpu
+
+priv fn wide_kernels(sm: u64) -> Upstream {
+    Upstream { sm, wide12: 12, wide13: 13, wide14: 14, wide20: 20, wide23: 23, fix128: 1, fix128_nl: 2 }
+}
+
+test "dense tile selection respects input packing, opt-in and partial space" {
+    let g = wide_kernels(82)
+    // The last wave is nearly full, or the input is too narrow for the reduction to pay.
+    for (kind, rows, k) in [(12u64, 2560u64, 9728u64), (14, 2560, 9728), (12, 2560, 4096), (12, 4096, 2560),
+            (12, 5120, 17408), (13, 5120, 17408), (14, 5120, 17408), (23, 5120, 17408), (20, 5120, 17408),
+            (13, 17408, 5120), (14, 17408, 5120), (20, 17408, 5120), (20, 10240, 5120), (14, 5120, 6144),
+            (12, 2048, 3840), (14, 2048, 3840), (12, 2048, 5376)] {
+        let packed = gg_packed(k, 512)
+        assert tile_policy(g, kind, rows, k, 512, packed + 82*65536, true) == (0u64, kind)
+        assert tile_policy(g, kind, rows, k, 512, packed, true) == (0u64, kind)
+        assert tile_policy(g, kind, rows, k, 512, packed-1, true).1 == 0
+        assert tile_policy(g, kind, rows, k, 512, packed, false) == (0u64, 0u64)
+    }
+    // The last wave leaves processors idle.
+    for (kind, rows, k) in [(12u64, 4096u64, 4096u64), (13, 4096, 4096), (13, 8192, 4096), (14, 8192, 4096),
+            (12, 4096, 12288), (14, 4096, 12288), (12, 3840, 15360), (14, 3840, 15360), (12, 5376, 21504),
+            (14, 5376, 21504), (12, 6144, 5120), (13, 6144, 5120), (23, 6144, 5120), (20, 3840, 8192),
+            (12, 6656, 19968), (12, 4096, 6656), (12, 6656, 4096)] {
+        let packed = gg_packed(k, 512)
+        let need = packed + 82*65536
+        assert tile_policy(g, kind, rows, k, 512, need, true) == (82u64, kind)
+        assert tile_policy(g, kind, rows, k, 512, need-1, true) == (0u64, kind)
+        assert tile_policy(g, kind, rows, k, 512, packed, true) == (0u64, kind)
+        assert tile_policy(g, kind, rows, k, 512, packed-1, true).1 == 0
+        assert tile_policy(g, kind, rows, k, 512, need, false) == (0u64, 0u64)
+        assert tile_policy(g, kind, rows, k, 511, need, true).1 == 0
+        // A card which refused the larger shared memory has no wide kernels.
+        assert tile_policy(Upstream { sm: 82, fix128: 1, fix128_nl: 2 }, kind, rows, k, 512, need, true).1 == 0
+        assert tile_policy(Upstream {}, kind, rows, k, 512, need, true) == (0u64, 0u64)
+    }
+    for kind in [12u64, 13, 14, 20, 23] {
+        assert tile_policy(g, kind, 1024, 4096, 512, 16000000, true).1 == 0
+        assert tile_policy(g, kind, 3072, 3072, 512, 16000000, true).1 == 0
+        assert tile_policy(g, kind, 4096, 3072, 512, 16000000, true).1 == kind
+        assert tile_policy(g, kind, 4095, 4096, 512, 16000000, true).1 == 0
+        assert tile_policy(g, kind, 4096, 4128, 512, 16000000, true).1 == 0
+    }
+    assert tile_policy(g, 8, 512, 2048, 512, 16000000, true) == (82u64, 0u64)
+    // Each reduction serves its own kinds: without it the product stays wide and whole.
+    let no_nl = Upstream { sm: 82, wide12: 12, wide20: 20, fix128: 1 }
+    assert tile_policy(no_nl, 20, 3840, 8192, 512, 16000000, true) == (0u64, 20u64)
+    assert tile_policy(no_nl, 12, 4096, 8192, 512, 16000000, true) == (82u64, 12u64)
+    let only_nl = Upstream { sm: 82, wide12: 12, wide20: 20, fix128_nl: 2 }
+    assert tile_policy(only_nl, 12, 4096, 8192, 512, 16000000, true) == (0u64, 12u64)
+    assert tile_policy(only_nl, 20, 3840, 8192, 512, 16000000, true) == (82u64, 20u64)
+}
+
+test "the tile choice follows the card's own processor count" {
+    let bytes: u64 = 64000000
+    // 4096 rows make 128 wide tiles: two thin waves on 82 or 84 processors, full ones on 64 or 128,
+    // most of one wave on 144 and too few tiles for 192.
+    for (sm, parts, wide) in [(64u64, 0u64, 12u64), (82, 82, 12), (84, 84, 12), (128, 0, 12), (144, 144, 12)] {
+        assert tile_policy(wide_kernels(sm), 12, 4096, 12288, 512, bytes, true) == (parts, wide)
+    }
+    assert tile_policy(wide_kernels(192), 12, 4096, 12288, 512, bytes, true).1 == 0
+}
+
+test "one measured short product is wide as well" {
+    let g = wide_kernels(82)
+    let bytes = gg_packed(19968, 512) + 82*65536
+    for n in 1u64..513u64 {
+        let (parts, wide) = tile_policy(g, 12, 6656, 19968, n, bytes, true)
+        if n == 100 || n == 512 {
+            assert parts == 82 && wide == 12
+            let packed = gg_packed(19968, n)
+            assert tile_policy(g, 12, 6656, 19968, n, packed+82*65536-1, true) == (0u64, 12u64)
+            assert tile_policy(g, 12, 6656, 19968, n, bytes, false) == (0u64, 0u64)
+        } else { assert wide == 0 }
+    }
+}

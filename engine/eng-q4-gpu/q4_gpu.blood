@@ -37,6 +37,15 @@ priv struct Head {
     output: eng_gpu.Matrix,
 }
 
+/// Experts kept off the card. Each block outside `core_start..core_end` holds `slots` of its
+/// experts there and copies any other it needs from the model file's memory; `slots` 0 keeps
+/// every expert on the card. The core is the looped blocks, which run most; leave both ends 0
+/// without a loop. The results are the same bits either way.
+@derive(Copy)
+pub struct Overflow { pub slots: u64 = 0, pub core_start: u64 = 0, pub core_end: u64 = 0 }
+
+priv fn Overflow.covers(o: Overflow, block: u64) -> bool { o.slots > 0 && (block < o.core_start || block >= o.core_end) }
+
 priv const ABSENT: u64 = 18446744073709551615
 
 priv fn listed(only: [u64], i: u64) -> bool {
@@ -56,6 +65,11 @@ pub struct Model {
     pub capacity: u64,
     /// Absent, with the head, from a model uploaded in part.
     priv embd: Option<eng_gpu.Matrix>,
+    /// Whether the embedding was left on the host: its rows are then decoded from the bound
+    /// model and uploaded each call.
+    priv host_embd: bool,
+    /// Which blocks' experts `State` keeps in pools.
+    priv overflow: Overflow,
     priv blocks: Vec<Block>,
     /// Where block `phys` is in `blocks`, or `ABSENT`.
     priv at: Vec<u64>,
@@ -72,20 +86,37 @@ pub struct Model {
     priv branch: eng_gpu.DevicePtr<f32>,
     /// After `logits`: `vocab` floats a token.
     pub scores: eng_gpu.DevicePtr<f32>,
+    /// Arena bytes from `loan_start` to `loan_end` hold weights only: no call writes there, so
+    /// they never hold anything of a conversation.
+    pub loan_start: u64,
+    pub loan_end: u64,
 }
 
 /// An upper bound on the arena bytes a whole-model `upload` and one `State` will take, from the
 /// headers alone, so the room can be reserved before any weight is read: every tensor of the
 /// first file but the draft block's, the loop add-on's (`[]` for none), and `spare` for the
-/// projections that come from a second file, the working buffers and the caches. On the real
+/// projections that come from a second file, the working buffers and the caches.
+/// With `overflow`, one `State`'s expert pools are counted in place of those blocks' banks. On the real
 /// model 768 MiB of spare covered plain and three-pass states for a 45-token sequence.
-pub fn required(first: [weights.Tensor], addon: [weights.Tensor], layers: u64, spare: u64) -> u64 {
+pub fn required(first: [weights.Tensor], addon: [weights.Tensor], layers: u64, spare: u64, host_embedding: bool = false, overflow: Overflow = Overflow {}) -> u64 {
     let total = spare
+    // A pool also has a table of its experts on the card.
+    if overflow.slots > 0 { for i in 0..layers { if overflow.covers(i) { total += 1024 + 256 } } }
     for t in first {
-        if !t.name.starts_with("blk.$layers.") { total += t.byte_len + 256 }
+        if host_embedding && t.name == "token_embd.weight" { continue }
+        // prefill_bytes counts the n-gram projections, whichever file they are in.
+        if t.name.starts_with("blk.$layers.") || t.name.contains(".ple_") { continue }
+        total += 256 + if pooled(t.name, layers, overflow) && t.dims[2] > overflow.slots { t.byte_len / t.dims[2] * overflow.slots } else { t.byte_len }
     }
     for t in addon { total += t.byte_len + 256 }
     total
+}
+
+/// Whether `name` is an expert bank of a block that keeps its experts in a pool.
+priv fn pooled(name: str, layers: u64, overflow: Overflow) -> bool {
+    if overflow.slots == 0 || !name.ends_with("_exps.weight") { return false }
+    for i in 0..layers { if name.starts_with("blk.$i.") { return overflow.covers(i) } }
+    false
 }
 
 priv fn shape(m: q4.Model, capacity: u64) -> q4moe_gpu.Shape {
@@ -98,10 +129,11 @@ priv fn shape(m: q4.Model, capacity: u64) -> q4moe_gpu.Shape {
 
 /// An upper bound on the working room a whole-model `upload` at `capacity` takes beside the
 /// weights, from a bound `m` without a session.
-/// ponytail: the n-gram embedding's work area is not counted until q4_ple_gpu exposes its bytes.
+/// For the n-gram work area and an optional score row limit use prefill_bytes.
 pub fn work_bytes(m: q4.Model, capacity: u64) -> u64 {
     if m.blocks.len() == 0 { return 0 }
-    q4moe_gpu.work_bytes(shape(m, capacity)) + 4 * capacity * (2 * m.streams + m.embed * m.streams + 2 * m.embed + m.vocab) + 6 * 15
+    let c = shape(m, capacity)
+    q4moe_gpu.work_bytes(c) + q4moe_gpu.branch_bytes(c) + 4 * capacity * (2 * m.streams + m.embed * m.streams + m.embed + m.vocab) + 5 * 15
 }
 
 /// The block each cache slot runs without looping, for `state_bytes` and `State.new`.
@@ -113,24 +145,38 @@ pub fn runs(m: q4.Model) -> Vec<u64> {
 
 /// An upper bound on the arena bytes `State.new` takes with the same `runs` and `history` on a
 /// model uploaded at `capacity`, without a session. The n-gram state (a few rows) is not counted.
-pub fn state_bytes(m: q4.Model, capacity: u64, runs: [u64], history: u64 = 0) -> u64 fails { eng_gpu.Error } {
+pub fn state_bytes(m: q4.Model, capacity: u64, runs: [u64], history: u64 = 0, format: CacheFormat = .F32) -> u64 fails { eng_gpu.Error } {
     let rec: u64 = 0
     let idx: u64 = 0
     for phys in runs {
         if phys >= m.blocks.len() { fail fault("cache slot runs a block the model lacks") }
         if m.blocks[phys].recurrent { rec += 1 } else { idx += 1 }
     }
-    recurrent_gpu.cache_bytes(m.delta, std.num.max(rec, 1), 1, capacity)? +
-        q4_attn_gpu.cache_bytes(m.softmax, .Some(m.indexer), std.num.max(history, 1), if history == 0 { 1 } else { std.num.max(idx, 1) }, 1, std.num.min(capacity, 64))
+    let rows = std.num.min(capacity, PREFILL_ROWS)
+    recurrent_gpu.cache_bytes(m.delta, std.num.max(rec, 1), 1, rows)? +
+        q4_attn_gpu.cache_bytes(m.softmax, .Some(m.indexer), std.num.max(history, 1), if history == 0 { 1 } else { std.num.max(idx, 1) }, 1, std.num.min(capacity, 64), format == .F16, rows)
+}
+
+/// How a batch's matrix products run.
+@derive(Copy)
+pub enum Rows {
+    /// Bit for bit the CPU packages' order of additions.
+    Exact,
+    /// Activations rounded to int8 where a kernel for it exists: faster, and not bit-exact.
+    Fast,
 }
 
 /// Copies every tensor the main blocks and the head use into the arena, in its stored encoding.
 /// `first` is the file the blocks live in, as bound into `m`. A non-empty `only` uploads just
 /// those blocks, without the embedding and the head: enough to run `block` on a residual put
 /// in `x`, for checking real blocks beside other tenants of the card.
-pub fn upload(mut s: eng_gpu.Session, m: q4.Model, first: [u8], capacity: u64, only: [u64] = []) -> Model
+/// Set score_rows to 1 for final-row serving. Zero keeps all rows for
+/// draft and verification calls. Pass the same limit to prefill_bytes.
+/// Blocks `overflow` names leave their experts out: every `State` brings its own pools for them.
+pub fn upload(mut s: eng_gpu.Session, m: q4.Model, first: [u8], capacity: u64, only: [u64] = [], host_embedding: bool = false, score_rows: u64 = 0, overflow: Overflow = Overflow {}, rows: Rows = .Exact) -> Model
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if m.blocks.len() != m.layers || m.layers == 0 || capacity == 0 { fail fault("empty Qwen4Exp model") }
+    if overflow.core_start > overflow.core_end || overflow.core_end > m.layers { fail fault("the overflow core is outside the model") }
     let d = m.embed
     let wide = d * m.streams
     let blocks: Vec<Block> = []
@@ -138,6 +184,8 @@ pub fn upload(mut s: eng_gpu.Session, m: q4.Model, first: [u8], capacity: u64, o
     let idx: Vec<q4_attn_gpu.Weights> = []
     let at: Vec<u64> = Vec.filled(m.layers, ABSENT)
     let whole = only.len() == 0
+    let scores = score_elements(m.vocab, capacity, score_rows)?
+    let loan_start = s.used()
     for i in 0..m.layers {
         if !whole && !listed(only, i) { continue }
         let b = m.blocks[i]
@@ -158,39 +206,53 @@ pub fn upload(mut s: eng_gpu.Session, m: q4.Model, first: [u8], capacity: u64, o
         }
         let gate = s.alloc_bytes(d * 4)?
         s.upload(gate.offset(), b.shared_router)?
+        let shared_gate = resident(mut s, b.shared_gate)?
+        // A pooled block's banks are never read from here; `moe` refuses this stand-in's shape.
+        let away = overflow.covers(i)
         blocks.push(Block {
             branch,
             attn: mixer(mut s, b.attn)?,
             ffn: mixer(mut s, b.ffn)?,
             experts: q4moe_gpu.Moe {
-                router: resident(mut s, b.router)?, gate: resident(mut s, b.gate)?, up: resident(mut s, b.up)?, down: resident(mut s, b.down)?,
+                router: resident(mut s, b.router)?,
+                gate: if away { shared_gate } else { resident(mut s, b.gate)? },
+                up: if away { shared_gate } else { resident(mut s, b.up)? },
+                down: if away { shared_gate } else { resident(mut s, b.down)? },
                 shared_router: eng_gpu.Matrix { data: gate, kind: 0, rows: 1, k: d },
-                shared_gate: resident(mut s, b.shared_gate)?, shared_up: resident(mut s, b.shared_up)?, shared_down: resident(mut s, b.shared_down)?,
+                shared_gate, shared_up: resident(mut s, b.shared_up)?, shared_down: resident(mut s, b.shared_down)?,
             },
         })
     }
+    let loan_end = s.used()
     let ple: Option<Ple> = .None
     if m.ple is .Some(p) && at[p.at] != ABSENT {
         ple = .Some(Ple {
             key: resident(mut s, p.key)?, value: resident(mut s, p.value)?,
             norm_key: q4moe_gpu.floats(mut s, p.norm_key)?, norm_query: q4moe_gpu.floats(mut s, p.norm_query)?,
             norm_conv: q4moe_gpu.floats(mut s, p.norm_conv)?, conv1d: q4moe_gpu.floats(mut s, p.conv1d)?,
-            work: q4_ple_gpu.Work.new(mut s, d, capacity, p.offsets.len())?,
+            work: q4_ple_gpu.Work.new(mut s, d, std.num.min(capacity, PREFILL_ROWS), p.offsets.len())?,
         })
     }
+    let embd: Option<eng_gpu.Matrix> = if whole && !host_embedding { .Some(resident(mut s, m.embd)?) } else { .None }
+    let head: Option<Head> = if whole { .Some(Head { mixer: mixer(mut s, m.head)?, output: resident(mut s, m.output)? }) } else { .None }
+    let work = q4moe_gpu.Work.new(mut s, shape(m, capacity), rows is .Fast)?
+    let branch = work.branch(mut s)?
     Model {
+        loan_start, loan_end,
         embed: d, streams: m.streams, vocab: m.vocab, layers: m.layers, capacity,
-        embd: if whole { .Some(resident(mut s, m.embd)?) } else { .None },
+        embd: move embd,
+        host_embd: whole && host_embedding,
+        overflow,
         blocks: move blocks, at: move at, recurrent: move rec, indexed: move idx, ple: move ple,
-        head: if whole { .Some(Head { mixer: mixer(mut s, m.head)?, output: resident(mut s, m.output)? }) } else { .None },
-        work: q4moe_gpu.Work.new(mut s, shape(m, capacity))?,
+        head: move head, work: move work, branch,
         ids: s.alloc_u32(capacity * m.streams)?, x: s.alloc_f32(capacity * wide)?, mixed: s.alloc_f32(capacity * d)?,
-        inject: s.alloc_f32(capacity * m.streams)?, branch: s.alloc_f32(capacity * d)?, scores: s.alloc_f32(if whole { capacity * m.vocab } else { 1 })?,
+        inject: s.alloc_f32(capacity * m.streams)?, scores: s.alloc_f32(if whole { scores } else { 1 })?,
     }
 }
 
 /// What one sequence keeps between tokens.
 pub struct State {
+    priv step: LoopStep = LoopStep {},
     priv recurrent: recurrent_gpu.Cache,
     /// Indexed attention's keys and values on the device, used when `history` was not zero.
     priv indexed: q4_attn_gpu.Cache,
@@ -203,10 +265,21 @@ pub struct State {
     priv dense: Vec<u64>,
     /// Tokens of a `verify_greedy` still waiting for `keep`.
     priv pending: u64,
+    /// The marks this conversation still reaches back to, oldest first.
+    priv live: Vec<u64>,
     /// Rows `reserve_verify` made room for.
     priv reserved: u64,
     /// How many cache slots run indexed attention.
     priv indexed_slots: u64,
+    /// The experts on the card of each block that keeps the rest on the host, and each block's
+    /// place among them, or `ABSENT`.
+    priv pools: Vec<q4moe_gpu.Pool>,
+    priv pooled: Vec<u64>,
+    /// The locked memory behind the pools' shelves, or none.
+    priv locked: Vec<eng_gpu.HostRegion>,
+    /// Records the experts each block picks for each token when switched on; off by default.
+    /// On, every block waits for a small download.
+    pub routes: routing.Recorder,
 }
 
 /// The block each cache slot runs without looping: slot `i` runs block `i`.
@@ -220,7 +293,7 @@ pub fn Model.slots(g: Model) -> Vec<u64> {
 /// `history` is the most tokens the sequence may reach with indexed attention on the device;
 /// zero runs that attention on the host instead, with the mixer output and the branch crossing
 /// each call.
-pub fn State.new(mut s: eng_gpu.Session, g: Model, m: q4.Model, runs: [u64], history: u64 = 0) -> State needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+pub fn State.new(mut s: eng_gpu.Session, g: Model, m: q4.Model, runs: [u64], history: u64 = 0, format: CacheFormat = .F32) -> State needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let dense: Vec<u64> = []
     let rec: u64 = 0
     let idx: u64 = 0
@@ -234,21 +307,40 @@ pub fn State.new(mut s: eng_gpu.Session, g: Model, m: q4.Model, runs: [u64], his
             idx += 1
         }
     }
+    let pools: Vec<q4moe_gpu.Pool> = []
+    let place: Vec<u64> = Vec.filled(g.layers, ABSENT)
+    for i in 0..g.layers {
+        if g.at[i] == ABSENT || !g.overflow.covers(i) { continue }
+        let b = m.blocks[i]
+        let p = q4moe_gpu.pool(mut s, g.work.shape, g.overflow.slots, b.gate.kind().to_u64(), b.up.kind().to_u64(), b.down.kind().to_u64())?
+        // Any experts will do to start with: an empty pool would copy them all on the first prompt.
+        let ids: Vec<u32> = []
+        for e in 0..g.overflow.slots { ids.push(e.to_u32()) }
+        p.card.prewarm(mut s, ids, b.up.bytes(), b.down.bytes(), b.gate.bytes())?
+        place[i] = pools.len()
+        pools.push(move p)
+    }
     State {
-        recurrent: recurrent_gpu.Cache.new(mut s, m.delta, std.num.max(rec, 1), 1, g.capacity)?,
-        indexed: q4_attn_gpu.Cache.new(mut s, m.softmax, .Some(m.indexer), std.num.max(history, 1), if history == 0 { 1 } else { std.num.max(idx, 1) }, 1, std.num.min(g.capacity, 64))?,
+        recurrent: recurrent_gpu.Cache.new(mut s, m.delta, std.num.max(rec, 1), 1, std.num.min(g.capacity, PREFILL_ROWS))?,
+        indexed: q4_attn_gpu.Cache.new(mut s, m.softmax, .Some(m.indexer), std.num.max(history, 1), if history == 0 { 1 } else { std.num.max(idx, 1) }, 1, std.num.min(g.capacity, 64), format == .F16, std.num.min(g.capacity, PREFILL_ROWS))?,
         device: history != 0,
         attention: attention.Cache.new(m.softmax, std.num.max(idx, 1), 1) catch { _ => fail fault("attention cache") },
         ple: q4_ple_gpu.State.new(mut s, g.embed)?,
         dense: move dense,
         pending: 0,
+        live: [],
         reserved: 0,
+        routes: routing.Recorder.off(),
         indexed_slots: idx,
+        pools: move pools,
+        pooled: move place,
+        locked: [],
     }
 }
 
 /// Forgets the sequence, so the next tokens are a new prompt.
 pub fn State.reset(mut st: State) fails { eng_gpu.Error } {
+    st.live.clear()
     st.recurrent.reset_sequence(0)?
     st.indexed.reset_sequence(0)?
     st.attention.reset_sequence(0) catch { _ => fail fault("attention cache") }
@@ -260,13 +352,50 @@ pub fn State.reset(mut st: State) fails { eng_gpu.Error } {
 pub fn Model.start(g: Model, mut s: eng_gpu.Session, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = tokens.len()
     if n == 0 || n > g.capacity { fail fault("token count outside the model's capacity") }
-    let ids: Vec<u32> = Vec.with_capacity(n * g.streams)
+    g.embed_rows(mut s, tokens, g.x, g.streams)?
+}
+
+/// `start` for a model uploaded either way: with the embedding on the host, each token's row
+/// is decoded from `m` and uploaded.
+pub fn Model.start_from(g: Model, mut s: eng_gpu.Session, m: q4.Model, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if !g.host_embd { return g.start(mut s, tokens)? }
+    let n = tokens.len()
+    if n == 0 || n > g.capacity { fail fault("token count outside the model's capacity") }
+    let d = g.embed
+    let rows: Vec<f32> = Vec.filled(n * g.streams * d, 0.0f32)
     for t in 0..n {
-        for _ in 0..g.streams { ids.push(tokens[t]) }
+        let at = t * g.streams * d
+        m.embd.row(tokens[t].to_u64(), mut rows[at..at + d]) catch { _ => fail fault("token outside the vocabulary") }
+        for c in 1..g.streams {
+            for i in 0..d { rows[at + c * d + i] = rows[at + i] }
+        }
     }
-    let .Some(embd) = g.embd else { fail fault("model uploaded without its embedding") }
+    s.upload(g.x.offset(), rows)?
+}
+
+/// Each token's embedding row, `copies` times in a row, into `to`, from the device's embedding.
+pub fn Model.embed_rows(g: Model, mut s: eng_gpu.Session, tokens: [u32], to: eng_gpu.DevicePtr<f32>, copies: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    let ids: Vec<u32> = Vec.with_capacity(n * copies)
+    for t in 0..n {
+        for _ in 0..copies { ids.push(tokens[t]) }
+    }
+    let .Some(embd) = g.embd else { fail fault("model uploaded without its embedding on the device") }
     s.upload_u32(g.ids.offset(), ids)?
-    s.lookup_rows(embd.kind, embd.data, g.ids.slice(0, n * g.streams)?, g.x, embd.rows, embd.k)?
+    s.lookup_rows(embd.kind, embd.data, g.ids.slice(0, n * copies)?, to, embd.rows, embd.k)?
+}
+
+priv fn ngram(p: q4.Ple, eps: f32) -> q4_ple.Config {
+    q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: eps }
+}
+
+// One token's n-gram rows lie far apart in the file: asking for them all before block 0 lets the
+// disk read them together while the first blocks run. Longer calls ask for theirs in `apply`.
+priv fn ask_ahead(m: q4.Model, mut st: State, tokens: [u32]) needs { eng_gpu.Driver } {
+    if tokens.len() != 1 { return }
+    let .Some(p) = m.ple else { return }
+    st.ple.prefetch(ngram(p, m.eps), p.table, tokens[0])
 }
 
 /// Runs block `phys` on the residual of `tokens` in `g.x`, which follow what cache slot `slot`
@@ -276,42 +405,146 @@ pub fn Model.block(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State,
     let n = tokens.len()
     if phys >= g.layers || slot >= st.dense.len() || n == 0 || n > g.capacity { fail fault("block or token count outside the model") }
     if g.at[phys] == ABSENT { fail fault("block was not uploaded") }
+    if phys == 0 { ask_ahead(m, mut st, tokens) }
+    let at: u64 = 0
+    while at < n {
+        let part = std.num.min(n - at, PREFILL_ROWS)
+        before_experts(g, mut s, m, mut st, phys, slot, tokens[at..at + part], at, workers)?
+        at += part
+    }
+    let most = expert_rows(g, s, st, phys, n)
+    at = 0
+    while at < n {
+        let part = std.num.min(n - at, most)
+        expert_call(g, mut s, m, mut st, phys, at, part)?
+        if st.routes.on {
+            let ids = s.download_u32(g.work.ids.offset(), part * m.used)?
+            for t in 0..part { st.routes.note(phys, ids[t * m.used..(t + 1) * m.used]) }
+        }
+        q4moe_gpu.inject(mut s, g.work, rows_of(g.x, g.embed * g.streams, at, part)?, g.branch, rows_of(g.inject, g.streams, at, part)?, part)?
+        at += part
+    }
+}
+
+/// The rows of tokens `at..at + n` in a buffer of `width` floats a token.
+priv fn rows_of(p: eng_gpu.DevicePtr<f32>, width: u64, at: u64, n: u64) -> eng_gpu.DevicePtr<f32> fails { eng_gpu.Error } {
+    p.slice(at * width, n * width)?
+}
+
+/// How many of a call's `n` tokens block `phys`'s experts take at once.
+priv fn expert_rows(g: Model, s: eng_gpu.Session, st: State, phys: u64, n: u64) -> u64 {
+    if n > PREFILL_ROWS && st.pooled[phys] == ABSENT && q4moe_gpu.joins(s, g.work, g.blocks[g.at[phys]].experts, n) { n } else { PREFILL_ROWS }
+}
+
+/// Everything of block `phys` up to its experts for `tokens`, which start at row `at` of the call.
+/// Leaves the experts' input in `g.mixed` and their injection logits in `g.inject`.
+priv fn before_experts(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, phys: u64, slot: u64, tokens: [u32], at: u64, workers: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let n = tokens.len()
     let d = g.embed
     let b = g.blocks[g.at[phys]]
     let host = m.blocks[phys]
+    let x = rows_of(g.x, d * g.streams, at, n)?
+    let into = rows_of(g.mixed, d, at, n)?
+    let logits = rows_of(g.inject, g.streams, at, n)?
     if m.ple is .Some(p) && p.at == phys {
         let .Some(r) = g.ple else { fail fault("model uploaded without its n-gram embedding") }
         let layer = q4_ple_gpu.Layer {
-            config: q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: m.eps },
+            config: ngram(p, m.eps),
             table: .Host { matrix: p.table }, key: r.key, value: r.value,
             norm_key: r.norm_key, norm_query: r.norm_query, norm_conv: r.norm_conv, conv1d: r.conv1d,
         }
-        q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens, g.x)?
+        q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens, x, [], g.work.fast)?
     }
-    q4moe_gpu.mix(mut s, g.work, b.attn, g.x, g.mixed, g.inject, n)?
+    q4moe_gpu.mix(mut s, g.work, b.attn, x, into, logits, n)?
     if host.recurrent {
-        st.recurrent.eval(mut s, st.dense[slot], 0, g.recurrent[b.branch], g.mixed, g.branch, n)?
+        st.recurrent.eval(mut s, st.dense[slot], 0, g.recurrent[b.branch], into, g.branch, n, g.work.fast)?
     } else if st.device {
-        st.indexed.eval(mut s, st.dense[slot], 0, g.indexed[b.branch], g.mixed, g.branch, n)?
+        st.indexed.eval(mut s, st.dense[slot], 0, g.indexed[b.branch], into, g.branch, n, g.work.fast)?
     } else {
         let i = m.indexed[host.at]
         let w = attention.Weights {
             q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
             indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
         }
-        let mixed = s.download(g.mixed.offset(), n * d)?
+        let mixed = s.download(into.offset(), n * d)?
         let out = Vec.filled(n * d, 0.0f32)
         st.attention.eval(st.dense[slot], 0, w, mixed, mut out, workers) catch { _ => fail fault("host attention") }
         s.upload(g.branch.offset(), out)?
     }
-    q4moe_gpu.inject(mut s, g.work, g.x, g.branch, g.inject, n)?
-    q4moe_gpu.mix(mut s, g.work, b.ffn, g.x, g.mixed, g.inject, n)?
-    q4moe_gpu.moe(mut s, g.work, b.experts, g.mixed, g.branch, n)?
-    q4moe_gpu.inject(mut s, g.work, g.x, g.branch, g.inject, n)?
+    q4moe_gpu.inject(mut s, g.work, x, g.branch, logits, n)?
+    q4moe_gpu.mix(mut s, g.work, b.ffn, x, into, logits, n)?
+}
+
+/// Block `phys`'s experts for tokens `first..first + n` of the call, from `g.mixed` to the start of `g.branch`.
+priv fn expert_call(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, phys: u64, first: u64, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let v = g.blocks[g.at[phys]].experts
+    let x = rows_of(g.mixed, g.embed, first, n)?
+    let at = st.pooled[phys]
+    if at == ABSENT { return q4moe_gpu.moe(mut s, g.work, v, x, g.branch, n)? }
+    let b = m.blocks[phys]
+    q4moe_gpu.moe_pooled(mut s, g.work, v, mut st.pools[at], q4moe_gpu.Banks { gate: b.gate.bytes(), up: b.up.bytes(), down: b.down.bytes() }, x, g.branch, n)?
+}
+
+/// Locked memory `lock_experts` takes: 0 when every expert is on the card.
+pub fn State.lock_bytes(st: State) -> u64 {
+    if st.pools.len() == 0 { return 0 }
+    let n: u64 = 4096
+    for p in st.pools { n += p.shelf_bytes() }
+    n
+}
+
+/// Moves the experts that are not on the card into page-locked memory, so none is read from the
+/// file again. `m` is the bound model. Returns "" when done, or why not: then experts keep
+/// coming from the model file's memory. Call `unlock_experts` before the session closes.
+pub fn State.lock_experts(mut st: State, mut s: eng_gpu.Session, m: q4.Model) -> str needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } {
+    let bytes = st.lock_bytes()
+    if bytes == 0 { return "every expert is on the card" }
+    if st.locked.len() > 0 { return "already locked" }
+    let made: Result<eng_gpu.HostRegion, eng_gpu.Error> = try s.open_tier(bytes, bytes)
+    let root = match made { .Ok(r) => r, .Err(e) => { return e.message.clone() } }
+    st.locked.push(root)
+    let stocked: Result<(), eng_gpu.Error> = try {
+        let next = root.address()
+        for i in 0..st.pooled.len() {
+            let at = st.pooled[i]
+            if at == ABSENT { continue }
+            let b = m.blocks[i]
+            st.pools[at].stock(mut s, q4moe_gpu.Banks { gate: b.gate.bytes(), up: b.up.bytes(), down: b.down.bytes() }, root, next)?
+            next += st.pools[at].shelf_bytes()
+        }
+    }
+    if stocked is .Err(e) {
+        let freed: Result<(), eng_gpu.Error> = try st.unlock_experts(mut s)
+        return if freed.is_err() { "${e.message}; its memory stays until the session closes" } else { e.message.clone() }
+    }
+    ""
+}
+
+/// Gives the locked memory back; experts then come from the model file's memory again.
+pub fn State.unlock_experts(mut st: State, mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    for i in 0..st.pools.len() { st.pools[i].clear() }
+    if st.locked.len() == 0 { return }
+    let root = st.locked[0]
+    st.locked.clear()
+    s.close_tier(root)?
+}
+
+/// Experts copied to the card since the state was made, over all pooled blocks.
+pub fn State.copied(st: State) -> u64 {
+    let n: u64 = 0
+    for i in 0..st.pools.len() { n += st.pools[i].card.fetched() }
+    n
+}
+
+priv fn check_scores(g: Model, count: u64) fails { eng_gpu.Error } {
+    if g.vocab == 0 || count > g.scores.len() / g.vocab { fail fault("requested logits exceed the reserved score rows") }
 }
 
 /// Logits for the last `count` of the `n` tokens in `g.x`, left in `g.scores`.
 pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    check_scores(g, count)?
     if count == 0 || count > n || n > g.capacity { fail fault("token count outside the model's capacity") }
     let wide = g.embed * g.streams
     let .Some(head) = g.head else { fail fault("model uploaded without its head") }
@@ -322,7 +555,7 @@ pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64) needs 
 /// logits after the last one.
 pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
-    g.start(mut s, tokens)?
+    g.start_from(mut s, m, tokens)?
     for i in 0..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
     g.logits(mut s, tokens.len(), 1)?
     s.download(g.scores.offset(), g.vocab)?
@@ -339,7 +572,7 @@ pub fn Model.pick(g: Model, mut s: eng_gpu.Session, n: u64) -> u32 needs { eng_g
 /// `eval` without bringing the logits back.
 pub fn Model.greedy(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> u32
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
-    g.start(mut s, tokens)?
+    g.start_from(mut s, m, tokens)?
     for i in 0..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
     g.pick(mut s, tokens.len())?
 }

@@ -70,6 +70,12 @@ pub fn silu_ggml(x: f32) -> f32 {
     x / (1.0f32 + exp_ggml(0.0f32 - x))
 }
 
+/// SiLU of element `i` in a row of `n`, as `ggml_vec_silu_f32` computes it: the vector form
+/// for whole groups of eight, then the scalar one with the C library's `exp`.
+pub fn silu_row_ggml(x: f32, i: u64, n: u64) -> f32 {
+    if i < n / 8 * 8 { silu_ggml(x) } else { x / (1.0f32 + exp_arm(-x)) }
+}
+
 /// `rope`, `rope_split` or `rope_scaled` (`factors` not empty) as the reference build computes
 /// them: its C library's sine and cosine, and each rotation fused as `fma(a, c, -(b * s))` and
 /// `fma(a, s, b * c)`.
@@ -99,12 +105,21 @@ pub fn rope_ggml(mut x: [f32], head: u64, pos: u64, base: f32, split: bool, fact
 /// `attend_head` in ggml's order. A lone new token sums its values as `ggml_vec_dot_f32` does,
 /// over cache cells in tiles of 32; with more new tokens ggml's matrix product takes over and
 /// keeps one 8-lane sum (`lanes` is 32 or 8). `acc` is `lanes * head` floats of scratch.
-priv fn attend_head_ggml(q: [f32], k: [f32], v: [f32], kv: u64, at: u64, seen: u64, lanes: u64, mut acc: [f32], mut out: [f32], prescaled: bool = false) {
+/// `keep`, if given, holds one byte a cell; a cell with 0 gets no weight but keeps its lane.
+pub fn attend_head_ggml(q: [f32], k: [f32], v: [f32], kv: u64, at: u64, seen: u64, lanes: u64, mut acc: [f32], mut out: [f32], prescaled: bool = false, keep: [u8] = []) {
     let head = q.len()
     let scale = if prescaled { 1.0f32 } else { 1.0f32 / head.to_f32().sqrt() }
     let p: Vec<f32> = Vec.filled(seen, 0.0f32)
     for t in 0..seen { p[t] = dot_ggml(k[t * kv + at..t * kv + at + head], q) * scale }
+    for t in 0..keep.len() { if keep[t] == 0 { p[t] = std.f32.NEG_INFINITY } }
     softmax_ggml(mut p)
+    blend_ggml(p, v, kv, at, lanes, mut acc, mut out)
+}
+
+/// The value half of `attend_head_ggml`: cell `t`'s values weighted by `p[t]`, one weight a cell.
+pub fn blend_ggml(p: [f32], v: [f32], kv: u64, at: u64, lanes: u64, mut acc: [f32], mut out: [f32]) {
+    let head = out.len()
+    let seen = p.len()
     for i in 0..acc.len() { acc[i] = 0.0 }
     for t in 0..seen {
         let lane = t % lanes * head

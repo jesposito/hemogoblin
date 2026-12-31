@@ -1,0 +1,95 @@
+namespace q4_attn_gpu
+
+priv struct Grouped {
+    score: eng_gpu.Kernel,
+    softmax: eng_gpu.Kernel,
+    values: eng_gpu.Kernel,
+    partial: eng_gpu.Kernel,
+    combine: eng_gpu.Kernel,
+    union4: eng_gpu.Kernel,
+    dot4: eng_gpu.Kernel,
+    mask32: eng_gpu.Kernel,
+    index_pack: eng_gpu.Kernel,
+    index_q: eng_gpu.Kernel,
+    index_k: eng_gpu.Kernel,
+}
+
+priv fn grouped_shape(cache: Cache) -> bool {
+    let c = cache.config
+    c.heads == 16 && c.kv_heads == 2 && c.head_size == 256 &&
+        cache.indexer.is_some() && attention.POOL_SIZE == 4
+}
+
+priv fn load_grouped(mut s: eng_gpu.Session) -> Grouped
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(fast_attn_ptx())?
+    let index = s.load_module(index_ptx())?
+    Grouped { index_pack: s.lookup(index, c"index_pack")?,
+        index_q: s.lookup(index, c"index_64_64")?, index_k: s.lookup(index, c"index_32_32")?,
+        score: s.lookup(module, c"group_dot")?, softmax: s.lookup(module, c"group_softmax")?,
+        values: s.lookup(module, c"group_values")?, partial: s.lookup(module, c"partial_values")?,
+        combine: s.lookup(module, c"merge_values")?, union4: s.lookup(module, c"make_four")?,
+        dot4: s.lookup(module, c"dot_four")?, mask32: s.lookup(module, c"mask8_32")? }
+}
+
+// The mask covers complete four-token pools. A block shares KV across
+// eight tokens, with 16-byte loads from each half-precision key channel.
+priv fn masked_rows(half: bool, pitch: u64, pos: u64, n: u64, kept: u64) -> bool {
+    let visible = kept == 0 && pos + n <= 2048
+    half && n > 0 && n % 64 == 0 && (visible || kept == 512) &&
+        pos % 8 == 0 && pitch % 8 == 0 && pos + n <= 8192
+}
+
+// Eight adjacent query heads share a KV head. Each group uses a dense
+// probability row over selected positions only, including the causal tail.
+priv fn grouped(g: Grouped, mut s: eng_gpu.Session, cache: Cache,
+    keys: eng_gpu.DevicePtr<f32>, values: eng_gpu.DevicePtr<f32>, pos: u64, n: u64, kept: u64, first: u64, work: Scratch)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let width = if kept == 0 { pos + n } else { std.num.min(kept * 4 + 3, pos + n) }
+    let half = word(if cache.half { 1 } else { 0 })
+    let list = work.list
+    let query = cache.q.slice(first * 4096, n * 4096)?.arg()
+    let gates = cache.q_full.slice(first * 8192, n * 8192)?.arg()
+    let out = cache.attended.slice(first * 4096, n * 4096)?.arg()
+    if masked_rows(cache.half, cache.capacity, pos, n, kept) {
+        // Zero stride selects just the causal triangle. No pool flags
+        // have been written for rows that see every preceding position.
+        let pools = if kept == 0 { 0u64 } else { (pos + n) / 4 }
+        s.dispatch(g.mask32, [query, keys.arg(), values.arg(), work.flags, gates, out,
+            word(pos), word(cache.capacity), word(pools)], n / 8 * 2 * 128)?
+        return
+    }
+    let prob = cache.probs.arg()
+    let used = 16 * width * n
+    // In a pool-aligned piece each group of four queries may need
+    // 4 * 512 whole pools and one partial tail. Keep both the links
+    // and their counts above the dense probability rows.
+    let groups = n / 4
+    let words = groups * 2049 * 4
+    if cache.half && n % 64 == 0 && kept == 512 && pos % 4 == 0 &&
+        pos >= 2560 && pos + n <= 65536 && cache.probs.len() >= used + words + groups {
+        let links = cache.probs.slice(used, words)?
+        let counts = cache.probs.slice(used + words, groups)?
+        s.dispatch(g.union4, [work.flags, links.arg(), counts.arg(), word(pos)], groups * 128)?
+        let tiles = (2049u64 + 3) / 4
+        s.dispatch(g.dot4, [query, keys.arg(), prob, links.arg(), counts.arg(),
+            word(cache.capacity), word(tiles)], groups * 2 * tiles * 32)?
+    } else {
+        s.dispatch(g.score, [query, keys.arg(), prob, list,
+            word(pos), word(n), word(width), word(cache.capacity), word(kept), half],
+            n * 2 * ((width + 15) / 16) * 32)?
+    }
+    s.dispatch(g.softmax, [prob, word(pos), word(width), word(kept)], n * 2 * 128)?
+    // Give one query more than eight blocks. Each partition writes
+    // all 16 heads, then the last launch sums in order before gating.
+    let parts = 32u64
+    if n == 1 && width >= 128 && cache.probs.len() >= used + parts * 4096 {
+        let tmp = cache.probs.slice(used, parts * 4096)?
+        s.dispatch(g.partial, [prob, values.arg(), list, tmp.arg(), word(pos),
+            word(width), word(kept), half, word(parts)], parts * 32 * 32)?
+        s.dispatch(g.combine, [tmp.arg(), gates, out, word(parts)], 4096)?
+    } else {
+        s.dispatch(g.values, [prob, values.arg(), list, gates, out,
+            word(pos), word(width), word(kept), half], n * 2 * 16 * 32)?
+    }
+}

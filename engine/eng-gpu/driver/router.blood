@@ -1,0 +1,28 @@
+namespace eng_gpu
+
+/// Project one token onto F32 router rows. One warp per block distributes
+/// short banks across the card. plain_f32 uses the same FMA and reduction
+/// order as vector_rows for whole warps. False leaves the output untouched.
+pub fn Session.fast_router(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>)
+    -> bool needs { Driver, std.Unsafe } fails { Error } {
+    if m.kind != 0 || m.k % 32 != 0 { return false }
+    check_dims(m.rows, m.k, 1)?
+    let w = m.rows * m.k * 4
+    let src = m.k * 4
+    let dst = m.rows * 4
+    if !fits(s, m.data, w) || !fits(s, x, src) || !fits(s, y, dst) ||
+        overlaps(m.data.start, w, y.start, dst) || overlaps(x.start, src, y.start, dst) {
+        fail Error { message: "invalid router buffers" }
+    }
+    check_range(s.bytes, m.data.start, w, 4)?
+    let b = s.base
+    let args: Vec<u64> = [b + m.data.start, 0, 0, b + x.start, b + y.start, 0, 0, m.rows, m.k, 0, 0]
+    enter(s)?
+    if m.k == 2816 && m.rows == 128 && has_rows2816(s) {
+        leave(s, try gg_launch(s.api, s.rows2816.router, [args[0], args[3], args[4]], m.rows, 1, 32, 1))?
+    } else {
+        leave(s, try gg_launch(s.api, s.projections.router, args, m.rows, 1, 32, 1))?
+    }
+    s.counts.launches += 1
+    true
+}

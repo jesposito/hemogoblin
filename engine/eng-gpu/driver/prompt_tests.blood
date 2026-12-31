@@ -1,0 +1,52 @@
+namespace eng_gpu
+
+test "exact prompt tiles preserve the serial FMA order across formats" {
+    provide { std.sys.SystemEnv, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(4 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let rows = 256u64
+        let batch = 128u64
+        let w = s.alloc_bytes(rows * 2048)?
+        let x = s.alloc_f32(batch * 2048)?
+        let reference = s.alloc_f32(rows * batch)?
+        let output = s.alloc_f32(rows * batch)?
+        let data = inputs(x.len(), 53)
+        for i in 0..data.len() { data[i] *= (i % 137 + 1).to_f32() / 53.0f32 }
+        s.upload(x.offset(), data)?
+        for kind in [12u64, 14, 18, 21, 23] {
+            for k in [768u64, 2048] {
+                let m = gg_fixture(mut s, w, kind, rows, k)?
+                // The original shared-memory implementation multiplies one
+                // decoded weight at a time in increasing column order.
+                s.core(c"prefill", [w.arg(), x.arg(), reference.arg(), .Value { bits: rows },
+                    .Value { bits: k }, .Value { bits: batch }, .Value { bits: kind }], rows * batch / 64)?
+                s.project_matrix(m, x, output, batch)?
+                let expected = s.download(reference.offset(), rows * batch)?
+                let actual = s.download(output.offset(), rows * batch)?
+                for i in 0..actual.len() { assert expected[i].to_bits() == actual[i].to_bits() }
+
+                // Negative control. The same rows with the single-token
+                // reduction must expose at least one rounding difference.
+                s.vector_rows(m, x, output, batch)?
+                let other = s.download(output.offset(), rows * batch)?
+                let different = false
+                for i in 0..other.len() {
+                    if expected[i].to_bits() != other[i].to_bits() { different = true }
+                }
+                assert different
+            }
+        }
+    }
+}
+
+test "exact prompt tiles require compatible row strides and alignment" {
+    for kind in [12u64, 14, 18, 21, 23] {
+        assert prompt_tile(kind, 4, 16, 768)
+        assert !prompt_tile(kind, 4, 16, 224)
+        assert !prompt_tile(kind, 4, 12, 768)
+    }
+    assert !prompt_tile(12, 2, 16, 768)
+    assert prompt_tile(14, 2, 16, 768)
+    assert !prompt_tile(0, 4, 16, 768)
+}

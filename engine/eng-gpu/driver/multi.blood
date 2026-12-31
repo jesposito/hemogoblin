@@ -2,8 +2,20 @@ namespace eng_gpu
 
 /// Project one input vector through up to five resident matrices. Each
 /// matrix can have its own encoding and row count. Results are contiguous
-/// in matrix order and use the same dot product as project_matrix.
+/// in matrix order and use the original .Warp reduction order.
 pub fn Session.project_many(mut s: Session, matrices: [Matrix], x: DevicePtr<f32>, y: DevicePtr<f32>)
+    needs { Driver, std.Unsafe } fails { Error } {
+    combined_rows(mut s, matrices, x, y, false)?
+}
+
+/// One token through up to five matrices with the same reduction as
+/// vector_rows. The input must be 16-byte aligned.
+pub fn Session.vector_many(mut s: Session, matrices: [Matrix], x: DevicePtr<f32>, y: DevicePtr<f32>)
+    needs { Driver, std.Unsafe } fails { Error } {
+    combined_rows(mut s, matrices, x, y, true)?
+}
+
+priv fn combined_rows(mut s: Session, matrices: [Matrix], x: DevicePtr<f32>, y: DevicePtr<f32>, vector: bool)
     needs { Driver, std.Unsafe } fails { Error } {
     if matrices.len() == 0 || matrices.len() > 5 { fail Error { message: "expected one to five matrices" } }
     let k = matrices[0].k
@@ -16,6 +28,11 @@ pub fn Session.project_many(mut s: Session, matrices: [Matrix], x: DevicePtr<f32
     if !fits(s,x,k*4) || !fits(s,y,rows*4) || overlaps(x.start,k*4,y.start,rows*4) {
         fail Error { message: "invalid combined projection buffers" }
     }
+    if vector {
+        check_range(s.bytes, x.start, k*4, 16)?
+        check_range(s.bytes, y.start, rows*4, 4)?
+    }
+    let kernel = if vector { s.projections.vectors } else { s.projections.many }
     let args = Vec.filled(13,0u64)
     args[0] = s.base+x.start
     args[1] = s.base+y.start
@@ -34,6 +51,6 @@ pub fn Session.project_many(mut s: Session, matrices: [Matrix], x: DevicePtr<f32
         pos += 2
     }
     enter(s)?
-    leave(s, try enqueue(s.api,s.projections.many,args,rows*32))?
+    leave(s, try enqueue(s.api,kernel,args,rows*32))?
     s.counts.launches += 1
 }

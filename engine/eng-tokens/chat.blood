@@ -21,6 +21,8 @@ pub struct ChatOptions {
     pub tools: Vec<std.json.Value> = [],
     pub date_string: Option<str> = .None,
     pub enable_thinking: Option<bool> = .None,
+    /// Local time for `strftime_now`, which a template sees as undefined without it.
+    pub now: Option<std.time.DateTime> = .None,
     pub variables: Vec<TemplateVariable> = [],
 }
 
@@ -41,9 +43,10 @@ priv enum Node {
     Text(str),
     Expression(str),
     Set { name: str, expression: str },
+    Capture { name: str, body: Vec<u64> },
     For { name: str, expression: str, condition: Option<str>, body: Vec<u64> },
     If { branches: Vec<Branch>, otherwise: Vec<u64> },
-    Macro { name: str, params: Vec<str>, body: Vec<u64> },
+    Macro { name: str, params: Vec<str>, defaults: Vec<str>, body: Vec<u64> },
 }
 
 priv struct Branch {
@@ -78,7 +81,8 @@ priv enum Value {
     Dict(Map<str, Value>),
     Slice { start: Option<i64>, end: Option<i64>, step: Option<i64> },
     Message { role: str, content: std.json.Value, reasoning_content: Option<std.json.Value>, tool_calls: Option<Vec<std.json.Value>>, tool_call_id: Option<str> },
-    Loop { index0: u64, count: u64 },
+    /// `beside` holds `previtem` and `nextitem` where there is one.
+    Loop { index0: u64, count: u64, beside: Map<str, Value> },
 }
 
 priv struct Arg {
@@ -115,7 +119,7 @@ priv fn json_list(values: Vec<std.json.Value>) -> Value {
     .List(out)
 }
 
-priv fn to_json(value: Value) -> std.json.Value {
+priv fn to_json(value: Value, sorted: bool = false) -> std.json.Value {
     match value {
         .Undefined | .Null | .Slice { .. } | .Loop { .. } => .Null,
         .Text(text) => .Str { value: text.clone() },
@@ -124,15 +128,17 @@ priv fn to_json(value: Value) -> std.json.Value {
         .JsonNumber(number) => .Number { value: number.clone() },
         .List(items) => {
             let out = std.buf.new<std.json.Value>()
-            for item in items { out.push(to_json(item)) }
+            for item in items { out.push(to_json(item, sorted)) }
             .List { items: out }
         },
         .Dict(items) => {
             let keys = std.buf.new<str>()
             let values = std.buf.new<std.json.Value>()
-            for key in items.keys_view() {
+            let names = items.keys_view().to_vec()
+            if sorted { names.sort_by(|a, b| a.cmp(b)) }
+            for key in names {
                 keys.push(key.clone())
-                values.push(to_json(items.lookup(key) ?? .Null))
+                values.push(to_json(items.lookup(key) ?? .Null, sorted))
             }
             .Object { keys, values }
         },
@@ -164,10 +170,13 @@ priv fn to_json(value: Value) -> std.json.Value {
 
 priv struct MacroDef {
     params: Vec<str>,
+    /// The default of each parameter as written, or empty.
+    defaults: Vec<str>,
     body: Vec<u64>,
 }
 
 priv struct Env {
+    now: Option<std.time.DateTime>,
     vars: Map<str, Value>,
     macros: Map<str, MacroDef>,
     program: Program,
@@ -316,7 +325,7 @@ priv fn parse_block(mut parser: Parser) -> ParsedBlock fails { TemplateError } {
                 body.push(id)
             },
             .Statement(statement) => {
-                if statement == "endfor" || statement == "endif" || statement == "endmacro" || statement == "endgeneration" || statement == "else" || statement.starts_with("elif ") {
+                if statement == "endfor" || statement == "endif" || statement == "endmacro" || statement == "endgeneration" || statement == "endset" || statement == "else" || statement.starts_with("elif ") {
                     return ParsedBlock { body, terminator: statement.clone() }
                 }
                 if statement.starts_with("for ") {
@@ -348,13 +357,18 @@ priv fn parse_block(mut parser: Parser) -> ParsedBlock fails { TemplateError } {
                     if !rest.ends_with(")") { fail .Invalid("macro needs a closing parenthesis") }
                     let name = rest[0..open_at].trim().clone()
                     let params: Vec<str> = []
+                    let defaults: Vec<str> = []
                     let parameters = rest[open_at + 1..rest.len() - 1].clone()
                     for param in parameters.split(",") {
-                        if !param.trim().is_empty() { params.push(param.trim().clone()) }
+                        if param.trim().is_empty() { continue }
+                        let equals: Option<u64> = try param.find("=")
+                        let end = equals.unwrap_or(param.len())
+                        params.push(param[0..end].trim().clone())
+                        defaults.push(if equals is .Some(_) { param[end + 1..param.len()].trim().clone() } else { "" })
                     }
                     let nested = parse_block(mut parser)?
                     if nested.terminator != "endmacro" { fail .Invalid("macro has no endmacro") }
-                    let id = add_node(mut parser, .Macro { name, params, body: nested.body })
+                    let id = add_node(mut parser, .Macro { name, params, defaults, body: nested.body })
                     body.push(id)
                 } else if statement == "generation" {
                     let nested = parse_block(mut parser)?
@@ -363,7 +377,13 @@ priv fn parse_block(mut parser: Parser) -> ParsedBlock fails { TemplateError } {
                 } else if statement.starts_with("set ") {
                     let rest = statement[4..statement.len()].trim()
                     let separator: Option<u64> = try rest.find("=")
-                    let .Some(at_equals) = separator else { fail .Invalid("set needs an assignment") }
+                    let .Some(at_equals) = separator else {
+                        let nested = parse_block(mut parser)?
+                        if nested.terminator != "endset" { fail .Invalid("set needs an assignment or an endset") }
+                        let id = add_node(mut parser, .Capture { name: rest.clone(), body: nested.body })
+                        body.push(id)
+                        continue
+                    }
                     let id = add_node(mut parser, .Set {
                         name: rest[0..at_equals].trim().clone(),
                         expression: rest[at_equals + 1..rest.len()].trim().clone(),
@@ -431,6 +451,10 @@ priv fn lex_expression(text: str) -> Vec<ExprToken> fails { TemplateError } {
             let start = at
             at += 1
             while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+            if at + 1 < text.len() && text.byte(at) == '.' && text.byte(at + 1) >= '0' && text.byte(at + 1) <= '9' {
+                at += 1
+                while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+            }
             out.push(ExprToken { kind: .Number, text: text[start..at].clone() })
             continue
         }
@@ -510,9 +534,9 @@ priv fn parse_args(mut parser: ExprParser, mut env: Env) -> Vec<Arg> fails { Tem
 
 priv fn argument(args: [Arg], name: str, position: u64) -> Value {
     for arg in args {
-        if arg.name == name { return arg.value.clone() }
+        if !name.is_empty() && arg.name == name { return arg.value.clone() }
     }
-    if position < args.len() { args[position].value.clone() } else { .Undefined }
+    if position < args.len() && args[position].name.is_empty() { args[position].value.clone() } else { .Undefined }
 }
 
 priv fn peek(parser: ExprParser, text: str) -> bool {
@@ -533,8 +557,7 @@ priv fn parse_expression(mut parser: ExprParser, mut env: Env) -> Value fails { 
     let value = parse_or(mut parser, mut env)?
     if take(mut parser, "if") {
         let condition = parse_or(mut parser, mut env)?
-        expect(mut parser, "else")?
-        let alternative = parse_expression(mut parser, mut env)?
+        let alternative = if take(mut parser, "else") { parse_expression(mut parser, mut env)? } else { Value.Undefined }
         return if truthy(condition) { value } else { alternative }
     }
     value
@@ -578,9 +601,17 @@ priv fn parse_is(mut parser: ExprParser, mut env: Env) -> Value fails { Template
         "false" => value is .Bool(false),
         "mapping" => value is .Dict(_) || value is .Message { .. },
         "iterable" => value is .Text(_) || value is .List(_) || value is .Dict(_),
+        "sequence" => value is .Text(_) || value is .List(_) || value is .Dict(_) || value is .Message { .. },
         "string" => value is .Text(_),
         "number" => value is .Number(_) || value is .JsonNumber(_),
         "boolean" => value is .Bool(_),
+        // As `is` in Python; only true, false and none are certain to be one object.
+        "sameas" => match (value, parse_primary(mut parser, mut env)?) {
+            (.Bool(a), .Bool(b)) => a == b,
+            (.Null, .Null) => true,
+            (_, .Bool(_)) | (_, .Null) => false,
+            _ => fail .Unsupported("sameas with a value that is not true, false or none"),
+        },
         _ => fail .Unsupported("type test $test_name"),
     }
     .Bool(if negate { !result } else { result })
@@ -706,7 +737,12 @@ priv fn render_macro(mut env: Env, definition: MacroDef, args: [Arg]) -> str fai
     let local = env.clone()
     for i in 0..definition.params.len() {
         let name = definition.params[i].clone()
-        local.vars.insert(name.clone(), argument(args, name, i))
+        let given = i < args.len() && args[i].name.is_empty() || args.any({ a => a.name == name })
+        let fallback = definition.defaults[i]
+        if given || fallback.is_empty() { local.vars.insert(name.clone(), argument(args, name, i)) } else {
+            let parser = ExprParser { tokens: lex_expression(fallback)?, at: 0 }
+            local.vars.insert(name.clone(), parse_expression(mut parser, mut env)?)
+        }
     }
     let out = ""
     render_nodes(local.program, definition.body, mut local, mut out)?
@@ -727,6 +763,10 @@ priv fn parse_primary(mut parser: ExprParser, mut env: Env) -> Value fails { Tem
     parser.at += 1
     if kind == .String { return .Text(token) }
     if kind == .Number {
+        if token.contains(".") {
+            let decimal = std.num.parse_f64(token) catch { _ => fail .Invalid("invalid decimal literal") }
+            return from_json(std.json.Value.from_f64(decimal))
+        }
         let number = std.num.parse_i64(token) catch { _ => fail .Invalid("invalid number $token".clone()) }
         return .Number(number)
     }
@@ -759,15 +799,22 @@ priv fn parse_primary(mut parser: ExprParser, mut env: Env) -> Value fails { Tem
                 values.insert(to_text(key), value)
                 if take(mut parser, "}") { break }
                 expect(mut parser, ",")?
+                if take(mut parser, "}") { break }
             }
         }
         return .Dict(values)
     }
-    if token == "-" { return .Number(-as_number(parse_primary(mut parser, mut env)?)) }
-    if token == "+" { return .Number(as_number(parse_primary(mut parser, mut env)?)) }
+    if token == "-" || token == "+" {
+        let n = parse_primary(mut parser, mut env)?
+        if n is .JsonNumber(_) {
+            let f = as_float(n)
+            return from_json(std.json.Value.from_f64(if token == "-" { -f } else { f }))
+        }
+        return .Number(if token == "-" { -as_number(n) } else { as_number(n) })
+    }
     if kind != .Name { fail .Invalid("unexpected token $token".clone()) }
-    if token == "true" { return .Bool(true) }
-    if token == "false" { return .Bool(false) }
+    if token == "true" || token == "True" { return .Bool(true) }
+    if token == "false" || token == "False" { return .Bool(false) }
     if token == "none" || token == "None" { return .Null }
     if take(mut parser, "(") {
         let args = parse_args(mut parser, mut env)?
@@ -785,6 +832,26 @@ priv fn parse_primary(mut parser: ExprParser, mut env: Env) -> Value fails { Tem
         if token == "raise_exception" {
             let message = if args.is_empty() { "template exception" } else { to_text(argument(args, "", 0)) }
             fail .Exception(message)
+        }
+        if token == "range" {
+            let one = args.len() < 2
+            let at: i64 = if one { 0 } else { as_number(argument(args, "", 0)) }
+            let to = as_number(argument(args, "", if one { 0 } else { 1 }))
+            let step: i64 = if args.len() > 2 { as_number(argument(args, "", 2)) } else { 1 }
+            if step == 0 { fail .Invalid("range step is zero") }
+            let out: Vec<Value> = []
+            while (step > 0 && at < to) || (step < 0 && at > to) {
+                // Jinja's sandbox has the same limit.
+                if out.len() == 100000 { fail .Invalid("range is too long") }
+                out.push(.Number(at))
+                at += step
+            }
+            return .List(out)
+        }
+        // Both sides of an inline `if` are evaluated, so without a clock this is no error.
+        if token == "strftime_now" {
+            let .Some(now) = env.now else { return .Undefined }
+            return .Text(std.time.format_civil(now, to_text(argument(args, "", 0))))
         }
         fail .Unsupported("function $token".clone())
     }
@@ -814,11 +881,13 @@ priv fn truthy(value: Value) -> bool {
     }
 }
 
+/// The text Python's `str` gives, which is what Jinja prints. Lists and mappings have none here.
 priv fn to_text(value: Value) -> str {
     match value {
-        .Undefined | .Null => "",
+        .Undefined => "",
+        .Null => "None",
         .Text(text) => text.clone(),
-        .Bool(flag) => if flag { "true" } else { "false" },
+        .Bool(flag) => if flag { "True" } else { "False" },
         .Number(number) => std.text.show(number),
         .JsonNumber(number) => number.text.clone(),
         .List(_) | .Dict(_) | .Slice { .. } => "",
@@ -827,7 +896,23 @@ priv fn to_text(value: Value) -> str {
     }
 }
 
+priv fn as_float(value: Value) -> f64 {
+    match value {
+        .JsonNumber(n) => std.num.parse_f64(n.text) ?? 0.0f64,
+        .Text(s) => std.num.parse_f64(s.trim()) ?? 0.0f64,
+        _ => as_number(value).to_f64(),
+    }
+}
+
+priv fn decimal(value: Value) -> bool {
+    if value is .JsonNumber(n) { return n.text.contains(".") || n.text.contains("e") || n.text.contains("E") }
+    false
+}
+
 priv fn values_equal(left: Value, right: Value) -> bool {
+    if (decimal(left) || decimal(right)) && (left is .JsonNumber(_) || left is .Number(_)) && (right is .JsonNumber(_) || right is .Number(_)) {
+        return as_float(left) == as_float(right)
+    }
     match left {
         .Undefined => right is .Undefined,
         .Null => right is .Null,
@@ -841,6 +926,13 @@ priv fn values_equal(left: Value, right: Value) -> bool {
 }
 
 priv fn compare_numbers(left: Value, right: Value) -> Ordering {
+    if decimal(left) || decimal(right) {
+        let a = as_float(left)
+        let b = as_float(right)
+        if a < b { return .Less }
+        if a > b { return .Greater }
+        return .Equal
+    }
     as_number(left).cmp(as_number(right))
 }
 
@@ -885,13 +977,13 @@ priv fn value_field(value: Value, field: str) -> Value {
             _ => .Undefined,
         },
         .Dict(values) => values.lookup(field) ?? .Undefined,
-        .Loop { index0, count } => match field {
+        .Loop { index0, count, beside } => match field {
             "index0" => .Number(index0.to_i64()),
             "index" => .Number(index0.to_i64() + 1),
             "first" => .Bool(index0 == 0),
             "last" => .Bool(index0 + 1 == count),
             "length" => .Number(count.to_i64()),
-            _ => .Undefined,
+            _ => beside.lookup(field) ?? .Undefined,
         },
         _ => .Undefined,
     }
@@ -925,12 +1017,26 @@ priv fn value_index(value: Value, key: Value) -> Value {
             .Slice { start, end, step } => slice_list(items, start, end, step),
             _ => {
                 let index = as_number(key)
+                if index < 0 { index += items.len().to_i64() }
                 if index < 0 { return .Undefined }
                 items.get_cloned(index.to_u64()) ?? .Undefined
             },
         },
         .Text(text) => {
+            if key is .Slice { start, end, step } {
+                let letters: Vec<Value> = []
+                let next: u64 = 0
+                while next < text.len() {
+                    let size = std.text.decode_char_bounded(text, next, text.len()).len
+                    letters.push(.Text(text[next..next + size].clone()))
+                    next += size
+                }
+                let out = ""
+                if slice_list(letters, start, end, step) is .List(kept) { for c in kept { out.push(to_text(c)) } }
+                return .Text(out)
+            }
             let index = as_number(key)
+            if index < 0 { index += std.text.char_count(text).to_i64() }
             if index < 0 { return .Undefined }
             let at: u64 = 0
             let current: i64 = 0
@@ -944,6 +1050,24 @@ priv fn value_index(value: Value, key: Value) -> Value {
         },
         _ => .Undefined,
     }
+}
+
+/// `text` without the characters of `drop` at its start, its end, or both.
+priv fn strip(text: str, drop: str, start: bool, end: bool) -> str {
+    let from: u64 = 0
+    let to = text.len()
+    while start && from < to {
+        let size = std.text.decode_char_bounded(text, from, to).len
+        if !drop.contains(text[from..from + size]) { break }
+        from += size
+    }
+    while end && to > from {
+        let at = to - 1
+        while !text.is_char_boundary(at) { at -= 1 }
+        if !drop.contains(text[at..to]) { break }
+        to = at
+    }
+    text[from..to].clone()
 }
 
 priv fn value_method(value: Value, method: str, args: Vec<Arg>) -> Value fails { TemplateError } {
@@ -968,7 +1092,11 @@ priv fn value_method(value: Value, method: str, args: Vec<Arg>) -> Value fails {
         },
         "startswith" => .Bool(to_text(value).starts_with(to_text(argument(args, "", 0)))),
         "endswith" => .Bool(to_text(value).ends_with(to_text(argument(args, "", 0)))),
-        "strip" => .Text(to_text(value).trim().clone()),
+        "strip" | "lstrip" | "rstrip" => {
+            let set = argument(args, "", 0)
+            let drop: str = if set is .Text(chars) { chars } else { " \t\n\r" }
+            .Text(strip(to_text(value), drop, method != "rstrip", method != "lstrip"))
+        },
         "replace" => .Text(to_text(value).replace(to_text(argument(args, "", 0)), to_text(argument(args, "", 1)))),
         "split" => {
             let parts: Vec<Value> = []
@@ -1001,6 +1129,10 @@ priv fn minja_json_spacing(encoded: str) -> str {
         at += 1
     }
     std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn caseless(value: Value, exact: bool) -> str {
+    if exact { to_text(value) } else { std.text.lower(to_text(value)) }
 }
 
 priv fn apply_filter(value: Value, filter: str, args: Vec<Arg>) -> Value fails { TemplateError } {
@@ -1044,9 +1176,10 @@ priv fn apply_filter(value: Value, filter: str, args: Vec<Arg>) -> Value fails {
         },
         "map" => match value {
             .List(items) => {
-                let attribute = to_text(argument(args, "attribute", 0))
+                let by_filter = !args.is_empty() && args[0].name.is_empty()
+                let name = to_text(argument(args, "attribute", 0))
                 let out: Vec<Value> = []
-                for item in items { out.push(value_field(item, attribute)) }
+                for item in items { out.push(if by_filter { apply_filter(item, name, [])? } else { value_field(item, name) }) }
                 .List(out)
             },
             _ => .List([]),
@@ -1058,20 +1191,57 @@ priv fn apply_filter(value: Value, filter: str, args: Vec<Arg>) -> Value fails {
             if value is .Undefined || value is .Null || (use_empty && !truthy(value)) { fallback } else { value.clone() }
         },
         "items" => value_method(value, "items", [])?,
+        "float" => from_json(std.json.Value.from_f64(as_float(value))),
+        // Jinja compares keys without their case unless asked otherwise.
+        "dictsort" => match value_method(value, "items", [])? {
+            .List(pairs) => {
+                let sorted = pairs.clone()
+                let exact = truthy(argument(args, "case_sensitive", 0))
+                sorted.sort_by(|a, b| caseless(value_index(a, .Number(0)), exact).cmp(caseless(value_index(b, .Number(0)), exact)))
+                .List(sorted)
+            },
+            _ => .List([]),
+        },
         "string" => .Text(to_text(value)),
         "sort" => match value {
             .List(items) => {
                 let attribute = to_text(argument(args, "attribute", 0))
                 let sorted = items.clone()
+                if items.all({ item => item is .Text(_) }) {
+                    let exact = truthy(argument(args, "case_sensitive", 1))
+                    sorted.sort_by(|a, b| caseless(a, exact).cmp(caseless(b, exact)))
+                    return .List(sorted)
+                }
                 sorted.sort_by(|a, b| compare_numbers(value_field(a, attribute), value_field(b, attribute)))
                 .List(sorted)
             },
             _ => value.clone(),
         },
+        "unique" => match value {
+            .List(items) => {
+                let exact = truthy(argument(args, "case_sensitive", 0))
+                let seen: Vec<str> = []
+                let out: Vec<Value> = []
+                for item in items {
+                    if !(item is .Text(_)) { fail .Unsupported("unique on values that are not text") }
+                    let key = caseless(item, exact)
+                    if seen.contains(key) { continue }
+                    seen.push(key)
+                    out.push(item.clone())
+                }
+                .List(out)
+            },
+            _ => .List([]),
+        },
+        "replace" => value_method(value, "replace", args)?,
         "safe" => value.clone(),
         "tojson" => {
-            let encoded = to_json(value).encode()
-            if args.is_empty() { return .Text(minja_json_spacing(encoded)) }
+            let encoded = to_json(value, truthy(argument(args, "sort_keys", args.len()))).encode()
+            let separators = argument(args, "separators", args.len())
+            if separators is .List(pair) && pair.len() == 2 && to_text(pair[0]) == "," && to_text(pair[1]) == ":" {
+                return .Text(encoded)
+            }
+            if argument(args, "indent", 0) is .Undefined { return .Text(minja_json_spacing(encoded)) }
             let indent = as_number(argument(args, "indent", 0))
             if indent < 0 { fail .Invalid("tojson indent cannot be negative") }
             let pretty = std.json.format_pretty_with(encoded, std.json.PrettyOptions { indent: indent.to_u64() }) catch {
@@ -1129,6 +1299,11 @@ priv fn render_nodes(program: Program, nodes: [u64], mut env: Env, mut out: str)
                 let value = parse_expression(mut parser, mut env)?
                 set_target(mut env, name, value)?
             },
+            .Capture { name, body } => {
+                let text = ""
+                render_nodes(program, body, mut env, mut text)?
+                set_target(mut env, name, .Text(text))?
+            },
             .If { branches, otherwise } => {
                 let rendered = for branch in branches {
                     let parser = ExprParser { tokens: lex_expression(branch.condition)?, at: 0 }
@@ -1139,20 +1314,28 @@ priv fn render_nodes(program: Program, nodes: [u64], mut env: Env, mut out: str)
                 } else { false }
                 if !rendered { render_nodes(program, otherwise, mut env, mut out)? }
             },
-            .Macro { name, params, body } => {
-                env.macros.insert(name.clone(), MacroDef { params: params.clone(), body: body.clone() })
+            .Macro { name, params, defaults, body } => {
+                env.macros.insert(name.clone(), MacroDef { params: params.clone(), defaults: defaults.clone(), body: body.clone() })
             },
             .For { name, expression, condition, body } => {
                 let parser = ExprParser { tokens: lex_expression(expression)?, at: 0 }
                 let iterable = parse_expression(mut parser, mut env)?
-                let .List(items) = iterable else { fail .Invalid("for iterable is not a list") }
+                let items: Vec<Value> = []
+                match iterable {
+                    .List(values) => { items = values },
+                    .Dict(values) => for key in values.keys_view() { items.push(.Text(key.clone())) },
+                    _ => fail .Invalid("for iterable is not a list or a mapping"),
+                }
                 let count = items.len()
                 let old_value = env.vars.shift_remove(name)
                 let old_loop = env.vars.shift_remove("loop")
                 let index0: u64 = 0
-                for item in move items {
-                    assign_loop_target(mut env, name, item)?
-                    env.vars.insert("loop", .Loop { index0, count })
+                while index0 < count {
+                    assign_loop_target(mut env, name, items[index0].clone())?
+                    let beside = Map.new<str, Value>()
+                    if index0 > 0 { beside.insert("previtem", items[index0 - 1].clone()) }
+                    if index0 + 1 < count { beside.insert("nextitem", items[index0 + 1].clone()) }
+                    env.vars.insert("loop", .Loop { index0, count, beside })
                     let allowed = match condition {
                         .Some(filter) => {
                             let filter_parser = ExprParser { tokens: lex_expression(filter)?, at: 0 }
@@ -1189,7 +1372,8 @@ pub fn render_chat(template: str, messages: [Message], options: ChatOptions = Ch
     if options.date_string is .Some(date) { vars.insert("date_string", .Text(date.clone())) }
     if options.enable_thinking is .Some(enabled) { vars.insert("enable_thinking", .Bool(enabled)) }
     for variable in options.variables { vars.insert(variable.name.clone(), from_json(variable.value)) }
-    let env = Env { vars, macros: Map.new<str, MacroDef>(), program: program.clone() }
+    if options.now.is_some() { vars.insert("strftime_now", .Bool(true)) }
+    let env = Env { now: options.now, vars, macros: Map.new<str, MacroDef>(), program: program.clone() }
     let out = ""
     render_nodes(program, program.root, mut env, mut out)?
     out

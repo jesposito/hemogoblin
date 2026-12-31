@@ -1,0 +1,136 @@
+namespace q4_attn_gpu
+
+/// Live prefixes for one sequence in slot order, without device handles
+/// or padding between key channels. Half storage stays in its original bits.
+pub struct Snapshot {
+    priv config: attention.Config,
+    priv indexer: Option<attention.Indexer>,
+    priv half: bool,
+    priv lens: Vec<u64>,
+    priv data: Vec<u8>,
+}
+
+priv fn matches_layout(a: attention.Config, ai: Option<attention.Indexer>,
+    b: attention.Config, bi: Option<attention.Indexer>) -> bool {
+    if a.embed != b.embed || a.heads != b.heads || a.kv_heads != b.kv_heads ||
+        a.head_size != b.head_size || a.rope_dim != b.rope_dim || a.rope_base != b.rope_base ||
+        a.norm_eps != b.norm_eps || a.ggml != b.ggml { return false }
+    if ai is .Some(x) && bi is .Some(y) {
+        return x.heads == y.heads && x.head_size == y.head_size && x.top_k == y.top_k
+    }
+    ai.is_none() && bi.is_none()
+}
+
+pub fn Snapshot.bytes(saved: Snapshot) -> u64 { saved.data.len() + 8 * saved.lens.len() }
+
+pub fn Snapshot.same(saved: Snapshot, other: Snapshot) -> bool {
+    !saved.lens.is_empty() && saved.half == other.half &&
+        matches_layout(saved.config, saved.indexer, other.config, other.indexer) &&
+        saved.lens == other.lens && saved.data == other.data
+}
+
+pub fn Snapshot.wipe(mut saved: Snapshot) {
+    saved.data.zeroize()
+    std.mem.volatile_zero_slice(mut saved.lens)
+    saved.data = []
+    saved.lens = []
+}
+
+priv fn prefix_bytes(cache: Cache, n: u64) -> u64 {
+    let width = if cache.indexer is .Some(ic) { ic.head_size } else { 0u64 }
+    let size = if cache.half { 2u64 } else { 4u64 }
+    size * (2 * n * cache.config.kv_heads * cache.config.head_size + (n + n / attention.POOL_SIZE) * width)
+}
+
+/// Payload including one u64 length per slot. Zero for an invalid sequence.
+pub fn Cache.snapshot_bytes(cache: Cache, sequence: u64) -> u64 {
+    if sequence >= cache.lens.len() / cache.slots { return 0 }
+    let size = 8 * cache.slots
+    for i in 0..cache.slots { size += prefix_bytes(cache, cache.lens[sequence * cache.slots + i]) }
+    size
+}
+
+// Scores are dead between calls. Reuse their arena space for one or more
+// transfers per slot, even when the batch or context changes at restore.
+priv fn tile_bytes(cache: Cache) -> u64 {
+    std.num.min(cache.probs.len() * 4, 256u64 * 1024 * 1024)
+}
+
+priv fn transfer(cache: Cache, mut s: eng_gpu.Session, state: u64,
+    n: u64, start: u64, bytes: u64, restore: bool)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = cache.config
+    let size = if cache.half { 2u64 } else { 4u64 }
+    let pitched = cache.half || (c.head_size == 256 && cache.indexer.is_some())
+    let width = if cache.indexer is .Some(ic) { ic.head_size } else { 0u64 }
+    let raw = if cache.raw is .Some(r) { r } else { cache.v }
+    let pooled = if cache.pooled is .Some(p) { p } else { cache.v }
+    let args: Vec<eng_gpu.Arg> = [
+        cache.k.arg(), cache.v.arg(), raw.arg(), pooled.arg(), cache.probs.arg(),
+        word(state), word(cache.capacity), word(c.kv_heads * c.head_size), word(width),
+        word(n), word(start / size), word(bytes / size), word(if pitched { 1 } else { 0 }),
+        word(if cache.half { 1 } else { 0 }), word(if restore { 1 } else { 0 }),
+    ]
+    s.dispatch(cache.transfer, args, bytes / size)?
+}
+
+pub fn Cache.snapshot(cache: Cache, mut s: eng_gpu.Session, sequence: u64) -> Snapshot
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let _ = cache.len(0, sequence)?
+    let first = sequence * cache.slots
+    if !s.owns(cache.k) { fail fault("foreign attention session") }
+    let saved = Snapshot { config: cache.config, indexer: cache.indexer, half: cache.half,
+        lens: cache.lens[first..first + cache.slots].to_vec(),
+        data: Vec.filled(cache.snapshot_bytes(sequence) - 8 * cache.slots, 0) }
+    errdefer { saved.wipe() }
+    let at: u64 = 0
+    for i in 0..cache.slots {
+        let n = saved.lens[i]
+        let total = prefix_bytes(cache, n)
+        let start: u64 = 0
+        while start < total {
+            let bytes = std.num.min(tile_bytes(cache), total - start)
+            transfer(cache, mut s, first + i, n, start, bytes, false)?
+            s.download_bytes_into(cache.probs.offset(), mut saved.data[at..at + bytes])?
+            start += bytes
+            at += bytes
+        }
+    }
+    move saved
+}
+
+pub fn Cache.validate(cache: Cache, sequence: u64, saved: Snapshot) fails { eng_gpu.Error } {
+    let _ = cache.len(0, sequence)?
+    if saved.half != cache.half || saved.lens.len() != cache.slots ||
+        !matches_layout(saved.config, saved.indexer, cache.config, cache.indexer) {
+        fail fault("incompatible attention snapshot")
+    }
+    let bytes: u64 = 0
+    for n in saved.lens {
+        if n > cache.capacity { fail fault("attention prefix exceeds capacity") }
+        bytes += prefix_bytes(cache, n)
+    }
+    if bytes != saved.data.len() { fail fault("invalid attention snapshot length") }
+}
+
+pub fn Cache.restore(mut cache: Cache, mut s: eng_gpu.Session, sequence: u64, saved: Snapshot)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    cache.validate(sequence, saved)?
+    if !s.owns(cache.k) { fail fault("foreign attention session") }
+    let first = sequence * cache.slots
+    cache.reset_sequence(sequence)?
+    let at: u64 = 0
+    for i in 0..cache.slots {
+        let n = saved.lens[i]
+        let total = prefix_bytes(cache, n)
+        let start: u64 = 0
+        while start < total {
+            let bytes = std.num.min(tile_bytes(cache), total - start)
+            s.upload_bytes_direct(cache.probs.offset(), saved.data[at..at + bytes])?
+            transfer(cache, mut s, first + i, n, start, bytes, true)?
+            start += bytes
+            at += bytes
+        }
+    }
+    for i in 0..cache.slots { cache.lens[first + i] = saved.lens[i] }
+}

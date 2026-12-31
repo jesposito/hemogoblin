@@ -6,6 +6,7 @@ set -euo pipefail
 [[ ${HEMO_GPU_TEST:-} == 1 ]] || { echo "HEMO_GPU_TEST=1 required" >&2; exit 2; }
 ref=models/ref-build-gpu
 source eng-gpu/bench/guard.sh
+source eng-gpu/bench/budget.sh
 gpu_preflight 4500
 model=${1:?usage: window.sh MODEL [IDS [ORACLE.f32]]}
 ids=${2:-engine/testdata/ref_tokens.txt}
@@ -14,16 +15,19 @@ if [[ -n ${3:-} ]]; then fixture+=("$3"); fi
 probe=${HEMO_GPU_PROBE:-"$ref/gpu_probe"}
 plan=$("$probe" --plan "$model" 2>&1) || { echo "$plan" >&2; exit 2; }
 echo "$plan"
-bytes=$(awk '/exact arena/{print $(NF-1)}' <<<"$plan")
-[[ $bytes =~ ^[0-9]+$ && $bytes -le 2147483648 ]] || exit 2
+read_budget "$plan" || { echo "Missing or invalid arena plan, rebuild gpu_probe" >&2; exit 2; }
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 run_stage() {
     local stage=$1 free current peak=0 child
     shift
-    gpu_preflight 4500
+    local minimum available
+    minimum=$(card_minimum "$stage")
+    available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+    host_budget "$available"
+    gpu_preflight "$minimum"
     free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits)
-    [[ $free =~ ^[0-9]+$ && $free -ge 3000 ]] || { echo "insufficient free memory ($free MiB)" >&2; exit 1; }
+    [[ $free =~ ^[0-9]+$ && $free -ge $minimum ]] || { echo "insufficient free memory ($free MiB)" >&2; exit 1; }
     echo "$stage, free $free MiB"
     /usr/bin/time -f 'max RSS %M KiB, elapsed %e s' -o "$tmp/time" \
         bash -c 'echo $$ > "$1"; shift; exec "$@"' bash "$tmp/pid" "$@" >"$tmp/$stage" 2>&1 &
@@ -37,16 +41,33 @@ run_stage() {
         sleep 0.25
     done
     wait "$child" || { tail -25 "$tmp/$stage" >&2; exit 1; }
+    confirm_stage "$stage" "$tmp/$stage" || {
+        echo "Unexpected $stage mode, allocation or offload" >&2
+        tail -25 "$tmp/$stage" >&2
+        exit 1
+    }
     grep -E '^(oracle |greedy |fast |prefill |decode |GPU process |load_tensors: .*offloaded)' "$tmp/$stage"
     echo "sampled peak $peak MiB"
     cat "$tmp/time"
     rm -f "$tmp/pid"
 }
-run_stage exact "$probe" --bench "$model" "${fixture[@]}"
-run_stage fast "$probe" --fast "$model" "${fixture[@]}"
-run_stage llama "$ref/reference" "$model" "$ids"
+stages=(exact fast)
+if [[ ${HEMO_EXACT_ONLY:-0} == 1 ]]; then stages=(exact); fi
+case ${HEMO_BENCH_ROTATION:-0} in
+    0) order=("${stages[@]}" llama) ;;
+    1) order=(fast llama exact); if [[ ${#stages[@]} == 1 ]]; then order=(llama exact); fi ;;
+    2) order=(llama "${stages[@]}") ;;
+    *) echo "invalid benchmark rotation" >&2; exit 2 ;;
+esac
+for name in "${order[@]}"; do
+    case $name in
+        exact) run_stage exact "$probe" --bench "$model" "${fixture[@]}" ;;
+        fast) run_stage fast "$probe" --fast "$model" "${fixture[@]}" ;;
+        llama) run_stage llama "$ref/reference" "$model" "$ids" ;;
+    esac
+done
 expected=$(awk '/^decode / {sub(/^.* ids /,"");print;exit}' "$tmp/llama")
-for name in exact fast; do
+for name in "${stages[@]}"; do
     actual=$(sed -n 's/^greedy \[\(.*\)\]$/\1/p' "$tmp/$name" | tr -d ',')
     [[ -n "$actual" && "$expected" == "$actual" ]] && echo "$name agrees with llama.cpp on 32/32" || echo "$name greedy IDs differ from llama.cpp"
 done

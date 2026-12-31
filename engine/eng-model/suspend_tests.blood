@@ -1,0 +1,149 @@
+namespace eng_model
+
+priv struct CpuImage { state: State }
+
+impl Image for CpuImage {
+    fn bytes(image: CpuImage) -> u64 {
+        if image.state.history is .Qwen4(state) { state.bytes() ?? 0 } else { 0 }
+    }
+    fn wipe(mut image: CpuImage) {
+        if std.mem.replace(mut image.state.history, History.Empty) is .Qwen4(state) { state.wipe() }
+        image.state.pos = 0
+    }
+}
+
+priv fn same_state(a: State, b: State) -> bool {
+    if a.pos != b.pos { return false }
+    let .Qwen4(left) = a.history else { return false }
+    let .Qwen4(right) = b.history else { return false }
+    left.same(right) ?? false
+}
+
+/// The second decoder sees just the extension. Compare bit patterns rather
+/// than rounded floating-point values for every subsequent logit.
+priv fn same_scores(left: [f32], right: [f32]) -> bool {
+    if left.len() != right.len() { return false }
+    for i in 0..left.len() { if left[i].to_bits() != right[i].to_bits() { return false } }
+    true
+}
+
+test "three-pass conversation resumes in a new decoder after an unrelated turn" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let file = "$root/ref-qwen4/tiny.gguf"
+        let addon = "$root/ref-qwen4/loop.gguf"
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open([file.clone(), addon.clone()], 3)?)
+        files.push_linear(open([file.clone()])?)
+        files.push_linear(open([file, addon], 2)?)
+        let prompt = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42, 5, 31, 33, 16, 1, 54]
+        let prefix: u64 = 12
+        let saved: Result<(SequenceKey, State), Error> = with_models(files.view_linear(), 1, false, 128) { models =>
+            try {
+                let state = models[0].new_state()?
+                let _ = models[0].eval(mut state, prompt[0..prefix])?
+                .Ok((models[0].sequence_key(.F32, false), move state))
+            } catch { Error { message } => .Err(Error { message }) }
+        }?
+        let (key, original) = saved?
+        assert key.current() && original.len() == prefix
+        let image = CpuImage { state: move original }
+        let bytes = image.bytes() + 4 * prefix
+        assert bytes > 4 * prefix
+        let shelf = Shelf.new<CpuImage>(bytes)
+        assert shelf.reserve(0, bytes)
+        assert shelf.put(0, key, prompt[0..prefix], move image)
+        assert shelf.used == bytes
+        let success = with_models(files.view_linear(), 1, false, 64) { models =>
+            try {
+                assert models[1].sequence_key(.F32, false) != key
+                assert models[2].sequence_key(.F32, false) != key
+                assert models[0].sequence_key(.F32, false) == key
+                let other = models[1].new_state()?
+                let _ = models[1].eval(mut other, [29, 7, 3])?
+                let live = models[0].new_state()?
+                let _ = models[0].eval(mut live, prompt[0..prefix])?
+                let .Some(chat) = shelf.take(0, models[0].sequence_key(.F32, false), prompt, models[0].context) else { return false }
+                assert shelf.used == 0 && chat.ids.len() == prefix
+                let resume = std.mem.replace(mut chat.image.state, State { history: .Empty })
+                chat.wipe()
+                assert same_state(live, resume)
+                let evaluated: u64 = 0
+                for i in prefix..prompt.len() {
+                    let ids = prompt[i..i + 1]
+                    let expected = models[0].eval(mut live, ids)?
+                    let got = models[0].eval(mut resume, ids)?
+                    evaluated += ids.len()
+                    assert same_scores(expected, got) && same_state(live, resume)
+                }
+                assert evaluated == 4 && resume.len() == prompt.len()
+                let cold = models[0].new_state()?
+                let wrong = models[0].eval(mut cold, prompt[prompt.len() - 1..prompt.len()])?
+                let next = models[0].eval(mut resume, [54])?
+                let different = !same_scores(wrong, next) && !same_state(live, resume)
+                let ending = CpuImage { state: move resume }
+                ending.wipe()
+                assert ending.bytes() == 0
+                different
+            } catch { Error { .. } => false }
+        }?
+        assert success
+    }
+}
+
+test "changing a companion file invalidates the entire model key" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("model", b"base")?
+        std.sys.Fs.write("addon", b"loop")?
+        let base = Source.new("model")?
+        let key = SequenceKey { sources: [base.clone(), Source.new("addon")?], passes: 3 }
+        assert key.current()
+        std.sys.Fs.write_atomic("addon", b"new!")?
+        let replacement = SequenceKey { sources: [base, Source.new("addon")?], passes: 3 }
+        assert !key.current() && replacement.current() && key != replacement
+    }
+}
+
+test "a late change in a looped assistant turn rewinds to its prompt with identical continuation" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/ref-qwen4/tiny.gguf", "$root/ref-qwen4/loop.gguf"], 3)?)
+        let ok = with_models(files.view_linear(), 1) { models =>
+            try {
+                let m = models[0]
+                let live = m.new_state()?
+                let cold = m.new_state()?
+                let marks = Marks.new<CpuImage>()
+                let old: Vec<u32> = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42, 5, 31, 33, 16, 1, 54]
+                let next = old.clone()
+                next[15] = 55
+                next.push(17)
+                for (start, end, kind) in [(0u64, 4u64, Boundary.System), (4, 8, .Reply), (8, 12, .Reply)] {
+                    let _ = m.eval(mut live, old[start..end])?
+                    let _ = m.eval(mut cold, next[start..end])?
+                    marks.push(0, end, kind, CpuImage { state: live.snapshot() })
+                }
+                let _ = m.eval(mut live, old[12..16])?
+                let common = slots.common_prefix(old, next)
+                assert common == 15 && !live.truncate(common) && !live.truncate(12)
+                prefix(old, next, 0).report(0, false, 0)
+                let keep = marks.nearest(0, common)
+                assert keep == 12 && marks.nearest(0, 11) == 8 && marks.nearest(0, 3) == 0
+                prefix(old, next, keep).report(0, false, keep)
+                let resumed = marks.points[2].data.state.snapshot()
+                let expected = m.eval(mut cold, next[12..next.len()])?
+                let got = m.eval(mut resumed, next[keep..next.len()])?
+                assert same_scores(expected, got) && same_state(cold, resumed)
+                let wrong = m.eval(mut live, next[16..next.len()])?
+                marks.trim(0)
+                !same_scores(expected, wrong)
+            } catch { Error { .. } => false }
+        }?
+        assert ok
+    }
+}

@@ -1,0 +1,78 @@
+namespace q4_gpu
+
+priv struct LoopStep {
+    warm: bool = false,
+    refused: bool = false,
+    model: u64 = 0,
+    loop_base: u64 = 0,
+    parts: Vec<Part> = [],
+}
+
+@derive(Copy)
+priv struct Part {
+    key: eng_gpu.StepKey,
+    pass: u64,
+    first: u64,
+    end: u64,
+    slot: u64,
+}
+
+// Block zero issues a host prefetch. The n-gram block reads the host table.
+// Each indexed block builds its own position-dependent selection.
+priv fn fixed_block(m: q4.Model, i: u64) -> bool {
+    if m.ple is .Some(p) && p.at == i { return false }
+    i != 0 && m.blocks[i].recurrent
+}
+
+priv fn run_blocks(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: State,
+    tokens: [u32], workers: u64, pass: u64, first: u64, end: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    for i in first..end {
+        if pass > 0 { g.steer(mut s, l, pass, i, tokens.len())? }
+        let slot = if pass > 0 { l.slot(g.layers, pass, i) } else { i }
+        g.block(mut s, m, mut st, i, slot, tokens, workers)?
+    }
+}
+
+priv fn stretch(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: State,
+    tokens: [u32], workers: u64, pass: u64, start: u64, end: u64, replay: bool, mut part: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    if !replay { return run_blocks(g, mut s, m, l, mut st, tokens, workers, pass, start, end)? }
+    let first = start
+    while first < end {
+        if st.step.refused || !fixed_block(m, first) {
+            run_blocks(g, mut s, m, l, mut st, tokens, workers, pass, first, first+1)?
+            first += 1
+            continue
+        }
+        let last = first + 1
+        while last < end && fixed_block(m, last) { last += 1 }
+        let slot = if pass > 0 { l.slot(g.layers, pass, first) } else { first }
+        if part == st.step.parts.len() {
+            let next = if part == 0 {
+                s.capture_step(|mut dst: eng_gpu.Session| {
+                    try run_blocks(g, mut dst, m, l, mut st, tokens, workers, pass, first, last)
+                })?
+            } else {
+                let previous = st.step.parts[0].key
+                s.append_step(previous, |mut dst: eng_gpu.Session| {
+                    try run_blocks(g, mut dst, m, l, mut st, tokens, workers, pass, first, last)
+                })?
+            }
+            let .Some(key) = next else {
+                if part > 0 { s.release_step(st.step.parts[0].key)? }
+                st.step.parts.clear()
+                st.step.refused = true
+                continue
+            }
+            st.step.parts.push(Part { key, pass, first, end: last, slot })
+        }
+        let saved = st.step.parts[part]
+        if saved.pass != pass || saved.first != first || saved.end != last || saved.slot != slot {
+            fail fault("loop layout changed during replay")
+        }
+        s.launch_step(saved.key)?
+        part += 1
+        first = last
+    }
+}

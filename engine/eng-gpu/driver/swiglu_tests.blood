@@ -1,0 +1,63 @@
+namespace eng_gpu
+
+priv fn pair_base(mut s: Session, gate: Matrix, up: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, tmp: DevicePtr<f32>)
+    needs { Driver, std.Unsafe } fails { Error } {
+    s.fast_rows(gate,x,y,1)?
+    s.fast_rows(up,x,tmp,1)?
+    s.core(c"combine",[y.arg(),tmp.arg(),.Value { bits: gate.rows },.Value { bits: 2 }],gate.rows)?
+}
+
+test "paired dense SwiGLU checks both rows and activation" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(144*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let wa = s.alloc_bytes(64*1024*1024)?
+        let wb = s.alloc_bytes(64*1024*1024)?
+        let x = s.alloc_f32(5120)?
+        let buf = s.alloc_f32(17408+2)?
+        let tmp = s.alloc_f32(17408)?
+        let seed = 11430u64
+        let input: Vec<f32> = []
+        for _ in 0..x.len() { input.push((gg_random(mut seed)%200001).to_f32()/100000.0f32-1.0f32) }
+        s.upload(x.offset(),input)?
+        for kind in [23u64,13,12,20] {
+            for (rows,k) in [(131u64,4096u64),(17408,5120)] {
+                let stride = row_bytes(kind,k)?
+                let gate = gg_fixture(mut s,wa,kind,rows,k)?
+                let shifted = gg_fixture(mut s,wb,kind,rows+1,k)?
+                let up = Matrix { data: shifted.data.slice(stride,rows*stride)?, rows, k, kind }
+                let y = buf.slice(1,rows)?
+                let fence = -1186.25f32
+                s.upload(buf.offset(), Vec.filled(rows+2,fence))?
+                assert (try s.fast_swiglu(gate,up,x,x)) is .Err(_)
+                assert (try s.fast_swiglu(gate,up,x,y.slice(1,rows-1)?)) is .Err(_)
+                assert !s.fast_swiglu(gate,shifted,x,y)?
+                let other = Matrix { data: up.data, rows, k, kind: if kind == 13 { 12 } else { 13 } }
+                assert !s.fast_swiglu(gate,other,x,y)?
+                let untouched = s.download(buf.offset(),rows+2)?
+                for v in untouched { assert v == fence }
+                pair_base(mut s,gate,up,x,y,tmp)?
+                let expected = s.download(y.offset(),rows)?
+                s.upload(y.offset(),Vec.filled(rows,fence))?
+                let count = s.stats().launches
+                assert s.fast_swiglu(gate,up,x,y)?
+                assert s.stats().launches == count+2
+                let got = s.download(buf.offset(),rows+2)?
+                assert got[0] == fence && got[rows+1] == fence
+                let peak = 0.0f32
+                let changed = 0u64
+                for i in 0..rows {
+                    peak = std.f32.max(peak,expected[i].abs())
+                    if expected[i].to_bits() != got[i+1].to_bits() { changed += 1 }
+                }
+                let err = gg_delta(expected,got[1..rows+1])
+                assert peak > 0.0
+                std.sys.Stdio.eprintln("pair right kind=$kind rows=$rows k=$k changed=$changed peak=$peak abs=$err fraction=${err/peak}")
+                assert err < 0.0001*peak
+                assert s.fast_swiglu(up,gate,x,y)?
+                assert gg_delta(expected,s.download(y.offset(),rows)?) > 0.01*peak
+            }
+        }
+    }
+}

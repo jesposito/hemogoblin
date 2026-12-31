@@ -1,0 +1,43 @@
+namespace q4_ple
+
+pub fn Context.same(a: Context, b: Context) -> bool {
+    a.last == b.last && a.older == b.older
+}
+
+/// Bytes of the token window, live history and any outstanding verify rows.
+pub fn State.bytes(s: State) -> u64 {
+    (1 + s.before.len()) * std.mem.size_of<Context>() + 4 * (s.history.len() + s.overwritten.len())
+}
+
+/// Compare ring rows from oldest to newest. Keep signed zero and NaN payloads.
+pub fn State.same(a: State, b: State) -> bool {
+    if !a.context.same(b.context) || a.ggml != b.ggml || a.recording != b.recording ||
+        a.history.len() != b.history.len() || a.before.len() != b.before.len() ||
+        a.overwritten.len() != b.overwritten.len() { return false }
+    let width = a.history.len() / HISTORY
+    for r in 0..HISTORY {
+        let left = (a.oldest + r) % HISTORY * width
+        let right = (b.oldest + r) % HISTORY * width
+        for i in 0..width {
+            if a.history[left + i].to_bits() != b.history[right + i].to_bits() { return false }
+        }
+    }
+    for i in 0..a.before.len() { if !a.before[i].same(b.before[i]) { return false } }
+    for i in 0..a.overwritten.len() {
+        if a.overwritten[i].to_bits() != b.overwritten[i].to_bits() { return false }
+    }
+    true
+}
+
+/// Clear this conversation and its verification journal. Retain the rounding mode.
+pub fn State.wipe(mut s: State) {
+    std.mem.volatile_zero_slice(mut s.history)
+    std.mem.volatile_zero_slice(mut s.overwritten)
+    for i in 0..s.before.len() { s.before[i] = Context.new() }
+    s.before.clear()
+    s.history.clear()
+    s.overwritten.clear()
+    s.context = Context.new()
+    s.oldest = 0
+    s.recording = false
+}

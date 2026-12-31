@@ -1,0 +1,98 @@
+namespace eng_model
+
+pub enum DeviceMark { Empty, Coder(q4_gpu.Mark), Nano(nano_gpu.Mark) }
+
+impl Image for DeviceMark {
+    fn bytes(image: DeviceMark) -> u64 {
+        match image {
+            .Coder(mark) => mark.bytes(),
+            .Nano(mark) => mark.bytes(),
+            .Empty => 0,
+        }
+    }
+
+    fn wipe(mut image: DeviceMark) {
+        match std.mem.replace(mut image, DeviceMark.Empty) {
+            .Coder(mark) => mark.wipe(),
+            .Nano(mark) => mark.wipe(),
+            .Empty => {},
+        }
+    }
+}
+
+pub fn Device.mark_bytes(d: Device) -> u64 {
+    match d.decoder {
+        .Qwen4 { state, .. } => state.mark_bytes(),
+        .Nano { state, .. } => state.mark_bytes(),
+        _ => 0,
+    }
+}
+
+pub fn Device.mark(mut d: Device, mut s: eng_gpu.Session, mut marks: Marks<DeviceMark>, i: u64, kind: Boundary)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let old = std.mem.replace(mut d.decoder, Resident.Empty)
+    d.decoder = match move old {
+        .Qwen4 { model, state, plan } => {
+            let saved: Result<q4_gpu.Mark, eng_gpu.Error> = try state.mark(mut s)
+            d.decoder = .Qwen4 { model: move model, state: move state, plan }
+            marks.push(i, d.held.len(), kind, DeviceMark.Coder(saved?))
+            return
+        },
+        .Nano { model, state } => {
+            let saved: Result<nano_gpu.Mark, eng_gpu.Error> = try state.mark(mut s)
+            d.decoder = .Nano { model: move model, state: move state }
+            marks.push(i, d.held.len(), kind, DeviceMark.Nano(saved?))
+            return
+        },
+        other => move other,
+    }
+}
+
+priv fn Device.rewind(mut d: Device, mut s: eng_gpu.Session, point: Point<DeviceMark>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if point.data is .Coder(mark) && d.decoder is .Qwen4 { .. } {
+        let .Qwen4 { model, state, plan } = std.mem.replace(mut d.decoder, Resident.Empty) else { return }
+        let done: Result<(), eng_gpu.Error> = try state.rewind(mut s, mark)
+        d.decoder = .Qwen4 { model: move model, state: move state, plan }
+        done?
+    } else if point.data is .Nano(mark) && d.decoder is .Nano { .. } {
+        let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else { return }
+        let done: Result<(), eng_gpu.Error> = try state.rewind(mut s, mark)
+        d.decoder = .Nano { model: move model, state: move state }
+        done?
+    } else { fail eng_gpu.Error { message: "wrong checkpoint family" } }
+    std.mem.volatile_zero_slice(mut d.held[point.at..d.held.len()])
+    d.held.truncate(point.at)
+}
+
+/// Match token IDs before changing a live or suspended sequence. An
+/// interrupted restore can only fall back to a cold prompt.
+pub fn Device.start(mut d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceImage>, mut marks: Marks<DeviceMark>, i: u64, prompt: [u32], context: u64) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } requires prompt.len() > 0 {
+    let p = prefix(d.held, prompt, 0)
+    if d.held.is_empty() {
+        for chat in shelf.chats {
+            if chat.owner == i { p = prefix(chat.ids, prompt, 0); break }
+        }
+    }
+    let limit = std.num.min(p.common, prompt.len() - 1)
+    p.nearest = marks.nearest(i, limit)
+    let restored = d.resume(mut s, mut shelf, i, prompt, context, p.nearest) catch {
+        eng_gpu.Error { .. } => { std.sys.Stdio.eprintln("prefix model_index=$i restore_failed=1"); 0u64 },
+    }
+    if limit < d.held.len() && p.nearest > 0 {
+        for point in marks.points {
+            if point.owner == i && point.at == p.nearest {
+                d.rewind(mut s, point) catch {
+                    eng_gpu.Error { .. } => std.sys.Stdio.eprintln("prefix model_index=$i rewind_failed=1"),
+                }
+                break
+            }
+        }
+    }
+    let kept = d.prepare(prompt)?
+    marks.cut(i, kept)
+    if restored != 0 { std.sys.Stdio.eprintln("server: restored model_index=$i tokens=$kept") }
+    p.report(i, true, kept)
+    kept
+}

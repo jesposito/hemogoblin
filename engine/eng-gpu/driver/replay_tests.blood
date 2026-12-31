@@ -1,0 +1,110 @@
+namespace eng_gpu
+
+test "gpu decode replay matches individual launches and rejects an evicted graph" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let path = std.os.env("HEMO_REPLAY_MODEL") ?? "$root/models/SmolLM2-1.7B-Instruct-Q4_K_M.gguf"
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let s = new_session(plan_gguf(file.bytes(), c, 256, .Fast)? + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let bytes = s.capacity()
+        let _ = s.reserve(1, bytes)?
+        let d = resident_gguf(mut s, file.bytes(), c, 256, .Fast)?
+        let prompt: Vec<u32> = [1, 13, 7, 14, 6]
+        let seed = d.eval(mut s, prompt)?
+        if d.mode() == .Fast && d.model.fast.flash == 0 {
+            assert (try d.replay(mut s, true)) is .Err(_)
+            return
+        }
+        assert d.replay_enabled(s)
+        d.replay(mut s, false)?
+        assert !d.replay_enabled(s)
+        let logits = d.eval(mut s, [21])?
+        let expected = d.greedy(mut s, [23], 64)?
+        let start = std.perf.now_ns()
+        d.replay(mut s, true)?
+        std.sys.Stdio.eprintln("capture time ns ${std.perf.now_ns() - start}")
+        d.reset()
+        assert d.eval(mut s, prompt)? == seed
+        assert d.eval(mut s, [21])? == logits
+        d.truncate(prompt.len())?
+        assert d.eval(mut s, [21])? == logits
+        assert d.greedy(mut s, [23], 64)? == expected
+        for active in [false, true] {
+            d.replay(mut s, active)?
+            for i in 0..4 {
+                d.truncate(prompt.len() + 1)?
+                let t0 = std.perf.now_ns()
+                let got = d.greedy(mut s, [23], 64)?
+                let ns = std.perf.now_ns() - t0
+                assert got == expected
+                std.sys.Stdio.eprintln("graph $active trial $i decode ${64000000000.0f64 / ns.to_f64()} tokens/s")
+            }
+        }
+        s.drop_model(1)?
+        assert !d.replay_enabled(s)
+        let _ = s.reserve(2, bytes)?
+        assert (try d.replay(mut s, true)) is .Err(_)
+        assert (try d.eval(mut s, [13])) is .Err(_)
+        let second = resident_gguf(mut s, file.bytes(), c, 256, .Fast)?
+        assert second.replay_enabled(s) && !d.replay_enabled(s)
+        assert second.eval(mut s, prompt)? == seed
+        second.replay(mut s, true)?
+        assert second.eval(mut s, [21])? == logits
+        second.replay(mut s, false)?
+    }
+}
+
+test "gpu decode replay defaults to both modes on an independent device" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let path = std.os.env("HEMO_REPLAY_MODEL") ?? "$root/models/SmolLM2-135M-Instruct-f16.gguf"
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        for mode in [Mode.Exact, Mode.Fast] {
+            let d = upload_gguf(file.bytes(), c, 128, .Index { index: 0 }, mode)?
+            defer { assert (try d.close()) is .Ok(_) }
+            assert d.replay_enabled() == (d.mode() == .Exact || d.model.fast.flash != 0)
+            let first = d.greedy([1, 3, 4], 32)?
+            d.replay(false)?
+            d.reset()
+            assert !d.replay_enabled()
+            assert d.greedy([1, 3, 4], 32)? == first
+        }
+    }
+}
+
+test "gpu exact graph preserves logits across the softmax boundary" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let path = std.os.env("HEMO_REPLAY_MODEL") ?? "$root/models/SmolLM2-135M-Instruct-Q4_K_M.gguf"
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let d = upload_gguf(file.bytes(), c, 128)?
+        defer { assert (try d.close()) is .Ok(_) }
+        let prompt = Vec.filled(61, 5u32)
+        d.replay(false)?
+        let _ = d.eval(prompt)?
+        let reference: Vec<Vec<f32>> = []
+        for token in 1..6 { reference.push(d.eval([token.to_u32()])?) }
+        let expected = d.greedy([7], 62)?
+        d.reset()
+        d.replay(true)?
+        assert d.replay_enabled()
+        let _ = d.eval(prompt)?
+        for token in 1..6 {
+            let got = d.eval([token.to_u32()])?
+            for i in 0..got.len() { assert got[i].to_bits() == reference[token-1][i].to_bits() }
+        }
+        assert d.greedy([7], 62)? == expected
+        d.truncate(63)?
+        assert d.eval([3])? == reference[2]
+    }
+}

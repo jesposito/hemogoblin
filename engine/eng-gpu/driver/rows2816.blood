@@ -1,0 +1,46 @@
+namespace eng_gpu
+
+// Use the specialized rows only where a fast product or post norm already
+// loaded the Ampere module. A plain float session keeps its original kernels.
+@derive(Copy)
+priv struct Rows2816 {
+    one: u64 = 0,
+    two: u64 = 0,
+    pack: u64 = 0,
+    post: u64 = 0,
+    router: u64 = 0,
+}
+
+priv fn has_rows2816(s: Session) -> bool { s.rows2816.one != 0 }
+
+priv fn prepare_2816(mut s: Session, module: Module) needs { Driver, std.Unsafe } fails { Error } {
+    if s.rows2816.one != 0 { return }
+    let one = s.lookup(module, c"row_one")?.handle
+    let two = s.lookup(module, c"row_two")?.handle
+    let pack = s.lookup(module, c"row_pack")?.handle
+    let post = s.lookup(module, c"row_post")?.handle
+    let router = s.lookup(module, c"router2816")?.handle
+    s.rows2816 = Rows2816 { one, two, pack, post, router }
+}
+
+/// Normalize one row with two gain vectors. Outputs must be disjoint
+/// from each other and the inputs. False leaves both outputs untouched.
+pub fn Session.fast_rms_pair(mut s: Session, x: DevicePtr<f32>, a: DevicePtr<f32>, y: DevicePtr<f32>,
+    b: DevicePtr<f32>, z: DevicePtr<f32>, eps: f32) -> bool needs { Driver, std.Unsafe } fails { Error } {
+    if !has_rows2816(s) || a.len() != 2816 || b.len() != 2816 { return false }
+    let n: u64 = 2816 * 4
+    if !fits(s, y, n) || !fits(s, z, n) || overlaps(y.start, n, z.start, n) {
+        fail Error { message: "invalid paired RMS outputs" }
+    }
+    for v in [x, a, b] {
+        if !fits(s, v, n) || overlaps(v.start, n, y.start, n) || overlaps(v.start, n, z.start, n) {
+            fail Error { message: "invalid paired RMS input" }
+        }
+    }
+    let p = s.base
+    enter(s)?
+    leave(s, try gg_launch(s.api, s.rows2816.two, [p+x.start, p+a.start, p+y.start, eps.to_bits().to_u64(),
+        p+b.start, p+z.start], 1, 1, 512, 1))?
+    s.counts.launches += 1
+    true
+}

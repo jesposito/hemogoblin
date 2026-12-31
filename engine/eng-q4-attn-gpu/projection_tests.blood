@@ -1,0 +1,140 @@
+namespace q4_attn_gpu
+
+// Use the full widths, including Q and its gate in a single matrix.
+// Repeat an odd number of blocks to vary the codes at each row boundary.
+priv fn projection_fixture(mut s: eng_gpu.Session, kind: u64, rows: u64, k: u64)
+    -> eng_gpu.Matrix needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let rng = std.rand.seeded(kind + rows)
+    let stride = eng_gpu.row_bytes(kind, if kind == 8 { 32 } else { 256 })?
+    let d = if kind == 14 { stride - 2 } else { 0u64 }
+    let chunk: Vec<u8> = Vec.with_capacity(4093 * stride)
+    for _ in 0..4093 {
+        for j in 0..stride {
+            if j == d || ((kind == 12 || kind == 13) && j == 2) { chunk.push(0) }
+            else if j == d + 1 || ((kind == 12 || kind == 13) && j == 3) { chunk.push(4) }
+            else { chunk.push(rng.range_i32(0, 256).to_u8()) }
+        }
+    }
+    let data = s.alloc_bytes(eng_gpu.row_bytes(kind, k)? * rows)?
+    let at: u64 = 0
+    while at < data.len() {
+        let n = std.num.min(chunk.len(), data.len() - at)
+        s.upload_bytes(data.offset() + at, chunk.view_of()[0..n])?
+        at += n
+    }
+    eng_gpu.Matrix { data, kind, rows, k }
+}
+
+priv fn compare_projection(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>, targets: [Target], n: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let reps = if n == 1 { 32u64 } else { 3u64 }
+    let elapsed: Vec<f64> = []
+    let reference: Vec<Vec<f32>> = []
+    for fast in [false, true] {
+        projected(mut s, cache, x, targets, n, fast)?
+        s.sync()?
+        let start = std.perf.now_ns()
+        for _ in 0..reps { projected(mut s, cache, x, targets, n, fast)? }
+        s.sync()?
+        elapsed.push((std.perf.now_ns()-start).to_f64() / (1000.0 * reps.to_f64()))
+        for i in 0..targets.len() {
+            let t = targets[i]
+            let m = t.m
+            let size = m.rows * n
+            let actual = s.download(t.y.offset(), size)?
+            s.upload_u32(t.y.offset(), Vec.filled(size, 0x7fc00000u32))?
+            if fast {
+                s.fast_rows(m, x, t.y, n)?
+                let err = 0.0f64
+                let energy = 0.0f64
+                for j in 0..size {
+                    let old = reference[i][j].to_f64()
+                    let delta = actual[j].to_f64() - old
+                    energy += old * old
+                    err += delta * delta
+                }
+                let rel = (err / energy).sqrt()
+                std.sys.Stdio.eprintln("kind ${m.kind} ${m.rows} x ${m.k} tokens $n relative L2 $rel")
+                assert rel > 0.0 && rel < 0.03
+            } else {
+                if n < 8 { project(mut s, cache.rows, x, targets[i..i+1], n)? }
+                else { s.batched_rows(m, x, t.y, 0, m.rows, n, 0, 0, .None, .Four)? }
+            }
+            let bits = s.download_u32(t.y.offset(), size)?
+            for j in 0..size { assert actual[j].to_bits() == bits[j] }
+            if !fast { reference.push(move actual) }
+        }
+    }
+    std.sys.Stdio.eprintln("targets ${targets.len()} k ${targets[0].m.k} tokens $n exact us ${elapsed[0]} fast us ${elapsed[1]}")
+}
+
+priv fn full_projection(mut s: eng_gpu.Session, embed: u64, heads: u64, kinds: [u64])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = attention.Config { embed, heads, kv_heads: 4, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let cache = Cache.new(mut s, c, .None, 513, 1, 1, 512)?
+    let dim = heads * 256
+    let rng = std.rand.seeded(64)
+    let input: Vec<f32> = Vec.with_capacity(dim * 512)
+    for _ in 0..dim * 512 { input.push(rng.range_i32(-30000,30000).to_f32() / 30000.0f32) }
+    let x = floats(mut s, input)?
+    let qkv: Vec<Target> = [
+        Target { m: projection_fixture(mut s, kinds[0], 2*dim, embed)?, y: cache.q_full },
+        Target { m: projection_fixture(mut s, kinds[1], 1024, embed)?, y: cache.k_raw },
+        Target { m: projection_fixture(mut s, kinds[2], 1024, embed)?, y: cache.v },
+    ]
+    let output: Vec<Target> = [Target { m: projection_fixture(mut s, kinds[3], embed, dim)?, y: cache.attended }]
+    for n in [1u64, 64u64, 512u64] {
+        compare_projection(mut s, cache, x, qkv, n)?
+        compare_projection(mut s, cache, x, output, n)?
+    }
+    let norm = floats(mut s, Vec.filled(256, 1.0f32))?
+    let w = Weights { q: qkv[0].m, k: qkv[1].m, v: qkv[2].m, output: output[0].m, q_norm: norm, k_norm: norm, indexer: .None }
+    let out = s.alloc_f32(64 * embed)?
+    for n in [64u64, 1u64] {
+        cache.eval(mut s, 0, 0, w, x, out, n, true)?
+        for value in s.download(out.offset(), n * embed)? { assert value.is_finite() }
+    }
+    assert cache.len(0, 0)? == 65
+}
+
+test "dense 256 channel fast attention uses packed products in prefill and decode" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(448 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        full_projection(mut s, 4096, 16, [12, 12, 14, 12])?
+        full_projection(mut s, 5120, 24, [23, 14, 8, 13])?
+        unchanged_projection(mut s)?
+    }
+}
+
+// Q4_K must keep using the exact product for an indexed cache or a
+// smaller dense head even when the caller selects fast attention.
+priv fn unchanged_projection(mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let matrix = projection_fixture(mut s, 12, 128, 1024)?
+    let rng = std.rand.seeded(428)
+    let data: Vec<f32> = []
+    for _ in 0..64*1024 { data.push(rng.range_i32(-30000,30000).to_f32()/30000.0f32) }
+    let x = floats(mut s, data)?
+    let y = s.alloc_f32(64 * 128)?
+    let target: Vec<Target> = [Target { m: matrix, y }]
+    for indexed in [true, false] {
+        let heads: u64 = if indexed { 4 } else { 8 }
+        let c = attention.Config { embed: 1024, heads, kv_heads: 2, head_size: 1024/heads,
+            rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+        let index: Option<attention.Indexer> = if indexed { .Some(attention.Indexer { heads: 4, head_size: 128, top_k: 32 }) } else { .None }
+        let cache = Cache.new(mut s, c, index, 64, 1, 1, 64)?
+        for n in [1u64, 64u64] {
+            projected(mut s, cache, x, target, n)?
+            let bits = s.download_u32(y.offset(), n * 128)?
+            s.fast_rows(matrix, x, y, n)?
+            assert bits != s.download_u32(y.offset(), n * 128)?
+            projected(mut s, cache, x, target, n, true)?
+            assert bits == s.download_u32(y.offset(), n * 128)?
+        }
+    }
+}

@@ -128,3 +128,81 @@ test "silu_ggml times up is llama.cpp's SwiGLU bit for bit" {
         assert wrong > 0
     }
 }
+
+test "exp_arm has the system C library's bits on 23 million values of both signs" {
+    // testdata/exp_hash.c prints the hash from libm's expf over the same walk.
+    let hash: u64 = 0xcbf29ce484222325
+    let u: u32 = 0
+    while u < 0x42d00000 {
+        let x = std.f32.from_bits(u)
+        hash = (hash ^ exp_arm(x).to_bits().to_u64()).wrapping_mul(0x100000001b3)
+        hash = (hash ^ exp_arm(-x).to_bits().to_u64()).wrapping_mul(0x100000001b3)
+        u += 97
+    }
+    assert hash == 0xcbed927e2581a03d
+    assert exp_arm(std.f32.from_bits(0xff800000)) == 0.0 && exp_arm(-200.0) == 0.0
+    assert exp_arm(100.0) == std.f32.from_bits(0x7f800000) && exp_arm(0.0) == 1.0
+    assert sigmoid_ggml(0.0) == 0.5
+}
+
+test "log1p_c has the system C library's bits on 3.9 million values from 2^-15 up" {
+    // testdata/log1p_hash.c prints the hash from libm's log1pf over the same walk.
+    let hash: u64 = 0xcbf29ce484222325
+    let u: u32 = 0x38000000
+    while u < 0x4e800000 {
+        hash = (hash ^ log1p_c(std.f32.from_bits(u)).to_bits().to_u64()).wrapping_mul(0x100000001b3)
+        u += 97
+    }
+    assert hash == 0x376d3a7310c6ed5c
+    assert log1p_c(0.0) == 0.0 && log1p_c(std.f32.from_bits(0x7f800000)) == std.f32.from_bits(0x7f800000)
+    // A near tie that the f32 step alone rounds down.
+    assert log1p_c(std.f32.from_bits(0x34ef7752)) == std.f32.from_bits(0x34ef774f)
+}
+
+test "log_arm has the system C library's bits on 2.6 million values from 1 up" {
+    // testdata/log_hash.c prints the hash from libm's logf over the same walk.
+    let hash: u64 = 0xcbf29ce484222325
+    let u: u32 = 0x3f800000
+    while u < 0x4e800000 {
+        hash = (hash ^ log_arm(std.f32.from_bits(u)).to_bits().to_u64()).wrapping_mul(0x100000001b3)
+        u += 97
+    }
+    assert hash == 0x0d2fb90251b0898c
+    assert log_arm(1.0) == 0.0
+}
+
+test "tanh_c has the system C library's bits on 5.1 million values up to 24" {
+    // testdata/tanh_hash.c prints the hash from libm's tanhf over the same walk.
+    let hash: u64 = 0xcbf29ce484222325
+    let u: u32 = 0x24000000
+    while u < 0x41c00000 {
+        let y = tanh_c(std.f32.from_bits(u))
+        hash = (hash ^ y.to_bits().to_u64()).wrapping_mul(0x100000001b3)
+        assert tanh_c(-std.f32.from_bits(u)) == -y
+        u += 97
+    }
+    assert hash == 0xc0b79c016cc07999
+    assert tanh_c(0.0) == 0.0 && tanh_c(std.f32.INFINITY) == 1.0 && tanh_c(std.f32.NEG_INFINITY) == -1.0
+    assert tanh_c(std.f32.NAN).is_nan()
+}
+
+test "silu_row_ggml uses the vector form for whole groups of eight and the scalar one after" {
+    for x in [-3.0f32, -0.5, 0.25, 2.0] {
+        assert silu_row_ggml(x, 7, 13).to_bits() == silu_ggml(x).to_bits()
+        assert silu_row_ggml(x, 8, 13).to_bits() == (x / (1.0f32 + exp_arm(-x))).to_bits()
+        assert (silu_row_ggml(x, 8, 13) - silu(x)).abs() < 1.0e-6
+    }
+}
+
+test "gelu has every entry of the reference build's half precision table" {
+    // The hash is over ggml_table_gelu_f16 of llama.cpp 4066b9d for the inputs inside (-10, 10).
+    let hash: u64 = 0xcbf29ce484222325
+    for bits in 0u32..65536u32 {
+        let x = std.f16.from_bits(bits.to_u16()).to_f32()
+        if !(x.abs() < 10.0) { continue }
+        hash = (hash ^ gelu(x).to_f16().to_bits().to_u64()).wrapping_mul(0x100000001b3)
+    }
+    // The one entry that needs the polynomial's last step fused.
+    assert gelu(-1.9990234375) == -0.045501708984375
+    assert hash == 0xaa3b2ea2954612b3
+}

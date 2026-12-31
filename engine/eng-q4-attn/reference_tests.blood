@@ -101,6 +101,76 @@ priv fn verify_reference() needs { std.test.Asserts, std.tasks.Tasks, std.sys.En
     verify_slot(model, "$root/loop3", 7, mut cache)?
 }
 
+priv fn differing(got: [f32], want: [f32]) -> u64 {
+    assert got.len() == want.len()
+    let wrong: u64 = 0
+    for i in 0..got.len() { if got[i].to_bits() != want[i].to_bits() { wrong += 1 } }
+    wrong
+}
+
+/// Wrong bits in the gated attention values of a 16-token call and of 16 one-token calls. The
+/// output matrix is the identity, because llama.cpp's rounds its input to 8 bits and would
+/// hide most differences.
+priv fn gated_bits(model: weights.Model, dir: str, slot: u64, ggml: bool) -> (u64, u64)
+    needs { std.tasks.Tasks, std.sys.Fs } fails { weights.Error, quant.Error, std.sys.IoError, Error } {
+    let q_norm = model.values("blk.3.attn_q_norm.weight")?
+    let k_norm = model.values("blk.3.attn_k_norm.weight")?
+    let iq_norm = model.values("blk.3.indexer.q_norm.weight")?
+    let ik_norm = model.values("blk.3.indexer.k_norm.weight")?
+    let same: Vec<u8> = []
+    for i in 0..256u64 * 256 { same.push_u32_le((if i % 257 == 0 { 1.0f32 } else { 0.0f32 }).to_bits()) }
+    let wrong: [u64; 2] = [0, 0]
+    for mode in 0..2u64 {
+        let n: u64 = if mode == 0 { 16 } else { 1 }
+        let w = Weights {
+            q: quant.matrix(model, "blk.3.attn_q.weight")?.with_kernel(.Ggml).over(n),
+            k: quant.matrix(model, "blk.3.attn_k.weight")?.with_kernel(.Ggml).over(n),
+            v: quant.matrix(model, "blk.3.attn_v.weight")?.with_kernel(.Ggml).over(n),
+            output: quant.Matrix.from_bytes(same, 0, 256, 256, .Ggml)?,
+            q_norm, k_norm,
+            indexer: .Some(IndexerWeights {
+                q: quant.matrix(model, "blk.3.indexer.q_proj.weight")?.with_kernel(.Ggml).over(n),
+                k: quant.matrix(model, "blk.3.indexer.k_proj.weight")?.with_kernel(.Ggml).over(n),
+                q_norm: iq_norm, k_norm: ik_norm,
+                config: Indexer { heads: 4, head_size: 16, top_k: 8 },
+            }),
+        }
+        let cache = Cache.new(Config {
+            embed: 256, heads: 4, kv_heads: 2, head_size: 64, rope_dim: 8, rope_base: 10000000.0, norm_eps: 1.0e-6, ggml,
+        }, 1, 1)?
+        for call in 0..16 / n {
+            let at = if mode == 0 { "$dir/prefill" } else { "$dir/step/$call" }
+            let x = tap(at, "attn_mix", slot)?
+            let y: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+            cache.eval(0, 0, w, x, mut y, 2)?
+            wrong[mode] += differing(y, tap(at, "attn_gated", slot)?)
+        }
+    }
+    (wrong[0], wrong[1])
+}
+
+priv fn verify_bits() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, quant.Error, std.sys.IoError, Error } {
+    let given = std.sys.Env.var("QWEN4_REF")
+    let root = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+    if !std.sys.Fs.exists("$root/quant/tiny.gguf")? {
+        std.test.skip("Skipping llama.cpp bit parity, no quantised fixture in $root")
+        return
+    }
+    let model = weights.open("$root/quant/tiny.gguf")?
+    defer { model.close() ?? () }
+    let plain = gated_bits(model, "$root/quant/plain", 3, false)?
+    let first = gated_bits(model, "$root/quant/plain", 3, true)?
+    let second = gated_bits(model, "$root/quant/loop2", 5, true)?
+    std.sys.Stdio.eprintln("gated attention, wrong of 4096 in a prefill and in steps: ${plain.0} ${plain.1} by default, ${first.0} ${first.1} and ${second.0} ${second.1} with llama.cpp's rounding")
+    assert plain.0 > 0 && plain.1 > 0
+    assert first == (0, 0) && second == (0, 0)
+}
+
+test "with llama.cpp's rounding, gated attention has llama.cpp's bits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { verify_bits()? }
+}
+
 test "llama.cpp tiny Qwen4Exp indexed attention matches prefill and decode" {
     provide { std.sys.Host, std.tasks.PoolTasks } { verify_reference()? }
 }

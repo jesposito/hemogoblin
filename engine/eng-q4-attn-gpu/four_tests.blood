@@ -1,0 +1,98 @@
+namespace q4_attn_gpu
+
+priv fn four_test(mut s: eng_gpu.Session)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let module = s.load_module(fast_attn_ptx())?
+    let base = s.lookup(module,c"group_dot")?
+    let merge = s.lookup(module,c"make_four")?
+    let dot = s.lookup(module,c"dot_four")?
+    let compact = s.lookup(s.load_module(attn_ptx())?,c"compact_pools")?
+    let flags = s.alloc_u32(64*8192)?
+    let list = s.alloc_u32(64*512)?
+    let links = s.alloc_u32(16*2049*4)?
+    let counts = s.alloc_u32(16)?
+    let q = s.alloc_f32(64*4096)?
+    let k = s.alloc_f32(65536*512/2)?
+    let p = s.alloc_f32(64*16*2051)?
+    let sentinel = Vec.filled(p.len(),0x7fc00000u32)
+    let rng = std.rand.seeded(173)
+    let data: Vec<f32> = []
+    for _ in 0..q.len() { data.push(rng.range_i32(-12800,12800).to_f32()/7391.0f32) }
+    s.upload(q.offset(),data)?
+    let buf: Vec<u8> = Vec.with_capacity(2097152)
+    for _ in 0..1048573 {
+        let v = rng.range_i32(-19000,19000).to_f32()/9237.0f32
+        buf.push_u16_le(v.to_f16().to_bits())
+    }
+    let off: u64 = 0
+    while off < k.len()*4 {
+        let size = std.num.min(k.len()*4-off,buf.len())
+        s.upload_bytes(k.offset()+off,buf.view_of()[0..size])?
+        off += size
+    }
+    for count in [512u64,853u64,1209u64,2048u64] {
+        let masks: Vec<u64> = []
+        let a = if count == 512 { 512u64 } else if count == 853 { 245u64 } else if count == 1209 { 121u64 } else { 0u64 }
+        let b = if count == 853 { 292u64 } else if count == 1209 { 732u64 } else if count == 2048 { 2048u64 } else { 0u64 }
+        let d = if count == 853 { 144u64 } else if count == 1209 { 120u64 } else { 0u64 }
+        for _ in 0..a { masks.push(15) }
+        for i in 0..b { masks.push([1u64,2u64,4u64,8u64][i%4]) }
+        for i in 0..d { masks.push([14u64,13u64,11u64,7u64][i%4]) }
+        for i in 0..(count-a-b-d) { masks.push([3u64,12u64,5u64,10u64,6u64,9u64][i%6]) }
+        let f = Vec.filled(flags.len(),0u32)
+        for g in 0..16 {
+            for j in 0..count {
+                let at = rng.range_i32(0,count.to_i32()).to_u64()
+                let tmp = masks[at]
+                masks[at] = masks[j]
+                masks[j] = tmp
+            }
+            let pools = 8176+g
+            for r in 0..4 {
+                let live: u64 = 0
+                for j in 0..count {
+                    let index = j*pools/count + ((j*137+g*319)%(pools/count))
+                    if (masks[j] & [1u64,2u64,4u64,8u64][r]) != 0 {
+                        f[(g*4+r)*8192+index] = 1
+                        live += 1
+                    }
+                }
+                assert live == 512
+                if r == 3 && g%2 == 1 {
+                    let base = (g*4+r)*8192
+                    for j in 0..pools {
+                        if f[base+j] == 1 { f[base+j] = 0; break }
+                    }
+                    f[base+pools] = 1
+                }
+            }
+        }
+        s.upload_u32(flags.offset(),f)?
+        let ca: Vec<eng_gpu.Arg> = [flags.arg(),list.arg(),word(8192),word(512),word(32704),word(64)]
+        let ma: Vec<eng_gpu.Arg> = [flags.arg(),links.arg(),counts.arg(),word(32704)]
+        let ba: Vec<eng_gpu.Arg> = [q.arg(),k.arg(),p.arg(),list.arg(),word(32704),word(64),word(2051),word(65536),word(512),word(1)]
+        let fa: Vec<eng_gpu.Arg> = [q.arg(),k.arg(),p.arg(),links.arg(),counts.arg(),word(65536),word(513)]
+        let old_threads = 128u64*129*32
+        let threads = 32u64*513*32
+        s.dispatch(compact,ca,64*32)?
+        s.dispatch(merge,ma,16*128)?
+        let got = s.download_u32(counts.offset(),16)?
+        for v in got { assert v.to_u64() == count+1 || v.to_u64() == count }
+        s.upload_u32(p.offset(),sentinel)?
+        s.dispatch(base,ba,old_threads)?
+        let before = s.download_u32(p.offset(),p.len())?
+        s.upload_u32(p.offset(),sentinel)?
+        s.dispatch(dot,fa,threads)?
+        let after = s.download_u32(p.offset(),p.len())?
+        assert before == after
+    }
+}
+
+test "four neighbouring queries preserve scores and causal tails" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(128*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        four_test(mut s)?
+    }
+}

@@ -98,6 +98,12 @@ priv fn queue_bytes(mut t: Transfers, offset: u64, data: [u8]) -> bool needs { D
     if address < t.base || address - t.base >= t.size { return false }
     let src = address - t.base
     if n > t.size - src { fail Error { message: "range extends past upload file" } }
+    // Expert after expert into slot after slot is one range. Every new range is compared with all others.
+    if t.parts.len() > 0 {
+        let i = t.parts.len() - 1
+        let last = t.parts[i]
+        if last.src + last.len == src && last.dst + last.len == offset { t.parts[i].len += n; return true }
+    }
     t.parts.push(Part { src, dst: offset, len: n })
     true
 }
@@ -180,7 +186,9 @@ priv fn execute_batch(s: Session, file: [u8], parts: [Part]) needs { Driver, std
 /// Queue byte slices inside one live GGUF mapping. Other mappings and
 /// converted host vectors upload immediately. Keep the mapping immutable.
 pub fn Session.begin_upload(mut s: Session, file: [u8]) needs { Driver, std.Unsafe } fails { Error } {
-    if s.batch.base != 0 || file.len() == 0 || s.bytes == 0 { fail Error { message: "invalid or nested upload" } }
+    outside_capture(s)?
+    allow_transfer(s.pool, s.epoch)?
+    if s.gathering || s.batch.base != 0 || file.len() == 0 || s.bytes == 0 { fail Error { message: "invalid or nested upload" } }
     s.batch = Transfers { base: identity(file), size: file.len() }
 }
 
@@ -214,3 +222,75 @@ pub fn Session.upload_plan(mut s: Session, file: [u8]) -> Vec<UploadSpan> needs 
     s.batch = Transfers {}
     plan
 }
+
+/// Ask Linux to prefetch the pages covering a mapped slice, including the
+/// first partial page. The advice does not change the contents or mapping.
+pub fn ahead(bytes: [u8]) needs { Driver } {
+    if bytes.is_empty() { return }
+    let start = identity(bytes)
+    let prefix = start % 4096
+    let _ = Driver.advise_address(start - prefix, bytes.len() + prefix, 3)
+}
+
+/// Bring the pages of read-only mapped slices into memory with several tasks,
+/// and return when they are there. Only a hint: where the kernel refuses,
+/// `ahead`'s advice is given instead and later access reads the file. With
+/// fewer than two workers, or when the ranges join into one, it is always
+/// advice only and does not wait.
+pub fn ahead_all(ranges: [[u8]], workers: u64) needs { Driver, std.Unsafe, std.tasks.Tasks } {
+    let pages = page_ranges(ranges)
+    let n = std.num.min(workers, pages.len())
+    // One range is not worth a task.
+    if n < 2 {
+        for r in ranges { ahead(r) }
+        return
+    }
+    let next = std.sync.Atomic.new<u64>(0)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 1..n {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { populate(pages, next) }
+            tasks.push_linear(move task)
+        }
+        populate(pages, next)
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}
+
+priv fn populate(pages: [(u64, u64)], next: std.sync.Atomic<u64>) needs { Driver } {
+    while true {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= pages.len() { return }
+        let (at, len) = pages[i]
+        // MADV_POPULATE_READ, Linux 5.14 and later.
+        if Driver.advise_address(at, len, 22) != 0 { let _ = Driver.advise_address(at, len, 3) }
+    }
+}
+
+/// The whole pages under `ranges` as (address, bytes) in address order, touching ones joined.
+priv fn page_ranges(ranges: [[u8]]) -> Vec<(u64, u64)> needs { Driver } {
+    let all: Vec<(u64, u64)> = []
+    for r in ranges {
+        if r.is_empty() { continue }
+        let start = identity(r)
+        let low = start - start % 4096
+        all.push((low, (start + r.len() - low + 4095) / 4096 * 4096))
+    }
+    all.sort()
+    let out: Vec<(u64, u64)> = []
+    for (at, len) in all {
+        if out.len() > 0 {
+            let (last, size) = out[out.len() - 1]
+            if at <= last + size {
+                out[out.len() - 1] = (last, std.num.max(last + size, at + len) - last)
+                continue
+            }
+        }
+        out.push((at, len))
+    }
+    out
+}
+
+/// Byte offset of the first element within the 4096-byte virtual page
+/// used by ahead. Empty slices have offset zero.
+pub fn page_offset(data: [u8]) -> u64 needs { Driver } { identity(data) % 4096 }

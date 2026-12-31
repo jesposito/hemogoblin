@@ -1,0 +1,31 @@
+namespace eng_gpu
+
+// Return the Stream-K grid size and an optional 128-column kernel.
+// The default dispatch still handles partial tiles and all other shapes.
+priv fn tile_policy(g: Upstream, kind: u64, rows: u64, k: u64, n: u64, bytes: u64, split: bool) -> (u64, u64) {
+    if !split { return (0, 0) }
+    let fallback = (gg_split(g.sm, kind, rows, k, n, bytes), 0u64)
+    // At 100 tokens the final wide tile reads 28 extra packed blocks.
+    // This is within the 64-block padding reserved by gg_packed.
+    let short = n == 100 && kind == 12 && rows == 6656 && k == 19968
+    if (n != 512 && !short) || g.sm == 0 || rows % 128 != 0 || k < 2560 || k % 256 != 0 { return fallback }
+    let wide = match kind {
+        12 => g.wide12, 13 => g.wide13, 14 => g.wide14, 20 => g.wide20, 23 => g.wide23, _ => 0u64,
+    }
+    let packed = gg_packed(k, n)
+    if wide == 0 || bytes < packed { return fallback }
+    // Wide tiles win once they give three quarters of the multiprocessors a block.
+    let tiles = rows / 128 * ((n + 127) / 128)
+    if 4 * tiles < 3 * g.sm && !short { return fallback }
+    // Where the last wave leaves more than a tenth of the card idle, Stream-K fills it. On narrower
+    // inputs or smaller matrices its fixup costs more than that.
+    let waves = (tiles + g.sm - 1) / g.sm
+    let reduce = 10 * tiles < 9 * g.sm * waves && k >= 4096 && rows * k >= 12582912
+    // Too narrow to split and more than a quarter idle: 64 columns fill the card better.
+    if k < 4096 && 4 * tiles < 3 * g.sm * waves { return fallback }
+    let fix = if kind == 20 { g.fix128_nl } else { g.fix128 }
+    if reduce && fix != 0 && g.sm <= 256 && bytes - packed >= g.sm * 128 * 128 * 4 {
+        return (g.sm, wide)
+    }
+    (0, wide)
+}

@@ -35,8 +35,11 @@ pub struct State {
     priv history: eng_gpu.DevicePtr<f32>,
     priv context: q4_ple.Context,
     priv ids: Vec<u32> = [],
+    priv hints: Hints = Hints {},
+    priv tile: Option<eng_gpu.Kernel> = .None,
     priv oldest: u64 = 0,
     priv fresh: bool = true,
+    priv advised: Option<u32> = .None,
     priv pending: u64 = 0,
     priv before: Vec<q4_ple.Context> = [],
     priv undo: Option<eng_gpu.DevicePtr<f32>> = .None,
@@ -69,10 +72,13 @@ pub fn State.new(mut s: eng_gpu.Session, d: u64) -> State fails { eng_gpu.Error 
 }
 
 pub fn State.reset(mut state: State) {
+    clear_ids(mut state)
+    hints_clear(mut state.hints)
     state.context = q4_ple.Context.new()
     state.oldest = 0
     state.fresh = true
-    state.before.clear()
+    state.advised = .None
+    clear_before(mut state)
     state.pending = 0
 }
 
@@ -90,9 +96,11 @@ pub fn State.begin_verify(mut state: State, mut s: eng_gpu.Session, n: u64)
     }
     let have = if state.undo is .Some(buf) { buf.len() } else { 0u64 }
     if have < n * width {
+        // The arena retains replaced journals until the session closes.
+        if state.undo is .Some(old) { s.wipe(old)? }
         state.undo = .Some(s.alloc_f32(std.num.max(n * width, 2 * have))?)
     }
-    state.before.clear()
+    clear_before(mut state)
     state.pending = n
 }
 
@@ -116,15 +124,20 @@ pub fn State.keep(mut state: State, mut s: eng_gpu.Session, kept: u64)
         state.context = state.before[kept]
     }
     state.pending = 0
-    state.before.clear()
+    clear_before(mut state)
 }
 
 priv fn scalar(bits: u64) -> eng_gpu.Arg { .Value { bits } }
 
-priv fn decode(matrix: quant.Matrix, ids: [u32], k: u64) -> Vec<f32> fails { eng_gpu.Error } {
+priv fn decode(matrix: quant.Matrix, ids: [u32], k: u64, source: [u64] = []) -> Vec<f32> fails { eng_gpu.Error } {
     if matrix.inputs() != k { fail eng_gpu.Error { message: "invalid mapped PLE row width" } }
     let values = Vec.filled(ids.len() * k, 0.0f32)
     for i in 0..ids.len() {
+        if source.len() != 0 && source[i] != i {
+            let start = source[i] * k
+            for j in 0..k { values[i * k + j] = values[start + j] }
+            continue
+        }
         matrix.row(ids[i].to_u64(), mut values.slice_mut(i * k, (i + 1) * k)) catch {
             _ => fail eng_gpu.Error { message: "failed to read mapped PLE row" }
         }
@@ -132,7 +145,7 @@ priv fn decode(matrix: quant.Matrix, ids: [u32], k: u64) -> Vec<f32> fails { eng
     values
 }
 
-priv fn select_rows(mut s: eng_gpu.Session, w: Work, table: Table, ids: [u32], k: u64)
+priv fn select_rows(mut s: eng_gpu.Session, w: Work, table: Table, ids: [u32], k: u64, mut hints: Hints, advised: bool = false)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     match table {
         .Resident { matrix } => {
@@ -145,7 +158,15 @@ priv fn select_rows(mut s: eng_gpu.Session, w: Work, table: Table, ids: [u32], k
             s.lookup_rows(matrix.kind, matrix.data, selected, w.emb, matrix.rows, k)?
         },
         .Host { matrix } => {
-            let values = decode(matrix, ids, k)?
+            // A single token has disjoint heads, so it needs no map.
+            // Prompt batches may share rows and benefit from deduplication.
+            let large = matrix.bytes().len() >= ADVISE_BYTES
+            if large && ids.len() <= 16 && !advised {
+                hints_prepare(mut hints, matrix.bytes())
+                for id in ids { let _ = advise_row(matrix, id.to_u64(), mut hints) }
+            }
+            let source = if large && ids.len() > 16 { request_rows(matrix, ids, mut hints)? } else { Vec.new<u64>() }
+            let values = decode(matrix, ids, k, source)?
             s.upload(w.emb.offset(), values)?
         },
     }
@@ -154,7 +175,7 @@ priv fn select_rows(mut s: eng_gpu.Session, w: Work, table: Table, ids: [u32], k
 /// Add PLE to x in place. Use a separate state per sequence. Keep x
 /// disjoint from the weights and keep all buffers in the same session.
 pub fn apply(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, tokens: [u32],
-    x: eng_gpu.DevicePtr<f32>, embeddings: [bool] = [])
+    x: eng_gpu.DevicePtr<f32>, embeddings: [bool] = [], fast: bool = false)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let d = w.d
     let width = 4 * d
@@ -176,7 +197,7 @@ pub fn apply(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, to
     }
     if n == 0 { return }
     let context = state.context
-    state.ids.clear()
+    clear_ids(mut state)
     let rows = Vec.filled(heads, 0u64)
     for t in 0..n {
         if state.pending != 0 { state.before.push(context) }
@@ -185,18 +206,20 @@ pub fn apply(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, to
         }
         for h in 0..heads { state.ids.push(rows[h].to_u32()) }
     }
-    select_rows(mut s, w, layer.table, state.ids, d / heads)?
-    execute(mut s, w, layer, mut state, n, x)?
+    let advised = n == 1 && embeddings.len() == 0 && state.advised == .Some(tokens[0])
+    state.advised = .None
+    select_rows(mut s, w, layer.table, state.ids, d / heads, mut state.hints, advised)?
+    execute(mut s, w, layer, mut state, n, x, fast)?
     state.context = context
 }
 
-priv fn execute(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, n: u64, x: eng_gpu.DevicePtr<f32>)
+priv fn execute(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, n: u64, x: eng_gpu.DevicePtr<f32>, fast: bool = false)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let d = w.d
     let width = 4 * d
     let c = layer.config
-    s.project_matrix(layer.key, w.emb, w.key, n)?
-    s.project_matrix(layer.value, w.emb, w.value, n)?
+    project(mut s, mut state, layer.key, w.emb, w.key, n, fast)?
+    project(mut s, mut state, layer.value, w.emb, w.value, n, fast)?
     s.dispatch(w.gate, [w.key.arg(), w.value.arg(), x.arg(), layer.norm_key.arg(), layer.norm_query.arg(),
         layer.norm_conv.arg(), w.normalized.arg(), scalar(d), scalar(c.norm_eps.to_bits().to_u64())], 128 * 4 * n)?
     let journal = state.undo ?? state.history

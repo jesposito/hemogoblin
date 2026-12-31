@@ -1,0 +1,73 @@
+namespace server
+
+test "one last pool takes the largest fit or yields to other blocks" {
+    assert last_slots(8, 256, 2550) { n => 10*n } == 255
+    assert last_slots(8, 256, 1849) { n => 10*n } == 184
+    assert last_slots(8, 256, 90) { n => 10*n } == 9
+    assert last_slots(8, 256, 89) { n => 10*n } == 0
+    assert last_slots(8, 9, 1000) { n => n } == 0
+    assert last_slots(0, 0, 1000) { n => n } == 0
+}
+
+test "RAM overflow charges the peer before choosing the final block" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        let base = rooted("models/ref-qwen4/tiny.gguf")?
+        files.push_linear(eng_model.open([base.clone()])?)
+        files.push_linear(eng_model.open([base, rooted("models/ref-qwen4/loop.gguf")?], 2)?)
+        let valid = eng_model.with_models(files.view_linear(), 1) { models =>
+            let limits = [512u64, 512]
+            let formats = [eng_model.Cache.F32, eng_model.Cache.F32]
+            let ram = [true, false]
+            let (used, _) = models[0].expert_range()
+            let full = aligned(models[0].device_bytes(512) ?? 0)
+            let peer = aligned(models[1].device_bytes(512) ?? 0)
+            let last = aligned(models[0].device_bytes(512, false, 0, eng_model.Q4_BATCH, .F32, used+1, .Last) ?? 0)
+            let sizes = [full, peer]
+            let all = plan_pools(models, limits, sizes, 0, formats, ram, full+peer)
+            let one = plan_pools(models, limits, sizes, 0, formats, ram, last+peer)
+            let less = plan_pools(models, limits, sizes, 0, formats, ram, std.num.max(1u64, last+peer)-1)
+            let looped = plan_pools(models, limits, sizes, 0, formats, [false,true], last+peer)
+            let off = plan_pools(models, limits, sizes, 0, formats, [false,false], last+peer)
+            full > last && last > 0 && peer > 0 &&
+                all[0].slots == 0 && all[1].slots == 0 &&
+                one[0].layout == .Last && one[0].slots == used+1 && one[1].slots == 0 &&
+                less[0].layout == .Standard && less[0].slots > 0 && less[1].slots == 0 &&
+                looped[1].layout == .Standard && looped[0].slots == 0 &&
+                off[0].slots == 0 && off[1].slots == 0
+        }?
+        assert valid
+    }
+}
+
+priv fn row_bytes(models: [eng_model.Model], rows: u64) -> u64 { aligned(models[0].device_bytes(2048, false, 0, rows) ?? 0) }
+
+/// The rows a call gets in `room`, and whether every expert stays on the card.
+priv fn planned(models: [eng_model.Model], room: u64) -> (u64, bool) {
+    let limits = [2048u64]
+    let formats = [eng_model.Cache.F32]
+    let sizes = [row_bytes(models, eng_model.Q4_BATCH)]
+    let pools = plan_pools(models, limits, sizes, 0, formats, [true], room)
+    let rows = fit_rows(room) { n => batch_size(models, limits, sizes, n, 0, formats, pools) }
+    (rows, pools[0].slots == 0)
+}
+
+test "short of room the wide batch goes before any expert" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let valid = eng_model.with_models(files.view_linear(), 1) { models =>
+            let wide = row_bytes(models, eng_model.Q4_WIDE)
+            let narrow = row_bytes(models, eng_model.Q4_BATCH)
+            let (_, kept) = planned(models, narrow - 1)
+            let (_, _, room) = asked(models, [2048u64], [0u64])
+            wide > narrow && narrow > 0 && planned(models, wide) == (1024, true) && planned(models, room) == (1024, true) &&
+                planned(models, wide - 1) == (512, true) && planned(models, narrow) == (512, true) && !kept
+        }?
+        assert valid
+    }
+}

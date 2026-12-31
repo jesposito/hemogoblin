@@ -102,6 +102,39 @@ test "Gemma 4 token ids match every llama.cpp reference case" {
     provide { std.sys.Host } { check_reference("gemma-4")? }
 }
 
+/// The vocabulary's llama.cpp cases, four times over as one text. `count` and `want` are the number
+/// and the FNV-1a hash of the ids `llama-tokenize --ids --no-bos --no-escape --no-parse-special` prints.
+priv fn check_long(name: str, count: u64, want: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.test.Asserts } fails { Error, std.sys.IoError, std.Malformed } {
+    let .Some(base) = vocab_base(name) else { return }
+    let .Some(tokenizer) = load_vocab(name)? else { return }
+    let once = std.sys.Fs.read_text("$base.inp")?
+    let ids = tokenizer.encode("$once$once$once$once", EncodeOptions { add_special: false })
+    let hash = 0xcbf29ce484222325u64
+    for id in ids { hash = (hash ^ id.to_u64()).wrapping_mul(0x100000001b3) }
+    if ids.len() != count || hash != want { std.sys.Stdio.eprintln("$name: ${ids.len()} ids, hash $hash") }
+    assert ids.len() == count && hash == want
+}
+
+test "a long text gives llama.cpp's token ids in every vocabulary" {
+    provide { std.sys.Host } {
+        for (name, count, want) in [
+            ("command-r", 3440u64, 0x713582be6ef625adu64),
+            ("deepseek-coder", 4276u64, 0x6d9df189a9993459u64),
+            ("deepseek-llm", 3824u64, 0x30d77ed6a6bea775u64),
+            ("falcon", 3676u64, 0x942e2516605473d9u64),
+            ("gemma-4", 3208u64, 0x75abc743befd10adu64),
+            ("gpt-2", 3900u64, 0x58e8ff017233229du64),
+            ("llama-bpe", 2636u64, 0x999159075293a09du64),
+            ("llama-spm", 4177u64, 0x6ff764b77bfbf52au64),
+            ("mpt", 3708u64, 0x41f70255d802910du64),
+            ("phi-3", 4177u64, 0x6ff764b77bfbf52au64),
+            ("qwen2", 2772u64, 0xa317cfa9122bebe9u64),
+            ("qwen35", 4524u64, 0xb220ed79c9cdeeddu64),
+            ("refact", 3508u64, 0xf3a7c416b99b9ebdu64),
+            ("starcoder", 3508u64, 0xac41529316b00b91u64),
+        ] { check_long(name, count, want)? }
+    }
+}
 
 test "GPT-2 decoding reverses byte encoding and cleans punctuation spaces" {
     provide { std.sys.Host } {

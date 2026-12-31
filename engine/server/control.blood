@@ -1,0 +1,49 @@
+/// List or erase conversations in the local process.
+namespace server
+
+@derive(cli.Command)
+pub struct Control {
+    @cli.Command(positional: true, value_name: "MODEL", help: "erase this model's chats (omit for all)")
+    model: Option<str>,
+    @cli.Command(help: "erase only this chat identifier")
+    chat: Option<u64>,
+    @cli.Command(default: "0", help: "milliseconds to wait while a model is busy")
+    wait_ms: u64,
+    @cli.Command(default: "8095", value_name: "PORT", help: "local server port")
+    port: u16,
+    @cli.Command(help: "private file containing the server bearer token")
+    key_file: Option<str>,
+}
+
+priv fn control(c: Control, list: bool)
+    needs { http.Client, std.sys.Stdio, std.sys.Fs } fails { Bad } {
+    if c.model.is_some() && c.chat.is_some() { fail Bad { message: "choose either MODEL or --chat" } }
+    if list && (c.model.is_some() || c.chat.is_some() || c.wait_ms != 0) {
+        fail Bad { message: "chats accepts only --port and --key-file" }
+    }
+    let key = read_key(c.key_file)?
+    defer { key.zeroize() }
+    let base = "http://127.0.0.1:${c.port}"
+    let request = if list { http.ClientRequest.get("$base/chats") } else {
+        let forget = Forget { model: c.model.clone(), chat: c.chat, all: c.model.is_none() && c.chat.is_none(), wait_ms: c.wait_ms }
+        http.ClientRequest.post("$base/forget").with_json(forget)
+    }
+    if !key.is_empty() {
+        let token = std.bytes.to_str_ascii(key) ?? fail Bad { message: "invalid key" }
+        defer { std.text.zeroize(mut token) }
+        request = request.with_bearer(token) catch { _ => fail Bad { message: "invalid key" } }
+    }
+    let timeout = http.ClientTimeout { total_ms: 360000, headers_ms: 350000, idle_ms: 350000 }
+    let response = http.Client.execute(request.with_timeout(timeout)) catch { _ => fail Bad { message: "local server request failed" } }
+    if response.status != 200 {
+        let reason = match response.status {
+            401 => "missing or incorrect --key-file",
+            404 => "unknown model or chat",
+            409 => "model busy, retry with --wait-ms",
+            _ => "local request failed",
+        }
+        fail Bad { message: "$reason (HTTP ${response.status})" }
+    }
+    let out = response.text() catch { _ => fail Bad { message: "invalid server response" } }
+    std.sys.Stdio.write_out("$out\n") catch { _ => fail Bad { message: "cannot write reply" } }
+}

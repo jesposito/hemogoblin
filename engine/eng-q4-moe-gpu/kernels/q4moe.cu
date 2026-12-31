@@ -2,7 +2,7 @@
 // Every buffer holds one token after another. The session launches blocks of 128 threads.
 // Refresh the embedded PTX with `make ptx`.
 
-#include "weight.cuh"
+#include "row_tiles.cuh"
 
 #define BLOCK 128u
 
@@ -33,8 +33,22 @@ extern "C" __global__ void hc_norm(const float *x, const float *w, float *u, uns
     const float *xr = x + (unsigned long long) row * d;
     const float *wr = w + (unsigned long long) (row % streams) * d;
     float *ur = u + (unsigned long long) row * d;
+    // Rows of up to 2,048 values stay in registers, and their loads wait for memory together.
+    const bool held = d <= 16 * BLOCK;
+    float v[16], g[16];
     double sum = 0.0;
-    for (unsigned i = threadIdx.x; i < d; i += BLOCK) sum += (double) (xr[i] * xr[i]);
+    if (held) {
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) {
+            const unsigned i = j * BLOCK + threadIdx.x;
+            v[j] = i < d ? xr[i] : 0.0f;
+            g[j] = i < d ? wr[i] : 0.0f;
+        }
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) sum += (double) (v[j] * v[j]);
+    } else {
+        for (unsigned i = threadIdx.x; i < d; i += BLOCK) sum += (double) (xr[i] * xr[i]);
+    }
     part[threadIdx.x] = sum;
     __syncthreads();
     for (unsigned half = BLOCK / 2; half > 0; half >>= 1) {
@@ -42,7 +56,15 @@ extern "C" __global__ void hc_norm(const float *x, const float *w, float *u, uns
         __syncthreads();
     }
     const float scale = 1.0f / sqrtf((float) (part[0] / (double) d) + eps);
-    for (unsigned i = threadIdx.x; i < d; i += BLOCK) ur[i] = xr[i] * scale * wr[i];
+    if (held) {
+        #pragma unroll
+        for (unsigned j = 0; j < 16; ++j) {
+            const unsigned i = j * BLOCK + threadIdx.x;
+            if (i < d) ur[i] = v[j] * scale * g[j];
+        }
+    } else {
+        for (unsigned i = threadIdx.x; i < d; i += BLOCK) ur[i] = xr[i] * scale * wr[i];
+    }
 }
 
 // Splits each token's `rank + extra` projection: low = SiLU(lo * share) for the first `rank`,
@@ -274,52 +296,79 @@ extern "C" __global__ void moe_out(const void *down, const void *sdown, const fl
     if (threadIdx.x == 0) out[blockIdx.x] = part[0] + part[1] + part[2] + part[3];
 }
 
-// The router's softmax and top `k` for one token a block: softmax of its `n` logits in place,
-// then each value's rank (larger first, ties to the lower id) puts the `k` likeliest in `ids`,
-// likeliest first, with their shares of the chosen probability in `weights`.
+// The router's softmax and top `k` for one token a block: softmax of its `n` logits in place, then
+// the `k` likeliest in `ids`, likeliest first, with their shares of the chosen probability in
+// `weights`. Scores stay in registers and the largest is taken `k` times, as in llama.cpp's
+// topk_moe_cuda. At most 1,024 scores and 128 choices.
+#define PICK_HELD 8u
 extern "C" __global__ void moe_pick(float *probs, unsigned *ids, float *weights, unsigned n, unsigned k, unsigned tokens, float floor) {
     __shared__ double part[BLOCK];
-    const unsigned t = blockIdx.x;
-    if (t >= tokens || blockDim.x != BLOCK) return;
+    __shared__ float best[4];
+    __shared__ unsigned from[4];
+    const unsigned t = blockIdx.x, me = threadIdx.x, warp = me / 32;
+    if (t >= tokens || blockDim.x != BLOCK || n > PICK_HELD * BLOCK || k > BLOCK || k > n) return;
     float *p = probs + (unsigned long long) t * n;
-    double most = -3.0e38;
-    for (unsigned i = threadIdx.x; i < n; i += BLOCK) most = fmax(most, (double) p[i]);
-    part[threadIdx.x] = most;
-    __syncthreads();
-    for (unsigned half = BLOCK / 2; half > 0; half >>= 1) {
-        if (threadIdx.x < half) part[threadIdx.x] = fmax(part[threadIdx.x], part[threadIdx.x + half]);
-        __syncthreads();
+    float v[PICK_HELD];
+    float top = -3.0e38f;
+    #pragma unroll
+    for (unsigned j = 0; j < PICK_HELD; ++j) {
+        const unsigned i = j * BLOCK + me;
+        v[j] = i < n ? p[i] : 0.0f;
+        if (i < n) top = fmaxf(top, v[j]);
     }
-    const float top = (float) part[0];
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o, 32));
+    if (me % 32 == 0) best[warp] = top;
     __syncthreads();
+    top = fmaxf(fmaxf(best[0], best[1]), fmaxf(best[2], best[3]));
     double sum = 0.0;
-    for (unsigned i = threadIdx.x; i < n; i += BLOCK) {
-        p[i] = expf(p[i] - top);
-        sum += (double) p[i];
+    #pragma unroll
+    for (unsigned j = 0; j < PICK_HELD; ++j) if (j * BLOCK + me < n) {
+        v[j] = expf(v[j] - top);
+        sum += (double) v[j];
     }
-    part[threadIdx.x] = sum;
+    part[me] = sum;
     __syncthreads();
     for (unsigned half = BLOCK / 2; half > 0; half >>= 1) {
-        if (threadIdx.x < half) part[threadIdx.x] += part[threadIdx.x + half];
+        if (me < half) part[me] += part[me + half];
         __syncthreads();
     }
     const float inv = (float) (1.0 / part[0]);
-    for (unsigned i = threadIdx.x; i < n; i += BLOCK) p[i] *= inv;
-    __syncthreads();
-    for (unsigned i = threadIdx.x; i < n; i += BLOCK) {
-        const float v = p[i];
-        unsigned rank = 0;
-        for (unsigned j = 0; j < n; ++j) rank += (p[j] > v || (p[j] == v && j < i)) ? 1u : 0u;
-        if (rank < k) ids[(unsigned long long) t * k + rank] = i;
+    #pragma unroll
+    for (unsigned j = 0; j < PICK_HELD; ++j) {
+        const unsigned i = j * BLOCK + me;
+        if (i < n) { v[j] *= inv; p[i] = v[j]; }
+        else v[j] = -1.0f;
+    }
+    // Each round takes the largest score left, the lower id of equals. A taken score becomes -1.
+    double chosen = 0.0;
+    float mine = 0.0f;
+    for (unsigned r = 0; r < k; ++r) {
+        float high = v[0];
+        unsigned id = me;
+        #pragma unroll
+        for (unsigned j = 1; j < PICK_HELD; ++j) if (v[j] > high) { high = v[j]; id = j * BLOCK + me; }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, high, o, 32);
+            const unsigned at = __shfl_xor_sync(0xffffffffu, id, o, 32);
+            if (other > high || (other == high && at < id)) { high = other; id = at; }
+        }
+        __syncthreads();
+        if (me % 32 == 0) { best[warp] = high; from[warp] = id; }
+        __syncthreads();
+        high = best[0];
+        id = from[0];
+        #pragma unroll
+        for (unsigned q = 1; q < 4; ++q) if (best[q] > high || (best[q] == high && from[q] < id)) { high = best[q]; id = from[q]; }
+        if (id % BLOCK == me) v[id / BLOCK] = -1.0f;
+        if (me == 0) { ids[(unsigned long long) t * k + r] = id; chosen += (double) high; }
+        if (me == r) mine = high;
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
-    const unsigned *order = ids + (unsigned long long) t * k;
-    float *w = weights + (unsigned long long) t * k;
-    double chosen = 0.0;
-    for (unsigned i = 0; i < k; ++i) chosen += (double) p[order[i]];
-    const float total = fmaxf((float) chosen, floor);
-    for (unsigned i = 0; i < k; ++i) w[i] = p[order[i]] / total;
+    if (me == 0) best[0] = fmaxf((float) chosen, floor);
+    __syncthreads();
+    if (me < k) weights[(unsigned long long) t * k + me] = mine / best[0];
 }
 
 // Match moe_out's four warp subtotals, with the shared term added to
@@ -339,3 +388,76 @@ extern "C" __global__ void group_sum(const float *y, const float *sy, const floa
     part[0] += sigmoid(gate[t]) * sy[i];
     out[i] = part[0] + part[1] + part[2] + part[3];
 }
+
+// Rows of one bank for up to W routes of a tile, a stripe of rows a block. A lane reads its
+// own column of each 32-value group of x once, then walks the stripe's rows with it, so x is
+// read once a stripe and not once a row. A warp sums 512 columns in dot()'s order: with
+// `parts` 4 the four warps take a quarter of one row each and the quarters are added left to
+// right, with 1 each takes a whole row. Bit for bit what batched_rows gives.
+#define STRIPE 32u
+#define UNITS 16u
+template<U K, U W>
+static __device__ __forceinline__ void stripe(const Byte *w, const float *x, float *y, const RowGroup &g, unsigned rows, unsigned k,
+                                              unsigned fan, unsigned parts, unsigned r0, float *part, U at) {
+    const U lane = threadIdx.x % 32, q = threadIdx.x / 32;
+    const U from = parts == 4 ? q * 512 : 0, step = parts == 4 ? 1 : 4;
+    float xr[UNITS][W];
+    #pragma unroll
+    for (U t = 0; t < W; ++t) {
+        const float *xt = x + (unsigned long long) ((at + t < g.count ? g.slot(at + t) : 0) / fan) * k + from + lane;
+        #pragma unroll
+        for (U u = 0; u < UNITS; ++u) xr[u][t] = at + t < g.count ? xt[32 * u] : 0.0f;
+    }
+    #pragma unroll 1
+    for (U i = parts == 4 ? 0 : q; i < STRIPE && r0 + i < rows; i += step) {
+        const Byte *p = w + ((unsigned long long) (r0 + i) * k + from) / 256 * warp_bytes<K>();
+        float sum[W];
+        #pragma unroll
+        for (U t = 0; t < W; ++t) sum[t] = 0.0f;
+        #pragma unroll
+        for (U u = 0; u < UNITS; ++u) {
+            const float v = weight(p + u / 8 * warp_bytes<K>(), u % 8 * 32 + lane, K);
+            #pragma unroll
+            for (U t = 0; t < W; ++t) sum[t] = __fmaf_rn(v, xr[u][t], sum[t]);
+        }
+        #pragma unroll
+        for (U t = 0; t < W; ++t) {
+            const float v = finish_dot(sum[t]);
+            if (lane != 0) continue;
+            if (parts == 4) part[32 * i + 8 * q + at + t] = v;
+            else if (at + t < g.count) y[(unsigned long long) g.slot(at + t) * rows + r0 + i] = v;
+        }
+    }
+}
+
+template<U K, U W>
+static __device__ __forceinline__ void both(const Byte *w, const float *x, float *y, const RowGroup &g, unsigned rows, unsigned k,
+                                            unsigned fan, unsigned parts, unsigned r0, float *part) {
+    #pragma unroll 1
+    for (U at = 0; at < g.count; at += W) stripe<K, W>(w, x, y, g, rows, k, fan, parts, r0, part, at);
+    if (parts != 4) return;
+    __syncthreads();
+    const U t = threadIdx.x % 8;
+    if (t >= g.count) return;
+    for (U i = threadIdx.x / 8; i < STRIPE && r0 + i < rows; i += BLOCK / 8) {
+        const float *v = part + 32 * i + t;
+        y[(unsigned long long) g.slot(t) * rows + r0 + i] = v[0] + v[8] + v[16] + v[24];
+    }
+}
+
+// One entry per format, `parts` and width: a kernel reserves the registers of its hungriest
+// path, and fewer registers let more blocks share a core.
+// The widths are the faster of 4 and 8 for 512 tokens at the real sizes.
+#define STRIPES(K, P, W) \
+extern "C" __global__ void moe_stripes_##K##_##P##_##W(const void *w, const float *x, float *y, const RowTile *tiles, unsigned rows, \
+        unsigned n, unsigned fan, unsigned bound, unsigned banks, unsigned long long bank_bytes) { \
+    __shared__ float part[P == 4 ? 32 * STRIPE : 1]; \
+    const U each = (rows + STRIPE - 1) / STRIPE, i = blockIdx.x / each, r0 = blockIdx.x % each * STRIPE; \
+    RowGroup g; \
+    if (blockDim.x != BLOCK || !row_group(g, tiles, i, n, bound, banks, bank_bytes)) return; \
+    both<K, W>(static_cast<const Byte *>(w) + g.offset, x, y, g, rows, 512 * P, fan, P, r0, part); \
+}
+STRIPES(21, 4, 8)
+STRIPES(23, 4, 8)
+STRIPES(12, 1, 4)
+STRIPES(12, 4, 4)

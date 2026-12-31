@@ -1,0 +1,178 @@
+namespace eng_gpu
+
+/// Each replay slot owns at most one decode graph. A new region receives a fresh
+/// epoch even if it reuses the same storage. Only its owner may replay it.
+@derive(Copy)
+priv struct Replay {
+    epoch: u64 = 0, exec: u64 = 0, launch: u64 = 0, destroy: u64 = 0,
+    cursor: u64 = 0, seed: u64 = 0, bytes: u64 = 0,
+}
+
+@derive(Copy)
+priv struct Capture {
+    cursor: u64 = 0, rotate: u64 = 0, step: u64 = 0, norm: u64 = 0, attend: u64 = 0,
+}
+
+priv fn free_replay(r: Replay, free: u64, mut errors: str) needs { Driver, std.Unsafe } {
+    release_one(r.destroy, r.exec, "cuGraphExecDestroy", mut errors)
+    release_one(free, r.cursor, "cuMemFree(cursor)", mut errors)
+}
+
+@derive(Copy)
+priv struct Recording {
+    stream: u64, end: u64, instantiate: u64, destroy_graph: u64, destroy_stream: u64,
+}
+
+// Resolve everything before starting capture. Both callers finish on this thread,
+// including when the body fails after some kernels have been recorded.
+priv fn begin_recording(lib: u64) -> Option<Recording> needs { Driver, std.Unsafe } fails { Error } {
+    let start = required(lib, c"cuStreamBeginCapture_v2")?
+    let end = required(lib, c"cuStreamEndCapture")?
+    let instantiate = required(lib, c"cuGraphInstantiateWithFlags")?
+    let destroy_graph = required(lib, c"cuGraphDestroy")?
+    let destroy_stream = required(lib, c"cuStreamDestroy_v2")?
+    let stream: u64 = 0
+    check_status("cuStreamCreate", Driver.stream_create(required(lib, c"cuStreamCreate")?, mut stream, 1))?
+    let status = Driver.capture_begin(start, stream, 1)
+    if status != 0 {
+        check_status("destroy recording stream", Driver.release(destroy_stream, stream))?
+        if status == 801 || status == 900 { return .None }
+        check_status("begin capture", status)?
+    }
+    .Some(Recording { stream, end, instantiate, destroy_graph, destroy_stream })
+}
+
+priv fn finish_recording(r: Recording, move captured: Result<(), Error>, destroy_exec: u64) -> u64
+    needs { Driver, std.Unsafe } fails { Error } {
+    let graph: u64 = 0
+    let status = Driver.capture_end(r.end, r.stream, mut graph)
+    let errors = ""
+    release_one(r.destroy_stream, r.stream, "cuStreamDestroy", mut errors)
+    if captured.is_err() || status != 0 || graph == 0 || errors != "" {
+        release_one(r.destroy_graph, graph, "cuGraphDestroy", mut errors)
+        if errors != "" { fail Error { message: errors } }
+        if captured is .Err(e) { fail e }
+        // CUDA_ERROR_STREAM_CAPTURE_INVALIDATED leaves no executable.
+        if status == 901 { return 0 }
+        check_status("end capture", status)?
+        return 0
+    }
+    let exec: u64 = 0
+    let built = Driver.instantiate(r.instantiate, mut exec, graph, 0)
+    release_one(r.destroy_graph, graph, "cuGraphDestroy", mut errors)
+    if errors != "" {
+        if built == 0 { release_one(destroy_exec, exec, "cuGraphExecDestroy", mut errors) }
+        fail Error { message: errors }
+    }
+    if built == 801 || built == 2 { return 0 }
+    check_status("instantiate graph", built)?
+    exec
+}
+
+/// Capture one token through final logits. Sampling and stream ordering
+/// remain outside the graph, so the same capture serves eval and greedy.
+priv fn record(lib: u64, api: Api, core: u64, model: Resident, epoch: u64) -> Replay
+    needs { Driver, std.Unsafe } fails { Error } {
+    let flash = model.fast.flash != 0
+    if !flash && model.fast.quant != 0 { fail Error { message: "unsupported fast attention width for replay" } }
+    let width = head_width(model.config)
+    let r = Replay { epoch, launch: required(lib, c"cuGraphLaunch")?,
+        destroy: required(lib, c"cuGraphExecDestroy")? }
+    let capture = Capture {}
+    if flash {
+        let step = if width == 64 { c"replay64" } else { c"replay128" }
+        r.seed = function(api, model.fast.module, c"seed_step")?
+        capture.rotate = function(api, model.fast.module, c"step_rotate")?
+        capture.step = function(api, model.fast.module, step)?
+    } else {
+        r.seed = function(api, core, c"seed_exact")?
+        capture.rotate = function(api, core, c"rotate_exact")?
+        capture.step = function(api, core, c"scores_exact")?
+        capture.norm = function(api, core, c"softmax_exact")?
+        capture.attend = function(api, core, c"attend_exact")?
+    }
+    let dispatch = api.clone()
+    // F32 replay writes K and V to temporary rows until the position
+    // is read on the device. Keep their lifetime tied to the graph.
+    let extra = if flash { 0u64 } else { 2 * width * model.config.kv_heads }
+    r.cursor = allocate(api, 2 + extra)?
+    r.bytes = (2 + extra) * 4
+    capture.cursor = r.cursor
+    errdefer { let _ = Driver.release(api.free, r.cursor) }
+    let recording = begin_recording(lib)? ?? fail Error { message: "stream capture unavailable" }
+    dispatch.stream = recording.stream
+    let captured = try {
+        advance(dispatch, model, model.scratch, 0, 1, std.u32.MAX.to_u64(), r.cursor + 4, capture)?
+        head(dispatch, model, 1)?
+    }
+    r.exec = finish_recording(recording, move captured, r.destroy)?
+    if r.exec == 0 { fail Error { message: "no executable graph" } }
+    r
+}
+
+priv fn install_graph(api: Api, mut owner: Resources, replacement: Replay)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let prior = owner.replay
+    owner.replay = replacement
+    let errors = ""
+    free_replay(prior, api.free, mut errors)
+    if errors != "" { fail Error { message: errors } }
+}
+
+/// Called during upload with the context current. Graph support is optional.
+/// A failed capture leaves any other resident's graph intact.
+priv fn default_replay(lib: u64, api: Api, mut owner: Resources, model: Resident, epoch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if model.fast.flash == 0 && model.fast.quant != 0 { return }
+    if (try record(lib, api, owner.module, model, epoch)) is .Ok(graph) {
+        install_graph(api, mut owner, graph)?
+    }
+}
+
+pub fn Device.replay_enabled(d: Device) -> bool { d.owner.replay.exec != 0 }
+
+pub fn ResidentModel.replay_enabled(m: ResidentModel, s: Session) -> bool {
+    m.session_id == s.id && m.epoch == s.epoch && s.owner.replay.epoch == m.epoch && s.owner.replay.exec != 0
+}
+
+priv fn configure_replay(lib: u64, api: Api, mut owner: Resources, model: Resident, epoch: u64, enabled: bool)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if enabled && owner.replay.exec != 0 && owner.replay.epoch == epoch { return }
+    if !enabled && (owner.replay.exec == 0 || owner.replay.epoch != epoch) { return }
+    check_status("cuCtxPushCurrent", Driver.push_context(api.push, owner.context))?
+    let result = try {
+        let replacement = if enabled { record(lib, api, owner.module, model, epoch)? } else { Replay {} }
+        install_graph(api, mut owner, replacement)?
+    }
+    let popped: u64 = 0
+    check_status("cuCtxPopCurrent", Driver.pop_context(api.pop, mut popped))?
+    if result is .Err(e) { fail e }
+}
+
+/// Toggle replay of one-token calls. Prompts still use the batched path.
+pub fn Device.replay(mut d: Device, enabled: bool) needs { Driver, std.Unsafe } fails { Error } {
+    configure_replay(d.lib, d.api, mut d.owner, d.model, 0, enabled)?
+}
+
+/// A session caches the most recently requested graph across activations.
+/// Evicted models cannot use the graph of a previous region.
+pub fn ResidentModel.replay(m: ResidentModel, mut s: Session, enabled: bool)
+    needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    runnable(s.pool, m.epoch)?
+    if m.session_id != s.id || m.epoch != s.epoch || s.batch.base != 0 || s.gathering {
+        fail Error { message: "inactive model or pending upload" }
+    }
+    configure_replay(s.lib, s.api, mut s.owner, m.model, m.epoch, enabled)?
+}
+
+priv fn token_step(api: Api, m: Resident, pos: u64, token: u64, ids: u64, r: Replay)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if r.exec == 0 {
+        advance(api, m, m.scratch, pos, 1, token, ids)?
+        head(api, m, 1)?
+        return
+    }
+    enqueue(api, r.seed, [r.cursor, ids, token, pos], 1)?
+    check_status("cuGraphLaunch", Driver.replay(r.launch, r.exec, 0))?
+}

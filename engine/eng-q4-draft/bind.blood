@@ -15,7 +15,7 @@ priv struct Norms {
     shared_router: Vec<f32>,
 }
 
-priv fn Norms.new(model: weights.Model, index: u64) -> Norms fails { weights.Error } {
+priv fn Norms.new(model: Mapped, index: u64) -> Norms fails { weights.Error, quant.Error } {
     let hnorm = model.values("blk.$index.nextn.hnorm.weight")?
     let enorm = model.values("blk.$index.nextn.enorm.weight")?
     let a = model.values("blk.$index.hc_attn_norm.weight")?
@@ -29,10 +29,42 @@ priv fn Norms.new(model: weights.Model, index: u64) -> Norms fails { weights.Err
     Norms { hnorm, enorm, a, f, head, q_norm, k_norm, iq_norm, ik_norm, shared_router }
 }
 
-priv fn folded(model: weights.Model, name: str) -> quant.Matrix from { model } fails { weights.Error, quant.Error } {
-    let t = model.tensor(name)?
-    if t.n_dims != 3 { fail quant.Error.Shape }
-    quant.Matrix.from_bytes(model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, t.dims[0], t.dims[1] * t.dims[2])?
+@derive(Copy)
+priv struct Mapped {
+    bytes: [u8],
+    tensors: [weights.Tensor],
+}
+
+priv fn mapped_matrix(model: Mapped, name: str, rank: u32 = 2)
+    -> quant.Matrix from { model } fails { weights.Error, quant.Error } {
+    for i in 0..model.tensors.len() {
+        let t: view weights.Tensor = model.tensors[i]
+        if t.name != name { continue }
+        if t.offset > model.bytes.len() || t.byte_len > model.bytes.len() - t.offset {
+            fail weights.Error.InvalidTensor
+        }
+        if t.n_dims == 0 || t.n_dims > 4 || (rank != 0 && t.n_dims != rank) {
+            fail quant.Error.Shape
+        }
+        let rows = 1u64
+        for j in 1u64..t.n_dims.to_u64() {
+            rows = rows.checked_mul(t.dims[j]) catch { _ => fail quant.Error.Shape }
+        }
+        let payload = model.bytes[t.offset..t.offset + t.byte_len]
+        return quant.Matrix.from_bytes(payload, t.elem_type, t.dims[0], rows)?
+    }
+    fail weights.Error.UnknownTensor { name: name.clone() }
+}
+
+priv fn Mapped.values(model: Mapped, name: str) -> Vec<f32> fails { weights.Error, quant.Error } {
+    let m = mapped_matrix(model, name, 0)?
+    let width = m.inputs()
+    let count = width.checked_mul(m.outputs()) catch { _ => fail quant.Error.Shape }
+    let values = Vec.filled(count, 0.0f32)
+    for r in 0..m.outputs() {
+        m.row(r, mut values[r * width..(r + 1) * width])?
+    }
+    values
 }
 
 /// Bind the sole NextN block for the duration of body. All projections
@@ -40,22 +72,31 @@ priv fn folded(model: weights.Model, name: str) -> quant.Matrix from { model } f
 @inline
 pub fn with_layer(model: weights.Model, target: q4.Model, body: (nextn.Layer<quant.Matrix>) -> () fails E)
     fails { weights.Error, quant.Error, E } {
+    with_mapped(model.bytes(), model.tensors(), target, body)?
+}
+
+/// Borrow the validated first-shard mapping and its table from a shared
+/// model owner. Only the small vectors are decoded for the callback.
+@inline
+pub fn with_mapped(bytes: [u8], tensors: [weights.Tensor], target: q4.Model,
+    body: (nextn.Layer<quant.Matrix>) -> () fails E) fails { weights.Error, quant.Error, E } {
+    let model = Mapped { bytes, tensors }
     let norms = Norms.new(model, target.layers)?
     let index = target.layers
-    let q = quant.matrix(model, "blk.$index.attn_q.weight")?
-    let k = quant.matrix(model, "blk.$index.attn_k.weight")?
-    let v = quant.matrix(model, "blk.$index.attn_v.weight")?
-    let o = quant.matrix(model, "blk.$index.attn_output.weight")?
-    let iq = quant.matrix(model, "blk.$index.indexer.q_proj.weight")?
-    let ik = quant.matrix(model, "blk.$index.indexer.k_proj.weight")?
-    let gate = folded(model, "blk.$index.ffn_gate_exps.weight")?
-    let up = folded(model, "blk.$index.ffn_up_exps.weight")?
-    let down = folded(model, "blk.$index.ffn_down_exps.weight")?
+    let q = mapped_matrix(model, "blk.$index.attn_q.weight")?
+    let k = mapped_matrix(model, "blk.$index.attn_k.weight")?
+    let v = mapped_matrix(model, "blk.$index.attn_v.weight")?
+    let o = mapped_matrix(model, "blk.$index.attn_output.weight")?
+    let iq = mapped_matrix(model, "blk.$index.indexer.q_proj.weight")?
+    let ik = mapped_matrix(model, "blk.$index.indexer.k_proj.weight")?
+    let gate = mapped_matrix(model, "blk.$index.ffn_gate_exps.weight", 3)?
+    let up = mapped_matrix(model, "blk.$index.ffn_up_exps.weight", 3)?
+    let down = mapped_matrix(model, "blk.$index.ffn_down_exps.weight", 3)?
     let output: nextn.Layer<quant.Matrix> = nextn.Layer {
-        hnorm: norms.hnorm.view_of(), enorm: norms.enorm.view_of(), eh_proj: quant.matrix(model, "blk.$index.nextn.eh_proj.weight")?,
+        hnorm: norms.hnorm.view_of(), enorm: norms.enorm.view_of(), eh_proj: mapped_matrix(model, "blk.$index.nextn.eh_proj.weight")?,
         attn_mix: q4moe.Mixer {
-            norm: norms.a.view_of(), down: quant.matrix(model, "blk.$index.hc_attn_down_inject.weight")?,
-            up: quant.matrix(model, "blk.$index.hc_attn_up.weight")?,
+            norm: norms.a.view_of(), down: mapped_matrix(model, "blk.$index.hc_attn_down_inject.weight")?,
+            up: mapped_matrix(model, "blk.$index.hc_attn_up.weight")?,
         },
         attn: attention.Weights {
             q, k, v, output: o, q_norm: norms.q_norm.view_of(), k_norm: norms.k_norm.view_of(),
@@ -65,22 +106,22 @@ pub fn with_layer(model: weights.Model, target: q4.Model, body: (nextn.Layer<qua
             }),
         },
         ffn_mix: q4moe.Mixer {
-            norm: norms.f.view_of(), down: quant.matrix(model, "blk.$index.hc_ffn_down_inject.weight")?,
-            up: quant.matrix(model, "blk.$index.hc_ffn_up.weight")?,
+            norm: norms.f.view_of(), down: mapped_matrix(model, "blk.$index.hc_ffn_down_inject.weight")?,
+            up: mapped_matrix(model, "blk.$index.hc_ffn_up.weight")?,
         },
         experts: q4moe.Moe {
-            router: quant.matrix(model, "blk.$index.ffn_gate_inp.weight")?,
+            router: mapped_matrix(model, "blk.$index.ffn_gate_inp.weight")?,
             gate, up, down, shared_router: norms.shared_router.view_of(),
-            shared_gate: quant.matrix(model, "blk.$index.ffn_gate_shexp.weight")?,
-            shared_up: quant.matrix(model, "blk.$index.ffn_up_shexp.weight")?,
-            shared_down: quant.matrix(model, "blk.$index.ffn_down_shexp.weight")?,
+            shared_gate: mapped_matrix(model, "blk.$index.ffn_gate_shexp.weight")?,
+            shared_up: mapped_matrix(model, "blk.$index.ffn_up_shexp.weight")?,
+            shared_down: mapped_matrix(model, "blk.$index.ffn_down_shexp.weight")?,
         },
         used: target.used,
         head: q4moe.Mixer {
-            norm: norms.head.view_of(), down: quant.matrix(model, "blk.$index.nextn.hc_head_down.weight")?,
-            up: quant.matrix(model, "blk.$index.nextn.hc_head_up.weight")?,
+            norm: norms.head.view_of(), down: mapped_matrix(model, "blk.$index.nextn.hc_head_down.weight")?,
+            up: mapped_matrix(model, "blk.$index.nextn.hc_head_up.weight")?,
         },
-        output: quant.matrix(model, "output.weight")?,
+        output: mapped_matrix(model, "output.weight")?,
     }
     body(output)?
 }

@@ -55,6 +55,8 @@ pub struct Shape {
 /// The kernels and the working buffers, made once per session and shape.
 pub struct Work {
     pub shape: Shape,
+    /// Whether the dense rows of a batch may round their inputs to int8.
+    pub fast: bool,
     priv norm: eng_gpu.Kernel,
     priv low: eng_gpu.Kernel,
     priv mean: eng_gpu.Kernel,
@@ -68,8 +70,13 @@ pub struct Work {
     priv first: eng_gpu.Kernel,
     priv hidden: eng_gpu.Kernel,
     priv out: eng_gpu.Kernel,
+    priv one: Option<One>,
+    /// The pieces fast mode has its own kernels for at one token: 1 the experts, 2 the mixers, 3
+    /// both. Tests set it to measure them apart.
+    pub one_parts: u64,
     priv tiles: Option<eng_gpu.DevicePtr<u32>>,
     priv group_sum: eng_gpu.Kernel,
+    priv stripes: Vec<eng_gpu.Kernel>,
     priv pick: eng_gpu.Kernel,
     priv scales: eng_gpu.DevicePtr<f32>,
     priv u: eng_gpu.DevicePtr<f32>,
@@ -90,26 +97,72 @@ pub struct Work {
     pub weights: eng_gpu.DevicePtr<f32>,
 }
 
+/// The most experts `moe_pick` chooses from.
+priv const PICK_MOST: u64 = 1024
+
+/// Usual batch limit. `joins` and `joins_mix` identify the larger fast calls.
+pub const ROWS: u64 = 512
+
+/// Floats of `Work.u`: the mixers' normed input, or the int8 experts' scratch if that is larger.
+priv fn packed(c: Shape) -> u64 {
+    let own = std.num.min(c.tokens, ROWS) * c.streams * c.d
+    if c.tokens <= ROWS { return own }
+    std.num.max(own, eng_gpu.fast_expert_scratch(c.d, c.ff, c.experts, c.used, c.tokens * c.used) ?? 0)
+}
+
+/// Whether `Work.branch` lies in a buffer of the experts.
+priv fn branch_inside(c: Shape) -> bool { c.tokens > ROWS && c.used * c.ff >= c.d }
+
+/// Arena bytes `Work.branch` takes beside `work_bytes`.
+pub fn branch_bytes(c: Shape) -> u64 { if branch_inside(c) { 0 } else { 4 * c.tokens * c.d + 15 } }
+
+/// `d` floats a token for what a block's mixer or experts add to the residual. Every expert path
+/// is done with `b` before it writes its result, so wide calls keep the branch there. Inject it
+/// before the next call to `moe`.
+pub fn Work.branch(w: Work, mut s: eng_gpu.Session) -> eng_gpu.DevicePtr<f32> fails { eng_gpu.Error } {
+    let n = w.shape.tokens * w.shape.d
+    if branch_inside(w.shape) { w.b.slice(0, n)? } else { s.alloc_f32(n)? }
+}
+
+/// Whether `moe` takes more than `ROWS` tokens in one call for `m`: only the int8 experts do.
+pub fn joins(s: eng_gpu.Session, w: Work, m: Moe, tokens: u64) -> bool {
+    w.fast && w.tiles.is_some() && tokens <= w.shape.tokens && s.supports_fast_experts(m.gate, m.up, m.down, w.shape.experts, w.shape.used, tokens * w.shape.used)
+}
+
 /// An upper bound on the arena bytes `Work.new(shape)` takes, without a session.
 pub fn work_bytes(c: Shape) -> u64 {
-    let floats = 2 * c.streams + 2 * c.streams * c.d + 2 * c.rank + c.experts + 2 * c.used * c.ff + c.used * c.d + 2 * c.shared_ff + c.d + 1 + 2 * c.used
+    // Wide calls keep the mixers' other buffers inside `y`.
+    let mixers = packed(c) + if c.tokens > ROWS { 0u64 } else { c.tokens * (2 * c.streams + c.streams * c.d + 2 * c.rank) }
+    let floats = c.experts + 2 * c.used * c.ff + c.used * c.d + 2 * c.shared_ff + c.d + 1 + 2 * c.used
     let routes: u64 = if group_shape(c) {
         // route_words is at most ten words for each first tile and
         // ten more for every complete group of eight selections.
         40 * (c.experts + std.num.min(c.tokens, 512u64)*c.used/8) + 15
     } else { 0 }
-    4 * c.tokens * floats + 15 * 15 + routes
+    4 * (mixers + c.tokens * floats) + 15 * 15 + routes
 }
 
-pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+pub fn Work.new(mut s: eng_gpu.Session, shape: Shape, fast: bool = false) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = shape
     if c.d == 0 || c.streams == 0 || c.streams > 8 || c.rank == 0 || c.used == 0 || c.used > c.experts || c.ff == 0 || c.shared_ff == 0 || c.tokens == 0 {
         fail eng_gpu.Error { message: "empty q4moe shape" }
     }
+    if c.experts > PICK_MOST || c.used > 128 { fail eng_gpu.Error { message: "too many experts for the expert choice" } }
     let module = s.load_module(q4moe_ptx())?
     let t = c.tokens
+    let half = std.num.min(t, ROWS)
+    let u = s.alloc_f32(packed(c))?
+    let y = s.alloc_f32(t * c.used * c.d)?
+    // Mixers and experts never run together, so a wide call's mixers work inside `y`.
+    let at: u64 = 0
+    let room: Vec<eng_gpu.DevicePtr<f32>> = []
+    for n in [half * c.streams * c.d, half * (c.rank + c.streams), half * c.rank, half * c.streams] {
+        room.push(if t > ROWS { y.slice(at, n)? } else { s.alloc_f32(n)? })
+        at += (n + 3) / 4 * 4
+    }
     Work {
         shape,
+        fast,
         norm: s.lookup(module, c"hc_norm")?,
         low: s.lookup(module, c"hc_low")?,
         mean: s.lookup(module, c"hc_mean")?,
@@ -123,20 +176,21 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
         first: s.lookup(module, c"moe_first")?,
         hidden: s.lookup(module, c"moe_hidden")?,
         out: s.lookup(module, c"moe_out")?,
+        one: if fast { .Some(one_load(mut s)?) } else { .None },
+        one_parts: 3,
         tiles: if group_shape(c) {
             .Some(s.alloc_u32(eng_gpu.route_words(std.num.min(t, 512u64) * c.used, c.experts)?)?)
         } else { .None },
         group_sum: s.lookup(module, c"group_sum")?,
+        stripes: [
+            s.lookup(module, c"moe_stripes_12_1_4")?, s.lookup(module, c"moe_stripes_12_4_4")?,
+            s.lookup(module, c"moe_stripes_21_4_8")?, s.lookup(module, c"moe_stripes_23_4_8")?,
+        ],
         pick: s.lookup(module, c"moe_pick")?,
-        scales: s.alloc_f32(t * c.streams)?,
-        u: s.alloc_f32(t * c.streams * c.d)?,
-        lo: s.alloc_f32(t * (c.rank + c.streams))?,
-        lows: s.alloc_f32(t * c.rank)?,
-        gates: s.alloc_f32(t * c.streams * c.d)?,
+        u, y, gates: room[0], lo: room[1], lows: room[2], scales: room[3],
         probs: s.alloc_f32(t * c.experts)?,
         a: s.alloc_f32(t * c.used * c.ff)?,
         b: s.alloc_f32(t * c.used * c.ff)?,
-        y: s.alloc_f32(t * c.used * c.d)?,
         shared_a: s.alloc_f32(t * c.shared_ff)?,
         shared_b: s.alloc_f32(t * c.shared_ff)?,
         shared_y: s.alloc_f32(t * c.d)?,
@@ -144,6 +198,14 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
         ids: s.alloc_u32(t * c.used)?,
         weights: s.alloc_f32(t * c.used)?,
     }
+}
+
+/// Queues zeroes over every working buffer, `ids` and `weights` included. They are there after
+/// `s.sync()`; if this fails, bytes may remain. Expert pools keep their experts.
+pub fn Work.wipe(w: Work, mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    for p in [w.scales, w.u, w.lo, w.lows, w.gates, w.probs, w.a, w.b, w.y, w.shared_a, w.shared_b, w.shared_y, w.shared_gate, w.weights] { s.wipe(p)? }
+    s.wipe(w.ids)?
+    if w.tiles is .Some(p) { s.wipe(p)? }
 }
 
 priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
@@ -155,21 +217,89 @@ priv fn product(mut s: eng_gpu.Session, w: eng_gpu.Matrix, x: eng_gpu.DevicePtr<
     s.project_into(w.kind, w.data, x, y, w.rows, w.k, tokens)?
 }
 
+/// From this many tokens on, a mixer's rows share each decoded weight between tokens.
+priv const BATCH: u64 = 8
+
+/// The most of `tokens` tokens one int8 product of `m` may carry, or 0 when it has none.
+priv fn quick(m: eng_gpu.Matrix, tokens: u64) -> u64 {
+    let n = tokens
+    while n > 0 && !eng_gpu.supports_fast_rows(m.kind, m.k, n) { n /= 2 }
+    n
+}
+
+/// Every row of `m` times each token: the driver's own product for a few tokens, its shared
+/// decode for a batch.
+priv fn dense_rows(mut s: eng_gpu.Session, fast: bool, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    // Only joins_mix permits a whole 1,024-token mixer.
+    if fast && tokens == 1024 { return s.fast_rows(m, x, y, tokens)? }
+    if tokens < BATCH { return s.project_matrix(m, x, y, tokens)? }
+    shared_rows(mut s, fast, m, x, y, tokens, .Warp)?
+}
+
+/// Every row of `m` times each token with the shared decode at any count, which fixes the order
+/// of additions. `fast` rounds a batch's inputs to int8 where `m`'s format allows it, in as few
+/// products as the driver takes: it splits sums by the batch, which changes their last bits.
+priv fn shared_rows(mut s: eng_gpu.Session, fast: bool, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64, order: eng_gpu.DotOrder)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let most = if fast && tokens >= BATCH { quick(m, tokens) } else { 0u64 }
+    if most == 0 { return s.batched_rows(m, x, y, 0, m.rows, tokens, 0, 0, .None, order)? }
+    let at: u64 = 0
+    while at < tokens {
+        let n = std.num.min(most, tokens - at)
+        s.fast_rows(m, x.slice(at * m.k, n * m.k)?, y.slice(at * m.rows, n * m.rows)?, n)?
+        at += n
+    }
+}
+
+/// Each stream over its root mean square, times the norm's weights, into `u`. Exact mode sums
+/// in doubles, fast mode in floats, where that kernel takes the width.
+priv fn normed(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, u: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    if w.fast && c.d % 128 == 0 && c.d <= 2048 && w.one is .Some(k) { return one_normed(k, mut s, c, m, x, u, tokens)? }
+    let rows = tokens * c.streams
+    s.dispatch(w.norm, [x.arg(), m.norm.arg(), u.arg(), value(c.d), value(c.streams), value(rows), real(EPS)], rows * 128)?
+}
+
+/// Both full-width arrays share the experts' output. The two smaller
+/// arrays fit in their packing space. No scratch survives a mixer call.
+priv fn mix_room(c: Shape, tokens: u64) -> bool {
+    tokens == 1024 && c.tokens >= tokens && c.d == 2048 && c.streams == 4 &&
+        c.rank == 256 && c.used >= 2 * c.streams
+}
+
+/// Whether this fast Q8_0 block mixer takes both prompt halves in one call.
+pub fn joins_mix(w: Work, m: Mixer, tokens: u64) -> bool {
+    w.fast && mix_room(w.shape, tokens) && m.down.kind == 8 && m.up.kind == 8 &&
+        m.down.rows == 260 && m.down.k == 8192 && m.up.rows == 8192 && m.up.k == 256
+}
+
 /// The mixer's read side with `extra` injection rows (0 for a head).
 priv fn mixed(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, extra: u64, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = w.shape
     let wide = c.streams * c.d
-    if tokens == 0 || tokens > c.tokens || m.down.k != wide || m.down.rows != c.rank + extra || m.up.k != c.rank || m.up.rows != wide
+    let joined = tokens > ROWS && extra == c.streams && joins_mix(w, m, tokens)
+    if tokens == 0 || tokens > c.tokens || (tokens > ROWS && !joined) || m.down.k != wide || m.down.rows != c.rank + extra || m.up.k != c.rank || m.up.rows != wide
         || m.norm.len() < wide || x.len() < tokens * wide || out.len() < tokens * c.d || logits.len() < tokens * extra {
         fail eng_gpu.Error { message: "mixer does not match the q4moe shape" }
     }
+    if tokens == 1 && w.fast && w.one_parts / 2 % 2 == 1 && w.one is .Some(k) && one_mixes(w, m) {
+        one_normed(k, mut s, c, m, x, w.u, 1)?
+        one_lowered(k, mut s, w, m, logits, extra)?
+        return one_raised(k, mut s, w, m, out)?
+    }
     let share = 1.0f32 / c.streams.to_f32()
-    s.dispatch(w.norm, [x.arg(), m.norm.arg(), w.u.arg(), value(c.d), value(c.streams), value(tokens * c.streams), real(EPS)], tokens * c.streams * 128)?
-    product(mut s, m.down, w.u, w.lo, tokens)?
-    s.dispatch(w.low, [w.lo.arg(), w.lows.arg(), logits.arg(), value(c.rank), value(extra), value(tokens), real(share)], tokens * (c.rank + extra))?
-    product(mut s, m.up, w.lows, w.gates, tokens)?
-    s.dispatch(w.mean, [w.u.arg(), w.gates.arg(), out.arg(), value(c.d), value(c.streams), value(tokens), real(share)], tokens * c.d)?
+    let (u, gates, lo, lows) = if joined {
+        let full = tokens * wide
+        let low = tokens * (c.rank + extra)
+        (w.y.slice(0, full)?, w.y.slice(full, full)?, w.u.slice(0, low)?, w.u.slice(low, tokens * c.rank)?)
+    } else { (w.u, w.gates, w.lo, w.lows) }
+    normed(mut s, w, m, x, u, tokens)?
+    dense_rows(mut s, w.fast, m.down, u, lo, tokens)?
+    s.dispatch(w.low, [lo.arg(), lows.arg(), logits.arg(), value(c.rank), value(extra), value(tokens), real(share)], tokens * (c.rank + extra))?
+    dense_rows(mut s, w.fast, m.up, lows, gates, tokens)?
+    s.dispatch(w.mean, [u.arg(), gates.arg(), out.arg(), value(c.d), value(c.streams), value(tokens), real(share)], tokens * c.d)?
 }
 
 /// `attention.layer_norm_rms_epsilon` of every Qwen4Exp file seen so far.
@@ -177,12 +307,6 @@ pub const EPS: f32 = 1.0e-6
 
 /// The least the chosen experts' probabilities are divided by.
 pub const MIN_SUM: f32 = 6.103515625e-5
-
-/// `mix` through the session's batched projections, five launches.
-pub fn mix_tiled(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    mixed(mut s, w, m, x, out, logits, w.shape.streams, tokens)?
-}
 
 /// `q4moe.inject_all`: every stream of `x` gains `2 * sigmoid(logit) * branch`, in place.
 pub fn inject(mut s: eng_gpu.Session, w: Work, x: eng_gpu.DevicePtr<f32>, branch: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
@@ -253,7 +377,7 @@ priv fn fused(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f3
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = w.shape
     let wide = c.streams * c.d
-    if tokens == 0 || tokens > c.tokens || m.down.k != wide || m.down.rows != c.rank + extra || m.up.k != c.rank || m.up.rows != wide
+    if tokens == 0 || tokens > std.num.min(c.tokens, ROWS) || m.down.k != wide || m.down.rows != c.rank + extra || m.up.k != c.rank || m.up.rows != wide
         || m.norm.len() < wide || x.len() < tokens * wide || out.len() < tokens * c.d || logits.len() < tokens * extra {
         fail eng_gpu.Error { message: "mixer does not match the q4moe shape" }
     }
@@ -264,11 +388,11 @@ priv fn fused(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f3
         real(share), value(m.up.kind)], tokens * c.d * 32)?
 }
 
-/// `q4moe.mix_all` in two launches: `x` is `tokens` residuals of `streams * d`; `out` gets `d`
+/// `q4moe.mix_all`, in five launches: `x` is `tokens` residuals of `streams * d`; `out` gets `d`
 /// floats a token and `logits` one injection logit a stream.
 pub fn mix(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    fused(mut s, w, m, x, out, logits, w.shape.streams, tokens)?
+    mixed(mut s, w, m, x, out, logits, w.shape.streams, tokens)?
 }
 
 /// `q4moe.head_all`: the head mixer's gated mean, then `output`; `logits` gets `output.rows`
@@ -284,10 +408,42 @@ pub fn head(mut s: eng_gpu.Session, w: Work, m: Mixer, output: eng_gpu.Matrix, x
 /// `moe`, first launch: router logits, the shared expert's hidden layer and its gate.
 priv fn routed(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, tokens: u64, router_only: bool = false) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = w.shape
+    // Share inputs and rows for the two F32 routers. Keep the original
+    // four quarter sums, including for the single shared gate.
+    if router_only && c.d % 1024 == 0 && m.router.kind == 0 && m.shared_router.kind == 0 {
+        if w.fast && tokens >= ROUTER_LEAST && w.one is .Some(k) && router_takes(s, w, m, x, tokens) {
+            router_tiles(k, mut s, w, m, x, tokens)?
+        } else {
+            s.batched_rows(m.router, x, w.probs, 0, c.experts, tokens, 0, 0, .None, .Four)?
+        }
+        return s.batched_rows(m.shared_router, x, w.shared_gate, 0, 1, tokens, 0, 0, .None, .Four)?
+    }
     let sff = if router_only { 0u64 } else { c.shared_ff }
     s.dispatch(w.first, [m.router.data.arg(), m.shared_gate.data.arg(), m.shared_up.data.arg(), m.shared_router.data.arg(), x.arg(), w.probs.arg(), w.shared_a.arg(), w.shared_gate.arg(),
         value(c.d), value(c.experts), value(sff), value(tokens), value(split(c.d, [m.router.kind, m.shared_gate.kind, m.shared_up.kind, m.shared_router.kind])), value(m.router.kind), value(m.shared_gate.kind), value(m.shared_up.kind), value(m.shared_router.kind)],
         tokens * (c.experts + sff + 1) * 128)?
+}
+
+/// Columns of a router row that one block of the tile takes.
+priv const ROUTER_CUT: u64 = 512
+
+/// The tile lost to the exact rows at 9 tokens and won at 21.
+priv const ROUTER_LEAST: u64 = 21
+
+priv fn router_takes(s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, tokens: u64) -> bool {
+    let c = w.shape
+    c.d % ROUTER_CUT == 0 && c.experts % 64 == 0 && m.router.rows == c.experts && m.router.k == c.d &&
+        s.owns(m.router.data) && s.owns(x) && m.router.data.len() >= c.experts * c.d * 4 && x.len() >= tokens * c.d &&
+        m.router.data.offset() % 16 == 0 && x.offset() % 16 == 0 && w.y.len() >= c.d / ROUTER_CUT * tokens * c.experts
+}
+
+/// The router's scores within TF32's rounding, by way of `w.y`, which the experts fill later.
+priv fn router_tiles(k: One, mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let pieces = c.d / ROUTER_CUT
+    s.dispatch(k.tile, [m.router.data.arg(), x.arg(), w.y.arg(), value(c.experts), value(c.d), value(tokens), value(ROUTER_CUT)],
+        pieces * (c.experts / 64) * ((tokens + 63) / 64) * 128)?
+    s.dispatch(k.tile_sum, [w.y.arg(), w.probs.arg(), value(tokens * c.experts), value(pieces)], tokens * c.experts)?
 }
 
 /// `moe`, second launch: softmax and the top `used`.
@@ -310,6 +466,39 @@ priv fn summed(mut s: eng_gpu.Session, w: Work, m: Moe, out: eng_gpu.DevicePtr<f
         value(c.d), value(c.ff), value(c.shared_ff), value(c.used), value(tokens), value(m.down.kind), value(m.shared_down.kind)], tokens * c.d * 128)?
 }
 
+/// Rows of the chosen experts, `order` as in `batched_rows` and bit for bit the same result, for
+/// the route tiles `routes` made in `scratch`. Where a warp can hold its 512 columns of the
+/// tile's inputs, it reads them once for 32 rows. `banks` is how many experts `m` holds.
+priv fn expert_rows(mut s: eng_gpu.Session, w: Work, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, slots: u64,
+    routes: Option<eng_gpu.Routes>, order: eng_gpu.DotOrder, fan: u64, scratch: eng_gpu.DevicePtr<u32>, banks: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let rows = m.rows / banks
+    let which: u64 = match order {
+        .Four => if m.k != 2048 { 4 } else if m.kind == 12 { 1 } else if m.kind == 21 { 2 } else if m.kind == 23 { 3 } else { 4 },
+        .Warp => if m.k == 512 && m.kind == 12 { 0 } else { 4 },
+        .Serial => 4,
+    }
+    if which == 4 { return s.batched_rows(m, x, y, 0, rows, slots, 0, 0, routes, order)? }
+    let bytes = eng_gpu.row_bytes(m.kind, m.k)?
+    let words = eng_gpu.route_words(slots, banks)?
+    let input = slots / fan * m.k
+    let output = slots * rows
+    if routes.is_none() || rows == 0 || m.rows % banks != 0 || m.rows > m.data.len() / bytes || m.data.offset() % 2 != 0 || slots % fan != 0
+        || x.len() < input || y.len() < output || scratch.len() < words || !s.owns(m.data) || !s.owns(x) || !s.owns(y) || !s.owns(scratch)
+        || meets(x.offset(), 4 * input, y.offset(), 4 * output) || meets(m.data.offset(), m.rows * bytes, y.offset(), 4 * output)
+        || meets(scratch.offset(), 4 * words, y.offset(), 4 * output) {
+        fail eng_gpu.Error { message: "expert rows do not fit their buffers" }
+    }
+    let bound = words / 10
+    s.dispatch(w.stripes[which], [m.data.arg(), x.arg(), y.arg(), scratch.arg(), value(rows), value(slots), value(fan),
+        value(bound), value(banks), value(rows * bytes)], (rows + STRIPE - 1) / STRIPE * bound * 128)?
+}
+
+priv fn meets(a: u64, a_len: u64, b: u64, b_len: u64) -> bool { a < b + b_len && b < a + a_len }
+
+/// Rows one block of `moe_stripes` covers; the kernel's own constant.
+priv const STRIPE: u64 = 32
+
 priv fn group_shape(c: Shape) -> bool {
     // A quarter must hold complete quant blocks for every format.
     c.d % 1024 == 0 && c.tokens >= 8 && c.experts <= 512
@@ -324,17 +513,32 @@ priv fn grouped(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f3
     picked(mut s, w, n)?
     let c = w.shape
     let slots = n * c.used
+    if quick_experts(mut s, w, m, x, slots, c.experts)? { return shared_sum(mut s, w, m, x, out, n)? }
     let route = s.route_tiles(w.ids.slice(0, slots)?, c.experts, c.used, scratch)?
     let down = route.per_route()
     let selected = Option.Some(move route)
-    s.batched_rows(m.gate, x, w.a, 0, c.ff, slots, 0, 0, selected, .Four)?
-    s.batched_rows(m.up, x, w.b, 0, c.ff, slots, 0, 0, selected, .Four)?
+    expert_rows(mut s, w, m.gate, x, w.a, slots, selected, .Four, c.used, scratch, c.experts)?
+    expert_rows(mut s, w, m.up, x, w.b, slots, selected, .Four, c.used, scratch, c.experts)?
     s.dispatch(w.swiglu, [w.a.arg(), w.b.arg(), value(slots * c.ff)], slots * c.ff)?
-    s.batched_rows(m.down, w.a, w.y, 0, c.d, slots, 0, 0, .Some(move down))?
-    s.batched_rows(m.shared_gate, x, w.shared_a, 0, c.shared_ff, n, 0, 0, .None, .Four)?
-    s.batched_rows(m.shared_up, x, w.shared_b, 0, c.shared_ff, n, 0, 0, .None, .Four)?
+    expert_rows(mut s, w, m.down, w.a, w.y, slots, .Some(move down), .Warp, 1, scratch, c.experts)?
+    shared_sum(mut s, w, m, x, out, n)?
+}
+
+/// In fast mode, the chosen experts from `x` to the rows in `w.y` with int8 inputs. False when
+/// the mode, the formats or the size rule it out: nothing ran, and the exact kernels are due.
+priv fn quick_experts(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, routes: u64, banks: u64) -> bool
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    w.fast && s.fast_experts(m.gate, m.up, m.down, x, w.ids.slice(0, routes)?, banks, w.shape.used, w.a, w.b, w.y, w.u)?
+}
+
+/// The end of a grouped call: the shared expert, then the weighted sum with the rows in `w.y`.
+priv fn shared_sum(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    shared_rows(mut s, w.fast, m.shared_gate, x, w.shared_a, n, .Four)?
+    shared_rows(mut s, w.fast, m.shared_up, x, w.shared_b, n, .Four)?
     s.dispatch(w.swiglu, [w.shared_a.arg(), w.shared_b.arg(), value(n * c.shared_ff)], n * c.shared_ff)?
-    s.batched_rows(m.shared_down, w.shared_a, w.shared_y, 0, c.d, n)?
+    shared_rows(mut s, w.fast, m.shared_down, w.shared_a, w.shared_y, n, .Warp)?
     s.dispatch(w.group_sum, [w.y.arg(), w.shared_y.arg(), w.weights.arg(), w.shared_gate.arg(), out.arg(), value(c.d), value(c.used), value(n)], n * c.d)?
 }
 
@@ -352,11 +556,227 @@ pub fn moe(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, o
     if bad || tokens == 0 || tokens > c.tokens || x.len() < tokens * c.d || out.len() < tokens * c.d {
         fail eng_gpu.Error { message: "experts do not match the q4moe shape" }
     }
-    if w.tiles is .Some(scratch) && tokens >= 8 && tokens <= 512 && tokens * c.used >= c.experts {
+    // The int8 experts pay from fewer routes on than the exact kernels' grouping does.
+    let wide = tokens > ROWS
+    if wide && !joins(s, w, m, tokens) { fail eng_gpu.Error { message: "these experts take fewer tokens a call" } }
+    let enough = tokens * c.used >= c.experts || (w.fast && tokens > 8 && s.supports_fast_experts(m.gate, m.up, m.down, c.experts, c.used, tokens * c.used))
+    if w.tiles is .Some(scratch) && tokens >= 8 && enough {
         return grouped(mut s, w, m, x, out, tokens, scratch)?
     }
     routed(mut s, w, m, x, tokens)?
+    if tokens == 1 && w.fast && w.one_parts % 2 == 1 && w.one is .Some(k) && one_takes(w, m, x) {
+        one_picked(k, mut s, w)?
+        return one_run(k, mut s, w, m, c.experts, x, out)?
+    }
     picked(mut s, w, tokens)?
     hidden(mut s, w, m, x, tokens)?
     summed(mut s, w, m, out, tokens)?
+}
+
+/// One block's experts on the card and, when `shelf` holds one, the rest in locked memory.
+pub struct Pool {
+    pub card: eng_gpu.ExpertPool,
+    priv shelf: Vec<Shelf>,
+}
+
+/// The experts of one block that are not on the card, in page-locked memory. Bringing one in
+/// sends the one it replaces back, so between them card and shelf always hold every expert. One
+/// slot on each side stays empty: a copy never lands on the only copy of an expert.
+priv struct Shelf {
+    root: eng_gpu.HostRegion,
+    /// Where each expert's slot starts, or 0 for one on the card.
+    at: Vec<u64>,
+    empty: u64,
+    /// The pool's own empty slot.
+    gap: u64,
+    /// Bytes of one expert's up, down and gate rows, which lie in that order in a slot.
+    sizes: [u64; 3],
+}
+
+priv fn Shelf.parts(h: Shelf, slot: u64) -> [u64; 3] { [slot, slot + h.sizes[0], slot + h.sizes[0] + h.sizes[1]] }
+
+/// Bytes of one expert.
+priv fn sizes(p: eng_gpu.ExpertPool) -> [u64; 3] {
+    let (up, down) = p.strides()
+    [up, down, if p.gate is .Some(g) { g.data.len() / p.slots } else { 0 }]
+}
+
+/// Locked memory `Pool.stock` needs: the experts off the card and one empty slot, where the card
+/// also keeps one slot empty.
+pub fn Pool.shelf_bytes(p: Pool) -> u64 {
+    let z = sizes(p.card)
+    (p.card.experts() - p.card.slots + 2) * (z[0] + z[1] + z[2])
+}
+
+/// Moves the block's experts that are not on the card from `banks` into `shelf_bytes()` bytes of
+/// `root`'s memory starting at `start`. From then on `banks` is not read. `root` must stay open
+/// until `clear`.
+pub fn Pool.stock(mut p: Pool, mut s: eng_gpu.Session, banks: Banks, root: eng_gpu.HostRegion, start: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if p.shelf.len() > 0 { fail eng_gpu.Error { message: "the expert shelf is already stocked" } }
+    if p.card.slots < 2 { fail eng_gpu.Error { message: "an exchange needs two slots" } }
+    let gap = p.card.coldest()
+    if p.card.held(gap) is .Some(e) { p.card.evict(s, e)? }
+    let h = Shelf { root, at: Vec.filled(p.card.experts(), 0u64), empty: start, gap, sizes: sizes(p.card) }
+    let z = h.sizes
+    let next = start + z[0] + z[1] + z[2]
+    let rooms = p.card.experts() - p.card.slots + 1
+    for e in 0..p.card.experts() {
+        if p.card.slot(e).is_some() { continue }
+        if rooms == 0 { fail eng_gpu.Error { message: "the pool must be full before the rest is shelved" } }
+        rooms -= 1
+        let to = h.parts(next)
+        s.write_host(root, to[0], one(banks.up, e, p.card.experts())?)?
+        s.write_host(root, to[1], one(banks.down, e, p.card.experts())?)?
+        if z[2] > 0 { s.write_host(root, to[2], one(banks.gate, e, p.card.experts())?)? }
+        h.at[e] = next
+        next += z[0] + z[1] + z[2]
+    }
+    p.shelf.push(move h)
+}
+
+/// Forgets the shelf; missing experts come from the banks again.
+pub fn Pool.clear(mut p: Pool) { p.shelf.clear() }
+
+/// How many of the block's experts one round can use.
+priv fn Pool.room(p: Pool) -> u64 { p.card.slots - p.shelf.len() }
+
+/// A pool for one block whose expert banks stay in host memory: `slots` of its experts are on
+/// the card at a time.
+pub fn pool(mut s: eng_gpu.Session, c: Shape, slots: u64, gate_kind: u64, up_kind: u64, down_kind: u64) -> Pool fails { eng_gpu.Error } {
+    if slots < c.used { fail eng_gpu.Error { message: "an expert pool must hold one token's experts" } }
+    Pool { card: eng_gpu.expert_pool(mut s, c.experts, slots, c.ff, c.d, up_kind, down_kind, .Some(gate_kind))?, shelf: [] }
+}
+
+/// A block's whole expert banks in host memory.
+@derive(Copy)
+pub struct Banks { pub gate: [u8], pub up: [u8], pub down: [u8] }
+
+/// `moe` for a block whose experts are in `pool` and, all of them, in the host's `banks`:
+/// `m.gate`, `m.up` and `m.down` are not read. An expert that is chosen but not on the card is
+/// brought in for the one used longest ago, from the shelf if it is stocked and else from `banks`. The same kernels read the same bytes, so the result is
+/// `moe`'s bit for bit whatever was on the card. When a call chooses more experts than fit, those
+/// already there run first and the rest follow in rounds. Waits once for the chosen ids.
+pub fn moe_pooled(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: Pool, banks: Banks, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let c = w.shape
+    let .Some(gate) = pool.card.gate else { fail eng_gpu.Error { message: "the expert pool has no gate" } }
+    if tokens == 0 || tokens > std.num.min(c.tokens, ROWS) || x.len() < tokens * c.d || out.len() < tokens * c.d || pool.card.experts() != c.experts
+        || gate.rows != pool.card.slots * c.ff || gate.k != c.d || pool.card.down.rows != pool.card.slots * c.d || m.router.rows != c.experts || m.router.k != c.d {
+        fail eng_gpu.Error { message: "pooled experts do not match the q4moe shape" }
+    }
+    let v = Moe { router: m.router, gate, up: pool.card.up, down: pool.card.down, shared_router: m.shared_router,
+        shared_gate: m.shared_gate, shared_up: m.shared_up, shared_down: m.shared_down }
+    let quick = w.fast && tokens > 8 && s.supports_fast_experts(v.gate, v.up, v.down, pool.card.slots, c.used, tokens * c.used)
+    let batch = w.tiles.is_some() && tokens >= 8 && tokens <= 512 && (tokens * c.used >= c.experts || quick)
+    let one = tokens == 1 && w.fast && w.one_parts % 2 == 1 && one_takes(w, v, x)
+    routed(mut s, w, v, x, tokens, batch)?
+    if one && w.one is .Some(k) { one_picked(k, mut s, w)? } else { picked(mut s, w, tokens)? }
+    let routes = tokens * c.used
+    let ids = s.download_u32(w.ids.offset(), routes)?
+    // The chosen experts, those on the card first.
+    let order: Vec<u32> = []
+    let away: Vec<u32> = []
+    let seen = Vec.filled(c.experts, false)
+    for id in ids {
+        let e = id.to_u64()
+        if e >= c.experts { fail eng_gpu.Error { message: "the router chose an expert the model lacks" } }
+        if seen[e] { continue }
+        seen[e] = true
+        if pool.card.slot(e).is_some() { order.push(id) } else { away.push(id) }
+    }
+    for id in away { order.push(id) }
+    if !batch && order.len() <= pool.room() {
+        fetch(mut s, mut pool, banks, order)?
+        s.upload_u32(w.ids.offset(), slotted(pool, ids, order, c.experts)?)?
+        if one && w.one is .Some(k) {
+            one_run(k, mut s, w, v, pool.card.slots, x, out)?
+        } else {
+            hidden(mut s, w, v, x, tokens)?
+            summed(mut s, w, v, out, tokens)?
+        }
+        return s.upload_u32(w.ids.offset(), ids)?
+    }
+    let .Some(scratch) = w.tiles else {
+        // No tiles at this shape: a token at a time always fits.
+        if tokens == 1 { fail eng_gpu.Error { message: "one token chose more experts than the pool holds" } }
+        for t in 0..tokens { moe_pooled(mut s, w, m, mut pool, banks, x.slice(t * c.d, c.d)?, out.slice(t * c.d, c.d)?, 1)? }
+        return s.upload_u32(w.ids.offset(), ids)?
+    }
+    let at: u64 = 0
+    while at < order.len() {
+        let now = order[at..std.num.min(at + pool.room(), order.len())]
+        fetch(mut s, mut pool, banks, now)?
+        // An id outside this round leaves its rows in `w.y` as they are.
+        s.upload_u32(w.ids.offset(), slotted(pool, ids, now, c.experts)?)?
+        at += now.len()
+        if quick_experts(mut s, w, v, x, routes, pool.card.slots)? { continue }
+        let route = s.route_tiles(w.ids.slice(0, routes)?, pool.card.slots, c.used, scratch)?
+        let per = route.per_route()
+        let tiles = Option.Some(move route)
+        expert_rows(mut s, w, v.gate, x, w.a, routes, tiles, .Four, c.used, scratch, pool.card.slots)?
+        expert_rows(mut s, w, v.up, x, w.b, routes, tiles, .Four, c.used, scratch, pool.card.slots)?
+        s.dispatch(w.swiglu, [w.a.arg(), w.b.arg(), value(routes * c.ff)], routes * c.ff)?
+        expert_rows(mut s, w, v.down, w.a, w.y, routes, .Some(move per), .Warp, 1, scratch, pool.card.slots)?
+    }
+    s.upload_u32(w.ids.offset(), ids)?
+    shared_sum(mut s, w, v, x, out, tokens)?
+}
+
+/// Tasks that read missing experts from the file together.
+priv const READERS: u64 = 8
+
+/// Brings `ids`, at most a pool of them, onto the card.
+priv fn fetch(mut s: eng_gpu.Session, mut pool: Pool, banks: Banks, ids: [u32]) needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    pool.card.touch(ids)
+    if pool.shelf.len() == 0 {
+        // Pages that are not in memory: the disk reads them together instead of one at a time.
+        let missing: Vec<[u8]> = []
+        for id in ids {
+            let e = id.to_u64()
+            if pool.card.slot(e).is_some() { continue }
+            for bank in [banks.up, banks.down, banks.gate] { missing.push(one(bank, e, pool.card.experts())?) }
+        }
+        eng_gpu.ahead_all(missing, READERS)
+    }
+    for id in ids {
+        let e = id.to_u64()
+        if pool.card.slot(e).is_some() { continue }
+        if pool.shelf.len() == 0 {
+            let slot = pool.card.coldest()
+            pool.card.load(mut s, slot, e, one(banks.up, e, pool.card.experts())?, one(banks.down, e, pool.card.experts())?, one(banks.gate, e, pool.card.experts())?)?
+            continue
+        }
+        // The books change only after both copies are done, so a failed exchange loses nothing.
+        let h = pool.shelf[0]
+        let from = h.at[e]
+        let .Some(leaving) = pool.card.victim() else { fail eng_gpu.Error { message: "every slot is in use this round" } }
+        let .Some(old) = pool.card.held(leaving) else { fail eng_gpu.Error { message: "the slot to replace is empty" } }
+        if from == 0 { fail eng_gpu.Error { message: "an expert is neither on the card nor on the shelf" } }
+        let out = h.empty
+        pool.card.exchange(mut s, h.gap, leaving, e, h.root, h.parts(out), h.parts(from))?
+        pool.shelf[0].at[old] = out
+        pool.shelf[0].at[e] = 0
+        pool.shelf[0].empty = from
+        pool.shelf[0].gap = leaving
+    }
+}
+
+priv fn one(bank: [u8], e: u64, experts: u64) -> [u8] from { bank } fails { eng_gpu.Error } {
+    let n = bank.len() / experts
+    if n == 0 || bank.len() % experts != 0 { fail eng_gpu.Error { message: "wrong expert bank length" } }
+    bank[e * n..(e + 1) * n]
+}
+
+/// Each route's slot if its expert is in `now`, else a value no kernel reads. The kernels skip
+/// that value, so an expert of `now` that is not on the card must fail here.
+priv fn slotted(pool: Pool, ids: [u32], now: [u32], experts: u64) -> Vec<u32> fails { eng_gpu.Error } {
+    let at = Vec.filled(experts, eng_gpu.MISS)
+    for id in now {
+        let .Some(i) = pool.card.slot(id.to_u64()) else { fail eng_gpu.Error { message: "an expert of this round left the card before it ran" } }
+        at[id.to_u64()] = i.to_u32()
+    }
+    let out: Vec<u32> = []
+    for id in ids { out.push(at[id.to_u64()]) }
+    out
 }

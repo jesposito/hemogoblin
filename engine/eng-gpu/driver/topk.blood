@@ -1,0 +1,45 @@
+namespace eng_gpu
+
+/// Two kernels for a single vocabulary row. The session owns the module.
+pub struct TopK {
+    priv groups: Kernel,
+    priv join: Kernel,
+}
+
+pub fn TopK.new(mut s: Session) -> TopK needs { Driver, std.Unsafe } fails { Error } {
+    let module = s.load_module(topk_ptx())?
+    TopK { groups: s.lookup(module, c"top_groups")?, join: s.lookup(module, c"top_join")? }
+}
+
+/// The two scratch buffers count 32-bit words. Each group has at most
+/// 2,048 entries, and each of the 128 merge lanes handles one group.
+pub fn supports_top_k(n: u64, k: u64, scratch: u64, out: u64) -> bool {
+    n <= 262144 && k > 0 && k <= 64 && k < n && scratch >= ((n + 2047) / 2048) * k && out >= 2 * k
+}
+
+/// Return exactly k candidates in descending logit order, lowest id first
+/// on ties. None means the caller must read the same row in full.
+pub fn TopK.select(t: TopK, mut s: Session, row: DevicePtr<f32>, k: u64, scratch: DevicePtr<f32>, out: DevicePtr<f32>)
+    -> Option<Vec<forward.Candidate>> needs { Driver, std.Unsafe } fails { Error } {
+    let n = row.len()
+    if !supports_top_k(n, k, scratch.len(), out.len()) { return .None }
+    let groups = (n + 2047) / 2048
+    let tmp = groups * k * 4
+    let bytes = k * 8
+    if !fits(s, row, n * 4) || !fits(s, scratch, tmp) || !fits(s, out, bytes) ||
+        overlaps(row.start, n * 4, scratch.start, tmp) || overlaps(row.start, n * 4, out.start, bytes) ||
+        overlaps(scratch.start, tmp, out.start, bytes) {
+        fail Error { message: "invalid top-k buffers" }
+    }
+    s.dispatch(t.groups, [row.arg(), .Value { bits: n }, .Value { bits: k }, scratch.arg()], groups * 256, 256)?
+    s.dispatch(t.join, [row.arg(), .Value { bits: groups }, .Value { bits: k }, scratch.arg(), out.arg()], 128)?
+    let words = s.download_u32(out.offset(), 2 * k)?
+    if words[0] == 0xfffffffeu32 { return .None }
+    let ranked: Vec<forward.Candidate> = Vec.with_capacity(k)
+    for i in 0..k {
+        let token = words[2 * i]
+        if token.to_u64() >= n { fail Error { message: "invalid top-k token" } }
+        ranked.push(forward.Candidate { token, logit: std.f32.from_bits(words[2 * i + 1]) })
+    }
+    .Some(move ranked)
+}

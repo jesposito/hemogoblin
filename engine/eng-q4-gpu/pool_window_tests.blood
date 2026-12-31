@@ -1,0 +1,123 @@
+/// A Qwen4Exp model without a loop add-on, too large for the card, with part of its experts in a
+/// pool: fast against exact, speeds, and how many experts were copied. Runs only with `Q4_POOL` set:
+/// `even` keeps the same number of experts of every block on the card, `front` keeps the first
+/// blocks whole and 96 experts of each later one. `Q4_FIRST`, `Q4_SECOND`, `Q4_ROUTE_TEXT`,
+/// `Q4_GPU_ARENA_MIB`; `Q4_GPU_SIZE_ONLY=1` stops after the sizing.
+namespace q4_gpu
+
+priv const POOL_HISTORY: u64 = 8192
+
+/// The largest pool of the asked kind that leaves `work` bytes of `arena`, or none.
+priv fn pool_fit(tensors: [weights.Tensor], layers: u64, experts: u64, used: u64, work: u64, arena: u64, front: bool) -> Option<Overflow> {
+    if front {
+        for off in 1..layers + 1 {
+            let o = Overflow { slots: std.num.min(96, experts), core_start: 0, core_end: layers - off }
+            if required(tensors, [], layers, work, true, o) <= arena { return .Some(o) }
+        }
+        return .None
+    }
+    for less in 0..experts - used {
+        let o = Overflow { slots: experts - less }
+        if required(tensors, [], layers, work, true, o) <= arena { return .Some(o) }
+    }
+    .None
+}
+
+/// Reads `tokens` in whole calls and writes 64 more, with the experts copied in each part.
+/// Returns the ids written.
+priv fn pool_speed(mut s: eng_gpu.Session, g: Model, m: q4.Model, mut st: State, tokens: [u32], label: str) -> Vec<u32>
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    st.reset()?
+    s.sync()?
+    let copied = st.copied()
+    let began = std.perf.now_ns()
+    let at: u64 = 0
+    let next: u32 = 0
+    while at < tokens.len() {
+        let n = std.num.min(g.capacity, tokens.len() - at)
+        next = feed(mut s, g, m, .None, mut st, tokens[at..at + n])?
+        at += n
+    }
+    let speed = tokens.len().to_f64() / seconds(began)
+    let read = st.copied() - copied
+    let ids: Vec<u32> = [next]
+    began = std.perf.now_ns()
+    for t in 0..63 { ids.push(feed(mut s, g, m, .None, mut st, ids[t..t + 1])?) }
+    let wrote = 63.0 / seconds(began)
+    std.sys.Stdio.eprintln("pool speed, $label: read ${tokens.len()} tokens at $speed tokens/s with $read experts copied; wrote at $wrote tokens/s with ${st.copied() - copied - read} copied in 63 steps")
+    ids
+}
+
+priv fn pool_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], o: Overflow)
+    needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError, std.Malformed } {
+    let began = std.perf.now_ns()
+    let g = upload(mut s, m, first, PREFILL_ROWS, [], true, 1, o, .Fast)?
+    let st = State.new(mut s, g, m, runs(m), POOL_HISTORY, .F16)?
+    let why = st.lock_experts(mut s, m)
+    std.sys.Stdio.eprintln("pool upload: ${s.used()} arena bytes in ${seconds(began)} s; ${if why.is_empty() { "${st.lock_bytes()} bytes of experts locked in host memory" } else { "not locked: $why" }}")
+    assert why.is_empty() || o.slots == g.work.shape.experts
+    let c = g.work.shape
+    let ready: u64 = 0
+    for i in 0..g.layers {
+        let e = g.blocks[g.at[i]].experts
+        let ok = if st.pooled[i] == ABSENT {
+            s.supports_fast_experts(e.gate, e.up, e.down, c.experts, c.used, g.capacity * c.used)
+        } else {
+            let p = st.pools[st.pooled[i]].card
+            if p.gate is .Some(gate) { s.supports_fast_experts(gate, p.up, p.down, p.slots, c.used, g.capacity * c.used) } else { false }
+        }
+        if ok { ready += 1 }
+    }
+    std.sys.Stdio.eprintln("pool judged: $ready of ${g.layers} blocks have the int8 expert product")
+    if ready != g.layers { fail fault("a block would fall back to the exact experts") }
+    let words = eng_tokens.Tokenizer.from_gguf(first) catch { _ => fail fault("the file has no usable tokenizer") }
+    let text = words.encode(std.sys.Fs.read_text(env("Q4_ROUTE_TEXT"))?)
+    if text.len() < 4096 { fail fault("the text is shorter than 4096 tokens") }
+    // The first pass also brings in n-gram rows and this text's experts.
+    std.sys.Stdio.eprintln("pool ids, prompt:${show(text[0..4096])}")
+    for run in ["first", "second"] {
+        for n in [512u64, 4096] {
+            let said = pool_speed(mut s, g, m, mut st, text[0..n], "$run pass")?
+            std.sys.Stdio.eprintln("pool ids, $n, $run pass:${show(said)}")
+            if run == "second" { std.sys.Stdio.eprintln("pool wrote after $n: ${words.decode(said).replace("\n", " | ")}") }
+        }
+    }
+    judge(mut s, mut g, m, .None, mut st, text[0..g.capacity], "${g.capacity} tokens of text")?
+    st.unlock_experts(mut s)?
+    std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
+}
+
+priv fn pool_window() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    let kind = env("Q4_POOL")
+    if kind == "" {
+        std.test.skip("whole-model pool run skipped (Q4_POOL is not set)")
+        return
+    }
+    assert kind == "even" || kind == "front"
+    let one = weights.open(env("Q4_FIRST"))?
+    defer { one.close() ?? () }
+    let two = weights.open(env("Q4_SECOND"))?
+    defer { two.close() ?? () }
+    let m = q4.bind(arch.split(one, two)?, q4.Files { first: one.bytes(), second: two.bytes(), addon: [] })?
+    let arena = std.num.parse_u64(env("Q4_GPU_ARENA_MIB"))? * 1024 * 1024
+    // 128 MiB for what the estimate leaves out.
+    let work = prefill_bytes(m, PREFILL_ROWS, runs(m), POOL_HISTORY, 1, .F16)? + 128 * 1024 * 1024
+    let c = shape(m, PREFILL_ROWS)
+    let .Some(o) = pool_fit(one.tensors(), m.layers, c.experts, c.used, work, arena, kind == "front") else { fail fault("no pool of this kind fits the arena") }
+    std.sys.Stdio.eprintln("pool sizing, $kind: ${o.slots} of ${c.experts} experts on the card in ${m.layers - (o.core_end - o.core_start)} of ${m.layers} blocks, the rest whole; ${required(one.tensors(), [], m.layers, work, true, o)} bytes with $work of buffers and $POOL_HISTORY tokens of history, $arena in the arena")
+    if env("Q4_GPU_SIZE_ONLY") == "1" { return }
+    let s = eng_gpu.new_session(arena)?
+    let result: Result<(), eng_gpu.Error> = try {
+        pool_run(mut s, m, one.bytes(), o) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "the text file is missing" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { fail eng_gpu.Error { message: e.message } }
+}
+
+test "a model larger than the card, from a pool of experts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { pool_window()? }
+}

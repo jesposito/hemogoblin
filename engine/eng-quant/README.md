@@ -40,7 +40,7 @@ w.matvec(x, mut y)?
   The default `.Fused` uses four SIMD FMA accumulators with the reduction
   order of `forward.dot`. `.Ordered` multiplies in SIMD and adds products
   in column order. `.Scalar` performs both steps in scalar f32.
-- Supported formats are F32, F16, BF16, Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1,
+- Supported formats are F32, F16, BF16, NVFP4, Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1,
   Q8_0, Q2_K, Q3_K, Q4_K, Q5_K,
   Q6_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_NL, IQ3_S, IQ4_XS,
   TQ1_0 and TQ2_0. For Q8_0 each 32-value block supplies one half-precision scale.
@@ -76,7 +76,7 @@ observed error divided by that sum was 1.73e-7. Tests enforce zero heap
 allocations during matvec, exercise every packed column with basis vectors
 and split a matrix into four disjoint chunks with a short final chunk.
 
-The packed tests check Q2_K, Q3_K, TQ1_0, TQ2_0, Q1_0, Q2_0, Q4_1, Q5_0
+The packed tests check Q2_K, Q3_K, TQ1_0, TQ2_0, NVFP4, Q1_0, Q2_0, Q4_1, Q5_0
 and Q5_1 against ggml. Each fixture covers eight rows of 2048 weights in two
 expert planes. The tests compare decoded row digests, ordered dot bits and
 native CPU dot bits. The default fused path must match `forward.dot` applied
@@ -141,12 +141,17 @@ done
 
 ## GGML CPU compatibility
 
-Use `w.matvec(x, mut out, .Ggml)?` or the same last argument on rows. For
+Use `w.matvec(x, mut out, .Ggml)?` or pass the same kernel to rows. For
 `forward.Mat`, select `w.with_kernel(.Ggml)` locally, or pass `.Ggml` as
 the fifth argument of `quant.Matrix.from_bytes` when returning the view from
 a binder. Explicit arguments override the view default. A new view defaults
 to `.Fused`. The mode leaves row gathers and the original bytes unchanged.
 `w.kind()` is the GGML type ID and `w.bytes()` covers exactly this view.
+
+For one column of a multi-token product use
+`w.rows(x, first, count, mut out, .Ggml, true)?`. The final flag selects the
+single-accumulator IQ4_NL matrix order. The default keeps the two sums used
+by the one-token dot. See the engine README for the last-layer convention.
 
 The reference is llama.cpp 4066b9d, Linux x86-64 with AVX2, F16C and FMA.
 Q8_0 and Q8_1 use 32-value groups with half scales and ties-to-even.
@@ -165,11 +170,17 @@ c++ -O2 -std=c++17 -Illama.cpp/ggml/include vec-ref.cpp -Lbuild/bin -Wl,-rpath,'
 
 Set QUANT_Q4 to the absolute models/ref-qwen4/quant directory. The step
 test drives 512 projections at their recorded inputs. All had zero max
-absolute error here. A scratch q4 run still reached 0.02012 on plain step
-logits. In block 0 prefill, qkvz and beta_alpha matched, and ssm_out
-matched when fed the recorded final_output. The recurrent branch as a
-whole differed by 0.0004924. Small changes before activation quantization
-can change codes. Native llama.cpp itself differs between batch schedules.
+absolute error here. Native llama.cpp itself differs between batch schedules.
+
+`Matrix.over(columns)` marks a view as part of a product over several tokens.
+Only `.Ggml` reads it. At 4066b9d on AVX2, ggml adds F32, BF16 and IQ4_NL
+products in another order from 2 columns on (F32 and BF16 only when the row
+count is a multiple of 4), and K-quants in a third from 8 columns on. The
+last is ported for Q2_K to Q6_K, IQ3_S and IQ4_XS, not for the 1 and 2 bit IQ types or IQ3_XXS, and build 050ee92d0 does not have it.
+For a mixture of experts, `forward.Mat.routed` takes the number of tokens that picked the
+expert: from 8 it uses that third order, and below 8, or for F32, BF16 and IQ4_NL, it goes one
+token at a time, whatever mark the view carries.
+Expected words come from `models/ref-qwen4/mulmat-ref.cpp`.
 
 Single-thread microseconds on an i9-10850K, release, 512 rows of width
 2048, synthetic packed bytes, median of nine groups of five calls. Run

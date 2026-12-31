@@ -3,7 +3,9 @@ namespace eng_gpu
 test "gpu fast rows dense and routed products agree on exactly representable inputs" {
     assert !supports_fast_rows(0, 256, 1)
     assert !supports_fast_rows(12, 32, 1)
-    assert !supports_fast_rows(23, 3072, 100)
+    assert supports_fast_rows(23, 3072, 100)
+    assert supports_fast_rows(8, 8192, 512)
+    assert !supports_fast_rows(8, 8192, 513)
     assert supports_fast_rows(18, 3072, 1)
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
         if !enabled() { return }

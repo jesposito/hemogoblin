@@ -1,0 +1,55 @@
+/// A place in the present conversation to come back to, for a next prompt that shares only its
+/// beginning with this one.
+namespace nano_gpu
+
+/// The recurrent state, copied to host memory. Keys and values stay on the card, since later
+/// tokens only add to them, so a mark's size does not grow with the conversation. It is good for
+/// the `State` that made it, until a reset or a rewind to an earlier mark.
+pub struct Mark {
+    priv serial: u64,
+    priv pos: u64,
+    priv delta: nano_delta_gpu.Snapshot,
+}
+
+pub fn Mark.bytes(at: Mark) -> u64 { 16 + at.delta.bytes() }
+
+/// Overwrites the contents with zeros. `rewind` refuses the mark from then on.
+pub fn Mark.wipe(mut at: Mark) {
+    at.serial = 0
+    at.pos = 0
+    at.delta.wipe()
+}
+
+/// Bytes `mark` would return now.
+pub fn State.mark_bytes(st: State) -> u64 { 16 + st.delta.snapshot_bytes(0) }
+
+/// Notes the present place. Any number of marks may be held at once.
+pub fn State.mark(mut st: State, mut s: eng_gpu.Session) -> Mark needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let delta = st.delta.snapshot(mut s, 0)?
+    // Later than every mark before it, in this state and in any other.
+    let serial = std.perf.now_ns()
+    st.live.push(serial)
+    Mark { serial, pos: st.pos, delta: move delta }
+}
+
+/// Whether `rewind` would take `at`.
+pub fn State.reaches(st: State, at: Mark) -> bool { at.serial != 0 && st.live.contains(at.serial) }
+
+/// Goes back to `at` and forgets every token read since, with the marks made since. A refused
+/// mark changes nothing. If a copy fails after that, the state is empty and the prompt must be
+/// read again.
+pub fn State.rewind(mut st: State, mut s: eng_gpu.Session, at: Mark) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if !st.reaches(at) { fail eng_gpu.Error { message: "the conversation no longer reaches back to this mark" } }
+    for c in st.cells { if at.pos > c.len() { fail eng_gpu.Error { message: "the mark lies past the end of the conversation" } } }
+    st.delta.validate(0, at.delta)?
+    let done: Result<(), eng_gpu.Error> = try {
+        st.delta.restore(mut s, 0, at.delta)?
+        for i in 0..st.cells.len() { st.cells[i].truncate(at.pos)? }
+    }
+    if done.is_err() { st.reset()? }
+    done?
+    st.pos = at.pos
+    let live: Vec<u64> = []
+    for serial in st.live { if serial <= at.serial { live.push(serial) } }
+    st.live = move live
+}

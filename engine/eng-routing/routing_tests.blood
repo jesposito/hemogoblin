@@ -23,6 +23,10 @@ test "a recorder keeps every call in order and writes it as a trace" {
     quiet.on = true
     quiet.note(2, [3])
     assert quiet.trace() == "hemo-trace 1\n2 3\n"
+    let taken = quiet.take()
+    assert write_trace(taken) == "hemo-trace 1\n2 3\n" && quiet.len() == 0 && quiet.on
+    quiet.note(4, [6])
+    assert quiet.trace() == "hemo-trace 1\n4 6\n"
     assert (try { let _ = read_trace("1 2 3\n")?; "" } catch { Error { message } => message }) == "not a hemo-trace 1 file"
     assert (try { let _ = read_trace("hemo-trace 1\n1 x\n")?; "" } catch { Error { message } => message }) == "line 2: not a number"
     assert (try { let _ = read_trace("hemo-trace 1\n1 4294967296\n")?; "" } catch { Error { message } => message }) == "line 2: id too large"
@@ -63,4 +67,18 @@ test "print the miss table for ROUTING_TRACE" {
         std.sys.Stdio.eprintln(table(calls, sizes))
         if std.sys.Env.var("ROUTING_HISTOGRAM") is .Some(out) { std.sys.write_text(out, histogram(calls))? }
     }
+}
+
+test "wiping zeroes the ids, drops the calls and leaves recording as it was" {
+    let c = Call { block: 3, ids: [5, 9, 7] }
+    wipe_ids(mut c)
+    assert c.ids == [0, 0, 0]
+    let r = sample()
+    r.wipe()
+    assert r.len() == 0 && r.on && r.trace() == "hemo-trace 1\n"
+    r.note(2, [8])
+    assert r.trace() == "hemo-trace 1\n2 8\n"
+    let off = Recorder.off()
+    off.wipe()
+    assert off.len() == 0 && !off.on
 }

@@ -1,0 +1,795 @@
+/// The same pass on a GPU session, one sequence an instance.
+namespace gemma4
+
+priv struct GpuExperts {
+    router: eng_gpu.Matrix,
+    /// The router norm's gain, with the shrink by the root of the width folded in.
+    router_gain: eng_gpu.DevicePtr<f32>,
+    gate_up: eng_gpu.Matrix,
+    down: eng_gpu.Matrix,
+    down_scale: eng_gpu.DevicePtr<f32>,
+    dense_post: eng_gpu.DevicePtr<f32>,
+    pre: eng_gpu.DevicePtr<f32>,
+    post: eng_gpu.DevicePtr<f32>,
+    used: u64,
+    width: u64,
+}
+
+priv struct GpuLayer {
+    windowed: bool,
+    head: u64,
+    kv_heads: u64,
+    rotates: bool,
+    attn_norm: eng_gpu.DevicePtr<f32>,
+    q: eng_gpu.Matrix,
+    k: eng_gpu.Matrix,
+    v: eng_gpu.Matrix,
+    gate: Option<eng_gpu.Matrix>,
+    output: eng_gpu.Matrix,
+    q_norm: eng_gpu.DevicePtr<f32>,
+    k_norm: eng_gpu.DevicePtr<f32>,
+    attn_post: eng_gpu.DevicePtr<f32>,
+    ffn_norm: eng_gpu.DevicePtr<f32>,
+    dense_gate: eng_gpu.Matrix,
+    dense_up: eng_gpu.Matrix,
+    dense_down: eng_gpu.Matrix,
+    experts: Option<u64>,
+    ffn_post: eng_gpu.DevicePtr<f32>,
+    scale: f32,
+}
+
+/// The most tokens scored at once. Their probabilities take a row as long as the sequence for every
+/// head, so a longer call goes in slices.
+priv const SLICE: u64 = 32
+
+/// Working buffers the experts need beside the dense ones.
+priv struct Mixing {
+    probs: eng_gpu.DevicePtr<f32>,
+    ids: eng_gpu.DevicePtr<u32>,
+    share: eng_gpu.DevicePtr<f32>,
+    scale: eng_gpu.DevicePtr<f32>,
+    tiles: eng_gpu.DevicePtr<u32>,
+    y: eng_gpu.DevicePtr<f32>,
+    zeros: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>,
+    /// For the fast expert product, if it takes this model.
+    scratch: Option<eng_gpu.DevicePtr<f32>>,
+}
+
+priv struct Kernels {
+    best: eng_gpu.Kernel,
+    rms: eng_gpu.Kernel,
+    scale: eng_gpu.Kernel,
+    rotate: eng_gpu.Kernel,
+    scores: eng_gpu.Kernel,
+    score_tile: eng_gpu.Kernel,
+    mask: eng_gpu.Kernel,
+    softmax: eng_gpu.Kernel,
+    softmax_warp: eng_gpu.Kernel,
+    attend: eng_gpu.Kernel,
+    gelu: eng_gpu.Kernel,
+    combine: eng_gpu.Kernel,
+    cap: eng_gpu.Kernel,
+}
+
+/// Head size, RoPE base and factors shared by the windowed layers, or by the others.
+priv struct Turn { head: u64, base: f32, factors: Vec<f32>, table: eng_gpu.DevicePtr<f32>, flash: Option<Flash> }
+
+pub struct Gpu {
+    /// Bytes of the session that hold weights copied as they are in the file. The caller may let
+    /// something else use them between calls, if it puts them back.
+    pub loan_start: u64,
+    pub loan_end: u64,
+    /// Whether matrix products may round their inputs to int8, and attention its keys and values to
+    /// half precision.
+    pub fast: bool,
+    priv config: Config,
+    priv plan: Plan,
+    priv pos: u64,
+    /// Rows the windowed layers hold. The oldest are dropped when their buffers fill.
+    priv tail: u64,
+    priv pending: bool,
+    priv warm_step: bool = false,
+    priv recorded_rows: u64 = 0,
+    priv step_key: Option<eng_gpu.StepKey> = .None,
+    priv kernels: Kernels,
+    priv ranking: Option<eng_gpu.TopK> = .None,
+    /// Also has the sigmoid Muse's attention gate needs.
+    priv pick: q4moe_gpu.Pick,
+    priv embedding: eng_gpu.Matrix,
+    priv head: eng_gpu.Matrix,
+    priv output_norm: eng_gpu.DevicePtr<f32>,
+    priv ones: eng_gpu.DevicePtr<f32>,
+    priv layers: Vec<GpuLayer>,
+    priv keys: Vec<eng_gpu.DevicePtr<f32>>,
+    priv values: Vec<eng_gpu.DevicePtr<f32>>,
+    priv experts: Vec<GpuExperts>,
+    priv local: Turn,
+    priv full: Turn,
+    priv ids: eng_gpu.DevicePtr<u32>,
+    priv x: eng_gpu.DevicePtr<f32>,
+    priv read: eng_gpu.DevicePtr<f32>,
+    priv branch: eng_gpu.DevicePtr<f32>,
+    priv q: eng_gpu.DevicePtr<f32>,
+    priv heads: eng_gpu.DevicePtr<f32>,
+    priv scores: eng_gpu.DevicePtr<f32>,
+    /// `gate` and `up` in one.
+    priv hidden: eng_gpu.DevicePtr<f32>,
+    priv gate: eng_gpu.DevicePtr<f32>,
+    priv up: eng_gpu.DevicePtr<f32>,
+    priv logits: eng_gpu.DevicePtr<f32>,
+    priv mixing: Option<Mixing>,
+}
+
+/// Sizes that follow from the model, the longest sequence and the most tokens a call.
+@derive(Copy)
+priv struct Plan {
+    context: u64,
+    batch: u64,
+    /// Rows a windowed layer has room for.
+    local_rows: u64,
+    /// Values attention works in: the probabilities of a slice, or packed keys and values.
+    scratch: u64,
+    /// The widest head.
+    head: u64,
+    /// The widest hidden row a token needs, dense or over its experts.
+    hidden: u64,
+    count: u64,
+    used: u64,
+}
+
+priv fn Model.plan(m: Model, context: u64, batch: u64) -> Plan fails { Error } {
+    let c = m.config
+    if batch == 0 || batch > context || context > c.context { fail .Context }
+    let p = Plan {
+        context, batch, local_rows: std.num.min(context, 2 * c.window + batch),
+        scratch: 0, head: 0, hidden: 0, count: 0, used: 0,
+    }
+    for l in m.layers {
+        let seen = if l.windowed { std.num.min(context, c.window + batch) } else { context }
+        p.scratch = std.num.max(p.scratch, seen * std.num.max(std.num.min(batch, SLICE) * c.heads, l.kv_heads * l.head))
+        p.head = std.num.max(p.head, l.head)
+        p.hidden = std.num.max(p.hidden, l.dense.gate.outputs())
+    }
+    for f in m.experts {
+        p.count = std.num.max(p.count, f.router.outputs())
+        p.used = std.num.max(p.used, f.used)
+        p.hidden = std.num.max(p.hidden, f.used * f.width)
+    }
+    p
+}
+
+priv fn reserve(mut total: u64, bytes: u64) { total += (bytes + 15) / 16 * 16 }
+
+/// Bytes `upload` takes from the session, for `context` tokens in calls of up to `batch`.
+/// The CUDA context and its modules come on top.
+pub fn Model.gpu_bytes(m: Model, context: u64, batch: u64) -> u64 fails { Error } {
+    let p = m.plan(context, batch)?
+    let c = m.config
+    // Allocations start on 16 bytes; the first one may have to skip up to 15.
+    let total: u64 = 16
+    for l in m.layers {
+        let v = if l.v is .Some(slot) { m.values[slot] } else { l.k }
+        for w in [l.q, l.k, v, l.output, l.dense.gate, l.dense.up, l.dense.down] { reserve(mut total, w.bytes().len()) }
+        if l.gate is .Some(slot) { reserve(mut total, m.values[slot].bytes().len()) }
+        for _ in 0..4 { reserve(mut total, 4 * c.embed) }
+        for _ in 0..2 { reserve(mut total, 4 * l.head) }
+        for _ in 0..2 { reserve(mut total, 4 * l.head * l.kv_heads * (if l.windowed { p.local_rows } else { context })) }
+    }
+    for f in m.experts {
+        for w in [f.router, f.gate_up] { reserve(mut total, w.bytes().len()) }
+        reserve(mut total, f.down.bytes().len() + padding(f.down)?)
+        for _ in 0..4 { reserve(mut total, 4 * c.embed) }
+        reserve(mut total, 4 * f.router.outputs())
+    }
+    reserve(mut total, m.embedding.bytes().len())
+    if m.head is .Some(slot) { reserve(mut total, m.values[slot].bytes().len()) }
+    for _ in 0..2 { reserve(mut total, 4 * std.num.max(c.embed, p.head)) }
+    reserve(mut total, 4 * std.num.max(batch, 3))
+    for _ in 0..3 { reserve(mut total, 4 * batch * c.embed) }
+    for _ in 0..2 { reserve(mut total, 4 * batch * p.head) }
+    for _ in 0..2 { reserve(mut total, 4 * batch * c.heads * p.head) }
+    reserve(mut total, 4 * p.scratch)
+    reserve(mut total, 8 * batch * p.hidden)
+    reserve(mut total, 4 * c.vocab)
+    if p.used > 0 {
+        reserve(mut total, 4 * batch * p.count)
+        for _ in 0..3 { reserve(mut total, 4 * batch * p.used) }
+        let words = eng_gpu.route_words(batch * p.used, p.count) catch { _ => fail .Context }
+        reserve(mut total, 4 * words)
+        reserve(mut total, 4 * batch * p.used * c.embed)
+        for _ in 0..2 { reserve(mut total, 4 * batch * c.embed) }
+        reserve(mut total, 4 * tile_scratch(m, p))
+    }
+    total
+}
+
+priv fn to_card(mut s: eng_gpu.Session, m: quant.Matrix) -> eng_gpu.Matrix needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    eng_gpu.matrix(mut s, m.bytes(), m.kind().to_u64(), m.outputs(), m.inputs())?
+}
+
+priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let p = s.alloc_f32(values.len())?
+    s.upload(p.offset(), values)?
+    p
+}
+
+/// Bytes of zeros behind an expert down matrix. The fast tiles read whole groups of 256 columns, so
+/// on the last row they read past the matrix.
+priv fn padding(m: quant.Matrix) -> u64 fails { Error } {
+    eng_gpu.fused_padding(m.kind().to_u64(), m.inputs()) catch { _ => fail .Config }
+}
+
+/// Values the fast expert product needs for `batch` tokens, or zero if it does not take the shape.
+priv fn tile_scratch(m: Model, p: Plan) -> u64 {
+    let most: u64 = 0
+    for f in m.experts {
+        let need = try eng_gpu.fused_expert_scratch(m.config.embed, f.width, f.router.outputs(), f.used, p.batch * f.used)
+        if need is .Ok(words) { most = std.num.max(most, words) }
+    }
+    most
+}
+
+priv fn padded(mut s: eng_gpu.Session, m: quant.Matrix) -> eng_gpu.Matrix needs { std.Unsafe, eng_gpu.Driver } fails { Error, eng_gpu.Error } {
+    let n = m.bytes().len()
+    let data = s.alloc_bytes(n + padding(m)?)?
+    s.upload_bytes(data.offset(), m.bytes())?
+    // An upload is open here, and the driver refuses `wipe` until it is finished.
+    if padding(m)? > 0 { s.upload_bytes(data.offset() + n, Vec.filled(padding(m)?, 0u8))? }
+    eng_gpu.Matrix { data, kind: m.kind().to_u64(), rows: m.outputs(), k: m.inputs() }
+}
+
+/// Where value `i` of a head comes from when its two halves are interleaved.
+priv fn mate(i: u64, head: u64) -> u64 { i / 2 + i % 2 * (head / 2) }
+
+/// Gemma rotates value `i` of a head with value `i + head / 2`, and the card's kernel rotates
+/// neighbours. Reordering the rows that make queries and keys brings the pairs together.
+priv fn paired(mut s: eng_gpu.Session, m: quant.Matrix, head: u64) -> eng_gpu.Matrix needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let from = m.bytes()
+    let wide = from.len() / m.outputs()
+    let bytes: Vec<u8> = Vec.with_capacity(from.len())
+    for r in 0..m.outputs() {
+        let at = (r / head * head + mate(r % head, head)) * wide
+        bytes.append_copy(from[at..at + wide].to_vec())
+    }
+    eng_gpu.matrix(mut s, bytes, m.kind().to_u64(), m.outputs(), m.inputs())?
+}
+
+priv fn paired_gain(gain: [f32]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..gain.len() { out.push(gain[mate(i, gain.len())]) }
+    out
+}
+
+/// The head size and base every layer of one kind has. Layers without rotation have base zero.
+priv fn turn(m: Model, windowed: bool, p: Plan, mut s: eng_gpu.Session, fast: bool) -> Turn needs { std.Unsafe, eng_gpu.Driver } fails { Error, eng_gpu.Error } {
+    let head: u64 = 0
+    let base: f32 = 0.0
+    for l in m.layers {
+        if l.windowed != windowed { continue }
+        if head != 0 && (l.head != head || l.rope_base != base) { fail .Config }
+        head = l.head
+        base = l.rope_base
+    }
+    Turn { head, base, factors: if windowed { [] } else { m.factors.clone() }, table: s.alloc_f32(p.batch * p.head)?, flash: if fast { new_flash(mut s, head)? } else { .None } }
+}
+
+/// Copies the weights to the session and reserves the keys, values and working buffers.
+pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, batch: u64, fast: bool = false) -> Gpu
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let need = m.gpu_bytes(context, batch)?
+    if need > s.capacity() - s.used() { fail eng_gpu.Error { message: "Gemma 4 needs $need bytes of the session" } }
+    let p = m.plan(context, batch)?
+    let c = m.config
+    let gemma = c.kind == .Gemma
+    let turned: Vec<(eng_gpu.Matrix, eng_gpu.Matrix)> = []
+    if gemma { for l in m.layers { turned.push((paired(mut s, l.q, l.head)?, paired(mut s, l.k, l.head)?)) } }
+    let loan_start = s.used()
+    let layers: Vec<GpuLayer> = []
+    for l in m.layers {
+        let (q, k) = if gemma { turned[layers.len()] } else { (to_card(mut s, l.q)?, to_card(mut s, l.k)?) }
+        let v = if l.v is .Some(slot) { m.values[slot] } else { l.k }
+        layers.push(GpuLayer {
+            windowed: l.windowed, head: l.head, kv_heads: l.kv_heads, rotates: l.rope_base > 0.0,
+            attn_norm: floats(mut s, l.attn_norm)?,
+            q, k, v: to_card(mut s, v)?,
+            gate: if l.gate is .Some(slot) { .Some(to_card(mut s, m.values[slot])?) } else { .None },
+            output: to_card(mut s, l.output)?,
+            q_norm: if gemma { floats(mut s, paired_gain(l.q_norm))? } else { floats(mut s, l.q_norm)? },
+            k_norm: if gemma { floats(mut s, paired_gain(l.k_norm))? } else { floats(mut s, l.k_norm)? },
+            attn_post: floats(mut s, l.attn_post)?, ffn_norm: floats(mut s, l.ffn_norm)?,
+            dense_gate: to_card(mut s, l.dense.gate)?, dense_up: to_card(mut s, l.dense.up)?, dense_down: to_card(mut s, l.dense.down)?,
+            experts: l.experts, ffn_post: floats(mut s, l.ffn_post)?, scale: l.scale,
+        })
+    }
+    let experts: Vec<GpuExperts> = []
+    for f in m.experts {
+        let shrink = 1.0f32 / c.embed.to_f32().sqrt()
+        let gain: Vec<f32> = []
+        for v in f.router_scale { gain.push(v * shrink) }
+        experts.push(GpuExperts {
+            router: to_card(mut s, f.router)?, router_gain: floats(mut s, gain)?,
+            gate_up: to_card(mut s, f.gate_up)?, down: padded(mut s, f.down)?, down_scale: floats(mut s, f.down_scale)?,
+            dense_post: floats(mut s, f.dense_post)?, pre: floats(mut s, f.pre)?, post: floats(mut s, f.post)?,
+            used: f.used, width: f.width,
+        })
+    }
+    let embedding = to_card(mut s, m.embedding)?
+    let head = if m.head is .Some(slot) { to_card(mut s, m.values[slot])? } else { embedding }
+    let loan_end = s.used()
+    let keys: Vec<eng_gpu.DevicePtr<f32>> = []
+    let values: Vec<eng_gpu.DevicePtr<f32>> = []
+    for l in m.layers {
+        let room = l.head * l.kv_heads * (if l.windowed { p.local_rows } else { context })
+        keys.push(s.alloc_f32(room)?)
+        values.push(s.alloc_f32(room)?)
+    }
+    let mixing: Option<Mixing> = .None
+    if p.used > 0 {
+        let words = tile_scratch(m, p)
+        mixing = .Some(Mixing {
+            probs: s.alloc_f32(batch * p.count)?, ids: s.alloc_u32(batch * p.used)?,
+            share: s.alloc_f32(batch * p.used)?, scale: s.alloc_f32(batch * p.used)?,
+            tiles: s.alloc_u32(eng_gpu.route_words(batch * p.used, p.count)?)?,
+            y: s.alloc_f32(batch * p.used * c.embed)?,
+            zeros: floats(mut s, Vec.filled(batch * c.embed, 0.0f32))?, out: s.alloc_f32(batch * c.embed)?,
+            scratch: if words > 0 { .Some(s.alloc_f32(words)?) } else { .None },
+        })
+    }
+    let hidden = s.alloc_f32(2 * batch * p.hidden)?
+    Gpu {
+        loan_start, loan_end, fast, config: c, plan: p, pos: 0, tail: 0, pending: false,
+        kernels: Kernels {
+            best: s.core_kernel(c"best_index")?,
+            rms: s.core_kernel(c"rms")?, scale: s.core_kernel(c"scale_values")?, rotate: s.core_kernel(c"rotate")?,
+            scores: s.core_kernel(c"scores")?, score_tile: s.core_kernel(c"score_tile")?, mask: s.core_kernel(c"mask_window")?,
+            softmax: s.core_kernel(c"softmax")?, softmax_warp: s.core_kernel(c"softmax_warp")?, attend: s.core_kernel(c"attend")?,
+            gelu: s.core_kernel(c"gelu_gate")?, combine: s.core_kernel(c"combine")?, cap: s.core_kernel(c"cap_logits")?,
+        },
+        pick: q4moe_gpu.Pick.new(mut s)?,
+        head, embedding,
+        output_norm: floats(mut s, m.output_norm)?,
+        ones: floats(mut s, Vec.filled(std.num.max(c.embed, p.head), 1.0f32))?,
+        layers, keys, values, experts, local: turn(m, true, p, mut s, fast)?, full: turn(m, false, p, mut s, fast)?,
+        ids: s.alloc_u32(std.num.max(batch, 3))?, x: s.alloc_f32(batch * c.embed)?, read: s.alloc_f32(batch * c.embed)?, branch: s.alloc_f32(batch * c.embed)?,
+        q: s.alloc_f32(batch * c.heads * p.head)?, heads: s.alloc_f32(batch * c.heads * p.head)?,
+        scores: s.alloc_f32(p.scratch)?,
+        gate: hidden.slice(0, batch * p.hidden)?, up: hidden.slice(batch * p.hidden, batch * p.hidden)?, hidden,
+        logits: s.alloc_f32(c.vocab)?, mixing,
+    }
+}
+
+pub fn Gpu.len(g: Gpu) -> u64 { g.pos }
+
+/// Bytes of keys and values the sequence holds now.
+pub fn Gpu.state_bytes(g: Gpu) -> u64 {
+    let total: u64 = 0
+    for l in g.layers { total += 8 * l.head * l.kv_heads * (if l.windowed { g.tail } else { g.pos }) }
+    total
+}
+
+/// Starts the sequence over, also after a failed call.
+pub fn Gpu.reset(mut g: Gpu) {
+    g.pos = 0
+    g.tail = 0
+    g.pending = false
+}
+
+/// `reset`, and zeroes everything the sequence left on the card.
+pub fn Gpu.wipe(mut g: Gpu, mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    g.reset()
+    for p in g.keys { s.wipe(p)? }
+    for p in g.values { s.wipe(p)? }
+    s.wipe(g.ids)?
+    for p in [g.x, g.read, g.branch, g.q, g.heads, g.scores, g.gate, g.up, g.logits] { s.wipe(p)? }
+    if g.mixing is .Some(w) {
+        s.wipe(w.ids)?
+        s.wipe(w.tiles)?
+        for p in [w.probs, w.share, w.scale, w.y, w.out] { s.wipe(p)? }
+        if w.scratch is .Some(p) { s.wipe(p)? }
+    }
+    s.wipe_transfers()?
+}
+
+priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
+priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
+
+/// RMS norm of `n` runs of `width` values.
+priv fn Gpu.norm(g: Gpu, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, gain: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, width: u64, eps: f32, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if g.fast && width == g.config.embed && n <= g.plan.batch {
+        return s.fast_rms(x, gain.slice(0,width)?, y, eps, n)?
+    }
+    s.dispatch(g.kernels.rms, [x.arg(), gain.arg(), y.arg(), value(width), real(eps), value(0)], n * 128)?
+}
+
+/// RMS norm of `count` heads in place.
+priv fn Gpu.head_norm(g: Gpu, mut s: eng_gpu.Session, turn: Turn, x: eng_gpu.DevicePtr<f32>, gain: eng_gpu.DevicePtr<f32>, count: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if turn.flash is .Some(f) { return flash_norm(f, mut s, x, gain, g.config.eps, count)? }
+    g.norm(mut s, x, gain, x, turn.head, g.config.eps, count)?
+}
+
+/// `x += y` for op 0, `x *= y` for 1 and `x = silu(x) * y` for 2.
+priv fn Gpu.combine(g: Gpu, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, n: u64, op: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    s.dispatch(g.kernels.combine, [x.arg(), y.arg(), value(n), value(op)], n)?
+}
+
+priv fn Gpu.scaled(g: Gpu, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, n: u64, by: f32)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if by != 1.0 { s.dispatch(g.kernels.scale, [x.arg(), value(n), real(by)], n)? }
+}
+
+priv fn Gpu.product(g: Gpu, mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if g.fast && eng_gpu.supports_fast_rows(m.kind, m.k, n) { s.fast_rows(m, x, y, n)? } else { s.project_matrix(m, x, y, n)? }
+}
+
+priv fn keep(mut s: eng_gpu.Session, mut trace: Trace, name: str, layer: u64, x: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if !trace.on { return }
+    trace.stages.push(Stage { name: "$name-$layer", rows: s.download(x.offset(), n)? })
+}
+
+/// Uploads the cosine and sine of every angle for `n` tokens from the current one.
+priv fn Turn.fill(t: Turn, mut s: eng_gpu.Session, pos: u64, n: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if !(t.base > 0.0) { return }
+    let rows: Vec<f32> = []
+    for i in 0..n * t.head { rows.push(if i % 2 == 0 { 1.0f32 } else { 0.0f32 }) }
+    // Turning (1, 0) by an angle leaves its cosine and sine.
+    for i in 0..n { forward.rope_ggml(mut rows[i * t.head..(i + 1) * t.head], t.head, pos + i, t.base, false, t.factors, 1.0) }
+    s.upload(t.table.offset(), rows)?
+}
+
+/// Makes room for `n` more rows in the windowed layers by moving the ones still in sight to the
+/// front. The buffers hold two windows and a call, so the two ranges never overlap.
+priv fn Gpu.slide(mut g: Gpu, mut s: eng_gpu.Session, n: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if g.tail + n <= g.plan.local_rows { return }
+    let hold = g.config.window - 1
+    for i in 0..g.layers.len() {
+        let l = g.layers.get_view(i) ?? return
+        if !l.windowed || hold == 0 { continue }
+        let kv = l.head * l.kv_heads
+        for rows in [g.keys[i], g.values[i]] { s.decode_rows(0, rows, rows.slice(0, hold * kv)?, g.tail - hold, hold, kv)? }
+    }
+    g.tail = hold
+}
+
+/// From `g.read` to `g.branch`.
+priv fn Gpu.attention(g: Gpu, mut s: eng_gpu.Session, l: GpuLayer, i: u64, n: u64, mut trace: Trace, recording: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    let gemma = c.kind == .Gemma
+    let wide = c.heads * l.head
+    let kv = l.kv_heads * l.head
+    let held = if l.windowed { g.tail } else { g.pos }
+    // For replay, stage K and V together in the unused output until step_store.
+    let k = if recording { g.heads.slice(0, kv)? } else { g.keys[i].slice(held * kv, n * kv)? }
+    let v = if recording { g.heads.slice(kv, kv)? } else { g.values[i].slice(held * kv, n * kv)? }
+    let grouped = false
+    if g.fast && n == 1 {
+        // Muse can keep its attention gate in the unused FFN buffer.
+        if l.gate is .Some(m) {
+            if m.rows <= g.gate.len() {
+                grouped = s.fast_norm_products(g.x,l.attn_norm,g.read,c.eps,[l.q,l.k,l.v,m],[g.q,k,v,g.gate])?
+            }
+        } else {
+            grouped = s.fast_norm_products(g.x,l.attn_norm,g.read,c.eps,[l.q,l.k,l.v],[g.q,k,v])?
+        }
+    }
+    if !grouped {
+        g.norm(mut s, g.x, l.attn_norm, g.read, c.embed, c.eps, n)?
+        g.product(mut s, l.q, g.read, g.q, n)?
+        g.product(mut s, l.k, g.read, k, n)?
+        g.product(mut s, l.v, g.read, v, n)?
+    }
+    keep(mut s, mut trace, "attn_norm", i, g.read, n * c.embed)?
+    let turn = if l.windowed { g.local } else { g.full }
+    g.head_norm(mut s, turn, g.q, l.q_norm, n * c.heads)?
+    g.head_norm(mut s, turn, k, l.k_norm, n * l.kv_heads)?
+    if gemma { g.head_norm(mut s, turn, v, g.ones, n * l.kv_heads)? }
+    if l.rotates {
+        s.dispatch(g.kernels.rotate, [g.q.arg(), k.arg(), turn.table.arg(), value(l.head), value(wide), value(kv), value(n)], n * (wide + kv) / 2)?
+    }
+    let done: u64 = 0
+    if recording {
+        let .Some(f) = turn.flash else { fail eng_gpu.Error { message: "missing replay attention" } }
+        step_attention(g, mut s, f, l, i, g.damping(l))?
+        done = 1
+    } else if turn.flash is .Some(f) && g.flashed(mut s, f, l, i, held, n)? { done = n }
+    while done < n {
+        let some = std.num.min(SLICE, n - done)
+        g.weigh(mut s, l, i, held + done, done, some)?
+        done += some
+    }
+    if gemma { keep(mut s, mut trace, "kqv_out", i, g.heads, n * wide)? }
+    if l.gate is .Some(m) {
+        if !grouped { g.product(mut s, m, g.read, g.q, n)? }
+        let gate = if grouped { g.gate } else { g.q }
+        g.pick.weighted(mut s, gate, g.heads, gate, gate, g.heads, 1, 0, n * wide)?
+    }
+    g.product(mut s, l.output, g.heads, g.branch, n)?
+}
+
+/// The first row of keys a token after `held` others can see.
+priv fn Gpu.sight(g: Gpu, l: GpuLayer, held: u64) -> u64 {
+    if l.windowed && held > g.config.window - 1 { held - (g.config.window - 1) } else { 0 }
+}
+
+/// Muse divides its scores by the root of the head size; Gemma does not.
+priv fn Gpu.damping(g: Gpu, l: GpuLayer) -> f32 {
+    if g.config.kind == .Gemma { 1.0f32 } else { 1.0f32 / l.head.to_f32().sqrt() }
+}
+
+/// `weigh` for the whole call with the fast kernels, or false if they do not take it.
+priv fn Gpu.flashed(g: Gpu, mut s: eng_gpu.Session, f: Flash, l: GpuLayer, i: u64, held: u64, n: u64) -> bool
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let kv = l.kv_heads * l.head
+    let first = g.sight(l, held)
+    let seen = held + n - first
+    let window = if l.windowed { g.config.window } else { g.plan.context }
+    flash_attend(f, mut s, g.q, g.keys[i].slice(first * kv, seen * kv)?, g.values[i].slice(first * kv, seen * kv)?, g.heads, g.scores,
+        g.config.heads, l.kv_heads, seen, n, window, g.damping(l))?
+}
+
+/// The weighted values of `n` queries from row `at` of `g.q`, in the same rows of `g.heads`, with
+/// `held` rows of keys before them.
+priv fn Gpu.weigh(g: Gpu, mut s: eng_gpu.Session, l: GpuLayer, i: u64, held: u64, at: u64, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    let wide = c.heads * l.head
+    let kv = l.kv_heads * l.head
+    let q = g.q.slice(at * wide, n * wide)?
+    let out = g.heads.slice(at * wide, n * wide)?
+    // Rows none of these tokens can see are not scored at all.
+    let first = g.sight(l, held)
+    let seen = held + n - first
+    let keys = g.keys[i].slice(first * kv, seen * kv)?
+    let values = g.values[i].slice(first * kv, seen * kv)?
+    let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), g.scores.arg(), value(c.heads), value(l.head), value(l.kv_heads), value(seen), value(n), real(g.damping(l))]
+    if n >= 32 && l.head % 32 == 0 {
+        s.dispatch(g.kernels.score_tile, args, c.heads * ((n + 31) / 32) * ((seen + 31) / 32) * 128)?
+    } else {
+        s.dispatch(g.kernels.scores, args, n * c.heads * seen * 32)?
+    }
+    if l.windowed && seen > c.window {
+        s.dispatch(g.kernels.mask, [g.scores.arg(), value(c.heads), value(seen), value(n), value(c.window), value(0)], n * c.heads * seen)?
+    }
+    let rows: Vec<eng_gpu.Arg> = [g.scores.arg(), value(c.heads), value(seen), value(n)]
+    if seen >= 64 { s.dispatch(g.kernels.softmax_warp, rows, n * c.heads * 32)? } else { s.dispatch(g.kernels.softmax, rows, n * c.heads)? }
+    s.dispatch(g.kernels.attend, [g.scores.arg(), values.arg(), out.arg(), value(c.heads), value(l.head), value(l.kv_heads), value(seen), value(n)], n * wide)?
+}
+
+/// The experts' share for `g.x`, left in `w.out`.
+priv fn Gpu.mixture(g: Gpu, mut s: eng_gpu.Session, f: GpuExperts, w: Mixing, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let e = g.config.embed
+    let count = f.router.rows
+    let runs = n * f.used
+    // Attention has consumed heads. Reuse it for the router so the expert input
+    // stays in read even when the expert projection falls back to exact rows.
+    let paired = g.fast && n == 1 && e == 2816 && g.heads.len() >= e &&
+        s.fast_rms_pair(g.x, f.router_gain, g.heads, f.pre, g.read, g.config.eps)?
+    let router_input = if paired { g.heads } else { g.read }
+    if !paired { g.norm(mut s, g.x, f.router_gain, g.read, e, g.config.eps, n)? }
+    // The experts fill `y` only after the choice.
+    let routed = g.fast && (if n == 1 { s.fast_router(f.router, router_input, w.probs)? } else { g.pick.router(mut s, f.router, g.read, w.probs, w.y, n)? })
+    if !routed {
+        g.product(mut s, f.router, router_input, w.probs, n)?
+    }
+    g.pick.route(mut s, w.probs, w.ids, w.share, count, f.used, n)?
+    let ids = w.ids.slice(0, runs)?
+    s.lookup_rows(0, f.down_scale, ids, w.scale, count, 1)?
+    g.combine(mut s, w.share, w.scale, runs, 1)?
+    if !paired { g.norm(mut s, g.x, f.pre, g.read, e, g.config.eps, n)? }
+    let done = false
+    if g.fast && w.scratch is .Some(p) { done = s.fused_experts(f.gate_up, f.down, g.read, ids, count, f.used, g.hidden, w.y, p)? }
+    if !done { g.exact_experts(mut s, f, w, ids)? }
+    g.pick.weighted(mut s, w.y, w.zeros, w.share, w.zeros, w.out, e, f.used, n)?
+}
+
+/// Every chosen expert's output for `g.read`, in the order of `ids`, left in `w.y`.
+priv fn Gpu.exact_experts(g: Gpu, mut s: eng_gpu.Session, f: GpuExperts, w: Mixing, ids: eng_gpu.DevicePtr<u32>)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let e = g.config.embed
+    let runs = ids.len()
+    let routes = s.route_tiles(ids, f.router.rows, f.used, w.tiles)?
+    s.batched_rows(f.gate_up, g.read, g.gate, 0, f.width, runs, 0, 0, .Some(routes.clone()))?
+    s.batched_rows(f.gate_up, g.read, g.up, f.width, f.width, runs, 0, 0, .Some(routes.clone()))?
+    s.dispatch(g.kernels.gelu, [g.gate.arg(), g.up.arg(), value(runs * f.width)], runs * f.width)?
+    s.batched_rows(f.down, g.gate, w.y, 0, e, runs, 0, 0, .Some(routes.per_route()))?
+}
+
+/// Logits of the token whose residual is row `at` of `g.x`.
+priv fn gpu_score(g: Gpu, mut s: eng_gpu.Session, at: u64) -> Vec<f32> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    project_logits(g, mut s, at)?
+    s.download(g.logits.offset(), g.config.vocab)?
+}
+
+priv fn project_logits(g: Gpu, mut s: eng_gpu.Session, at: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = g.config
+    g.norm(mut s, g.x.slice(at * c.embed, c.embed)?, g.output_norm, g.read, c.embed, c.eps, 1)?
+    g.product(mut s, g.head, g.read, g.logits, 1)?
+    g.scaled(mut s, g.logits, c.vocab, c.logit_scale)?
+    if c.softcap > 0.0 {
+        // Scaling first rounds as the processor does; the kernel's own cap divides.
+        g.scaled(mut s, g.logits, c.vocab, 1.0f32 / c.softcap)?
+        s.dispatch(g.kernels.cap, [g.logits.arg(), value(c.vocab), real(1.0)], c.vocab)?
+        g.scaled(mut s, g.logits, c.vocab, c.softcap)?
+    }
+}
+
+/// Leave the normalized branch available for the optional stage trace.
+priv fn Gpu.residual(g: Gpu, mut s: eng_gpu.Session, gain: eng_gpu.DevicePtr<f32>, eps: f32, n: u64, scale: f32)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let width = g.config.embed
+    if g.fast && n == 1 && s.fast_post_norm(g.x, g.branch, gain.slice(0,width)?, eps, scale)? { return }
+    g.norm(mut s, g.branch, gain, g.branch, width, eps, n)?
+    g.combine(mut s, g.x, g.branch, n * width, 0)?
+    g.scaled(mut s, g.x, n * width, scale)?
+}
+
+/// Leaves every token's last residual in `g.x`.
+priv fn gpu_pass(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], mut trace: Trace)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    prepare_step(mut g, mut s, tokens, false)?
+    let n = tokens.len()
+    gpu_layers(g, mut s, n, mut trace, false)?
+    g.pos += n
+    g.tail += n
+    g.pending = false
+}
+
+priv fn prepare_step(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], replay: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let c = g.config
+    let n = tokens.len()
+    if n == 0 || n > g.plan.batch || n > g.plan.context - g.pos { fail .Context }
+    for id in tokens { if id.to_u64() >= c.vocab { fail .InvalidToken { id } } }
+    if g.pending || !s.owns(g.ids) { fail .Config }
+    // A failed launch can leave only some layers advanced, so nothing more is taken until a reset.
+    g.pending = true
+    g.slide(mut s, n)?
+    if replay {
+        s.upload_u32(g.ids.offset(), [tokens[0], g.pos.to_u32(), g.tail.to_u32()])?
+    } else {
+        s.upload_u32(g.ids.offset(), tokens)?
+    }
+    g.local.fill(mut s, g.pos, n)?
+    g.full.fill(mut s, g.pos, n)?
+}
+
+priv fn gpu_layers(g: Gpu, mut s: eng_gpu.Session, n: u64, mut trace: Trace, recording: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let c = g.config
+    let e = c.embed
+    let ids = g.ids.slice(0, n)?
+    s.lookup_rows(g.embedding.kind, g.embedding.data, ids, g.x, g.embedding.rows, g.embedding.k)?
+    let gemma = c.kind == .Gemma
+    if gemma { g.scaled(mut s, g.x, n * e, e.to_f32().sqrt())? } else { g.norm(mut s, g.x, g.ones, g.x, e, c.eps, n)? }
+    let post_eps: f32 = if gemma { c.eps } else { 0.00000001 }
+    for i in 0..g.layers.len() {
+        let l = g.layers.get_view(i) ?? fail .Config
+        g.attention(mut s, l, i, n, mut trace, recording)?
+        g.residual(mut s, l.attn_post, post_eps, n, 1.0)?
+        keep(mut s, mut trace, "attn_post_norm", i, g.branch, n * e)?
+        let hidden = n * l.dense_gate.rows
+        let paired = gemma && g.fast && n == 1 &&
+            s.fast_norm_products(g.x,l.ffn_norm,g.read,c.eps,[l.dense_gate,l.dense_up],[g.gate,g.up])?
+        if !paired {
+            g.norm(mut s, g.x, l.ffn_norm, g.read, e, c.eps, n)?
+            if gemma || !g.fast || n != 1 || !s.fast_swiglu(l.dense_gate, l.dense_up, g.read, g.gate)? {
+                g.product(mut s, l.dense_gate, g.read, g.gate, n)?
+                g.product(mut s, l.dense_up, g.read, g.up, n)?
+                if !gemma { g.combine(mut s, g.gate, g.up, hidden, 2)? }
+            }
+        }
+        if gemma { s.dispatch(g.kernels.gelu, [g.gate.arg(), g.up.arg(), value(hidden)], hidden)? }
+        keep(mut s, mut trace, if gemma { "ffn_geglu" } else { "ffn_swiglu" }, i, g.gate, hidden)?
+        g.product(mut s, l.dense_down, g.gate, g.branch, n)?
+        if l.experts is .Some(slot) {
+            let f = g.experts.get_view(slot) ?? fail .Config
+            let .Some(w) = g.mixing else { fail .Config }
+            g.norm(mut s, g.branch, f.dense_post, g.branch, e, c.eps, n)?
+            keep(mut s, mut trace, "ffn_mlp", i, g.branch, n * e)?
+            g.mixture(mut s, f, w, n)?
+            g.norm(mut s, w.out, f.post, w.out, e, c.eps, n)?
+            keep(mut s, mut trace, "ffn_moe", i, w.out, n * e)?
+            g.combine(mut s, g.branch, w.out, n * e, 0)?
+        }
+        g.residual(mut s, l.ffn_post, post_eps, n, l.scale)?
+        keep(mut s, mut trace, "ffn_post_norm", i, g.branch, n * e)?
+        keep(mut s, mut trace, "l_out", i, g.x, n * e)?
+    }
+}
+
+/// Appends up to `batch` tokens and returns the logits after the last one.
+pub fn Gpu.eval(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32]) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    gpu_project(mut g, mut s, tokens)?
+    errdefer { g.pending = true }
+    s.download(g.logits.offset(), g.config.vocab)?
+}
+
+/// Leaves the final logits on the device for the caller.
+priv fn gpu_project(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32])
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    if tokens.len() == 1 && g.fast && g.step_key is .Some(key) && s.has_step(key) && same_grid(g) {
+        prepare_step(mut g, mut s, tokens, true)?
+        s.launch_step(key)?
+        g.pos += 1
+        g.tail += 1
+        g.pending = false
+        return
+    }
+    let none = Trace { on: false, stages: [] }
+    gpu_pass(mut g, mut s, tokens, mut none)?
+    errdefer { g.pending = true }
+    project_logits(g, mut s, tokens.len() - 1)?
+    // Warm each lazy kernel on an ordinary step before entering capture.
+    // A clean refusal stays eager. Rebuild after another model took the slot.
+    if tokens.len() == 1 && g.fast && (!g.warm_step || g.step_key.is_some()) {
+        g.warm_step = true
+        g.step_key = record_step(g, mut s)?
+        g.recorded_rows = g.pos
+    }
+}
+
+/// Attention has finished with its score buffer. Use its first words for
+/// block winners, then put the winning id in the consumed input slot.
+priv fn best_token(mut s: eng_gpu.Session, best: eng_gpu.Kernel, logits: eng_gpu.DevicePtr<f32>,
+    scratch: eng_gpu.DevicePtr<f32>, ids: eng_gpu.DevicePtr<u32>) -> u32
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let blocks = std.num.min(128u64, scratch.len())
+    s.dispatch(best, [logits.arg(), value(logits.len()), scratch.arg(), value(0)], blocks * 128)?
+    s.dispatch(best, [logits.arg(), value(blocks), ids.arg(), scratch.arg()], 128)?
+    s.download_u32(ids.offset(), 1)?[0]
+}
+
+/// Append one token and return the lowest id with the largest final logit.
+/// Scaling and the soft cap can introduce ties, so both precede the reduction.
+pub fn Gpu.greedy(mut g: Gpu, mut s: eng_gpu.Session, token: u32) -> u32
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    gpu_project(mut g, mut s, [token])?
+    errdefer { g.pending = true }
+    best_token(mut s, g.kernels.best, g.logits, g.scores, g.ids)?
+}
+
+/// Project once, using the same replay and soft cap as a full step. The
+/// final norm buffer and attention scratch are free once the head has run.
+pub fn Gpu.ranked(mut g: Gpu, mut s: eng_gpu.Session, token: u32, k: u64) -> forward.Prediction
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    if !eng_gpu.supports_top_k(g.logits.len(), k, g.scores.len(), g.read.len()) {
+        return .Row(g.eval(mut s, [token])?)
+    }
+    if g.ranking.is_none() { g.ranking = .Some(eng_gpu.TopK.new(mut s)?) }
+    gpu_project(mut g, mut s, [token])?
+    errdefer { g.pending = true }
+    let .Some(ranking) = g.ranking else { fail .Config }
+    if ranking.select(mut s, g.logits, k, g.scores, g.read)? is .Some(c) { return .Top(move c) }
+    .Row(s.download(g.logits.offset(), g.config.vocab)?)
+}
+
+test "greedy card ties agree with the host across blocks and strides" {
+    provide { std.sys.SystemEnv, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(2 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let best = s.core_kernel(c"best_index")?
+        let scratch = s.alloc_f32(128)?
+        let ids = s.alloc_u32(1)?
+        let logits = s.alloc_f32(262144)?
+        for n in [257u64, 202048, 262144] {
+            let row = Vec.filled(n, -3.0f32)
+            row[1] = std.f32.NAN
+            for i in [n - 1, n / 2, 128, 127, 0] {
+                row[i] = -1.0
+                s.upload(logits.offset(), row)?
+                for blocks in [3u64, 128] {
+                    assert best_token(mut s, best, logits.slice(0, n)?, scratch.slice(0, blocks)?, ids)? == forward.greedy(row)
+                }
+            }
+        }
+    }
+}

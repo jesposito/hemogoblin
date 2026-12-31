@@ -1,0 +1,16 @@
+/// Text decoder for Inkling 2, with or without its repeated middle layers.
+Package {
+    name: "inkling"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "forward" }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "q4moe_gpu", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Stdio, .Env, .Fs]
+}

@@ -42,7 +42,7 @@ priv fn timing(mut s: eng_gpu.Session)
         for i in 0..n { tokens[i] = (17 * i + 317).to_u32() }
         apply(mut s, w, layer, mut state, tokens, x)?
         let expected = s.download(w.emb.offset(), n * 2048)?
-        select_rows(mut s, w, .Resident { matrix: resident }, state.ids, 128)?
+        select_rows(mut s, w, .Resident { matrix: resident }, state.ids, 128, mut state.hints)?
         assert s.download(w.emb.offset(), n * 2048)? == expected
         let read: Vec<u64> = []
         let upload: Vec<u64> = []
@@ -79,5 +79,49 @@ test "synthetic warm host table and BF16 projection timings" {
         let s = eng_gpu.new_session(64 * 1024 * 1024)?
         defer { assert (try s.close()) is .Ok(_) }
         timing(mut s)?
+    }
+}
+
+test "PLE BF16 tiles preserve guards and track exact outputs at 512 tokens" {
+    provide { std.sys.Host, eng_gpu.Driver, std.Unsafe } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires a GPU slot"); return }
+        let s = eng_gpu.new_session(96*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let seed = 891709u64
+        let data: Vec<f32> = Vec.with_capacity(512*2048)
+        for _ in 0..512*2048 {
+            seed = seed*48271 % 2147483647
+            data.push((seed%91343).to_f32()/45671.0f32-1.0f32)
+        }
+        let x = vector(mut s,data)?
+        let buf = s.alloc_f32(512*8192+2)?
+        let st = State.new(mut s,2048)?
+        for rows in [8192u64,2048] {
+            let n = rows*512
+            let m = projection(mut s,rows)?
+            let out = buf.slice(1,n)?
+            s.upload(buf.offset(),[-22.0f32])?
+            s.upload(buf.offset()+4*(n+1),[-22.0f32])?
+            project(mut s,mut st,m,x,out,512,false)?
+            let expected = s.download(out.offset(),n)?
+            project(mut s,mut st,m,x,out,512,true)?
+            let got = s.download(out.offset(),n)?
+            assert st.tile.is_some()
+            assert s.download(buf.offset(),1)?[0] == -22.0f32
+            assert s.download(buf.offset()+4*(n+1),1)?[0] == -22.0f32
+            let sum = 0.0f64
+            let error = 0.0f64
+            for i in 0..n {
+                let e = (got[i]-expected[i]).to_f64()
+                error += e*e
+                sum += expected[i].to_f64()*expected[i].to_f64()
+            }
+            assert sum > 0.0 && error < sum * 0.000009f64
+            assert (try project(mut s,mut st,m,x,out.slice(0,n-1)?,512,true)).is_err()
+            project(mut s,mut st,m,x,out,1,true)?
+            let step = s.download(out.offset(),rows)?
+            s.project_matrix(m,x,out,1)?
+            assert step == s.download(out.offset(),rows)?
+        }
     }
 }

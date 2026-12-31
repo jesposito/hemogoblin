@@ -1,0 +1,135 @@
+namespace eng_gpu
+
+/// Two blocking streams preserve order with inference on stream zero.
+/// Separate directions can run concurrently. Both drain before return.
+@derive(Copy)
+priv struct Duplex {
+    up: u64 = 0, down: u64 = 0, upload: u64 = 0, download: u64 = 0,
+    sync: u64 = 0, destroy: u64 = 0,
+}
+
+priv fn close_duplex(d: Duplex, mut errors: str) needs { Driver, std.Unsafe } {
+    release_one(d.destroy,d.up,"destroy upload stream",mut errors)
+    release_one(d.destroy,d.down,"destroy download stream",mut errors)
+}
+
+priv fn open_duplex(lib: u64) -> Duplex needs { Driver, std.Unsafe } fails { Error } {
+    let create = required(lib,c"cuStreamCreate")?
+    let d = Duplex {
+        upload: required(lib,c"cuMemcpyHtoDAsync_v2")?,
+        download: required(lib,c"cuMemcpyDtoHAsync_v2")?,
+        sync: required(lib,c"cuStreamSynchronize")?,
+        destroy: required(lib,c"cuStreamDestroy_v2")?,
+    }
+    errdefer { let ignored = ""; close_duplex(d,mut ignored) }
+    check_status("create upload stream",Driver.stream_create(create,mut d.up,0))?
+    check_status("create download stream",Driver.stream_create(create,mut d.down,0))?
+    d
+}
+
+priv fn contains_host(t: HostTier, at: u64, bytes: u64) -> bool {
+    if host_contains(t.root,at,bytes) { return true }
+    for piece in t.pieces {
+        if host_contains(piece,at,bytes) { return true }
+    }
+    false
+}
+
+/// Copy into one piece of a live tier. The caller owns the host slot and
+/// must exclude readers and writers while filling it.
+pub fn Session.write_host(mut s: Session, root: HostRegion, at: u64, bytes: [u8])
+    needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    let i = host_index(s.owner.tiers,root)?
+    if s.owner.tiers[i].wait != 0 { fail Error { message: "sync before reusing a host tier" } }
+    if !contains_host(s.owner.tiers[i],at,bytes.len()) { fail Error { message: "invalid host destination" } }
+    let _ = Driver.stage(at,bytes,bytes.len())
+}
+
+priv fn victim_index(b: ExpertBook) -> Option<u64> {
+    let best = b.held.len()
+    for i in 0..b.held.len() {
+        if b.held[i] == MISS || b.pending[i] != MISS || b.stamp[i] == b.clock { continue }
+        if best == b.held.len() || b.stamp[i] < b.stamp[best] { best = i }
+    }
+    if best == b.held.len() { .None } else { .Some(best) }
+}
+
+/// Oldest occupied slot outside the current touch set. Skips the spare.
+pub fn ExpertPool.victim(p: ExpertPool) -> Option<u64> { victim_index(p.book) }
+
+priv fn check_exchange(t: HostTier, out: [u64], from: [u64], sizes: [u64]) fails { Error } {
+    if out.len() != 3 || from.len() != 3 || sizes.len() != 3 { fail Error { message: "expected up, down and gate addresses" } }
+    for i in 0..3 {
+        if sizes[i] == 0 {
+            if out[i] != 0 || from[i] != 0 { fail Error { message: "unexpected gate addresses" } }
+        } else if !contains_host(t,out[i],sizes[i]) || !contains_host(t,from[i],sizes[i]) {
+            fail Error { message: "exchange outside host tier" }
+        }
+    }
+    for i in 0..3 {
+        if sizes[i] == 0 { continue }
+        for j in 0..3 {
+            if sizes[j] == 0 { continue }
+            if overlaps(out[i],sizes[i],from[j],sizes[j]) ||
+                (i < j && (overlaps(out[i],sizes[i],out[j],sizes[j]) || overlaps(from[i],sizes[i],from[j],sizes[j]))) {
+                fail Error { message: "overlapping host exchange ranges" }
+            }
+        }
+    }
+}
+
+/// The caller supplies an empty device slot and unused host destinations.
+/// Addresses are in up, down, gate order, with zero for an absent gate.
+/// On success the leaving slot and input host ranges become the new spares.
+/// On error only the contents of the two original spares are unspecified.
+pub fn ExpertPool.exchange(mut p: ExpertPool, mut s: Session, spare: u64, leaving: u64, entering: u64,
+    root: HostRegion, out: [u64], from: [u64]) needs { Driver, std.Unsafe } fails { Error } {
+    exchange_one(mut p,mut s,spare,leaving,entering,root,out,from,0)?
+}
+
+priv fn exchange_one(mut p: ExpertPool, mut s: Session, spare: u64, leaving: u64, entering: u64,
+    root: HostRegion, out: [u64], from: [u64], fault: u64) needs { Driver, std.Unsafe } fails { Error } {
+    check_pool(p,s)?
+    validate_slot(p.book,spare,entering)?
+    if p.held(spare).is_some() || p.held(leaving).is_none() || p.book.pending[leaving] != MISS ||
+        p.book.stamp[leaving] == p.book.clock { fail Error { message: "invalid spare or protected exchange victim" } }
+    let i = host_index(s.owner.tiers,root)?
+    let (a,b) = p.strides()
+    let g = if p.gate is .Some(m) { m.data.len() / p.slots } else { 0u64 }
+    let sizes = [a,b,g]
+    check_exchange(s.owner.tiers[i],out,from,sizes)?
+    let base = [p.up.data.offset(),p.down.data.offset(),if p.gate is .Some(m) { m.data.offset() } else { 0u64 }]
+    let count: u64 = if g == 0 { 2 } else { 3 }
+    enter(s)?
+    let start = if s.profiling { std.perf.now_ns() } else { 0 }
+    let result = try {
+        if s.owner.duplex.up == 0 { s.owner.duplex = open_duplex(s.lib)? }
+        let d = s.owner.duplex
+        errdefer {
+            let _ = Driver.release(d.sync,d.up)
+            let _ = Driver.release(d.sync,d.down)
+        }
+        for j in 0..count {
+            let n = sizes[j]
+            let src = address(s,base[j]+leaving*n,n,1)?
+            let dst = address(s,base[j]+spare*n,n,1)?
+            check_status("exchange download",Driver.async_copy(d.download,out[j],src,n,d.down))?
+            if fault == 1 { fail Error { message: "interrupted exchange download" } }
+            check_status("exchange upload",Driver.async_copy(d.upload,dst,from[j],n,d.up))?
+            if fault == 2 { fail Error { message: "interrupted exchange upload" } }
+        }
+        check_status("finish exchange upload",Driver.release(d.sync,d.up))?
+        check_status("finish exchange download",Driver.release(d.sync,d.down))?
+    }
+    leave(s,move result)?
+    clear_slot(mut p.book,leaving,MISS)
+    record_slot(mut p.book,spare,entering)
+    p.dirty = true
+    s.counts.syncs += 2
+    s.counts.uploads += count
+    s.counts.downloads += count
+    s.counts.fetches += 1
+    s.counts.bytes += a+b+g
+    if s.profiling { s.counts.device_ns += std.perf.now_ns()-start }
+}

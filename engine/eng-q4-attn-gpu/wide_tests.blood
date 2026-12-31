@@ -1,0 +1,106 @@
+namespace q4_attn_gpu
+
+test "wide selection stages only complete indexed projection pieces" {
+    let c = attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let ic = attention.Indexer { heads: 4, head_size: 128, top_k: 2048 }
+    for cap in [4096u64, 65536u64] {
+        let small = cache_bytes(c, .Some(ic), cap, 18, 1, 64, true)
+        let wide = cache_bytes(c, .Some(ic), cap, 18, 1, 64, true, 512)
+        // Q with gate, normalized Q, attended, K, index Q, V and index K.
+        assert wide - small == 4 * (512 - 64) * (4 * 4096 + 3 * 512 + 128)
+        assert cache_bytes(c, .Some(ic), cap, 18, 1, 64, false, 512) ==
+            cache_bytes(c, .Some(ic), cap, 18, 1, 64, false)
+        assert cache_bytes(c, .None, cap, 18, 1, 64, true, 512) ==
+            cache_bytes(c, .None, cap, 18, 1, 64, true)
+    }
+    assert staged_rows(64, 512, 512, false) == 64
+    assert staged_rows(64, 512, 512, true) == 512
+    assert staged_rows(64, 512, 3, true) == 3
+    assert staged_rows(64, 512, 509, true) == 448
+    assert staged_rows(64, 512, 61, true) == 61
+    assert staged_rows(64, 256, 505, true) == 256
+}
+
+test "only aligned fast half batches can select the first 512 whole pools" {
+    let ic = attention.Indexer { heads: 4, head_size: 128, top_k: 2048 }
+    assert selection_start(ic, true, true, 8192, 64, 2048, 512) == 2048
+    assert selection_start(ic, true, true, 65536, 64, 1984, 128) == 2048
+    assert selection_start(ic, true, true, 8192, 64, 2048, 64) == 2048
+    assert selection_start(ic, false, true, 8192, 64, 2048, 512) == 2051
+    assert selection_start(ic, true, false, 8192, 64, 2048, 512) == 2051
+    assert selection_start(ic, true, true, 8192, 32, 2048, 512) == 2051
+    assert selection_start(ic, true, true, 8192, 64, 2040, 512) == 2051
+    assert selection_start(ic, true, true, 8192, 64, 2048, 505) == 2051
+    assert selection_start(ic, true, true, 8192, 64, 2048, 1) == 2051
+    assert selection_start(ic, true, true, 8191, 64, 2048, 512) == 2051
+    let other = attention.Indexer { heads: 4, head_size: 128, top_k: 1024 }
+    assert selection_start(other, true, true, 8192, 64, 1024, 512) == 1027
+}
+
+// Compare separate pieces with combined selection across the boundary and short tail.
+priv fn check_prompt_rows(mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256, rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let ic = attention.Indexer { heads: 4, head_size: 128, top_k: 2048 }
+    let cache = Cache.new(mut s, c, .Some(ic), 18432, 1, 1, 64, true, 512)?
+    assert s.used() <= cache_bytes(c, .Some(ic), 18432, 1, 1, 64, true, 512)
+    assert piece_rows(cache, 0, 512, true) == 512
+    assert piece_rows(cache, 2048, 512, true) == 512
+    assert piece_rows(cache, 2048, 512, false) == 64
+    assert piece_rows(cache, 2048, 61, true) == 61
+    assert piece_rows(cache, 2560, 512, true) == 512
+    assert piece_rows(cache, 2561, 512, true) == 64
+    assert piece_rows(cache, 2560, 512, false) == 64
+    assert cache.prompt == 512 && cache.probs.len() == 64 * 16 * 18432
+    let gain = floats(mut s, Vec.filled(256, 1.0f32))?
+    let index_gain = gain.slice(0, 128)?
+    let w = Weights {
+        q: projection_fixture(mut s, 8, 8192, 2048)?,
+        k: projection_fixture(mut s, 8, 512, 2048)?,
+        v: projection_fixture(mut s, 8, 512, 2048)?,
+        output: projection_fixture(mut s, 8, 2048, 4096)?,
+        q_norm: gain, k_norm: gain,
+        indexer: .Some(IndexerWeights {
+            config: ic, q: bf16(mut s, 512, 47)?, k: bf16(mut s, 128, 49)?,
+            q_norm: index_gain, k_norm: index_gain,
+        }),
+    }
+    let rng = std.rand.seeded(15)
+    let rows: Vec<f32> = Vec.with_capacity(512 * 2048)
+    for _ in 0..512 * 2048 { rows.push(rng.range_i32(-96, 96).to_f32() / 128.0f32) }
+    let x = floats(mut s, rows)?
+    let y = s.alloc_f32(x.len())?
+    cache.grouped = .Some(load_grouped(mut s)?)
+    for n in [512u64, 512u64, 512u64, 512u64, 512u64, 512u64, 505u64, 1u64] {
+        let pos = cache.len(0, 0)?
+        cache.prompt = 64
+        if n == 512 {
+            // Hold the projection width fixed while comparing eight tiles
+            // with one launch. The first four calls see every position.
+            let visible = pos < ic.top_k
+            run_piece(cache, mut s, 0u64, w, x, y, pos, n, visible, true, false)?
+            cache.lens[0] += n
+        } else {
+            cache.eval(mut s, 0, 0, w, x, y, n, true)?
+        }
+        let expected = s.download_u32(y.offset(), n * c.embed)?
+        let before = cache.snapshot(mut s, 0)?
+        cache.truncate(0, 0, pos)?
+        cache.prompt = 512
+        s.upload_u32(y.offset(), Vec.filled(y.len(), 0x7fc00000u32))?
+        cache.eval(mut s, 0, 0, w, x, y, n, true)?
+        let got = s.download_u32(y.offset(), n * c.embed)?
+        std.sys.Stdio.eprintln("wide selection pos=$pos rows=$n same bits=${got == expected}")
+        assert expected == got
+        assert before.same(cache.snapshot(mut s, 0)?)
+    }
+}
+
+test "wide selection preserves output bits and the stored prefix across selection and tails" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(224 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        check_prompt_rows(mut s)?
+    }
+}

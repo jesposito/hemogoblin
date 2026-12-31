@@ -107,6 +107,7 @@ priv fn check_packed(mut s: eng_gpu.Session)
     cache.eval(mut s, 0, 0, layer, src.slice(256, 32)?, dst.slice(256, 32)?, 1)?
     let error = difference(s.download(dst.offset(), x.len())?, y)
     let expected = s.download(dst.offset(), x.len())?
+    let baseline = s.download(cache.history.state.offset(), cache.dims.state)?
     cache.reset(0, 0)?
     cache.reserve_verify(mut s, 8)?
     cache.begin_verify(0, 8)?
@@ -114,5 +115,6 @@ priv fn check_packed(mut s: eng_gpu.Session)
     cache.finish_verify(mut s, 3)?
     cache.eval(mut s, 0, 0, layer, src.slice(96, 192)?, dst.slice(96, 192)?, 6)?
     assert expected == s.download(dst.offset(), x.len())?
+    assert baseline == s.download(cache.history.state.offset(), cache.dims.state)?
     std.sys.Stdio.eprintln("Qwen35 mixed Q8_0 and F32 CPU max error $error")
 }

@@ -1,0 +1,225 @@
+/// One token's experts at the real widths, exact against int8: how far apart, and the time of each
+/// launch and of the whole call. Runs with `Q4_ONE_PROFILE=1`.
+namespace q4moe_gpu
+
+priv const ROUNDS: u64 = 512
+priv const INPUTS: u64 = 64
+
+priv fn timed_one(mut s: eng_gpu.Session, w: Work, m: Moe, xs: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, part: u64, what: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = w.shape
+    let times: Vec<f64> = []
+    for trial in 0..6 {
+        s.sync()?
+        let began = std.perf.now_ns()
+        for i in 0..ROUNDS {
+            let x = xs.slice(i % INPUTS * c.d, c.d)?
+            if part == 0 { moe(mut s, w, m, x, out, 1)? }
+            if part == 1 { routed(mut s, w, m, x, 1)? }
+            if part == 2 { picked(mut s, w, 1)? }
+            if part == 3 { hidden(mut s, w, m, x, 1)? }
+            if part == 4 { summed(mut s, w, m, out, 1)? }
+            if part > 4 && w.one is .Some(k) {
+                if part == 5 { one_pack_input(k, mut s, w, x)? }
+                if part == 6 { one_hidden(k, mut s, w, m, c.experts)? }
+                if part == 7 { one_pack_hidden(k, mut s, w)? }
+                if part == 9 { one_picked(k, mut s, w)? }
+                if part == 8 { one_sum(k, mut s, w, m, out)? }
+            }
+        }
+        s.sync()?
+        // The first pays for anything lazy.
+        if trial > 0 { times.push((std.perf.now_ns() - began).to_f64() / ROUNDS.to_f64() / 1000.0) }
+    }
+    let best = times[0]
+    let most = times[0]
+    for t in times {
+        best = std.num.min(best, t)
+        most = std.num.max(most, t)
+    }
+    std.sys.Stdio.eprintln("one token $what: $best us, slowest of five $most us")
+}
+
+priv fn one_calls(mut s: eng_gpu.Session, kind: u64, down_kind: u64) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 8 }
+    let w = Work.new(mut s, c)?
+    let f = Work.new(mut s, c, true)?
+    let seed: u64 = 77
+    let xs = floats(mut s, random_floats(INPUTS * c.d, mut seed))?
+    let out = s.alloc_f32(c.d)?
+    let router = dense(mut s, c.experts, c.d, 12)?
+    let shared_router = dense(mut s, 1, c.d, 33)?
+    let shared = bank(mut s, 8, c.shared_ff, c.d, mut seed)?
+    let shared_down = bank(mut s, 8, c.d, c.shared_ff, mut seed)?
+    let down = bank(mut s, down_kind, c.experts * c.d, c.ff, mut seed)?
+    let gate = bank(mut s, kind, c.experts * c.ff, c.d, mut seed)?
+    let up = bank(mut s, kind, c.experts * c.ff, c.d, mut seed)?
+    let m = Moe { router, shared_router, shared_gate: shared, shared_up: shared, shared_down, gate, up, down }
+    assert f.one.is_some() && one_takes(f, m, xs)
+    timed_one(mut s, w, m, xs, out, 0, "kind $kind down $down_kind exact, whole call")?
+    let names = ["", "router and shared hidden", "top experts", "hidden", "sum"]
+    for part in [1u64, 2u64, 3u64, 4u64] { timed_one(mut s, w, m, xs, out, part, "kind $kind down $down_kind exact, ${names[part]}")? }
+    let what = "kind $kind down $down_kind int8"
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    for i in 0..16 {
+        let x = xs.slice(i * c.d, c.d)?
+        moe(mut s, w, m, x, out, 1)?
+        let want = s.download(out.offset(), c.d)?
+        let ids = s.download_u32(w.ids.offset(), c.used)?
+        let shares = s.download(w.weights.offset(), c.used)?
+        moe(mut s, f, m, x, out, 1)?
+        let got = s.download(out.offset(), c.d)?
+        assert s.download_u32(f.ids.offset(), c.used)? == ids
+        let mine = s.download(f.weights.offset(), c.used)?
+        for j in 0..c.used { assert std.f32.abs(mine[j] - shares[j]) < 1.0e-5f32 }
+        for j in 0..c.d {
+            let d = (got[j] - want[j]).to_f64()
+            off += d * d
+            all += want[j].to_f64() * want[j].to_f64()
+        }
+    }
+    let gap = (off / all).sqrt()
+    std.sys.Stdio.eprintln("one token $what: relative difference from exact $gap")
+    assert gap > 0.0 && gap < 0.03
+    timed_one(mut s, f, m, xs, out, 0, "$what, whole call")?
+    for (part, name) in [(9u64, "top experts"), (5u64, "pack input"), (6u64, "hidden"), (7u64, "pack hidden"), (8u64, "sum")] { timed_one(mut s, f, m, xs, out, part, "$what, $name")? }
+}
+
+priv fn timed_mix(mut s: eng_gpu.Session, w: Work, m: Mixer, xs: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, part: u64, what: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = w.shape
+    let wide = c.streams * c.d
+    let share = 1.0f32 / c.streams.to_f32()
+    let times: Vec<f64> = []
+    for trial in 0..6 {
+        s.sync()?
+        let began = std.perf.now_ns()
+        for i in 0..ROUNDS {
+            let x = xs.slice(i % (INPUTS / c.streams) * wide, wide)?
+            if part == 0 { mix(mut s, w, m, x, out, logits, 1)? }
+            if part == 1 { s.dispatch(w.norm, [x.arg(), m.norm.arg(), w.u.arg(), value(c.d), value(c.streams), value(c.streams), real(EPS)], c.streams * 128)? }
+            if part == 2 { dense_rows(mut s, w.fast, m.down, w.u, w.lo, 1)? }
+            if part == 3 { s.dispatch(w.low, [w.lo.arg(), w.lows.arg(), logits.arg(), value(c.rank), value(c.streams), value(1), real(share)], c.rank + c.streams)? }
+            if part == 4 { dense_rows(mut s, w.fast, m.up, w.lows, w.gates, 1)? }
+            if part == 5 { s.dispatch(w.mean, [w.u.arg(), w.gates.arg(), out.arg(), value(c.d), value(c.streams), value(1), real(share)], c.d)? }
+            if part > 5 && w.one is .Some(k) {
+                if part == 6 { one_normed(k, mut s, c, m, x, w.u, 1)? }
+                if part == 7 { one_lowered(k, mut s, w, m, logits, c.streams)? }
+                if part == 8 { one_raised(k, mut s, w, m, out)? }
+            }
+        }
+        s.sync()?
+        if trial > 0 { times.push((std.perf.now_ns() - began).to_f64() / ROUNDS.to_f64() / 1000.0) }
+    }
+    let best = times[0]
+    let most = times[0]
+    for t in times {
+        best = std.num.min(best, t)
+        most = std.num.max(most, t)
+    }
+    std.sys.Stdio.eprintln("one token mixer, $what: $best us, slowest of five $most us")
+}
+
+priv fn one_mixers(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 8 }
+    let wide = c.streams * c.d
+    let w = Work.new(mut s, c)?
+    let f = Work.new(mut s, c, true)?
+    let seed: u64 = 91
+    let xs = floats(mut s, random_floats(INPUTS * c.d, mut seed))?
+    let m = Mixer { norm: floats(mut s, random_floats(wide, mut seed))?, down: bank(mut s, 8, c.rank + c.streams, wide, mut seed)?, up: bank(mut s, 8, wide, c.rank, mut seed)? }
+    let out = s.alloc_f32(c.d)?
+    let logits = s.alloc_f32(c.streams)?
+    timed_mix(mut s, w, m, xs, out, logits, 0, "exact, whole call")?
+    let steps = ["norm", "down", "low", "up", "mean"]
+    for i in 0..5 { timed_mix(mut s, w, m, xs, out, logits, i + 1, "exact, ${steps[i]}")? }
+    let what = "three launches"
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    for i in 0..INPUTS / c.streams {
+        let x = xs.slice(i * wide, wide)?
+        mix(mut s, w, m, x, out, logits, 1)?
+        let want = s.download(out.offset(), c.d)?
+        for v in s.download(logits.offset(), c.streams)? { want.push(v) }
+        mix(mut s, f, m, x, out, logits, 1)?
+        let got = s.download(out.offset(), c.d)?
+        for v in s.download(logits.offset(), c.streams)? { got.push(v) }
+        for j in 0..want.len() {
+            let d = (got[j] - want[j]).to_f64()
+            off += d * d
+            all += want[j].to_f64() * want[j].to_f64()
+        }
+    }
+    let gap = (off / all).sqrt()
+    std.sys.Stdio.eprintln("one token mixer, $what: relative difference from exact $gap")
+    assert gap > 0.0 && gap < 1.0e-5
+    timed_mix(mut s, f, m, xs, out, logits, 0, "$what, whole call")?
+    for (part, name) in [(6u64, "norm"), (7u64, "down"), (8u64, "up")] { timed_mix(mut s, f, m, xs, out, logits, part, "$what, $name")? }
+}
+
+/// Microseconds of one call, the best of five rounds after one that pays for anything lazy.
+priv fn best_call(mut s: eng_gpu.Session, w: Work, m: Moe, k: Mixer, mixing: bool, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, n: u64) -> f64
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let best = 1.0e12
+    for trial in 0..6 {
+        s.sync()?
+        let began = std.perf.now_ns()
+        for _ in 0..32 {
+            if mixing { mix(mut s, w, k, x, out, logits, n)? } else { moe(mut s, w, m, x, out, n)? }
+        }
+        s.sync()?
+        if trial > 0 { best = std.num.min(best, (std.perf.now_ns() - began).to_f64() / 32000.0) }
+    }
+    best
+}
+
+/// A short follow-up's token counts: the int8 paths against exact, by difference and by time.
+priv fn short_calls(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 64 }
+    let w = Work.new(mut s, c)?
+    let f = Work.new(mut s, c, true)?
+    let seed: u64 = 78
+    let wide = c.streams * c.d
+    let x = floats(mut s, random_floats(c.tokens * wide, mut seed))?
+    let out = s.alloc_f32(c.tokens * c.d)?
+    let logits = s.alloc_f32(c.tokens * c.streams)?
+    let gate = bank(mut s, 23, c.experts * c.ff, c.d, mut seed)?
+    let shared = bank(mut s, 8, c.shared_ff, c.d, mut seed)?
+    let m = Moe { router: dense(mut s, c.experts, c.d, 12)?, shared_router: dense(mut s, 1, c.d, 33)?, shared_gate: shared, shared_up: shared,
+        shared_down: bank(mut s, 8, c.d, c.shared_ff, mut seed)?, gate, up: gate, down: bank(mut s, 12, c.experts * c.d, c.ff, mut seed)? }
+    let norm = floats(mut s, random_floats(wide, mut seed))?
+    let mixer = Mixer { norm, down: bank(mut s, 8, c.rank + c.streams, wide, mut seed)?, up: bank(mut s, 8, wide, c.rank, mut seed)? }
+    for n in [9u64, 21, 40, 63] {
+        assert s.uses_mmq(mixer.up, f.lows, n) && s.supports_fast_experts(m.gate, m.up, m.down, c.experts, c.used, n * c.used)
+        for mixing in [false, true] {
+            let name = if mixing { "mixer" } else { "experts" }
+            if mixing { mix(mut s, w, mixer, x, out, logits, n)? } else { moe(mut s, w, m, x, out, n)? }
+            let want = s.download(out.offset(), n * c.d)?
+            if mixing { mix(mut s, f, mixer, x, out, logits, n)? } else { moe(mut s, f, m, x, out, n)? }
+            let gap = apart(s.download(out.offset(), n * c.d)?, want)
+            let exact = best_call(mut s, w, m, mixer, mixing, x, out, logits, n)?
+            let fast = best_call(mut s, f, m, mixer, mixing, x, out, logits, n)?
+            std.sys.Stdio.eprintln("short call, $name, $n tokens: exact $exact us, fast $fast us, largest difference $gap of the largest value")
+            assert gap > 1.0e-6 && gap < 5.0e-2
+        }
+    }
+}
+
+test "one token's experts with int8 inputs, against exact" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("Q4_ONE_PROFILE") ?? "") != "1" {
+            std.r#test.skip("requires a reserved GPU slot")
+            return
+        }
+        for (kind, down_kind) in [(21u64, 12u64), (23, 12), (23, 13), (12, 13), (13, 14)] {
+            let s = eng_gpu.new_session(1024 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            one_calls(mut s, kind, down_kind)?
+        }
+        let s = eng_gpu.new_session(1536 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        one_mixers(mut s)?
+        short_calls(mut s)?
+    }
+}

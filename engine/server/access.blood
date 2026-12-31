@@ -1,0 +1,92 @@
+namespace server
+
+priv fn read_key(path: Option<str>) -> Vec<u8> needs { std.sys.Fs } fails { Bad } {
+    let .Some(name) = path else { return [] }
+    let raw = try {
+        let fd = std.sys.Fs.open(name, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if st.kind != .File || (st.mode & 63u16) != 0 {
+            fail Bad { message: "--key-file must be a private regular file (mode 0600 or 0400)" }
+        }
+        std.sys.Fs.read_regular_bounded_fd(fd, 4098)?
+    } catch {
+        std.sys.IoError { .. } => fail Bad { message: "cannot read --key-file" },
+        _ => ?,
+    }
+    defer { raw.zeroize() }
+    let bytes = raw.view_of()
+    let n = bytes.len()
+    if n != 0 && bytes[n - 1] == 10 {
+        n -= 1
+        if n != 0 && bytes[n - 1] == 13 { n -= 1 }
+    }
+    if n == 0 || n > 4096 { fail Bad { message: "expected one nonempty bearer token in --key-file" } }
+    for b in bytes[0..n] {
+        if b < 33 || b > 126 { fail Bad { message: "expected one visible ASCII bearer token in --key-file" } }
+    }
+    bytes[0..n].to_vec()
+}
+
+priv fn local_authority(name: str, port: u16) -> bool {
+    name == "127.0.0.1:$port" || name.eq_ignore_ascii_case("localhost:$port") ||
+        (port == 80 && (name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")))
+}
+
+/// Reject a second Authorization header even if the first one was valid.
+priv fn authenticated(req: http.Request, key: [u8]) -> bool {
+    if key.is_empty() { return true }
+    let .Some(token) = req.bearer() else { return false }
+    let headers = req.head.headers
+    let raw = req.rx.view_of()
+    let value = http.header_in(raw, headers, "authorization") catch { std.NotFound {} => return false }
+    let start = value.off.to_u64() + value.len.to_u64()
+    let end = headers.off.to_u64() + headers.len.to_u64()
+    if start > end || end > raw.len() { return false }
+    let rest = std.bytes.Span { off: start.to_u32(), len: (end - start).to_u32() }
+    if (try http.header_in(raw, rest, "authorization")).is_ok() { return false }
+    token.len() <= 4096 && std.crypto.ct_eq(std.bytes.of_str(token), key)
+}
+
+priv fn denied(req: http.Request, port: u16, key: [u8]) -> Option<http.Outcome> {
+    if !authenticated(req, key) {
+        let response = http.Response.json(401u16, refusal("bearer token required", "authentication_error")).with_header("WWW-Authenticate", "Bearer")
+        return .Some(.Reply(move response))
+    }
+    if req.method() == .Post {
+        let raw = req.rx.view_of()
+        if (try http.header_in(raw, req.head.headers, "origin")).is_ok() {
+            return .Some(refuse(403u16, "browser origins are disabled"))
+        }
+        let host = req.header("host") ?? ""
+        if req.head.authority.len != 0 || !local_authority(host, port) {
+            return .Some(refuse(403u16, "expected the local listener address"))
+        }
+    }
+    .None
+}
+
+test "the local authority must match this port exactly" {
+    assert local_authority("LOCALHOST:8244", 8244)
+    assert local_authority("127.0.0.1:8244", 8244)
+    assert !local_authority("localhost", 8244)
+    assert !local_authority("localhost:8243", 8244)
+    assert !local_authority("localhost.invalid:8244", 8244)
+    assert !local_authority("192.0.2.1:8244", 8244)
+}
+
+test "missing, empty and malformed key files fail closed" {
+    provide { std.sys.MemFs } {
+        assert read_key(.None)?.is_empty()
+        assert (try read_key(.Some("absent"))).is_err()
+        for value in ["", "\n", "one two", "one\ntwo", "two\r", "é"] {
+            std.sys.Fs.write("key", std.bytes.of_str(value))?
+            assert (try read_key(.Some("key"))).is_err()
+        }
+        std.sys.Fs.write("key", b"key-valid\r\n")?
+        let key = read_key(.Some("key"))?
+        assert std.crypto.ct_eq(b"key-valid", key)
+        assert !std.crypto.ct_eq(b"key-wrong", key)
+        key.zeroize()
+    }
+}

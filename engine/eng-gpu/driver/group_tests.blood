@@ -11,7 +11,7 @@ priv fn tiny_resident(mut s: Session, c: forward.Config, m: forward.Model, stora
         let weights = dense_parameters(mut arena, m, storage)?
         if s.owner.pinned == 0 {
             let ptr: u64 = 0
-            check_status("alloc test buffer", Driver.alloc(s.api.pin, mut ptr, 4096))?
+            check_status("alloc test buffer", Driver.alloc(s.api.pin, mut ptr, READBACK_BYTES))?
             s.owner.pinned = ptr
             s.owner.unpin = s.api.unpin
         }

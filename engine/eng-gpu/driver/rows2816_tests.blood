@@ -1,0 +1,43 @@
+namespace eng_gpu
+
+test "two gains share a 2816 element RMS without changing any bits" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(8 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let k = 2816u64
+        let x = s.alloc_f32(k)?
+        let a = s.alloc_f32(k)?
+        let b = s.alloc_f32(k)?
+        let left = fenced(mut s, k)?
+        let right = fenced(mut s, k)?
+        let y = left.slice(4, k)?
+        let z = right.slice(4, k)?
+        let eps = 0.000001f32
+        let input = gg_inputs(k)
+        s.upload(x.offset(), input)?
+        s.upload(a.offset(), Vec.filled(k, 1.25f32))?
+        s.upload(b.offset(), Vec.filled(k, -0.375f32))?
+        assert !s.fast_rms_pair(x, a, y, b, z, eps)?
+        s.fast_rms(x, a, y, eps, 1)?
+        s.fast_rms(x, b, z, eps, 1)?
+        let expect_y = s.download(y.offset(), k)?
+        let expect_z = s.download(z.offset(), k)?
+        // This ordinary call loads the same module that serves paired rows.
+        assert s.fast_post_norm(y, z, a, eps, 1.0)?
+        let before = s.stats().launches
+        assert !s.fast_rms_pair(x, a, y, b.slice(0, k-1)?, z, eps)?
+        assert (try s.fast_rms_pair(x, a, y, b, y, eps)).is_err()
+        assert (try s.fast_rms_pair(x, a, y, b, a, eps)).is_err()
+        assert (try s.fast_rms_pair(x, a, x, b, z, eps)).is_err()
+        assert (try s.fast_rms_pair(x.slice(0, k-1)?, a, y, b, z, eps)).is_err()
+        assert s.fast_rms_pair(x, a, y, b, z, eps)?
+        assert s.stats().launches == before + 1
+        assert same_bits(expect_y, s.download(y.offset(), k)?)
+        assert same_bits(expect_z, s.download(z.offset(), k)?)
+        assert fence_holds(mut s, left)? && fence_holds(mut s, right)?
+        s.fast_rms(x, a, x, eps, 1)?
+        assert same_bits(expect_y, s.download(x.offset(), k)?)
+        check_router(mut s, 128, k)?
+    }
+}

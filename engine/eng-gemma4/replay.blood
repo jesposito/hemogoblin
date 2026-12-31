@@ -1,0 +1,70 @@
+namespace gemma4
+
+priv fn part_limit(heads: u64, width: u64, scratch: u64, visible: u64) -> u64 {
+    std.num.min(128, std.num.min((visible + 63) / 64, scratch / (heads * (width + 2))))
+}
+
+priv fn Gpu.visible(g: Gpu, l: GpuLayer) -> u64 {
+    if l.windowed { std.num.min(g.config.window, g.plan.context) } else { g.plan.context }
+}
+
+// Accept exactly the fast one-token attention shapes. The staged KV pair
+// fits in the output because a group shares at least two query heads.
+priv fn Gpu.can_record(g: Gpu) -> bool {
+    if !g.fast || !g.warm_step || g.pending || g.plan.context > std.u32.MAX.to_u64() - 64 { return false }
+    for l in g.layers {
+        let (group, _) = flash_shape(l.head)
+        if l.windowed && g.local.flash.is_none() || !l.windowed && g.full.flash.is_none() { return false }
+        let heads = g.config.heads
+        let visible = g.visible(l)
+        if group < 2 || l.kv_heads == 0 || heads % (l.kv_heads * group) != 0 ||
+            visible > std.u32.MAX.to_u64() / (l.kv_heads * l.head) ||
+            part_limit(heads, l.head, g.scores.len(), visible) == 0 { return false }
+    }
+    true
+}
+
+priv fn step_attention(g: Gpu, mut s: eng_gpu.Session, f: Flash, l: GpuLayer, i: u64, damping: f32)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let cursor = g.ids.slice(if l.windowed { 2 } else { 1 }, 1)?
+    let pairs = l.head * l.kv_heads / 2
+    let heads = g.config.heads
+    let window = g.visible(l)
+    let limit = part_limit(heads, l.head, g.scores.len(), window)
+    let k = g.keys[i]
+    let v = g.values[i]
+    s.dispatch(f.store, [g.heads.arg(), k.arg(), v.arg(), cursor.arg(), value(pairs)], pairs)?
+    let count = step_group(l.head, heads, l.kv_heads, std.num.min(window, g.pos), limit, window, g.scores.len())
+    launch_parts(f, mut s, [g.q.arg(), k.arg(), v.arg(), g.scores.arg(), value(heads), value(l.kv_heads),
+        cursor.arg(), value(window), value(limit), real(damping)], heads, limit, count, true)?
+    s.dispatch(f.cursor_join, [g.scores.arg(), g.heads.arg(), value(heads), cursor.arg(), value(window), value(limit)], heads * 128)?
+}
+
+// The graph grid is fixed. Re-record when a step crosses the grouping
+// threshold in either direction, including after a reset or a rewind.
+priv fn same_grid(g: Gpu) -> bool {
+    let next = g.pos + 1
+    let old = g.recorded_rows
+    use_eight(g.full.head, old) == use_eight(g.full.head, next) &&
+        use_eight(g.local.head, std.num.min(old, g.config.window)) ==
+            use_eight(g.local.head, std.num.min(next, g.config.window))
+}
+
+priv fn Gpu.encode_step(g: Gpu, mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if !g.can_record() || !s.owns(g.ids) { fail eng_gpu.Error { message: "unsupported or stale decode graph" } }
+    let none = Trace { on: false, stages: [] }
+    gpu_layers(g, mut s, 1, mut none, true) catch { _ => fail eng_gpu.Error { message: "recording decoder layers failed" } }
+    project_logits(g, mut s, 0)?
+}
+
+pub fn Gpu.replay_enabled(g: Gpu, s: eng_gpu.Session) -> bool {
+    if g.fast && g.step_key is .Some(key) { return s.has_step(key) }
+    false
+}
+
+priv fn record_step(g: Gpu, mut s: eng_gpu.Session) -> Option<eng_gpu.StepKey>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if !g.can_record() { return .None }
+    s.sync()?
+    s.capture_step(|mut dst: eng_gpu.Session| { try g.encode_step(mut dst) })?
+}

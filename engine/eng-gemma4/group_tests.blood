@@ -1,0 +1,128 @@
+namespace gemma4
+
+test "one word attention groups respect the visible rows and available scratch" {
+    for (d, first) in [(128u64, 1792u64), (512, 2816)] {
+        assert step_group(d, 16, 1, first - 1, 128, 8192, 16 * 128 * (d + 2)) == 2
+        assert step_group(d, 16, 2, first, 128, 8192, 16 * 128 * (d + 2)) == 8
+        assert step_group(d, 16, 4, first, 128, 8192, 16 * 128 * (d + 2)) == 2
+    }
+    assert step_group(256, 16, 8, 8192, 128, 8192, 16 * 128 * 258) == 1
+    let words = 16u64 * (128 * 514 + 2 * 8193)
+    assert step_group(512, 16, 2, 4096, 128, 8193, words - 1) == 2
+    assert step_group(512, 16, 2, 4096, 128, 8193, words) == 8
+}
+
+test "eight heads and pairs produce identical attention partials across long and short prefixes" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        let s = eng_gpu.new_session(320 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let q = floats(mut s, noise(8192, 22))?
+        let k = s.alloc_f32(32768 * 1024)?
+        let v = s.alloc_f32(32768 * 1024)?
+        let ks = noise(2048 * 127, 1)
+        let vs = noise(2048 * 127, 2)
+        let pos = 0u64
+        while pos < k.len() {
+            let n = std.num.min(ks.len(), k.len() - pos)
+            s.upload(k.offset() + pos * 4, ks[0..n])?
+            s.upload(v.offset() + pos * 4, vs[0..n])?
+            pos += n
+        }
+        let tmp = s.alloc_f32(16 * (514 * 128 + 2 * 32768) + 1)?
+        let cursor = s.alloc_u32(1)?
+        for (heads, banks, d) in [(16u64, 1u64, 512u64), (16, 2, 512), (32, 2, 128)] {
+            let f = new_flash(mut s, d)? ?? fail eng_gpu.Error { message: "missing attention kernels" }
+            for seen in [1u64, 65, 1124, 1792, 2816, 4096, 8192, 8193, 16384, 32768, 4097] {
+                let limit = if seen == 4097 { 16u64 } else { 128u64 }
+                let parts = std.num.min(limit, (seen + 63) / 64)
+                let count = heads * parts * (d + 2)
+                let bound = if d == 512 && seen > limit * 64 { count + 2 * heads * seen } else { count }
+                let scale = if d == 128 { 1.0f32 / d.to_f32().sqrt() } else { 1.0f32 }
+                let shift = if seen == 65 { 703u64 } else { 0u64 }
+                let first = shift * banks * d
+                let length = seen * banks * d
+                let a = [q.arg(), k.slice(first, length)?.arg(), v.slice(first, length)?.arg(), tmp.arg(),
+                    value(heads), value(banks), value(seen), value(parts), real(scale)]
+                launch_parts(f, mut s, a, heads, parts, 2, false)?
+                let pairs = s.download(tmp.offset(), count)?
+                s.wipe(tmp)?
+                s.upload(tmp.offset() + bound * 4, [-13.0f32])?
+                s.upload_u32(cursor.offset(), [(seen + shift - 1).to_u32()])?
+                launch_parts(f, mut s, [q.arg(), k.arg(), v.arg(), tmp.arg(), value(heads), value(banks),
+                    cursor.arg(), value(seen), value(limit), real(scale)], heads, limit, 8, true)?
+                assert same_words(pairs, s.download(tmp.offset(), count)?)
+                let guard = s.download(tmp.offset() + bound * 4, 1)?
+                assert guard[0] == -13.0
+            }
+        }
+    }
+}
+
+priv fn fill_prefix(mut g: Gpu, mut s: eng_gpu.Session, ids: [u32])
+    needs { std.Unsafe, eng_gpu.Driver } fails { Error, eng_gpu.Error } {
+    g.reset()
+    let pos = 0u64
+    while pos < ids.len() {
+        let stop = std.num.min(pos + 128, ids.len())
+        let _ = g.eval(mut s, ids[pos..stop])?
+        pos = stop
+    }
+}
+
+priv fn live_kv(g: Gpu, mut s: eng_gpu.Session) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let kv: Vec<f32> = []
+    for i in 0..g.layers.len() {
+        let layer = g.layers.get_view(i) ?? fail eng_gpu.Error { message: "missing layer" }
+        let rows = if layer.windowed { g.tail } else { g.pos }
+        for p in [g.keys[i], g.values[i]] {
+            let words = s.download(p.offset(), rows * layer.head * layer.kv_heads)?
+            for x in words { kv.push(x) }
+        }
+    }
+    move kv
+}
+
+priv fn cross_shape(path: str, at: u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    let s = eng_gpu.new_session(m.gpu_bytes(at + 8, 128)?)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let g = m.upload(mut s, at + 8, 128, true)?
+    let ids: Vec<u32> = []
+    for i in 0..at + 8 { ids.push(((i * 17 + 7) % 256).to_u32()) }
+    let prefix = ids.view_of()[0..at - 3]
+    fill_prefix(mut g, mut s, prefix)?
+    let rows: Vec<Vec<f32>> = []
+    let none = Trace { on: false, stages: [] }
+    for i in at - 3..at + 2 {
+        gpu_pass(mut g, mut s, [ids[i]], mut none)?
+        rows.push(gpu_score(g, mut s, 0)?)
+    }
+    let saved = live_kv(g, mut s)?
+    for _ in 0..2 {
+        fill_prefix(mut g, mut s, prefix)?
+        for i in at - 3..at + 2 {
+            let row = g.eval(mut s, [ids[i]])?
+            assert same_words(row, rows[i - (at - 3)])
+            assert g.replay_enabled(s)
+            if i + 1 == at || i + 1 == at - 2 { assert g.recorded_rows == i + 1 }
+        }
+        assert same_words(saved, live_kv(g, mut s)?)
+    }
+    std.sys.Stdio.eprintln("graph re-recorded at $at in both directions, identical logits and active K/V")
+}
+
+test "replaying through the grouping threshold and resetting matches eager keys values and logits" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        let root = std.sys.Env.var("GEMMA_GROUP_REF") ?? ""
+        if root.is_empty() { std.test.skip("requires GEMMA_GROUP_REF"); return }
+        cross_shape("$root/dense.gguf", 2816)?
+        cross_shape("$root/muse.gguf", 1792)?
+    }
+}

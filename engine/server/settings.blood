@@ -1,0 +1,253 @@
+/// Configuration belongs to the named model, independently of its current GPU region.
+namespace server
+
+@derive(std.Json)
+pub struct Settings {
+    model: str,
+    aliases: Vec<str> = [],
+    nano_slots: Option<u64> = .None,
+    temp: Option<f32> = .None,
+    top_p: Option<f32> = .None,
+    top_k: Option<u64> = .None,
+    min_p: Option<f32> = .None,
+    host_tier_mib: Option<u64> = .None,
+    cache: Option<str> = .None,
+    overflow: Option<str> = .None,
+    lend: bool = true,
+    idle_load: bool = false,
+    idle_order: Option<u32> = .None,
+    fast: bool = false,
+    prefer_loaded: bool = false,
+    draft: bool = false,
+}
+
+@derive(std.Json)
+priv struct Change {
+    nano_slots: Option<u64> = .None,
+    temp: Option<f32> = .None,
+    top_p: Option<f32> = .None,
+    top_k: Option<u64> = .None,
+    min_p: Option<f32> = .None,
+    host_tier_mib: Option<u64> = .None,
+    model: str,
+    cache: Option<str> = .None,
+    overflow: Option<str> = .None,
+    lend: Option<bool> = .None,
+    idle_load: Option<bool> = .None,
+    idle_order: Option<u32> = .None,
+    fast: Option<bool> = .None,
+    prefer_loaded: Option<bool> = .None,
+    draft: Option<bool> = .None,
+}
+
+pub struct Store {
+    path: str,
+    saved: Vec<Settings>,
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Bad } {
+    let saved: Vec<Settings> = []
+    if !path.is_empty() {
+        try {
+            if std.sys.Fs.exists(path)? {
+                let stat = std.sys.Fs.stat(path)?
+                if stat.kind != .File || stat.len > 1048576 { fail Bad { message: "invalid settings file" } }
+                saved = std.json.decode_bytes<Vec<Settings>>(std.sys.Fs.read(path)?)?
+                for i in 0..saved.len() {
+                    if saved[i].model.is_empty() || (saved.view_of()[0..i].any { row => row.model == saved[i].model }) {
+                        fail Bad { message: "empty or duplicate model in settings" }
+                    }
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, .. } => fail Bad { message: "cannot open settings ($kind)" },
+            std.json.Bad { .. } => fail Bad { message: "invalid settings JSON" },
+            _ => ?,
+        }
+    }
+    Store { path: path.clone(), saved }
+}
+
+pub fn Store.settings(store: Store, model: str, initial: [str], fast: bool = false) -> Settings {
+    for row in store.saved { if row.model == model { return row.clone() } }
+    Settings { model: model.clone(), fast, idle_load: initial.any { name => name == model } }
+}
+
+/// Alternative names route requests to the same queue and conversation.
+pub fn Store.routes(store: Store, names: [str]) -> Map<str, u64> fails { Bad } {
+    let routes: Map<str, u64> = Map.new()
+    for i in 0..names.len() {
+        if names[i].is_empty() || routes.contains(names[i]) { fail Bad { message: "empty or duplicate model name" } }
+        routes.insert(names[i].clone(), i)
+        let saved = store.settings(names[i], [])
+        for alias in saved.aliases {
+            if alias.is_empty() || routes.contains(alias) { fail Bad { message: "empty or duplicate model alias" } }
+            routes.insert(alias.clone(), i)
+        }
+    }
+    routes
+}
+
+/// Serialize writes, but never hold the reactor's lock while waiting on disk.
+priv fn Store.save(mut store: Store, row: Settings) needs { std.sys.Fs } fails { Bad } {
+    if store.path.is_empty() { fail Bad { message: "no settings file configured" } }
+    let updated = store.saved.clone()
+    let i: u64 = 0
+    while i < updated.len() && updated[i].model != row.model { i += 1 }
+    if i == updated.len() { updated.push(row.clone()) } else { updated[i] = row.clone() }
+    let json = std.bytes.of_str(std.json.encode(updated))
+    if json.len() > 1048576 { fail Bad { message: "settings exceed one MiB" } }
+    std.sys.Fs.write_atomic(store.path, json) catch {
+        std.sys.IoError { kind, .. } => fail Bad { message: "cannot persist settings ($kind)" },
+    }
+    store.saved = move updated
+}
+
+@derive(Copy)
+pub struct Modes { pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false }
+
+pub struct Defaults { pub nano_slots: Option<u64> = .None, pub params: Params = Params {}, pub fast: bool = false, pub learned_fill: bool = false, pub cache: str = "f32", pub overflow: str = "swap" }
+
+pub fn Settings.validate(row: Settings, modes: Modes) fails { Bad } {
+    let params = Params { temp: row.temp ?? 0.0, top_p: row.top_p ?? 1.0, min_p: row.min_p ?? 0.0 }
+    params.validate()?
+    if row.nano_slots is .Some(n) && (!modes.host || n == 0 || n > 512) { fail Bad { message: "nano_slots requires a Nano GPU model and a target of 1 through 512" } }
+    let mib = row.host_tier_mib ?? 0
+    if mib > std.u64.MAX / 1048576 { fail Bad { message: "host_tier_mib exceeds the byte limit" } }
+    if mib != 0 && !modes.host { fail Bad { message: "model has no supported GPU expert cache" } }
+    if row.cache is .Some(value) {
+        if value != "f32" && value != "f16" { fail Bad { message: "cache expects f32 or f16" } }
+        if value == "f16" && !modes.half { fail Bad { message: "this model does not support f16 GPU cache" } }
+    }
+    if row.overflow is .Some(value) {
+        if value != "ram" && value != "swap" { fail Bad { message: "overflow expects swap or ram" } }
+        if value == "ram" && !modes.ram { fail Bad { message: "this model does not support RAM expert overflow" } }
+    }
+    if row.fast && !modes.fast { fail Bad { message: "fast requires a supported Nano, Qwen3.5, Qwen4 or LLaMA GPU model" } }
+    if row.prefer_loaded { fail Bad { message: "prefer_loaded is unavailable in this decoder" } }
+    if row.draft && !modes.draft { fail Bad { message: "draft requires plain Qwen4 with NextN on CPU" } }
+}
+
+pub fn Stats.format(row: Stats) -> eng_model.Cache {
+    if row.cache == "f16" { .F16 } else { .F32 }
+}
+
+pub fn Stats.apply(mut stat: Stats, row: Settings) {
+    if row.cache is .Some(value) { stat.cache = value.clone() }
+    if row.overflow is .Some(value) { stat.overflow = value.clone() }
+    if row.nano_slots is .Some(n) { stat.nano_slots_target = n; stat.nano_slots_auto = false }
+    stat.temp = row.temp ?? stat.temp
+    stat.top_p = row.top_p ?? stat.top_p
+    stat.top_k = row.top_k ?? stat.top_k
+    stat.min_p = row.min_p ?? stat.min_p
+    if row.host_tier_mib is .Some(mib) { stat.host_tier_mib = mib; stat.host_tier_auto = false }
+    stat.lend = row.lend
+    stat.idle_load = row.idle_load
+    stat.idle_order = row.idle_order
+    stat.fast = row.fast
+    stat.prefer_loaded = row.prefer_loaded
+    stat.draft = row.draft
+}
+
+pub fn Context.configure(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.Fs } {
+    let change = std.json.decode_bytes<Change>(body) catch { std.json.Bad { .. } => return refuse(400u16, "invalid model settings") }
+    if change.temp.is_none() && change.top_p.is_none() && change.top_k.is_none() && change.min_p.is_none() &&
+        change.nano_slots.is_none() && change.lend.is_none() && change.host_tier_mib.is_none() && change.cache.is_none() && change.overflow.is_none() && change.idle_load.is_none() && change.idle_order.is_none() && change.fast.is_none() && change.prefer_loaded.is_none() && change.draft.is_none() {
+        return refuse(400u16, "no model settings supplied")
+    }
+    let i: u64 = 0
+    while i < ctx.names.len() && ctx.names[i] != change.model { i += 1 }
+    if i == ctx.names.len() { return refuse(404u16, "unknown model") }
+    ctx.store.with { mut store =>
+        let current = ctx.board.with { mut b => b.stats[i].clone() }
+        // Persist only explicit overrides so new startup flags still apply.
+        let prior = store.settings(change.model, [])
+        let row = Settings {
+            aliases: prior.aliases.clone(),
+            nano_slots: if change.nano_slots.is_some() { change.nano_slots } else { prior.nano_slots },
+            temp: if change.temp.is_some() { change.temp } else { prior.temp },
+            top_p: if change.top_p.is_some() { change.top_p } else { prior.top_p },
+            top_k: if change.top_k.is_some() { change.top_k } else { prior.top_k },
+            min_p: if change.min_p.is_some() { change.min_p } else { prior.min_p },
+            host_tier_mib: if change.host_tier_mib.is_some() { change.host_tier_mib } else { prior.host_tier_mib },
+            cache: .Some(change.cache ?? current.cache.clone()), overflow: .Some(change.overflow ?? current.overflow.clone()),
+            lend: change.lend ?? current.lend,
+            model: change.model.clone(), idle_load: change.idle_load ?? current.idle_load,
+            idle_order: if change.idle_order.is_none() { current.idle_order } else { change.idle_order },
+            fast: change.fast ?? current.fast, prefer_loaded: change.prefer_loaded ?? current.prefer_loaded,
+            draft: change.draft ?? current.draft,
+        }
+        row.validate(ctx.modes[i]) catch { Bad { message } => return refuse(400u16, message) }
+        store.save(row) catch { Bad { message } => return refuse(500u16, message) }
+        ctx.board.with { mut b =>
+            b.stats[i].apply(row)
+            b.epoch += 1
+        }
+        http.Outcome.Reply(http.Response.json(200u16, row))
+    }
+}
+
+/// Run at most one idle upload per tick. The next tick observes new requests
+/// and changed settings before considering any other model.
+pub struct Idle {
+    epoch: u64 = 0,
+    since: Option<u64> = .None,
+    tried: Vec<bool> = [],
+}
+
+pub fn Idle.pick(mut idle: Idle, stats: [Stats], epoch: u64, busy: bool, now: u64, delay_s: u64, free: u64, bytes: |u64| -> u64) -> Option<u64> {
+    if busy { idle.since = .None; return .None }
+    if idle.epoch != epoch || idle.since.is_none() {
+        idle.epoch = epoch
+        idle.since = .Some(now)
+        idle.tried = Vec.filled(stats.len(), false)
+    }
+    if (now - (idle.since ?? now)) / 1000000000 < delay_s { return .None }
+    let best: Option<u64> = .None
+    let order = std.u32.MAX
+    for i in 0..stats.len() {
+        if !stats[i].idle_load || idle.tried[i] { continue }
+        let needed = bytes(i)
+        if needed == 0 || needed > free { continue }
+        let rank = stats[i].idle_order ?? std.u32.MAX
+        if best.is_none() || rank < order { best = .Some(i); order = rank }
+    }
+    if best is .Some(i) { idle.tried[i] = true }
+    best
+}
+
+test "idle loading respects order, available space and changed settings" {
+    let list = [Stats { model: "a" }, Stats { model: "b" }]
+    let idle = Idle {}
+    assert idle.pick(list, 0, false, 0, 0, 10, |_i: u64| -> u64 { 6 }).is_none()
+    list[0].idle_load = true
+    list[1].idle_load = true
+    list[1].idle_order = .Some(0)
+    assert idle.pick(list, 1, true, 0, 0, 10, |_i: u64| -> u64 { 6 }).is_none()
+    assert idle.pick(list, 1, false, 0, 1, 10, |_i: u64| -> u64 { 6 }).is_none()
+    assert idle.pick(list, 1, false, 1000000000, 1, 10, |_i: u64| -> u64 { 6 }) == .Some(1)
+    assert idle.pick(list, 1, false, 1000000000, 1, 4, |_i: u64| -> u64 { 6 }).is_none()
+    assert idle.pick(list, 1, false, 1000000000, 1, 6, |_i: u64| -> u64 { 6 }) == .Some(0)
+    assert idle.pick(list, 2, false, 1000000000, 1, 10, |_i: u64| -> u64 { 6 }).is_none()
+    list[0].idle_load = false
+    list[1].idle_load = false
+    assert idle.pick(list, 3, false, 2000000000, 1, 10, |_i: u64| -> u64 { 6 }).is_none()
+    assert idle.pick(list, 3, false, 3000000000, 1, 10, |_i: u64| -> u64 { 6 }).is_none()
+}
+
+test "a persisted off overrides an initial idle selection after restart" {
+    provide { std.sys.MemFs } {
+        let store = Store.open("settings.json")?
+        assert store.settings("voice", ["voice"]).idle_load
+        store.save(Settings { model: "voice", idle_load: false, idle_order: .Some(3), fast: true })?
+        let row = Store.open("settings.json")?.settings("voice", ["voice"])
+        assert !row.idle_load && row.fast && row.idle_order == .Some(3)
+        assert !store.settings("coder", []).idle_load
+        let missing = Store { path: "unavailable/settings.json", saved: [] }
+        assert (try missing.save(row)).is_err() && missing.saved.is_empty()
+        assert (try row.validate(Modes {})).is_err()
+        row.validate(Modes { fast: true })?
+        std.sys.Fs.write("bad.json", b"{")?
+        assert (try Store.open("bad.json")).is_err()
+    }
+}

@@ -21,6 +21,20 @@ pub fn Recorder.note(mut r: Recorder, block: u64, ids: [u32]) {
     if r.on { r.calls.push(Call { block, ids: ids.to_vec() }) }
 }
 
+/// Hands over the calls so far and goes on recording, or not, as before.
+pub fn Recorder.take(mut r: Recorder) -> Vec<Call> { std.mem.replace(mut r.calls, []) }
+
+/// Overwrites every recorded expert id with zeros and drops the calls; goes on recording, or
+/// not, as before. Calls handed over by `take`, and text made by `trace` or `histogram`, are the
+/// caller's to wipe.
+pub fn Recorder.wipe(mut r: Recorder) {
+    for i in 0..r.calls.len() { wipe_ids(mut r.calls[i]) }
+    r.calls.clear()
+}
+
+/// Overwrites one call's expert ids with zeros, for a caller that took it.
+pub fn wipe_ids(mut c: Call) { std.mem.volatile_zero_slice(mut c.ids) }
+
 pub fn Recorder.len(r: Recorder) -> u64 { r.calls.len() }
 
 /// The calls as a trace file: every pick in order, for `replay`.

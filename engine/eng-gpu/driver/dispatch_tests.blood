@@ -1,0 +1,27 @@
+namespace eng_gpu
+
+test "dispatch rounds 257 threads to the requested block size" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(4096)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let module = s.load_module(kernels())?
+        let scale = s.lookup(module, c"scale")?
+        let x = s.alloc_f32(768)?
+        // Let scale touch every launched thread so the first untouched
+        // element also detects rounding up by one block too many.
+        let args: Vec<Arg> = [x.arg(), .Value { bits: 768 }, .Value { bits: 0x40000000 }]
+        s.upload(x.offset(), Vec.filled(768, 1.0f32))?
+        for size in [0u64,64,129,512] {
+            assert (try s.dispatch(scale,args,257,size)) is .Err(_)
+        }
+        assert (try s.dispatch(scale,args,0,256)) is .Err(_)
+        assert (try s.dispatch(scale,args,4294967296,256)) is .Err(_)
+        s.dispatch(scale,args,257,256)?
+        let out = s.download(x.offset(),768)?
+        for i in 0..768 { assert out[i] == (if i < 512 { 2.0f32 } else { 1.0f32 }) }
+        s.dispatch(scale,args,257)?
+        let default_out = s.download(x.offset(),768)?
+        for i in 0..768 { assert default_out[i] == (if i < 384 { 4.0f32 } else { out[i] }) }
+    }
+}

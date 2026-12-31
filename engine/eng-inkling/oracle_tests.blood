@@ -1,0 +1,85 @@
+namespace inkling
+
+priv fn tap(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    out
+}
+
+/// Values whose bits differ. With `say`, prints how many, the first one and the largest gap.
+priv fn differ(what: str, got: [f32], want: [f32], say: bool = true) -> u64 needs { std.sys.Stdio } {
+    if got.len() != want.len() {
+        std.sys.Stdio.eprintln("$what: ${got.len()} values against ${want.len()}")
+        return got.len() + 1
+    }
+    let count: u64 = 0
+    let first: u64 = 0
+    let peak: f32 = 0.0
+    for i in 0..got.len() {
+        if got[i].to_bits() == want[i].to_bits() { continue }
+        if count == 0 { first = i }
+        count += 1
+        peak = std.f32.max(peak, (got[i] - want[i]).abs())
+    }
+    if count > 0 && say { std.sys.Stdio.eprintln("$what: $count of ${got.len()} differ from value $first on, by up to $peak") }
+    count
+}
+
+/// Differing values over the stages the pass kept, in the order it computed them. Prints the first
+/// stage that differs, because the later ones follow from it. A block's first
+/// layer lacks attn_out, which llama.cpp saves there as ffn_inp.
+priv fn stages(what: str, trace: Trace, dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u64 = 0
+    let compared: u64 = 0
+    let layers: u64 = 0
+    for s in trace.stages {
+        if s.name.starts_with("l_out-") { layers += 1 }
+        if !std.sys.Fs.exists("$dir/${s.name}.f32")? { continue }
+        bad += differ("$what ${s.name}", s.rows, tap("$dir/${s.name}.f32")?, bad == 0)
+        compared += 1
+    }
+    assert layers > 0 && compared >= 13 * layers
+    bad
+}
+
+test "softmax_short takes the vector exp for whole groups of eight and the scalar one after" {
+    let x: Vec<f32> = [0.0f32, -0.3, -1.7, -0.9, -2.2, -0.1, -3.1, -0.6, -0.45, -1.3]
+    let sum: f64 = 0.0
+    let raw: Vec<f32> = []
+    for i in 0..10 { raw.push(if i < 8 { forward.exp_ggml(x[i]) } else { forward.exp_arm(x[i]) }) }
+    sum += (((raw[0] + raw[4]) + (raw[2] + raw[6])) + ((raw[1] + raw[5]) + (raw[3] + raw[7]))).to_f64()
+    sum += raw[8].to_f64()
+    sum += raw[9].to_f64()
+    let share = (1.0f64 / sum).to_f32()
+    softmax_short(mut x)
+    for i in 0..10 { assert x[i].to_bits() == (raw[i] * share).to_bits() }
+}
+
+// The reference build is llama.cpp 4066b9d. The files' window is 5 tokens, the bias reaches 8 and
+// the prompt is 16: 15 in one call, then one.
+test "every stage and logit has llama.cpp's bits, with and without the loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("INKLING_REF") ?? "models/ref-inkling"
+        if !std.sys.Fs.exists("$root/plain.gguf")? { std.test.skip("reference files are absent"); return }
+        let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+        let bad: u64 = 0
+        for name in ["plain", "loop", "loop_floor"] {
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file, .Ggml)?
+            for workers in [1u64, 2] {
+                let st = State.new(m)
+                for (way, from, to) in [("prefill", 0u64, 15u64), ("step", 15, 16)] {
+                    let trace = Trace { on: true, stages: [] }
+                    let x = pass(m, mut st, ids.view_of()[from..to], workers, mut trace)?
+                    bad += stages("$name $way", trace, "$root/$name/$way")?
+                    let rows = logits(m, x, workers)
+                    bad += differ("$name $way logits", rows[rows.len() - m.config.vocab..rows.len()], tap("$root/$name/$way/logits.f32")?)
+                }
+                std.sys.Stdio.eprintln("$name with $workers workers: $bad values differ so far")
+            }
+        }
+        assert bad == 0
+    }
+}

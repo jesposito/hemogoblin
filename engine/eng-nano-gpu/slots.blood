@@ -1,0 +1,108 @@
+/// Fills card slots that hold nothing while the model is idle, so that a first conversation finds
+/// its experts on the card.
+namespace nano_gpu
+
+/// A few slots of locked memory of its own to read through, so the host tier is left as it is.
+priv struct SlotFiller { buffer: tier.HostTier, memory: eng_gpu.HostRegion, wants: Vec<SlotWant>, next: u64 }
+
+@derive(Copy)
+priv struct SlotWant { pool: u64, expert: u64, from: tier.Want }
+
+/// Experts read in one step.
+priv const STEP: u64 = 8
+
+/// Sets out to put experts named as (block, expert), most used first, into empty card slots;
+/// `fill_step` does the work, before it goes on with the host tier. No expert is pushed out for
+/// it. Needs an open host tier and the model file at `path`. Returns "" or why it can not.
+pub fn State.fill_slots(mut st: State, mut s: eng_gpu.Session, path: str, ranked: [(u64, u64)]) -> str
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    end_slots(mut st, mut s)?
+    if st.tiers.len() == 0 { return "no host tier is open" }
+    let experts = st.pools[0].experts()
+    let wants: Vec<SlotWant> = []
+    for (block, expert) in ranked {
+        if expert >= experts { continue }
+        for p in 0..st.banks.len() {
+            let b = st.banks[p]
+            if b.block == block { wants.push(SlotWant { pool: p, expert, from: bank_want(b, expert, experts) }) }
+        }
+    }
+    let bytes = STEP * st.slot + 4096
+    let made: Result<eng_gpu.HostRegion, eng_gpu.Error> = try s.open_tier(bytes, bytes)
+    let memory = match made { .Ok(r) => r, .Err(e) => { return e.message.clone() } }
+    let keys = (st.banks[st.banks.len() - 1].block + 1) * experts
+    let opened: Result<tier.HostTier, tier.Error> = try tier.HostTier.open(path, memory.address(), memory.len(), st.slot, keys)
+    match opened {
+        .Ok(buffer) => {
+            st.slot_fillers.push(SlotFiller { buffer: move buffer, memory, wants: move wants, next: 0 })
+            ""
+        },
+        .Err(e) => {
+            s.close_tier(memory)?
+            e.message.clone()
+        },
+    }
+}
+
+/// Reads `some` and queues each for its card slot as soon as it is in memory.
+priv fn place(mut pools: Vec<eng_gpu.ExpertPool>, mut s: eng_gpu.Session, mut f: SlotFiller, some: [SlotWant], slots: [u64], from: [tier.Want])
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let memory = f.memory
+    try {
+        f.buffer.fetch_each<eng_gpu.Error>(from, 4) { i, got =>
+            pools[some[i].pool].load_host_async(mut s, slots[i], some[i].expert, memory, got.up, got.down)?
+        }?
+    } catch {
+        tier.Error { message } => fail eng_gpu.Error { message },
+        eng_gpu.Error { message } => fail eng_gpu.Error { message },
+    }
+}
+
+/// Puts up to `STEP` experts into empty slots. False when no more can be placed.
+priv fn slot_step(mut st: State, mut s: eng_gpu.Session) -> bool
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    if st.slot_fillers.len() == 0 { return false }
+    let some: Vec<SlotWant> = []
+    let slots: Vec<u64> = []
+    let from: Vec<tier.Want> = []
+    while some.len() < STEP && st.slot_fillers[0].next < st.slot_fillers[0].wants.len() {
+        let w = st.slot_fillers[0].wants[st.slot_fillers[0].next]
+        st.slot_fillers[0].next += 1
+        if st.pools[w.pool].slot(w.expert).is_some() { continue }
+        // Among slots of the same age the pool gives up the lowest first: the most used go on top.
+        let at = st.pools[w.pool].slots
+        while at > 0 {
+            at -= 1
+            let taken = st.pools[w.pool].held(at).is_some()
+            for i in 0..some.len() { if some[i].pool == w.pool && (slots[i] == at || some[i].expert == w.expert) { taken = true } }
+            if !taken {
+                some.push(w)
+                slots.push(at)
+                from.push(w.from)
+                break
+            }
+        }
+    }
+    if some.len() == 0 {
+        end_slots(mut st, mut s)?
+        return false
+    }
+    // The last step's copies may still be reading the buffer.
+    s.sync()?
+    let done: Result<(), eng_gpu.Error> = try place(mut st.pools, mut s, mut st.slot_fillers[0], some, slots, from)
+    if done is .Err(e) {
+        end_slots(mut st, mut s)?
+        fail eng_gpu.Error { message: "filling empty card slots: ${e.message}" }
+    }
+    true
+}
+
+/// Ends the filling and frees its memory. What it placed stays.
+priv fn end_slots(mut st: State, mut s: eng_gpu.Session) needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
+    if st.slot_fillers.len() == 0 { return }
+    s.sync()?
+    st.slot_fillers[0].buffer.close()
+    let memory = st.slot_fillers[0].memory
+    st.slot_fillers.clear()
+    s.close_tier(memory)?
+}

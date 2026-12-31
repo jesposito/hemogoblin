@@ -1,0 +1,62 @@
+// Single-precision ln(1 + x) for x >= 0, ported from FreeBSD
+// (https://github.com/freebsd/freebsd-src, commit
+// 0dd5a5603e7a33d976f8e6015620bbc79839c609: lib/msun/src/s_log1pf.c).
+//
+// Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+namespace forward
+
+/// `ln(1 + x)` for `x >= 0`, as the C library's `log1pf` rounds it. Of every input below 2^29,
+/// 94 differ from glibc 2.39 on x86-64, all under 2^-15 where the last bit is a near tie.
+/// Changed from the original: no negative inputs, and the small-x step is done in f64.
+pub fn log1p_c(x: f32) -> f32 {
+    let bits = x.to_bits()
+    if bits < 0x33800000 || bits >= 0x7f800000 { return x }
+    if bits < 0x38000000 {
+        let d = x.to_f64()
+        return (d - d * d * 0.5 + d * d * d / 3.0).to_f32()
+    }
+    let k: i32 = 0
+    let c: f32 = 0.0
+    let f = x
+    let hu: u32 = 1
+    if bits >= 0x3ed413d0 {
+        let u = x
+        if bits < 0x5a000000 { u = 1.0f32 + x }
+        hu = u.to_bits()
+        k = (hu >> 23).to_i32() - 127
+        if bits < 0x5a000000 { c = (if k > 0 { 1.0f32 - (u - x) } else { x - (u - 1.0f32) }) / u }
+        hu &= 0x007fffff
+        if hu < 0x3504f4 {
+            f = std.f32.from_bits(hu | 0x3f800000) - 1.0f32
+        } else {
+            k += 1
+            f = std.f32.from_bits(hu | 0x3f000000) - 1.0f32
+            hu = (0x00800000 - hu) >> 2
+        }
+    }
+    let n = k.to_f32()
+    let high = n * std.f32.from_bits(0x3f317180)
+    let low = n * std.f32.from_bits(0x3717f7d1) + c
+    let half = 0.5f32 * f * f
+    if hu == 0 {
+        if f == 0.0 { return high + low }
+        let r = half * (1.0f32 - std.f32.from_bits(0x3f2aaaab) * f)
+        return high - ((r - low) - f)
+    }
+    let s = f / (2.0f32 + f)
+    let z = s * s
+    let r = z * (std.f32.from_bits(0x3f2aaaab) + z * (std.f32.from_bits(0x3ecccccd) +
+        z * (std.f32.from_bits(0x3e924925) + z * (std.f32.from_bits(0x3e638e29) +
+        z * (std.f32.from_bits(0x3e3a3325) + z * (std.f32.from_bits(0x3e1cd04f) +
+        z * std.f32.from_bits(0x3e178897)))))))
+    if k == 0 { return f - (half - s * (half + r)) }
+    high - ((half - (s * (half + r) + low)) - f)
+}

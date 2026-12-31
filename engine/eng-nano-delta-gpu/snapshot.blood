@@ -1,0 +1,44 @@
+namespace nano_delta_gpu
+
+/// Owned host state for all slots of one sequence.
+pub struct Snapshot {
+    priv shape: nano.Shape,
+    priv eps: f32,
+    priv rows: recurrent_gpu.HistorySnapshot,
+}
+
+pub fn Snapshot.bytes(saved: Snapshot) -> u64 { saved.rows.bytes() }
+
+pub fn Snapshot.same(a: Snapshot, b: Snapshot) -> bool {
+    a.shape.heads == b.shape.heads && a.shape.dk == b.shape.dk && a.shape.dv == b.shape.dv &&
+        a.eps == b.eps && a.rows.same(b.rows)
+}
+
+pub fn Snapshot.wipe(mut saved: Snapshot) { saved.rows.wipe() }
+
+pub fn Cache.snapshot_bytes(cache: Cache, sequence: u64) -> u64 {
+    cache.history.snapshot_bytes(sequence)
+}
+
+pub fn Cache.snapshot(cache: Cache, mut s: eng_gpu.Session, sequence: u64) -> Snapshot
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    Snapshot { shape: cache.shape, eps: cache.eps, rows: cache.history.snapshot(mut s, sequence)? }
+}
+
+priv fn check_snapshot(cache: Cache, saved: Snapshot) fails { eng_gpu.Error } {
+    if cache.shape.heads != saved.shape.heads || cache.shape.dk != saved.shape.dk ||
+        cache.shape.dv != saved.shape.dv || cache.eps != saved.eps {
+        fail eng_gpu.Error { message: "incompatible GDP snapshot" }
+    }
+}
+
+pub fn Cache.validate(cache: Cache, sequence: u64, saved: Snapshot) fails { eng_gpu.Error } {
+    check_snapshot(cache, saved)?
+    cache.history.validate(sequence, saved.rows)?
+}
+
+pub fn Cache.restore(mut cache: Cache, mut s: eng_gpu.Session, sequence: u64, saved: Snapshot)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    check_snapshot(cache, saved)?
+    cache.history.restore(mut s, sequence, saved.rows)?
+}

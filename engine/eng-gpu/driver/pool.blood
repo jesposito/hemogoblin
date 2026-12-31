@@ -9,6 +9,7 @@ priv struct Slot {
 
 priv struct Pool {
     slots: Vec<Slot> = [],
+    loans: Vec<Loan> = [],
     clock: u64 = 0,
 }
 
@@ -41,14 +42,26 @@ priv fn Pool.reserve(mut p: Pool, total: u64, key: u64, bytes: u64, evict: bool)
     if bytes == 0 || bytes > total || total > std.u64.MAX - 15 || slot_index(p, key) is .Some(_) {
         fail Error { message: "empty, oversized or duplicate model region" }
     }
+    // Test fit before removing anything. Only unencumbered regions can
+    // be evicted. A borrower already lies within the owner's region.
+    if evict && !p.loans.is_empty() {
+        let protected = Pool {}
+        for r in p.slots {
+            if loan_index(p, r.epoch).is_some() { protected.slots.push(r) }
+        }
+        if gap(protected, total, bytes).is_none() { fail Error { message: "no contiguous space outside lent regions" } }
+    }
     let removed: Vec<u64> = []
     let at = gap(p, total, bytes)
     while at is .None {
         if !evict { fail Error { message: "no contiguous space for $bytes device bytes" } }
-        let oldest: u64 = 0
-        for i in 1..p.slots.len() {
-            if p.slots[i].touched < p.slots[oldest].touched { oldest = i }
+        let oldest = p.slots.len()
+        for i in 0..p.slots.len() {
+            let r = p.slots[i]
+            if borrowed(p, r.epoch) || loan_index(p, r.epoch).is_some() { continue }
+            if oldest == p.slots.len() || r.touched < p.slots[oldest].touched { oldest = i }
         }
+        if oldest == p.slots.len() { fail Error { message: "no contiguous space outside lent regions" } }
         let victim = p.slots.remove(oldest) catch { _ => fail Error { message: "missing LRU region" } }
         removed.push(victim.key)
         at = gap(p, total, bytes)
@@ -65,7 +78,7 @@ pub fn Session.model_bytes(s: Session, key: u64) -> u64 {
 
 pub fn Session.reserved(s: Session) -> u64 {
     let total: u64 = 0
-    for slot in s.pool.slots { total += slot.size }
+    for slot in s.pool.slots { if !borrowed(s.pool, slot.epoch) { total += slot.size } }
     total
 }
 
@@ -86,21 +99,24 @@ priv fn select_slot(mut s: Session, slot: Slot) {
 /// models valid. Successful eviction returns the keys in eviction order.
 pub fn Session.reserve(mut s: Session, key: u64, bytes: u64, evict: bool = false) -> Vec<u64>
     needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
     if s.pool.clock == 0 && s.cursor != 0 { fail Error { message: "reserve before allocating anonymous buffers" } }
-    if s.batch.base != 0 { fail Error { message: "pending model upload" } }
+    if s.gathering || s.batch.base != 0 { fail Error { message: "pending model upload" } }
     save_cursor(mut s)
     if evict { s.sync()? }
     let removed = s.pool.reserve(s.total, key, bytes, evict)?
     let slot = s.pool.slots[s.pool.slots.len() - 1]
     select_slot(mut s, slot)
+    if !removed.is_empty() { discard_evicted_step(mut s)? }
     removed
 }
 
 /// A single owner serialises activate + eval. Stream order protects prior
 /// launches, so changing slots alone does not need a device synchronization.
 pub fn Session.activate(mut s: Session, key: u64) fails { Error } {
-    let i = slot_index(s.pool, key) ?? fail Error { message: "model is not resident" }
-    if s.batch.base != 0 { fail Error { message: "pending model upload" } }
+    outside_capture(s)?
+    let i = selectable(s.pool, key)?
+    if s.gathering || s.batch.base != 0 { fail Error { message: "pending model upload" } }
     save_cursor(mut s)
     s.pool.clock += 1
     s.pool.slots[i].touched = s.pool.clock
@@ -109,16 +125,18 @@ pub fn Session.activate(mut s: Session, key: u64) fails { Error } {
 }
 
 pub fn Session.drop_model(mut s: Session, key: u64) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
     let i = slot_index(s.pool, key) ?? fail Error { message: "model is not resident" }
     if s.batch.base != 0 && s.pool.slots[i].epoch == s.epoch { s.batch = Transfers {} }
     s.sync()?
-    let slot = s.pool.slots.remove(i) catch { _ => fail Error { message: "missing model region" } }
+    let slot = release_slot(mut s.pool, i)?
     if slot.epoch == s.epoch {
         s.cursor = 0
         s.epoch = 0
         s.bytes = 0
         s.base = s.owner.a
     }
+    discard_evicted_step(mut s)?
 }
 
 test "pool refuses overcommit and evicts by last activation" {
@@ -139,6 +157,7 @@ test "pool refuses overcommit and evicts by last activation" {
 priv fn Pool.trim(mut p: Pool, epoch: u64, used: u64) fails { Error } {
     for i in 0..p.slots.len() {
         if p.slots[i].epoch == epoch {
+            runnable(p, epoch)?
             if used == 0 || used > p.slots[i].size { fail Error { message: "invalid model cursor" } }
             p.slots[i].used = used
             p.slots[i].size = used
@@ -203,4 +222,67 @@ test "pool reserve keeps regions disjoint and reports what it evicted" (seed: u6
             }
         }
     }
+}
+
+/// True only for fragmentation or lack of unused arena space. Retrying
+/// after eviction cannot repair an invalid size or a duplicate key.
+pub fn Error.no_space(e: Error) -> bool {
+    e.message.starts_with("no contiguous space for ")
+}
+
+test "only a capacity refusal is retryable by eviction" {
+    let p = Pool {}
+    let _ = p.reserve(16, 1, 16, false)?
+    let .Err(full) = try p.reserve(16, 2, 16, false) else { fail Error { message: "overcommitted" } }
+    let .Err(duplicate) = try p.reserve(16, 1, 16, false) else { fail Error { message: "duplicate" } }
+    assert full.no_space() && !duplicate.no_space()
+}
+
+test "lent regions refuse activation and preserve borrowers in either release order" {
+    let p = Pool {}
+    assert p.reserve(256, 1, 64, false)? == []
+    let _ = p.reserve(256, 2, 128, false)?
+    let _ = p.reserve(256, 3, 64, false)?
+    let owner = p.slots[1].epoch
+    p.slots[1].used = 100
+    assert (try mark_range(mut p, 2, 1, 32)).is_err()
+    assert (try mark_range(mut p, 2, 16, 85)).is_err()
+    assert (try mark_range(mut p, 2, 16, 0)).is_err()
+    assert (try mark_range(mut p, 2, std.u64.MAX - 15, 32)).is_err()
+    mark_range(mut p, 2, 16, 80)?
+    assert (try selectable(p, 2)).is_err()
+    assert (try runnable(p, owner)).is_err()
+    assert (try p.trim(owner, 96)).is_err()
+    assert (try unlock_owner(mut p, 2, owner)).is_err()
+    assert (try add_borrower(mut p, 2, 1, 64)).is_err()
+    assert (try add_borrower(mut p, 2, 4, 81)).is_err()
+    let child = add_borrower(mut p, 2, 4, 80)?
+    assert child.offset == 80 && child.epoch != owner
+    assert selectable(p, 4)? == 3
+    p.slots[3].used = 64
+    assert (try mark_range(mut p, 4, 0, 32)).is_err()
+    assert (try add_borrower(mut p, 2, 5, 16)).is_err()
+    assert (try return_slot(mut p, 2)).is_err()
+    assert (try p.reserve(256, 5, 65, true)).is_err()
+    assert p.slots.len() == 4 && p.slots[0].key == 1
+    assert p.reserve(256, 5, 64, true)? == [1]
+    assert p.slots[3].offset == 0
+    let _ = release_slot(mut p, selectable(p, 4)?)?
+    assert return_slot(mut p, 2)?.epoch == owner
+    assert (try selectable(p, 2)).is_err()
+    assert (try unlock_owner(mut p, 2, child.epoch)).is_err()
+    assert (try add_borrower(mut p, 2, 4, 32)).is_err()
+    assert (try mark_range(mut p, 2, 32, 32)).is_err()
+    mark_range(mut p, 2, 16, 80)?
+    let _ = return_slot(mut p, 2)?
+    unlock_owner(mut p, 2, owner)?
+    assert selectable(p, 2)? == 0
+    mark_range(mut p, 2, 16, 80)?
+    let next = add_borrower(mut p, 2, 4, 32)?
+    assert next.epoch != child.epoch
+    let (start, kept) = exclusion(p, p.slots[0])?
+    assert start == 16 && kept == 32
+    let _ = release_slot(mut p, 0)?
+    assert p.loans.is_empty() && selectable(p, 4)? == 2
+    assert gap(p, 256, 64) == .Some(112)
 }

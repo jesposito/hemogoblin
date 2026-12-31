@@ -30,6 +30,24 @@ priv fn native_check(kind: u32, expected: [u32]) needs { std.sys.Stdio } fails {
     adapter(m.with_kernel(.Ggml), x, mut got)
     run(m, x, mut explicit, .Ggml)?
     assert got == explicit
+    // Native ggml_mul_mat at 050ee92d0 with five copies of the input column.
+    // The IQ4_NL words are the first eight f32 outputs of that CPU graph.
+    if kind == 2 || kind == 6 || kind == 8 || kind == 20 {
+        let batch: [f32; 8] = [0.0; 8]
+        m.rows(x, 0, 8, mut batch, .Ggml, true)?
+        if kind == 20 {
+            let bits: [u32; 8] = [0xc20023a0, 0x410282cb, 0xc26a029f, 0xc1bb4670, 0xc2d38ddc, 0x41e4b251, 0xc3444f8f, 0xc297d691]
+            for i in 0..8 { assert batch[i].to_bits() == bits[i] }
+            assert batch != got
+            for mode in [Kernel.Fused, Kernel.Ordered, Kernel.Scalar] {
+                m.rows(x, 0, 8, mut batch, mode, true)?
+                m.rows(x, 0, 8, mut explicit, mode)?
+                assert batch == explicit
+            }
+        } else {
+            for i in 0..8 { assert batch[i].to_bits() == expected[i] }
+        }
+    }
     for i in 0..8 {
         if got[i].to_bits() != expected[i] {
             std.sys.Stdio.eprintln("$kind row $i got ${got[i]} want ${std.f32.from_bits(expected[i])}")
@@ -60,6 +78,87 @@ test "native GGML dot products and per-view dispatch" {
         native_check(18, [0x416da700, 0xc1bfc793, 0xc1e674c7, 0xc25506de, 0x423ccaec, 0x421677ae, 0x42551226, 0x421e7f56])?
         native_check(22, [0x413f6812, 0xc16bc13c, 0xbf872d54, 0x407b39d0, 0x418254a5, 0xc0d2fef6, 0xc120a5a9, 0xc1bf48cb])?
         assert nearest(0.5) == 0 && nearest(-1.5) == -2 && nearest(2.5) == 2
+    }
+}
+
+/// `m` marked as a product over `columns` tokens, through the trait the forward passes use.
+priv fn over_check(m: Matrix, columns: u64, expected: [u32]) {
+    let x = input_vector(m.inputs())
+    let got: Vec<f32> = Vec.filled(m.outputs(), 0.0)
+    adapter(m.over(columns), x, mut got)
+    for i in 0..got.len() { assert got[i].to_bits() == expected[i] }
+}
+
+// ggml_mul_mat at 4066b9d with equal columns, from models/ref-qwen4/mulmat-ref.cpp. Width 45
+// leaves a tail of 5; ggml's matrix kernel needs the row count to be a multiple of 4.
+test "native GGML products over several columns" {
+    for kind in [0u32, 30] {
+        let data: Vec<u8> = []
+        for v in input_vector(45*8) {
+            if kind == 0 { data.push_u32_le(v.to_bits()) } else { data.push_u16_le((rounded_bf(v).to_bits() >> 16).to_u16()) }
+        }
+        let single: [u32; 8] = if kind == 0 { [0x41796ae3, 0xbfcca5e6, 0x3ee11b23, 0xbf850eae, 0xc05da784, 0x402f091d, 0xbf531eed, 0xbfaa68b7] }
+            else { [0x41795e99, 0xbfccbe16, 0x3ee1dc34, 0xbf84b2ab, 0xc05d8a53, 0x402eef5b, 0xbf52f4d8, 0xbfaace38] }
+        let several: [u32; 8] = if kind == 0 { [0x41796ae3, 0xbfcca5e9, 0x3ee11b20, 0xbf850eac, 0xc05da783, 0x402f091d, 0xbf531ef0, 0xbfaa68ba] }
+            else { [0x41795e98, 0xbfccbe16, 0x3ee1dc34, 0xbf84b2ab, 0xc05d8a53, 0x402eef5b, 0xbf52f4d8, 0xbfaace39] }
+        let m = Matrix.from_bytes(data, kind, 45, 8, .Ggml)?
+        over_check(m, 1, single)
+        over_check(m, 2, several)
+        over_check(m, 9, several)
+        // Routed tokens go one at a time for these types, even through a marked view.
+        let routed: [f32; 8] = [0.0; 8]
+        forward.Mat.routed(m.over(9), input_vector(45), 0, mut routed, 9)
+        for i in 0..8 { assert routed[i].to_bits() == single[i] }
+        let six = Matrix.from_bytes(data[0..data.len()/8*6], kind, 45, 6, .Ggml)?
+        over_check(six, 2, single)
+        // The mark does nothing outside the .Ggml kernel.
+        let x = input_vector(45)
+        let plain: [f32; 8] = [0.0; 8]
+        let marked: [f32; 8] = [0.0; 8]
+        adapter(m.with_kernel(.Fused), x, mut plain)
+        adapter(m.with_kernel(.Fused).over(9), x, mut marked)
+        assert plain == marked
+    }
+    for kind in [10u32, 11, 12, 13, 14, 21, 23] {
+        let data: Vec<u8> = []
+        let bytes: u64 = match kind { 10 => 84, 11 | 21 => 110, 12 => 144, 13 => 176, 14 => 210, _ => 136 }
+        let scale: u64 = match kind { 10 => 80, 11 => 108, 14 => 208, _ => 0 }
+        for i in 0..64 {
+            let start = data.len()
+            for j in 0..bytes { data.push(((j*73+i*31+41)%256).to_u8()) }
+            data.put_u16_le(start + scale, ((0x2043 + 7*i) | ((i%2) << 15)).to_u16())
+            if kind == 10 || kind == 12 || kind == 13 { data.put_u16_le(start+scale+2, (0x1c06 + 3*i).to_u16()) }
+        }
+        let few: [u32; 8] = match kind {
+            10 => [0x40fde8de, 0x406f26d8, 0x4100210a, 0x40c4b09e, 0x412c3a71, 0x406b2de6, 0x410ebbce, 0x402e73a4],
+            11 => [0xc182367c, 0xc06f89dc, 0xc1965bb8, 0xbff96c08, 0xc18bb2b5, 0xc0b146ec, 0xc1522ee3, 0xc0f4dc70],
+            13 => [0x43505827, 0x439a536b, 0x43a2321d, 0x42eecec9, 0x41d98443, 0x41e0eafa, 0x424a74c8, 0xc28e9c56],
+            12 => [0x42ea3629, 0x431eea7b, 0x433cfe5c, 0x43083477, 0x42c0fa3c, 0x4215d3c5, 0x42b51881, 0x42a5dc95],
+            14 => [0x42c4d4dc, 0x41002950, 0xc3b7dbf2, 0xc437b446, 0xc3ab230f, 0xc3326e41, 0xc4710740, 0xc3d18746],
+            21 => [0x40aed410, 0x415e649f, 0x422134f1, 0xc24a2093, 0x40a8641e, 0xc209315a, 0xc1ecd26e, 0x4163439d],
+            _ => [0xc393c281, 0x425d36db, 0xc42fcb8e, 0x4305386c, 0xc3225f1a, 0x42eade2d, 0x42921430, 0x4310689f],
+        }
+        let many: [u32; 8] = match kind {
+            10 => [0x40fde8de, 0x406f26d7, 0x4100210a, 0x40c4b09f, 0x412c3a71, 0x406b2de4, 0x410ebbce, 0x402e73a6],
+            11 => [0xc182367b, 0xc06f89de, 0xc1965bb8, 0xbff96c01, 0xc18bb2b5, 0xc0b146eb, 0xc1522ee4, 0xc0f4dc73],
+            13 => [0x43505828, 0x439a536a, 0x43a2321d, 0x42eecec7, 0x41d98442, 0x41e0eafc, 0x424a74cc, 0xc28e9c57],
+            12 => [0x42ea3629, 0x431eea7b, 0x433cfe5b, 0x43083477, 0x42c0fa3e, 0x4215d3c3, 0x42b51882, 0x42a5dc96],
+            14 => [0x42c4d4e4, 0x41002924, 0xc3b7dbf1, 0xc437b446, 0xc3ab2310, 0xc3326e44, 0xc4710741, 0xc3d18748],
+            21 => [0x40aed411, 0x415e64a3, 0x422134f3, 0xc24a2093, 0x40a86418, 0xc2093158, 0xc1ecd26f, 0x416343a0],
+            _ => [0xc393c281, 0x425d36d8, 0xc42fcb8e, 0x4305386b, 0xc3225f18, 0x42eade32, 0x4292142d, 0x431068a4],
+        }
+        let m = Matrix.from_bytes(data, kind, 2048, 8, .Ggml)?
+        over_check(m, 7, few)
+        over_check(m, 8, many)
+        over_check(m, 17, many)
+        // Routed tokens go one at a time below eight, whatever the type.
+        let below: [f32; 8] = [0.0; 8]
+        forward.Mat.routed(m.over(17), input_vector(2048), 0, mut below, 7)
+        for i in 0..8 { assert below[i].to_bits() == few[i] }
+        let x = input_vector(2048)
+        let got: [f32; 8] = [0.0; 8]
+        forward.Mat.routed(m, x, 0, mut got, 8)
+        for i in 0..8 { assert got[i].to_bits() == many[i] }
     }
 }
 

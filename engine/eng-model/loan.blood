@@ -1,0 +1,101 @@
+/// Only a model's immutable first-shard spans are reloadable from the
+/// file. Gaps are saved separately before any bytes are overwritten.
+namespace eng_model
+
+pub struct Loan {
+    priv lease: load.Lease,
+    priv saved: Vec<Vec<u8>> = [],
+}
+
+pub fn Loan.wipe(mut loan: Loan) {
+    for i in 0..loan.saved.len() { std.mem.volatile_zero_slice(mut loan.saved[i]) }
+    loan.saved.clear()
+}
+
+pub fn Loan.require(loan: Loan) fails { eng_gpu.Error } {
+    loan.lease.require() catch { load.Error { message, .. } => fail eng_gpu.Error { message } }
+}
+
+pub fn Loan.range(loan: Loan) -> (u64, u64) { (loan.lease.start, loan.lease.len) }
+
+/// Capture gap bytes once. A second borrower must use the same range
+/// and can never replace the saved bytes with a previous borrower's data.
+pub fn Device.loan(d: Device, mut s: eng_gpu.Session, key: u64, bytes: u64) -> Loan
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs } fails { eng_gpu.Error } {
+    if d.spans.is_empty() { fail eng_gpu.Error { message: "no reloadable weight ranges" } }
+    let found = load.lease(d.spans, bytes, 16, PAGE_BYTES, PAGE_BYTES) catch {
+        load.PlanError { message } => fail eng_gpu.Error { message },
+    }
+    let .Some(l) = move found else { fail eng_gpu.Error { message: "no contiguous weight range" } }
+    let out = Loan { lease: move l }
+    errdefer { out.wipe() }
+    let save = out.lease.lend()
+    if !save { fail eng_gpu.Error { message: "invalid fresh lease" } }
+    let need: u64 = 0
+    for gap in out.lease.gaps { need += gap.len }
+    if need != 0 && !host_room(need) { fail eng_gpu.Error { message: "insufficient host room for loan" } }
+    s.activate(key)?
+    for gap in out.lease.gaps { out.saved.push(s.download_bytes(gap.dst_offset, gap.len)?) }
+    s.mark_lent(key, out.lease.start, out.lease.len)?
+    move out
+}
+
+pub fn Loan.repeat(mut loan: Loan, mut s: eng_gpu.Session, key: u64, bytes: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if bytes == 0 || bytes > loan.lease.len { fail eng_gpu.Error { message: "requested range exceeds loan" } }
+    s.mark_lent(key, loan.lease.start, loan.lease.len)?
+    let _ = loan.lease.lend()
+}
+
+/// The same verified-file and aligned-read path used for the first
+/// upload. Keep the driver lock until all copies, including gaps, finish.
+pub fn Model.return_loan(m: Model, mut loan: Loan, mut s: eng_gpu.Session, key: u64, batch_limit: u64) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, load.Disk, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    s.activate_return(key)?
+    if loan.lease.next(batch_limit) is .Some(batch) {
+        let spans: Vec<eng_gpu.UploadSpan> = []
+        for read in batch.reads {
+            for p in read.pieces {
+                spans.push(eng_gpu.UploadSpan { file_offset: read.file_offset + p.src_offset, dst_offset: p.dst_offset, len: p.len })
+            }
+        }
+        let _ = fill_weights(mut s, m.source, m.bytes, spans, "return", batch_limit == std.u64.MAX)?
+        loan.lease.landed(batch.first, batch.reads.len(), batch.turn) catch {
+            load.PlanError { message } => fail eng_gpu.Error { message },
+        }
+    }
+    if loan.lease.next(1).is_some() { return false }
+    if loan.lease.gaps.len() != loan.saved.len() { fail eng_gpu.Error { message: "missing loan gaps" } }
+    for i in 0..loan.saved.len() { s.upload_bytes_direct(loan.lease.gaps[i].dst_offset, loan.saved[i])? }
+    s.sync()?
+    let turn = loan.lease.turn()
+    loan.lease.gaps_landed(turn) catch { load.PlanError { message } => fail eng_gpu.Error { message } }
+    loan.require()?
+    s.finish_return(key)?
+    true
+}
+
+pub fn Device.weight_bytes(d: Device) -> u64 {
+    let bytes: u64 = 0
+    for p in d.spans { bytes += p.len }
+    bytes
+}
+
+/// The issuer excludes every mutable buffer. Even saved gap bytes must
+/// contain only immutable model data, including during an explicit forget.
+priv fn weight_spans(parts: [eng_gpu.UploadSpan], start: u64, end: u64) -> Vec<load.Span> {
+    let ranges: Vec<load.Span> = []
+    for p in parts {
+        if p.dst_offset >= start && p.dst_offset < end && p.len <= end - p.dst_offset {
+            ranges.push(load.Span { file_offset: p.file_offset, dst_offset: p.dst_offset, len: p.len })
+        }
+    }
+    ranges
+}
+
+test "only whole file spans inside the immutable range may be lent" {
+    let parts = [piece(32, 15, 2), piece(64, 16, 64), piece(0, 79, 2), piece(90, 81, 5)]
+    let ranges = weight_spans(parts, 16, 80)
+    assert ranges == [load.Span { file_offset: 64, dst_offset: 16, len: 64 }]
+    assert weight_spans(parts, 80, 16).is_empty()
+}

@@ -80,8 +80,18 @@ test "buffered single reader delivers scattered spans with checksums" {
 test "a span past the end of the file is a short read error" {
     provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
         let message = try { let _ = round_trip(10000, [Span { file_offset: 8000, len: 4000, dst_offset: 0 }], 8192, 2, Config { readers: 2 })?; "" }
-            catch { Error { message } => message, _ => ? }
+            catch { Error { message, .. } => message, _ => ? }
         assert message.starts_with("short read at 4096: got 5904 of 7904")
+    }
+}
+
+test "a read that starts at or after the end of the file fails instead of waiting" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        for (size, at) in [(8192u64, 8192u64), (8192u64, 4096u64), (100u64, 20480u64)] {
+            let message = try { let _ = round_trip(size, [Span { file_offset: at, len: 5000, dst_offset: 0 }], 8192, 2, Config { readers: 2 })?; "" }
+                catch { Error { message, .. } => message, _ => ? }
+            assert message.starts_with("short read at $at: got ")
+        }
     }
 }
 
@@ -91,14 +101,14 @@ test "missing file and unusable slots are refused" {
         defer { slots_free(slots) }
         let read: Vec<Read> = [Read { file_offset: 0, len: 4096, pieces: [Piece { src_offset: 0, dst_offset: 0, len: 10 }] }]
         let missing = try { with_loader("/nonexistent/eng-load", read.clone(), slots, 4096, Config {}) { _l => () }?; "" }
-            catch { Error { message } => message }
+            catch { Error { message, .. } => message }
         assert missing.contains("ENOENT")
         let odd = try { with_loader("/dev/null", read.clone(), [slots[0] + 1], 4096, Config {}) { _l => () }?; "" }
-            catch { Error { message } => message }
+            catch { Error { message, .. } => message }
         assert odd.contains("aligned")
         let wide: Vec<Read> = [Read { file_offset: 0, len: 8192, pieces: [] }]
         let big = try { with_loader("/dev/null", wide, slots, 4096, Config {}) { _l => () }?; "" }
-            catch { Error { message } => message }
+            catch { Error { message, .. } => message }
         assert big.contains("does not fit")
     }
 }
@@ -165,7 +175,7 @@ test "a read error from the kernel names the errno and stops the load" {
                 }
             }?
             ""
-        } catch { Error { message } => message }
+        } catch { Error { message, .. } => message }
         assert message == "read at 0 failed: EIO" || message == "read at 4096 failed: EIO"
     }
 }
@@ -196,5 +206,20 @@ test "throughput on ENG_LOAD_BENCH_FILE" {
         assert bytes == size
         let mib_s = bytes / 1048576 * 1000000000 / ns
         std.sys.Stdio.eprintln("eng-load bench: $bytes bytes, $readers readers, slot $slot_bytes, $mode: $mib_s MiB/s")
+    }
+}
+
+test "an open failure carries its errno and only a direct I/O refusal asks for a buffered retry" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let slots = slots_new(1, 4096)
+        defer { slots_free(slots) }
+        let read: Vec<Read> = [Read { file_offset: 0, len: 4096, pieces: [Piece { src_offset: 0, dst_offset: 0, len: 10 }] }]
+        let code = try { with_loader("/nonexistent/eng-load", read, slots, 4096, Config {}) { _l => () }?; 0 }
+            catch { Error { errno, .. } => errno }
+        assert code == std.os.ENOENT
+        assert Error { message: "", errno: std.os.EINVAL }.direct_unsupported()
+        assert Error { message: "", errno: EOPNOTSUPP }.direct_unsupported()
+        assert !Error { message: "", errno: std.os.ENOENT }.direct_unsupported()
+        assert !Error { message: "short read" }.direct_unsupported()
     }
 }

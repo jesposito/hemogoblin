@@ -1,0 +1,107 @@
+/// Attention that keeps a running softmax, for the fast mode. The exact kernels stay beside it.
+namespace gemma4
+
+/// The kernels for one head width.
+priv struct Flash {
+    head: u64,
+    pack: eng_gpu.Kernel,
+    prompt: eng_gpu.Kernel,
+    part: eng_gpu.Kernel,
+    join: eng_gpu.Kernel,
+    norm: eng_gpu.Kernel,
+    store: eng_gpu.Kernel,
+    cursor_part: eng_gpu.Kernel,
+    grouped: eng_gpu.Kernel,
+    cursor_grouped: eng_gpu.Kernel,
+    cursor_join: eng_gpu.Kernel,
+}
+
+/// Query heads that share one block's keys, and the value columns of one block.
+priv fn flash_shape(head: u64) -> (u64, u64) {
+    match head { 128 => (4, 128), 256 => (2, 256), 512 => (4, 256), _ => (0, 0) }
+}
+
+priv fn new_flash(mut s: eng_gpu.Session, head: u64) -> Option<Flash> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let (prompt, part, join) = match head {
+        128 => (c"prompt_128", c"part_128", c"join_128"),
+        256 => (c"prompt_256", c"part_256", c"join_256"),
+        512 => (c"prompt_512", c"part_512", c"join_512"),
+        _ => { return .None },
+    }
+    let (cursor_part, cursor_join) = match head {
+        128 => (c"step_part_128", c"step_join_128"),
+        256 => (c"step_part_256", c"step_join_256"),
+        _ => (c"step_part_512", c"step_join_512"),
+    }
+    let (grouped, cursor_grouped) = match head {
+        128 => (c"part_group_128", c"step_part_group_128"),
+        512 => (c"part_group_512", c"step_part_group_512"),
+        _ => (part, cursor_part),
+    }
+    let module = s.load_module(attend_ptx())?
+    .Some(Flash { head, pack: s.lookup(module, c"pack_rows")?, prompt: s.lookup(module, prompt)?,
+        part: s.lookup(module, part)?, join: s.lookup(module, join)?, norm: s.lookup(module, c"head_norm")?,
+        store: s.lookup(module, c"step_store")?, cursor_part: s.lookup(module, cursor_part)?,
+        grouped: s.lookup(module, grouped)?, cursor_grouped: s.lookup(module, cursor_grouped)?,
+        cursor_join: s.lookup(module, cursor_join)? })
+}
+
+// Pair adjacent query heads at short prefixes. Use eight at the measured
+// crossings. A captured step must fit even when its window fills up.
+priv fn use_eight(d: u64, seen: u64) -> bool {
+    (d == 128 && seen >= 1792) || (d == 512 && seen >= 2816)
+}
+
+priv fn step_group(d: u64, heads: u64, banks: u64, seen: u64, limit: u64, window: u64, scratch: u64) -> u64 {
+    if d == 256 { return 1 }
+    if !use_eight(d, seen) || banks == 0 || heads == 0 || heads / banks % 8 != 0 { return 2 }
+    // Long 512-wide parts keep two factors per query and visible row
+    // after the ordinary partial vectors and their two scalars.
+    if d == 512 && window > limit * 64 && scratch / heads < limit * (d + 2) + 2 * window { return 2 }
+    8
+}
+
+priv fn launch_parts(f: Flash, mut s: eng_gpu.Session, args: [eng_gpu.Arg], heads: u64, limit: u64, count: u64, replay: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let threads = (heads / count) * limit * 128
+    if replay {
+        if count == 8 { s.dispatch(f.cursor_grouped, args, threads)? }
+        else { s.dispatch(f.cursor_part, args, threads)? }
+    } else {
+        if count == 8 { s.dispatch(f.grouped, args, threads)? }
+        else { s.dispatch(f.part, args, threads)? }
+    }
+}
+
+/// RMS norm of `count` heads in place, summed in single precision.
+priv fn flash_norm(f: Flash, mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, gain: eng_gpu.DevicePtr<f32>, eps: f32, count: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    s.dispatch(f.norm, [x.arg(), gain.arg(), value(f.head), real(eps)], count * 128)?
+}
+
+/// The weighted values of `n` queries, the last `n` of the `seen` rows of keys. A query sees the
+/// `window` rows up to its own. False means nothing was launched: a call of 2 to 15 tokens, or
+/// heads, a window or a scratch these kernels do not fit.
+priv fn flash_attend(f: Flash, mut s: eng_gpu.Session, q: eng_gpu.DevicePtr<f32>, keys: eng_gpu.DevicePtr<f32>, values: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, scratch: eng_gpu.DevicePtr<f32>, heads: u64, banks: u64, seen: u64, n: u64, window: u64, scale: f32) -> bool
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let d = f.head
+    let (group, columns) = flash_shape(d)
+    if window == 0 || banks == 0 || heads % banks != 0 || heads / banks % group != 0 { return false }
+    if n == 1 && seen <= window {
+        let parts = part_limit(heads, d, scratch.len(), seen)
+        if parts == 0 { return false }
+        let count = step_group(d, heads, banks, seen, parts, seen, scratch.len())
+        launch_parts(f, mut s, [q.arg(), keys.arg(), values.arg(), scratch.arg(), value(heads), value(banks), value(seen), value(parts), real(scale)], heads, parts, count, false)?
+        s.dispatch(f.join, [scratch.arg(), out.arg(), value(heads), value(parts)], heads * 128)?
+        return true
+    }
+    if n < 16 || seen * banks * d > scratch.len() { return false }
+    let count = seen * banks * d / 4
+    s.dispatch(f.pack, [keys.arg(), values.arg(), scratch.arg(), value(count)], count)?
+    let rows = 64 / group
+    let blocks = (n + rows - 1) / rows * (heads / group) * (d / columns)
+    s.dispatch(f.prompt, [q.arg(), scratch.arg(), out.arg(), value(heads), value(banks), value(seen), value(n),
+        value(std.num.min(window, std.u32.MAX.to_u64())), real(scale)], blocks * 128)?
+    true
+}

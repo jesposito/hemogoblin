@@ -1,0 +1,78 @@
+/// Tiny made-up Qwen2.5 (attention bias) and Qwen3 (query and key norms, heads wider than
+/// `embed / heads`) files against llama.cpp 4066b9d: F32 and a mix of Q4_K, Q6_K and Q8_0, with
+/// a separate output head and with the embedding table as the head.
+namespace engine
+
+/// Largest difference, and how many values have other bits.
+priv fn apart(got: [f32], want: [f32], mut wrong: u64) -> f32 {
+    assert got.len() == want.len()
+    let peak: f32 = 0.0
+    for i in 0..got.len() {
+        assert got[i].is_finite()
+        if got[i].to_bits() != want[i].to_bits() { wrong += 1 }
+        peak = std.f32.max(peak, (got[i] - want[i]).abs())
+    }
+    peak
+}
+
+priv fn dense(name: str, kernel: quant.Kernel) -> (u64, f32) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, forward.BadToken } {
+    let root = rooted("engine/testdata/dense_$name")?
+    let file = open("$root.gguf")?
+    defer { file.close() ?? () }
+    let m = mapped_with(file, kernel)?
+    m.workers = 2
+    let c = m.config
+    let bias = name.starts_with("qwen25")
+    assert c.attn_bias == bias && c.qk_norm != bias && c.rope_split && (c.head_size != 0) != bias
+    let ids: Vec<u32> = [1, 7, 19, 4, 8, 13, 3, 27, 13, 25, 1, 29, 40, 63, 2, 11]
+    let v = c.vocab
+    let step = floats(std.sys.Fs.read("${root}_step.f32")?)
+    let cache = forward.Cache.new(c.layers)
+    let wrong: u64 = 0
+    let peak: f32 = 0.0
+    for i in 0..ids.len() {
+        peak = std.f32.max(peak, apart(forward.eval(m, mut cache, ids[i..i + 1])?, step.view_of()[i * v..(i + 1) * v], mut wrong))
+    }
+    let steps = wrong
+    // The prompt in one call, then llama.cpp's own greedy choices.
+    let rows = floats(std.sys.Fs.read("${root}_prefill.f32")?)
+    cache.wipe()
+    let row = forward.eval(m, mut cache, ids)?
+    // Rounded products can hide an error in what is stored for the next token.
+    let held: Vec<f32> = []
+    for l in 0..c.layers {
+        held.append_copy(cache.k[l])
+        held.append_copy(cache.v[l])
+    }
+    let state: u64 = 0
+    let _ = apart(held, floats(std.sys.Fs.read("${root}_state.f32")?), mut state)
+    for i in 0..8 {
+        let want = rows.view_of()[i * v..(i + 1) * v]
+        peak = std.f32.max(peak, apart(row, want, mut wrong))
+        assert forward.greedy(row) == forward.greedy(want)
+        if i < 7 { row = forward.eval(m, mut cache, [forward.greedy(want)])? }
+    }
+    std.sys.Stdio.eprintln("$name $kernel: $steps of ${16 * v} step values and ${wrong - steps} of ${8 * v} after a prompt in one call have other bits, by up to $peak; keys and values $state of ${held.len()}")
+    (wrong + state, peak)
+}
+
+test "with llama.cpp's rounding, dense Qwen2.5 and Qwen3 have llama.cpp's bits" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let wrong: u64 = 0
+        for name in ["qwen25", "qwen3", "qwen25_packed", "qwen3_packed"] {
+            let (n, _) = dense(name, .Ggml)?
+            wrong += n
+        }
+        assert wrong == 0
+    }
+}
+
+test "without rounding, dense Qwen2.5 and Qwen3 stay close to llama.cpp" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        for name in ["qwen25", "qwen3"] {
+            let (_, peak) = dense(name, .Fused)?
+            assert peak < 1.0e-4
+        }
+    }
+}

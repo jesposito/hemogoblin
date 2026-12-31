@@ -1,0 +1,206 @@
+namespace eng_gpu
+
+test "fused experts need padding only where a width leaves part of a tile" {
+    assert fused_padding(7, 704)? == 48 && fused_padding(8, 704)? == 68 && fused_padding(7, 512)? == 0
+    assert (try fused_padding(7, std.u64.MAX)).is_err() && (try fused_padding(7, 700)).is_err()
+    assert (try fused_padding(99, 704)).is_err()
+    assert fused_shape(2816, 704, 128, 8, 4096) && fused_shape(2816, 704, 128, 8, 72)
+    assert !fused_shape(2816, 704, 128, 8, 64) && !fused_shape(2816, 704, 128, 8, 8200)
+    // A width off by half a scale group would mix real and padded columns.
+    assert !fused_shape(2816, 720, 128, 8, 4096) && !fused_shape(2816, 0, 128, 8, 4096)
+    assert !fused_shape(2816, std.u64.MAX, 128, 8, 4096)
+    assert fused_expert_scratch(2816, 704, 128, 8, 4096)? == fast_expert_scratch(2816, 768, 128, 8, 4096)?
+}
+
+/// `rows` rows of blocks with a large minimum (Q5_1) and random codes, then `padding` bytes.
+priv fn padded_fixture(mut s: Session, kind: u64, rows: u64, k: u64, padding: [u8]) -> Matrix
+    needs { Driver, std.Unsafe } fails { Error } {
+    let row = row_bytes(kind, k)?
+    let block = row_bytes(kind, 32)?
+    let data = s.alloc_bytes(rows * row + padding.len())?
+    let chunk: Vec<u8> = Vec.with_capacity(4093 * block)
+    let seed = 7919u64 + kind
+    for _ in 0..4093 {
+        for j in 0..block {
+            // Halves, low byte first: a scale of 2^-7, then for Q5_1 a minimum of -0.5.
+            chunk.push(if j == 0 || (kind == 7 && j == 2) { 0 } else if j == 1 { 0x20 } else if kind == 7 && j == 3 { 0xb8 }
+                else { (gg_random(mut seed) % 256).to_u8() })
+        }
+    }
+    let at: u64 = 0
+    while at < rows * row {
+        let n = std.num.min(rows * row - at, chunk.len())
+        s.upload_bytes(data.offset() + at, chunk[0..n])?
+        at += n
+    }
+    if padding.len() > 0 { s.upload_bytes(data.offset() + rows * row, padding)? }
+    Matrix { kind, rows, k, data }
+}
+
+priv fn same_bits(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+/// The exact path: gate and up rows, GELU, then down rows. Hidden lands in `g`, down in `y`.
+priv fn fused_exact(mut s: Session, gate_up: Matrix, down: Matrix, x: DevicePtr<f32>, routes: Routes, gelu: Kernel,
+        n: u64, g: DevicePtr<f32>, u: DevicePtr<f32>, y: DevicePtr<f32>) needs { Driver, std.Unsafe } fails { Error } {
+    let ff = down.k
+    s.batched_rows(gate_up, x, g, 0, ff, n, 0, 0, .Some(routes.clone()))?
+    s.batched_rows(gate_up, x, u, ff, ff, n, 0, 0, .Some(routes.clone()))?
+    s.dispatch(gelu, [g.arg(), u.arg(), .Value { bits: n * ff }], n * ff)?
+    s.batched_rows(down, g, y, 0, gate_up.k, n, 0, 0, .Some(routes.per_route()))?
+}
+
+priv fn fused_round(mut s: Session, down_kind: u64, tokens: u64)
+    needs { Driver, std.Unsafe, std.test.Asserts, std.sys.Stdio } fails { Error } {
+    let d = 512u64
+    let ff = 704u64
+    let banks = 4u64
+    let n = tokens * 2
+    let gate_up = gg_fixture(mut s, s.alloc_bytes(banks * 2 * ff * d)?, 12, banks * 2 * ff, d)?
+    let zeros = Vec.filled(fused_padding(down_kind, ff)?, 0u8)
+    let down = padded_fixture(mut s, down_kind, banks * d, ff, zeros)?
+    let x = s.alloc_f32(tokens * d)?
+    s.upload(x.offset(), gg_inputs(x.len()))?
+    let ids = s.alloc_u32(n)?
+    // Every bank, the last one included, some with a partial last tile.
+    let order: Vec<u32> = []
+    for i in 0..tokens {
+        order.push(if i < 40 { 3 } else { 0 })
+        order.push(1 + (i % 2).to_u32())
+    }
+    s.upload_u32(ids.offset(), order)?
+    let g = s.alloc_f32(n * ff)?
+    let u = s.alloc_f32(n * ff)?
+    let ref = s.alloc_f32(n * d)?
+    let routes = s.route_tiles(ids, banks, 2, s.alloc_u32(route_words(n, banks)?)?)?
+    let gelu = s.core_kernel(c"gelu_gate")?
+    fused_exact(mut s, gate_up, down, x, routes, gelu, n, g, u, ref)?
+
+    let fences = [fenced(mut s, n * 2 * ff)?, fenced(mut s, n * d)?]
+    let a = fences[0].slice(4, n * 2 * ff)?
+    let y = fences[1].slice(4, n * d)?
+    let size = fused_expert_scratch(d, ff, banks, 2, n)?
+    let tmp = s.alloc_f32(size)?
+    let before = s.stats().launches
+    let short = Matrix { kind: down.kind, rows: down.rows, k: ff, data: down.data.slice(0, down.data.len() - 1)? }
+    assert !s.fused_experts(gate_up, short, x, ids, banks, 2, a, y, tmp)?
+    assert !s.fused_experts(gate_up, gate_up, x, ids, banks, 2, a, y, tmp)?
+    assert (try s.fused_experts(gate_up, down, x, ids, banks, 2, a, y, tmp.slice(0, size - 1)?)).is_err()
+    assert (try s.fused_experts(gate_up, down, x, ids, banks, 2, a, a, tmp)).is_err()
+    assert s.stats().launches == before
+    assert s.fused_experts(gate_up, down, x, ids, banks, 2, a, y, tmp)?
+    assert s.stats().launches == before + 6
+
+    let hidden = s.download(g.offset(), g.len())?
+    let fused = s.download(a.offset(), a.len())?
+    let first: Vec<f32> = []
+    for i in 0..n { for j in 0..ff { first.push(fused[i * 2 * ff + j]) } }
+    let exact = s.download(ref.offset(), ref.len())?
+    let full = s.download(y.offset(), y.len())?
+    let near = routed_difference(hidden, first)
+    // Every bank on its own, so a fault in the last one cannot hide.
+    let worst = 0.0f64
+    for bank in 0..banks {
+        let want: Vec<f32> = []
+        let got: Vec<f32> = []
+        for i in 0..n {
+            if order[i].to_u64() != bank { continue }
+            for j in 0..d {
+                want.push(exact[i * d + j])
+                got.push(full[i * d + j])
+            }
+        }
+        if !want.is_empty() { worst = std.f64.max(worst, routed_difference(want, got)) }
+    }
+    std.sys.Stdio.eprintln("fused experts, down kind $down_kind, $tokens tokens: hidden $near, worst bank $worst")
+    assert near < 0.002 && worst < 0.05
+
+    // Other finite weights behind the last row must not change one bit.
+    let other: Vec<u8> = []
+    for j in 0..zeros.len() { other.push(if j % (zeros.len() / 2) == 1 { 0x3c } else { 0x55 }) }
+    s.upload_bytes(down.data.offset() + down.data.len() - other.len(), other)?
+    assert s.fused_experts(gate_up, down, x, ids, banks, 2, a, y, tmp)?
+    assert same_bits(full, s.download(y.offset(), y.len())?)
+
+    // Slots without an expert keep what they held, the others keep their bits.
+    s.upload(a.offset(), Vec.filled(a.len(), -19.0f32))?
+    s.upload(y.offset(), Vec.filled(y.len(), -19.0f32))?
+    let partial: Vec<u32> = []
+    for i in 0..n { partial.push(if i % 3 == 0 { MISS } else { order[i] }) }
+    s.upload_u32(ids.offset(), partial)?
+    assert s.fused_experts(gate_up, down, x, ids, banks, 2, a, y, tmp)?
+    let aa = s.download(a.offset(), a.len())?
+    let yy = s.download(y.offset(), y.len())?
+    for i in 0..aa.len() {
+        let want = if i / (2 * ff) % 3 == 0 { -19.0f32 } else { fused[i] }
+        assert aa[i].to_bits() == want.to_bits()
+    }
+    for i in 0..yy.len() {
+        let want = if i / d % 3 == 0 { -19.0f32 } else { full[i] }
+        assert yy[i].to_bits() == want.to_bits()
+    }
+    for f in fences { assert fence_holds(mut s, f)? }
+}
+
+test "fused experts match the exact path in every bank, whatever lies behind the last row" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        for tokens in [9u64, 32, 33, 65] {
+            for down in [7u64, 8] {
+                let s = new_session(64 * 1024 * 1024)?
+                defer { assert (try s.close()) is .Ok(_) }
+                fused_round(mut s, down, tokens)?
+            }
+        }
+    }
+}
+
+test "fused experts at 2816 by 704 with 128 banks, timed beside the exact path" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let d = 2816u64
+        let ff = 704u64
+        let banks = 128u64
+        let n = 4096u64
+        for kind in [7u64, 8] {
+            let s = new_session(1024 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let gate_up = gg_fixture(mut s, s.alloc_bytes(banks * 2 * ff * row_bytes(12, d)?)?, 12, banks * 2 * ff, d)?
+            let down = padded_fixture(mut s, kind, banks * d, ff, Vec.filled(fused_padding(kind, ff)?, 0u8))?
+            let x = s.alloc_f32(n / 8 * d)?
+            s.upload(x.offset(), gg_inputs(x.len()))?
+            let ids = s.alloc_u32(n)?
+            let order: Vec<u32> = []
+            for i in 0..n / 8 { for j in 0..8 { order.push(((i * 7 + j * 16) % banks).to_u32()) } }
+            s.upload_u32(ids.offset(), order)?
+            let a = s.alloc_f32(n * 2 * ff)?
+            let y = s.alloc_f32(n * d)?
+            let ref = s.alloc_f32(n * d)?
+            let tmp = s.alloc_f32(fused_expert_scratch(d, ff, banks, 8, n)?)?
+            let words = s.alloc_u32(route_words(n, banks)?)?
+            let gelu = s.core_kernel(c"gelu_gate")?
+            let slow: Vec<f64> = []
+            let quick: Vec<f64> = []
+            for _ in 0..6 {
+                s.sync()?
+                let start = std.perf.now_ns()
+                let routes = s.route_tiles(ids, banks, 8, words)?
+                fused_exact(mut s, gate_up, down, x, routes, gelu, n, a.slice(0, n * ff)?, a.slice(n * ff, n * ff)?, ref)?
+                s.sync()?
+                let middle = std.perf.now_ns()
+                assert s.fused_experts(gate_up, down, x, ids, banks, 8, a, y, tmp)?
+                s.sync()?
+                slow.push((middle - start).to_f64() / 1000.0)
+                quick.push((std.perf.now_ns() - middle).to_f64() / 1000.0)
+            }
+            slow.sort()
+            quick.sort()
+            let error = routed_difference(s.download(ref.offset(), ref.len())?, s.download(y.offset(), y.len())?)
+            std.sys.Stdio.eprintln("fused experts, 512 tokens, down kind $kind: exact ${slow[2]} us, fused ${quick[2]} us, relative L2 $error")
+            assert error < 0.05
+        }
+    }
+}

@@ -1,0 +1,97 @@
+namespace q4_attn_gpu
+
+priv fn compare_step(mut s: eng_gpu.Session, half: bool)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let module = s.load_module(attn_ptx())?
+    let old = s.lookup(module,c"attend")?
+    let dot = s.lookup(module,c"step_dot")?
+    let softmax = s.lookup(module,c"step_softmax")?
+    let values = s.lookup(module,c"step_values")?
+    let rng = std.rand.seeded(7924)
+    let capacity = 65536u64
+    let pack = if half { 2u64 } else { 1u64 }
+    let k = s.alloc_f32(capacity*512/pack)?
+    let v = s.alloc_f32(capacity*512/pack)?
+    let p = s.alloc_f32(capacity*16)?
+    let out = halo(mut s,Vec.filled(4096,std.f32.NAN))?
+    let buf: Vec<u8> = Vec.with_capacity(4194304)
+    for _ in 0..1048573 {
+        let f = rng.range_i32(-32111,32111).to_f32()/17431.0f32
+        if half { buf.push_u16_le(f.to_f16().to_bits()) }
+        else { buf.push_u32_le(f.to_bits()) }
+    }
+    for dst in [k,v] {
+        let off: u64 = 0
+        while off < dst.len()*4 {
+            let size = std.num.min(dst.len()*4-off,buf.len())
+            s.upload_bytes(dst.offset()+off,buf.view_of()[0..size])?
+            off += size
+        }
+    }
+    let row: Vec<f32> = []
+    for _ in 0..12288 { row.push(rng.range_i32(-12345,12345).to_f32()/6543.0f32) }
+    let q = floats(mut s,row.view_of()[0..4096])?
+    let gate = floats(mut s,row.view_of()[4096..12288])?
+    let flag = word(if half { 1 } else { 0 })
+    for seen in [1u64, 31u64, 127u64, 512u64, 2048u64, 2051u64, 2052u64, 3001u64, 6002u64, 30003u64, 65536u64] {
+        let kept = if seen <= 2051 { 0u64 } else { 512u64 }
+        let stride = seen/4
+        let width = if kept == 0 { seen } else { 4*kept+seen%4 }
+        let cols = (width+127)/128
+        let flags = Vec.filled(stride+1,0u32)
+        let list: Vec<u32> = []
+        for i in 0..kept {
+            let j = i*stride/512 + (i*319+7)%(stride/512)
+            assert flags[j] == 0
+            flags[j] = 1
+            list.push(j.to_u32())
+        }
+        if kept == 0 { list.push(0) }
+        let f = halo_words(mut s,flags)?
+        let l = halo_words(mut s,list)?
+        let original: Vec<eng_gpu.Arg> = [q.arg(), k.arg(), v.arg(), f.arg(), gate.arg(), p.arg(), out.arg(), word(16), word(2),
+            word(256), word(seen-1), word(1), real(0.0625f32), word(if kept == 0 { 1 } else { 0 }),word(stride),word(4),word(capacity),flag,l.arg(),word(kept)]
+        let a: Vec<eng_gpu.Arg> = [q.arg(),k.arg(),p.arg(),l.arg(),word(seen),word(kept),word(cols),word(capacity),flag]
+        let b: Vec<eng_gpu.Arg> = [p.arg(),l.arg(),f.arg(),word(seen),word(kept)]
+        let c: Vec<eng_gpu.Arg> = [p.arg(),v.arg(),gate.arg(),out.arg(),l.arg(),word(seen),word(kept),flag]
+        let exact: Vec<u32> = []
+        let elapsed: Vec<f64> = []
+        for mode in 0..5 {
+            if mode <= 1 {
+                s.upload_u32(p.offset(),Vec.filled(16*seen,0x7fc00000u32))?
+                s.upload_u32(out.offset(),Vec.filled(4096,0x7fc00000u32))?
+            }
+            s.sync()?
+            let at = std.perf.now_ns()
+            for _ in 0..32 {
+                if mode == 0 { s.dispatch(old,original,16*128)? }
+                if mode == 1 || mode == 2 { s.dispatch(dot,a,16*cols*128)? }
+                if mode == 1 || mode == 3 { s.dispatch(softmax,b,16*128)? }
+                if mode == 1 || mode == 4 { s.dispatch(values,c,256*128)? }
+            }
+            s.sync()?
+            elapsed.push((std.perf.now_ns()-at).to_f64()/32000.0)
+            if mode > 1 { continue }
+            let bits = s.download_u32(out.offset()-4,4098)?
+            for i in 1..4097 { assert std.f32.from_bits(bits[i]).is_finite() }
+            if mode == 0 { exact = move bits }
+            else {
+                let changed: u64 = 0
+                for i in 0..bits.len() { if bits[i] != exact[i] { changed += 1 } }
+                std.sys.Stdio.eprintln("parity half=$half seen=$seen changed=$changed")
+                assert changed == 0
+            }
+        }
+        std.sys.Stdio.eprintln("exact us half=$half seen=$seen old=${elapsed[0]} split=${elapsed[1]} dot=${elapsed[2]} softmax=${elapsed[3]} values=${elapsed[4]}")
+    }
+}
+
+test "single token exact attention across separate blocks" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(420*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        compare_step(mut s,false)?
+        compare_step(mut s,true)?
+    }
+}

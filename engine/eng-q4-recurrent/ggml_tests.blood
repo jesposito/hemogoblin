@@ -49,8 +49,8 @@ priv fn native_slot(file: weights.Model, root: str, slot: u64, mut cache: Cache)
         hidden = std.f32.max(hidden, peak(cache.gated, tap(dir, "final_output", slot)?))
     }
     std.sys.Stdio.eprintln("native $root slot $slot prefill $prefill step $step state $state hidden $hidden")
-    assert prefill <= 1.0e-5 && step <= 1.0e-5
-    assert state <= 1.0e-5 && hidden <= 1.0e-5
+    // Exact: the output product rounds its input to 8 bits, so only state and hidden show a last-bit error.
+    assert prefill == 0.0 && step == 0.0 && state == 0.0 && hidden == 0.0
 }
 
 test "native quant recurrent taps match with GGML arithmetic" {

@@ -1,0 +1,69 @@
+namespace eng_gpu
+
+test "top k accepts an exact scratch fit and rejects short buffers and invalid sizes" {
+    assert supports_top_k(262144, 64, 8192, 128)
+    assert !supports_top_k(262145, 64, 9000, 128)
+    assert !supports_top_k(262144, 64, 8191, 128)
+    assert !supports_top_k(262144, 64, 8192, 127)
+    assert !supports_top_k(64, 64, 8192, 128)
+    assert !supports_top_k(2049, 65, 8192, 256)
+    assert !supports_top_k(2049, 0, 8192, 256)
+    assert supports_top_k(2049, 1, 2, 2)
+}
+
+test "top k returns the ordered host ids and logit bits at ties and short tails" {
+    provide { std.sys.SystemEnv, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(2 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let kernel = TopK.new(mut s)?
+        let x = s.alloc_f32(262144)?
+        let tmp = s.alloc_f32(8192)?
+        let out = s.alloc_f32(128)?
+        assert (try kernel.select(mut s, x, 64, x, out)).is_err()
+        assert (try kernel.select(mut s, x, 64, tmp, tmp)).is_err()
+        assert (try kernel.select(mut s, x, 64, tmp, x)).is_err()
+        let rng = std.rand.seeded(19)
+        for n in [257u64, 2049, 65539, 202048, 262144] {
+            let row = Vec.filled(n, std.f32.NEG_INFINITY)
+            for i in 0..n {
+                if n == 257 { row[i] = if i % 2 == 0 { -0.0f32 } else { 0.0f32 } }
+                else if n == 202048 { row[i] = rng.unit_f32() * 29.0 - 14.0 }
+                else if n != 2049 { row[i] = (rng.unit_f32() * 128.0).floor() }
+            }
+            if n == 2049 {
+                // The short group wins once. The next eight all come
+                // from a single lane in the first group.
+                row[n-1] = std.f32.INFINITY
+                for i in 0..8 { row[i * 256 + 99] = 1000.0 + i.to_f32() }
+                for i in 0..55 { row[i] = i.to_f32() }
+            } else if n > 2049 {
+                for i in [0u64, 127, 2047, 2048, 65537, n - 1] { row[i] = 256.0 }
+            }
+            let full = forward.candidates(row)
+            let input = x.slice(0, n)?
+            s.upload(input.offset(), row)?
+            for k in [1u64, 4, 7, 32, 40, 64] {
+                let scratch = tmp.slice(0, ((n + 2047) / 2048) * k)?
+                let target = out.slice(0, k * 2)?
+                let .Some(top) = kernel.select(mut s, input, k, scratch, target)? else { fail Error { message: "missing top k" } }
+                assert top.len() == k
+                for i in 0..k {
+                    assert top[i].token == full[i].token
+                    assert top[i].logit.to_bits() == full[i].logit.to_bits()
+                }
+                let a = std.rand.seeded(332)
+                let b = std.rand.seeded(332)
+                let options = forward.Sampling { temperature: 0.8, top_k: k, top_p: 0.95, min_p: 0.05,
+                    repeat_penalty: 1.0, repeat_last_n: 0 }
+                if n != 2049 {
+                    assert forward.sample(row, [], options, mut a) == forward.sample_top(move top, options, mut b)
+                    assert a.unit_f32() == b.unit_f32()
+                }
+            }
+            s.upload(input.offset() + 4 * (n - 1), [std.f32.NAN])?
+            assert kernel.select(mut s, input, 40, tmp, out)?.is_none()
+            assert kernel.select(mut s, input, 65, tmp, out)?.is_none()
+        }
+    }
+}

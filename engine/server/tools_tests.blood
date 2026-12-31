@@ -1,0 +1,176 @@
+namespace server
+
+priv fn tool_reply(stream: bool) -> Reply fails { Bad } {
+    let request = decode(std.bytes.of_str(r#"{"messages":[{"role":"user","content":"check"}],"tools":[{"type":"function","function":{"name":"read","parameters":{"type":"object","properties":{"path":{"type":"string"},"limit":{"type":"integer"}},"required":["path"]}}},{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}]}"#), true)?
+    request.stream = stream
+    Reply { id: "chatcmpl-7", model: "coder", created: 7, chat: true, asked: move request }
+}
+
+priv fn assemble(sse: str) -> Vec<str> fails { std.json.Bad } {
+    let parts: Vec<str> = []
+    for line in sse.split("\n") {
+        if !line.starts_with("data: {") { continue }
+        let bytes = std.bytes.of_str(line[6..line.len()])
+        let delta = std.json.Cursor.new(bytes).field("choices")?.index(0)?.field("delta")?
+        let .Some(calls) = delta.opt_field("tool_calls")? else { continue }
+        let call = calls.index(0)?
+        let n = call.field("index")?.as_u64()?
+        if call.opt_field("id")?.is_some() {
+            assert n == parts.len()
+            assert call.field("id")?.as_str()? == "call_chatcmpl-7_$n"
+            assert call.field("function")?.field("name")?.as_str()? == (if n == 0 { "read" } else { "now" })
+            parts.push("")
+        }
+        assert n < parts.len()
+        parts[n].push(call.field("function")?.field("arguments")?.as_str()?)
+    }
+    parts
+}
+
+test "tool calls round trip through whole messages and indexed streaming fragments" {
+    assert settled("<", ["</think>"]) == (0, false)
+    assert settled("</think>", ["</think>"]) == (0, true)
+    let stream = tool_reply(true)?
+    let whole = tool_reply(false)?
+    let file = std.text.repeat("文", 120)
+    let calls = "<tool_call>\n<function=read>\n<parameter=path>\n$file\n</parameter>\n<parameter=limit>\n3\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=now>\n</function>\n</tool_call>"
+    let body = "checking</think>one moment$calls"
+    let grammar = tool_rules(stream.asked.tools, .Xml)?
+    grammar.accept_piece(0, std.bytes.of_str(calls))?
+    assert grammar.complete()
+    let output = ToolOutput.new(stream, .Xml, "assistant\n<think>\n")
+    let sse = ""
+    let pos: u64 = 0
+    while pos < body.len() {
+        let next = pos + std.text.decode_char_bounded(body, pos, body.len()).len
+        sse.push(output.push(stream, body[pos..next])?)
+        pos = next
+    }
+    let usage = eng_api.Usage { total_tokens: 17 }
+    sse.push(output.finish(stream, "", .Stop, usage)?)
+    assert !sse.contains("<tool_call>") && !sse.contains("</think>")
+    assert sse.contains("\"reasoning_content\"") && sse.contains("\"finish_reason\":\"tool_calls\"")
+    assert sse.contains("\"total_tokens\":17") && sse.ends_with("data: [DONE]\n\n")
+    let parts = assemble(sse)?
+    assert parts.len() == 2 && parts[1] == "{}"
+    let full = ToolOutput.new(whole, .Xml, "<think>")
+    let json = full.finish(whole, body, .Stop, usage)?
+    let bytes = std.bytes.of_str(json)
+    let choice = std.json.Cursor.new(bytes).field("choices")?.index(0)?
+    let message = choice.field("message")?
+    assert choice.field("finish_reason")?.as_str()? == "tool_calls"
+    assert message.field("reasoning_content")?.as_str()? == "checking" && message.field("content")?.as_str()? == "one moment"
+    let first = message.field("tool_calls")?.index(0)?
+    assert first.field("function")?.field("arguments")?.as_str()? == parts[0]
+    let args = std.json.Value.parse(parts[0])?
+    assert args.get("path")?.as_str() == .Some(file) && args.get("limit")?.as_i64() == .Some(3)
+    let returned = std.text.from_utf8_lossy(message.raw()?)
+    let again = decode(std.bytes.of_str("{\"messages\":[$returned,{\"role\":\"tool\",\"tool_call_id\":\"call_chatcmpl-7_0\",\"content\":\"done\"}]}"), true)?
+    let .Some(history) = again.messages[0].tool_calls else { assert false; return }
+    assert history[0].get("function")?.get("arguments")?.is_object()
+    assert again.messages[1].tool_call_id == .Some("call_chatcmpl-7_0")
+}
+
+test "tool parsing rejects incomplete calls and leaves prose separate" {
+    let r = tool_reply(false)?
+    for body in ["<tool_call><function=now>", "<tool_call><function=bad></function></tool_call>", "<tool_call><function=read></function></tool_call>"] {
+        let output = ToolOutput.new(r, .Xml, "")
+        assert (try output.finish(r, body, .Length, eng_api.Usage {})).is_err()
+    }
+    let prose = ToolOutput.new(r, .Xml, "")
+    let text = prose.finish(r, "ordinary < text", .Stop, eng_api.Usage {})?
+    assert text.contains("\"content\":\"ordinary < text\"") && text.contains("\"finish_reason\":\"stop\"")
+    for (style, call) in [(ToolStyle.Hermes, "<tool_call>{\"name\":\"now\",\"arguments\":{}}</tool_call>"), (.Nano, "[TOOL_CALLS]now[ARGS]{}"), (.Llama, "<|python_tag|>{\"name\":\"now\",\"parameters\":{}}"), (.Mistral, "[TOOL_CALLS][{\"name\":\"now\",\"arguments\":{}}]")] {
+        let output = ToolOutput.new(r, style, "")
+        let result = output.finish(r, call, .Stop, eng_api.Usage {})?
+        assert result.contains("\"finish_reason\":\"tool_calls\"") && result.contains("\"name\":\"now\"")
+    }
+}
+
+test "reasoning respects closed prompts and leaves tool syntax alone without tools" {
+    let r = tool_reply(false)?
+    r.asked.tools.clear()
+    for (style, tail, prose) in [(ToolStyle.Xml, "<think></think>", "ok <tool_call>"), (.Nano, "[/INST]", "ok [TOOL_CALLS]")] {
+        let out = ToolOutput.new(r, style, tail)
+        let answer = out.finish(r, prose, .Stop, eng_api.Usage {})?
+        assert !answer.contains("reasoning_content") && !answer.contains("invalid_tool_call")
+        assert answer.contains(prose)
+    }
+    let out = ToolOutput.new(r, .Nano, "[THINK]")
+    let answer = out.finish(r, "work[/THINK]end", .Stop, eng_api.Usage {})?
+    assert answer.contains("\"reasoning_content\":\"work\"") && answer.contains("\"content\":\"end\"")
+}
+
+test "Muse routes each channel and preserves typed parameters across chunk boundaries" {
+    assert tool_style("<|message|><atem:function_calls>") == .Muse
+    let stream = tool_reply(true)?
+    let whole = tool_reply(false)?
+    let usage = eng_api.Usage {}
+    let next = "<|eom|><|start|>assistant"
+    let read = " to=read<|message|><atem:function_calls>\n<atem:invoke name=\"read\">\n<atem:parameter name=\"path\">\n雪\n</atem:parameter>\n<atem:parameter name=\"limit\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls>"
+    let now = " to=now<|message|><atem:function_calls><atem:invoke name=\"now\"></atem:invoke></atem:function_calls>"
+    let body = " to=self<|message|>plan$next to=commentary<|message|>wait$next$read$next$now"
+    let rules = tool_rules(stream.asked.tools, .Muse)?
+    let output = ToolOutput.new(stream, .Muse, "")
+    let sse = ""
+    let at: u64 = 0
+    while at < body.len() {
+        let n = at + std.text.decode_char_bounded(body, at, body.len()).len
+        rules.accept_piece(0, std.bytes.of_str(body[at..n]))?
+        sse.push(output.push(stream, body[at..n])?)
+        at = n
+    }
+    assert rules.complete()
+    sse.push(output.finish(stream, "", .Stop, usage)?)
+    assert !sse.contains("<|") && !sse.contains("<atem:") && sse.contains("\"finish_reason\":\"tool_calls\"")
+    let parts = assemble(sse)?
+    assert parts.len() == 2 && parts[1] == "{}"
+    let args = std.json.Value.parse(parts[0])?
+    assert args.get("path")?.as_str() == .Some("\n雪\n") && args.get("limit")?.as_i64() == .Some(3)
+    let full = ToolOutput.new(whole, .Muse, "")
+    let bytes = std.bytes.of_str(full.finish(whole, body, .Stop, usage)?)
+    let msg = std.json.Cursor.new(bytes).field("choices")?.index(0)?.field("message")?
+    assert msg.field("reasoning_content")?.as_str()? == "plan" && msg.field("content")?.as_str()? == "wait"
+    for i in 0..2 { assert msg.field("tool_calls")?.index(i)?.field("function")?.field("arguments")?.as_str()? == parts[i] }
+    for bad in [read.replace("to=read", "to=now"), read.replace("to=read", "to=missing"), read.replace(">3<", ">bad<"), read[0..read.len()-23].clone()] {
+        let rejected = ToolOutput.new(whole, .Muse, "")
+        assert (try rejected.finish(whole, bad, .Length, usage)).is_err()
+    }
+    let wrong = tool_rules(whole.asked.tools, .Muse)?
+    assert (try wrong.accept_piece(0, std.bytes.of_str(" to=missing<|message|>"))).is_err()
+}
+
+test "Muse hides channel markers and leaves a truncated thought out of the answer" {
+    for stream in [true, false] {
+        let r = tool_reply(stream)?
+        r.asked.tools.clear()
+        for cut in [true, false] {
+            let body = if cut { " to=self<|message|>plan<|eo" } else { " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>answer" }
+            for split in 0..body.len() + 1 {
+                let o = ToolOutput.new(r, .Muse, "")
+                let out = o.push(r, body[0..split])?
+                out.push(o.finish(r, body[split..body.len()], if cut { .Length } else { .Stop }, eng_api.Usage {})?)
+                assert !out.contains("<|")
+                verify_sections(out, stream, cut)?
+            }
+        }
+        for body in [" to=user<|message|>ok", "<|message|>ok"] {
+            let o = ToolOutput.new(r, .Muse, "")
+            let out = o.finish(r, body, .Stop, eng_api.Usage {})?
+            assert out.contains("\"content\":\"ok\"") && !out.contains("reasoning_content")
+        }
+    }
+}
+
+test "Muse JSON constrains the user answer after the reasoning channel" {
+    let r = decode(std.bytes.of_str(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#), true)?
+    let header = " to=self<|message|>plan<|eom|><|start|>assistant to=user<|message|>"
+    let rules = constraints(r, .Muse)?
+    rules[0].accept_piece(0, std.bytes.of_str(header))?
+    assert !rules[0].complete()
+    rules[0].accept_piece(0, std.bytes.of_str("{\"x\":1}"))?
+    assert rules[0].complete()
+    let wrong = constraints(r, .Muse)?
+    wrong[0].accept_piece(0, std.bytes.of_str(header))?
+    assert (try wrong[0].accept_piece(0, std.bytes.of_str("oops"))).is_err()
+}

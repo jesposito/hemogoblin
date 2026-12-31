@@ -2,10 +2,11 @@ namespace eng_gpu
 
 priv fn multi_fixtures(mut s: Session, k: u64, kinds: [u32])
     needs { Driver, std.Unsafe } fails { Error } {
-    let x = s.alloc_f32(k)?
+    let x = s.alloc_f32(k+1)?
     let y = s.alloc_f32(64)?
     let ref = s.alloc_f32(64)?
     s.upload(x.offset(), inputs(k,19))?
+    let vector = s.alloc_f32(64)?
     let mats: Vec<Matrix> = []
     let count: u64 = 0
     for kind in kinds {
@@ -18,7 +19,8 @@ priv fn multi_fixtures(mut s: Session, k: u64, kinds: [u32])
         }
         let m = matrix(mut s,data,kind.to_u64(),rows,k)?
         mats.push(m)
-        s.project_matrix(m,x,ref.slice(count,rows)?,1)?
+        s.batched_rows(m,x,ref.slice(count,rows)?,0,rows,1)?
+        s.vector_rows(m,x,vector.slice(count,rows)?,1)?
         count += rows
         s.upload(y.offset(),Vec.filled(64,-12345.0f32))?
         s.project_many(mats,x,y)?
@@ -29,7 +31,15 @@ priv fn multi_fixtures(mut s: Session, k: u64, kinds: [u32])
             assert expected[i].to_bits() == result[i].to_bits()
         }
         assert result[count] == -12345.0
+        s.vector_many(mats,x,y)?
+        let vectors = s.download(y.offset(),count+1)?
+        let independent = s.download(vector.offset(),count)?
+        for i in 0..count { assert independent[i].to_bits() == vectors[i].to_bits() }
+        assert vectors[count] == -12345.0
     }
+    assert (try s.vector_many(mats,x.slice(1,k)?,y)).is_err()
+    assert (try s.vector_many(mats,x,x)).is_err()
+    assert (try s.vector_many(mats,x,y.slice(0,count-1)?)).is_err()
     let a = mats[0]
     assert (try s.project_many([],x,y)).is_err()
     assert (try s.project_many([a,a,a,a,a,a],x,y)).is_err()

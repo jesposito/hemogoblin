@@ -1,0 +1,271 @@
+/// Each model owner erases its own state. Under the board lock we first
+/// check the entire target set, then prevent new work until every owner
+/// acknowledges. A disconnected request still counts until its owner exits.
+namespace server
+
+@derive(Copy)
+priv struct Kept {
+    id: u64 = 0,
+    tokens: u64 = 0,
+    bytes: u64 = 0,
+    touched: u64 = 0,
+}
+
+priv struct Lane {
+    active: u64 = 0,
+    clearing: bool = false,
+    cpu: Kept = Kept {},
+    gpu: Kept = Kept {},
+}
+
+@derive(std.Json)
+priv struct Listing {
+    chat: u64,
+    model: str,
+    tokens: u64,
+    bytes: u64,
+    age_s: u64,
+}
+
+@derive(std.Json)
+priv struct Forget {
+    model: Option<str> = .None,
+    chat: Option<u64> = .None,
+    all: bool = false,
+    wait_ms: u64 = 0,
+}
+
+@derive(std.Json, Copy)
+priv struct Removed { forgotten: u64 = 0, bytes: u64 = 0 }
+
+@derive(Copy)
+priv struct Erase { cpu: bool, gpu: bool, counts: bool }
+
+priv enum Work { Generate(Job), Clear(Erase) }
+@derive(Copy)
+priv enum Start { Busy, Missing, Started(Removed) }
+
+pub struct Registry {
+    lanes: Vec<Lane>,
+    serial: u64 = 0,
+    clearing: bool = false,
+    waiting: u64 = 0,
+    failed: bool = false,
+    automatic: bool = false,
+}
+
+pub fn Registry.note(mut r: Registry, i: u64, gpu: bool, tokens: u64, bytes: u64, reused: u64, now: u64) {
+    let prior = if gpu { r.lanes[i].gpu } else { r.lanes[i].cpu }
+    let kept = Kept {}
+    if tokens != 0 {
+        if reused == 0 || prior.id == 0 { r.serial += 1; kept.id = r.serial } else { kept.id = prior.id }
+        kept.tokens = tokens
+        kept.bytes = bytes
+        kept.touched = now
+    }
+    if gpu { r.lanes[i].gpu = kept } else { r.lanes[i].cpu = kept }
+}
+
+pub fn Registry.list(r: Registry, names: [str], now: u64) -> Vec<Listing> {
+    let rows: Vec<Listing> = []
+    for i in 0..names.len() {
+        for k in [r.lanes[i].cpu, r.lanes[i].gpu] {
+            if k.id == 0 { continue }
+            rows.push(Listing { chat: k.id, model: names[i].clone(), tokens: k.tokens, bytes: k.bytes,
+                age_s: (std.num.max(now, k.touched) - k.touched) / 1000000000 })
+        }
+    }
+    rows
+}
+
+priv fn Forget.target(f: Forget, name: str, lane: Lane) -> Option<Erase> {
+    if f.all || (f.model is .Some(m) && m == name) { return .Some(Erase { cpu: true, gpu: true, counts: f.all }) }
+    if f.chat is .Some(id) && id != 0 && (id == lane.cpu.id || id == lane.gpu.id) {
+        return .Some(Erase { cpu: id == lane.cpu.id, gpu: id == lane.gpu.id, counts: false })
+    }
+    .None
+}
+
+priv fn Registry.release(mut r: Registry) {
+    for i in 0..r.lanes.len() { r.lanes[i].clearing = false }
+    r.clearing = false
+}
+
+pub fn Registry.ack(mut r: Registry, i: u64, command: Erase, ok: bool) {
+    if !ok { r.failed = true }
+    if command.cpu { r.lanes[i].cpu = Kept {} }
+    if command.gpu { r.lanes[i].gpu = Kept {} }
+    r.waiting -= 1
+    if r.automatic && r.waiting == 0 { r.release() }
+}
+
+priv fn Context.begin_clear(ctx: Context, mut b: Board, f: Forget, automatic: bool) -> Start {
+    if b.registry.clearing { return .Busy }
+    let targets: Vec<(u64, Erase)> = []
+    let result = Removed {}
+    for i in 0..ctx.names.len() {
+        let lane: view Lane = b.registry.lanes[i]
+        let .Some(command) = f.target(ctx.names[i], lane) else { continue }
+        if lane.active > 0 || (b.flights.values_view().any { flight => flight.model == i }) { return .Busy }
+        for k in [lane.cpu, lane.gpu] {
+            if k.id != 0 && (f.chat.is_none() || f.chat == .Some(k.id)) {
+                result.forgotten += 1
+                result.bytes += k.bytes
+            }
+        }
+        targets.push((i, command))
+    }
+    if targets.is_empty() { return .Missing }
+    b.registry.clearing = true
+    b.registry.failed = false
+    b.registry.automatic = automatic
+    b.registry.waiting = targets.len()
+    b.epoch += 1
+    for (i, command) in targets {
+        b.registry.lanes[i].clearing = true
+        // Each selected queue is empty. A closed queue means shutdown.
+        if ctx.queues.view_linear()[i].try_send(Work.Clear(command)).is_err() {
+            b.registry.ack(i, command, false)
+        }
+    }
+    .Started(move result)
+}
+
+pub fn Context.forget(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.Clock } {
+    let f = std.json.decode_bytes<Forget>(body) catch { std.json.Bad { .. } => return refuse(400u16, "invalid forget request") }
+    if f.wait_ms > 300000 { return refuse(400u16, "wait_ms exceeds five minutes") }
+    if (f.all && (f.model.is_some() || f.chat.is_some())) || (!f.all && f.model.is_some() == f.chat.is_some()) {
+        return refuse(400u16, "choose exactly one model, chat or all=true")
+    }
+    let start = std.sys.Clock.now()
+    let removed = Removed {}
+    while true {
+        let ticket = ctx.changes.ticket()
+        defer ticket.release()
+        if ctx.stopping.load(std.sync.Ordering.Acquire) { return refuse(503u16, "server stopping") }
+        let decision = ctx.board.with { mut b => ctx.begin_clear(mut b, f, false) }
+        match move decision {
+            .Missing => return refuse(404u16, "unknown chat or model"),
+            .Busy => {
+                let elapsed = std.sys.Clock.now() - start
+                let budget = f.wait_ms * 1000000
+                if elapsed >= budget { return refuse(409u16, "model busy") }
+                let _ = ticket.with { flag => flag.wait_timeout(budget - elapsed) }
+            },
+            .Started(result) => { removed = move result; break },
+        }
+    }
+    while true {
+        let ticket = ctx.changes.ticket()
+        defer ticket.release()
+        if ctx.stopping.load(std.sync.Ordering.Acquire) { break }
+        let done: Option<bool> = ctx.board.with { mut b =>
+            if b.registry.waiting != 0 { return .None }
+            b.registry.release()
+            .Some(!b.registry.failed)
+        }
+        if done is .Some(ok) {
+            ctx.changes.signal()
+            if !ok { return refuse(500u16, "could not erase all requested state") }
+            return .Reply(http.Response.json(200u16, removed))
+        }
+        if !(ticket.with { flag => flag.wait_cancel(.None) }) { break }
+    }
+    // A cancelled waiter may leave before the owners finish. Hand release
+    // to the last owner unless it has already acknowledged the command.
+    ctx.board.with { mut b =>
+        if b.registry.waiting == 0 { b.registry.release() } else { b.registry.automatic = true }
+    }
+    ctx.changes.signal()
+    refuse(503u16, "server stopping")
+}
+
+pub fn Context.expire(ctx: Context, minutes: u32, now: u64) {
+    if minutes == 0 { return }
+    ctx.board.with { mut b =>
+        if b.registry.clearing { return }
+        for i in 0..ctx.names.len() {
+            for k in [b.registry.lanes[i].cpu, b.registry.lanes[i].gpu] {
+                if k.id == 0 || now <= k.touched || (now - k.touched) / 60000000000 < minutes.to_u64() { continue }
+                let request = Forget { chat: .Some(k.id) }
+                if ctx.begin_clear(mut b, request, true) is .Started(_) { return }
+            }
+        }
+    }
+}
+
+test "chat identity survives continuation but expires on a fresh sequence" {
+    let r = Registry { lanes: Vec.filled(2, Lane {}) }
+    r.note(0, true, 7, 8200, 0, 1000000000)
+    let id = r.lanes[0].gpu.id
+    r.note(0, true, 8, 9200, 6, 2000000000)
+    r.note(0, false, 4, 417, 0, 1000000000)
+    let rows = r.list(["x", "y"], 4000000000)
+    assert rows.len() == 2 && rows[0].chat != id && rows[1].chat == id
+    assert rows[1].tokens == 8 && rows[1].bytes == 9200 && rows[1].age_s == 2
+    let f = Forget { chat: .Some(id) }
+    assert f.target("x", r.lanes[0]) is .Some(cmd) && cmd.gpu && !cmd.cpu && !cmd.counts
+    r.note(0, true, 8, 9200, 0, 5000000000)
+    assert f.target("x", r.lanes[0]).is_none()
+}
+
+test "a busy second model prevents every wipe and expiry respects the idle boundary" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        files.push_linear(eng_model.open(["$root/ref-nano/chat.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["coder", "voice"], 64) catch { Bad { .. } => return false }
+            defer ctx.close()
+            ctx.board.with { mut b =>
+                b.registry.note(0, false, 20, 500, 0, 100)
+                b.registry.note(1, true, 15, 800, 0, 100)
+                b.registry.lanes[1].active = 1
+            }
+            let all = std.bytes.of_str(r#"{"all":true}"#)
+            assert ctx.forget(all) is .Reply(resp) && resp.status == 409
+            assert ctx.forget(std.bytes.of_str(r#"{"model":"voice","wait_ms":1}"#)) is .Reply(resp) && resp.status == 409
+            assert ctx.forget(std.bytes.of_str(r#"{"all":true,"chat":1}"#)) is .Reply(resp) && resp.status == 400
+            assert ctx.forget(std.bytes.of_str("{}")) is .Reply(resp) && resp.status == 400
+            assert ctx.forget(std.bytes.of_str(r#"{"chat":0}"#)) is .Reply(resp) && resp.status == 404
+            ctx.expire(0, 60000000100)
+            ctx.expire(1, 60000000099)
+            ctx.board.with { mut b =>
+                assert !b.registry.clearing && b.registry.waiting == 0
+                assert b.registry.lanes[0].cpu.tokens == 20 && b.registry.lanes[1].gpu.tokens == 15
+                b.registry.lanes[1].active = 0
+                b.flights.insert(8, Flight { model: 1 })
+            }
+            assert ctx.forget(all) is .Reply(resp) && resp.status == 409
+            ctx.expire(1, 60000000100)
+            let .Ok(.Clear(command)) = ctx.queues.view_linear()[0].try_recv() else { return false }
+            assert command.cpu && !command.gpu && !command.counts
+            ctx.board.with { mut b =>
+                assert b.registry.lanes[0].clearing
+                b.registry.ack(0, command, true)
+                assert !b.registry.clearing && b.registry.lanes[0].cpu.id == 0 && b.registry.lanes[1].gpu.id != 0
+            }
+            // Hold the owner's acknowledgement across shutdown. This
+            // exercises both a waiter already parked and a notify before park.
+            scope {
+                let waiting = fork {
+                    ctx.forget(std.bytes.of_str(r#"{"model":"coder"}"#)) is .Reply(resp) && resp.status == 503
+                }
+                let pending = try ctx.queues.view_linear()[0].recv()
+                ctx.stop()
+                assert waiting.join_ok()
+                let .Ok(.Clear(delayed)) = move pending else { return false }
+                ctx.board.with { mut b =>
+                    assert b.registry.clearing && b.registry.waiting == 1
+                    b.registry.ack(0, delayed, true)
+                    assert !b.registry.clearing
+                }
+            }
+            true
+        }?
+        assert ok
+    }
+}

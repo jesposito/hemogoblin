@@ -16,6 +16,20 @@ cache.eval(mut s, slot, sequence, layer, x, out, batch)?
 * Pass `x` and `out` as `eng_gpu.DevicePtr<f32>` in the same session. Each holds at least `batch * config.embed` elements, one row per token. The batch is one sequence of consecutive tokens, from 1 through `capacity`. Evaluation queues work on the default stream and leaves the output on the device. Use the session's synchronous download only when the host needs the result.
 * Keep distinct zero-based slots for each execution of a physical block. A compact numbering of just the recurrent slots also works. `cache.reset(slot, sequence)?` and `cache.reset_sequence(sequence)?` mark histories for zero initialization on next use. Resetting does not launch a kernel.
 
+The final optional argument to `cache.eval` is `fast`, defaulting to false. Fast Qwen4Exp prefill uses the driver's Q8_0 activation quantization for supported input and output products, including the 64 control rows. This can alter both logits and the stored matrix. Unsupported products retain floating-point activations.
+
+On Qwen35, fast mode checks each packed group of input rows and the output matrix separately with `eng_gpu.supports_fast_rows`. It uses quantized activations for supported products during both prefill and decode on compute capability 8.0 or later. F32 parameters and unsupported matrices keep their usual precision. The delta update and the state layout are unchanged.
+
+## Suspending a sequence
+
+`cache.snapshot_bytes(sequence)` counts the one-byte flags and all active history and matrix rows. `cache.snapshot(mut s, sequence)?` copies each contiguous run of live slots into an owned host snapshot. A reset slot contributes just its flag. No model weights, device pointers, scratch buffers or speculative checkpoints are saved.
+
+Call `cache.validate(sequence, saved)?` on each component before restoring a model. `cache.restore(mut s, sequence, saved)?` accepts a fresh session and a different batch capacity. The model owner checks the weights and execution order. The cache checks the family, dimensions, slot count, flags and payload length. Finish any pending verification before saving or restoring. If a transfer fails, the destination sequence remains reset.
+
+Use `saved.same(other)` to compare every stored bit and `saved.bytes()` for the payload size. Call `saved.wipe()` on every exit path to clear the owned host buffers and invalidate the snapshot. Copies must be wiped separately.
+
+`cache.wipe(mut s)?` invalidates all sequences and queues zeros over every cache and scratch allocation. The model owner synchronizes the session after clearing all components and closes it if clearing fails. Uploaded weights remain resident. Host snapshots and driver transfer buffers require separate erasure.
+
 ## Launches and memory
 
 With one input encoding, decode and speculative verification take three launches. The driver projects all input rows together. The [delta kernel](kernels/delta.cu) advances every token of that batch in order. The driver then projects all gated heads through `ssm_out`. Each change of encoding between adjacent input matrices adds a projection launch.
@@ -23,6 +37,22 @@ With one input encoding, decode and speculative verification take three launches
 In the single-kernel path, one 128-thread block owns a value head. At width 128 each warp handles four rows in parallel. Groups of eight lanes keep the same dot-product reduction order as the original one-warp-per-row kernel. Smaller widths still use one warp per row. Its private Q/K histories avoid coordination between blocks sharing a key head. The kernel fuses convolution, SiLU, Q/K normalization, decay, prediction, rank-one correction, readout, weighted RMSNorm and the family gate. Head widths from 1 through 128 are accepted. The host keeps one initialization flag per slot and sequence.
 
 For at least three tokens with 128-wide heads and at least twice as many value heads as key heads, normal prefill uses three state kernels. The first normalizes Q and K into the gated buffer and calculates both scalar controls. The second keeps the matrix in registers across the whole chunk, with eight lanes per value row. It replaces each V sample with that row's readout after the convolution has consumed the sample. The last kernel writes the final three Q/K samples and normalizes and gates the readout. Checkpoint capture still uses the original fused kernel.
+
+Fast Qwen4Exp prefill with 16 key heads, 32 value heads, width 128 and at least 64 tokens advances in chunks of 16. Each 256-thread block owns 32 value channels. Four warps form the Gram products while four project Q and K onto the state. The block prefetches the first eight rows of the next chunk, solves the lower triangular system for the corrections and writes the resulting F32 state. Products use a BF16 high part and the BF16 residual with F32 accumulation. The last chunk masks missing rows. Decode, speculative capture and the default mode retain the sequential update.
+
+For the four-tap V convolution, each warp handles two adjacent positions.
+It loads the next pair and its three predecessors before the current readout
+overwrites raw V. After all warps have read the old history, three warps
+save the final three raw samples for the next call.
+
+On an RTX 3090 with synthetic Q8_0 projections at the model's dimensions,
+moving from one warp to eight for this convolution reduced the median
+512-token update from 372 to 187 µs and the complete layer from 921 to
+755 µs. The 128-token layer went from 311 to 268 µs. Output, gated rows
+and stored state matched bit for bit after reset and continuation for
+64, 65, 66, 79, 128, 304, 511 and 512 tokens.
+
+The [chunk kernel](kernels/chunk.cu) adapts the algorithm in llama.cpp revision `4066b9d`, `ggml/src/ggml-cuda/gated-delta-net-mma.cu` lines 146–405 and its matrix helpers, under the [MIT license](kernels/LICENSE-ggml). On a synthetic 512-token call with identical Q8 products, the update took 0.415 ms versus 0.736 ms for the register loop. The largest absolute change to the saved state was 4.19e-8. Across 64, 79, 128 and 512 tokens the largest change was 5.24e-8 for state and 1.04e-5 for output. The two update orders can differ in the last bits.
 
 On Qwen4Exp with 2,048-wide F32 or Q8_0 inputs, batches divisible by 64 split the resident projection into 12,288 QKVZ rows and 64 control rows. This lets the driver tile the large matrix across 64 tokens. The 2,048 × 4,096 F32 or Q8_0 output uses the shared warp product for 8 through 128 tokens. Larger batches have enough tiles for the driver's default projection. Tiling changes the F32 accumulation order. The three state kernels keep the original reduction order for identical projections.
 
@@ -36,7 +66,7 @@ Use `recurrent_gpu.cache_bytes(config, slots, sequences, capacity)?` for a sessi
 
 ## Reproduction
 
-Run in this directory. The embedded PTX targets `sm_50`. CUDA 12.6 tools are needed only to regenerate and assemble the PTX offline with `make ptx`.
+Run in this directory. The default PTX targets `sm_50`. Fast chunked prefill requires compute capability 8.0 or newer and loads its PTX on first use. CUDA 12.6 tools are needed only to regenerate and assemble the PTX offline with `make ptx`.
 
 ```sh
 export BLOOD_THREADS=4 BLOOD_JOBS=2
@@ -45,7 +75,7 @@ blood lint .
 HEMO_GPU_TEST=0 BLOOD_NO_VERDICT_CACHE=1 blood test . --show-output
 ```
 
-On a shared card, check free memory before the hardware command. This test uses an 8 MiB arena under a 500 MiB process budget.
+On a shared card, check free memory before the hardware command. The fixture test uses an 8 MiB arena and the synthetic 16-token kernel test uses a 32 MiB arena. The latter requires compute capability 8.0 or newer. The fixture path comes from `RECURRENT_REF`, then `QWEN4_REF`, then the default path shown below.
 
 ```sh
 free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader) &&
@@ -54,7 +84,7 @@ free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader) &&
     blood test . --engine native --release --timeout 180 --show-output
 ```
 
-The enabled test uses the fabricated F32 Qwen4Exp model and the `plain`, `loop2` and `loop3` taps described in `models/ref-qwen4/README.md`. It checks all 12 recurrent slot runs, with a 16-token prefill and 16 single-token decode calls each. Replaying identical inputs after a reset must agree exactly with prefill. A separate synthetic Qwen35 case uses 128-wide heads, mixed Q8_0 and F32 projections, eight prompt tokens and one decode token.
+The enabled test uses the fabricated F32 Qwen4Exp model and the `plain`, `loop2` and `loop3` taps described in `models/ref-qwen4/README.md`. It checks all 12 recurrent slot runs, with a 16-token prefill and 16 single-token decode calls each. The test checks the recurrent matrix and all three rows of raw convolution history against the reference after prefill and each step. Replaying identical inputs after a reset must reproduce both the outputs and the entire state exactly. For diagnostics, `cache.state(mut s, slot, sequence)?` downloads the matrix in `new_state` order and returns an empty vector for a reset slot. A separate synthetic Qwen35 case uses 128-wide heads, mixed Q8_0 and F32 projections, eight prompt tokens and one decode token.
 
 | Comparison | Observed maximum absolute difference |
 |---|---:|
@@ -76,7 +106,7 @@ Use `cache.begin_verify(sequence, n)?` before a proposed batch. Call `eval` once
 
 The gated benchmark uses synthetic finite Q8_0 matrices with the Qwen4Exp dimensions and a 96 MiB arena. Time it with nothing else on the card and check free memory first. Set `HEMO_GPU_BENCH=1` for the release command above. Set `HEMO_GPU_GEOM=1` to include block 0 of the fabricated full-width F32 model. This test uses a separate 172 MiB arena. The largest observed process sample was 430 MiB.
 
-The table gives medians of five paired rounds on an RTX 3090. Each time includes input projection, recurrence and output projection, synchronized at the group boundaries. The baseline uses a merged input projection and the original one-block-per-head recurrence. The engine normally sends four 128-token chunks for a 512-token prompt.
+The table gives medians of five paired rounds on an RTX 3090. Each time includes input projection, recurrence and output projection, synchronized at the group boundaries. The baseline uses a merged input projection and the original one-block-per-head recurrence. These earlier comparisons used four 128-token chunks or one 512-token chunk for the same prompt length.
 
 | Tokens per call | Calls | Before, ms | After, ms | Speedup |
 |---:|---:|---:|---:|---:|
@@ -86,3 +116,19 @@ The table gives medians of five paired rounds on an RTX 3090. Each time includes
 | 512 | 1 | 27.270 | 8.668 | 3.15× |
 
 The Q8_0 benchmark checks outputs and the complete final state before timing. Maximum absolute differences were 2.61e-8 and 3.88e-7, respectively. On the F32 fixture, the 16-token output matched llama.cpp within 9.84e-7. With the same input rows repeated to 128 tokens, outputs and state agreed with the baseline within 3.70e-6. Decode and the 16-token state were unchanged in the paired comparisons. These are per-block timings on fabricated data.
+
+
+With the shared tiled projections, seven rounds on the same 512 synthetic input
+rows gave the following medians. Cache sizes include the alignment allowance for
+30 recurrent slots and one sequence. The server prefers 512 rows when memory
+allows, then 256 or smaller.
+
+| Rows per call | Calls | Median per block (ms) | Cache bound (bytes) |
+|---:|---:|---:|---:|
+| 64 | 8 | 7.786 | 71,548,973 |
+| 128 | 4 | 5.808 | 75,759,661 |
+| 256 | 2 | 4.400 | 84,181,037 |
+| 512 | 1 | 3.273 | 101,023,789 |
+
+The four runs produced identical final recurrent states. Compared with
+128-row calls, the largest absolute output difference was 2.61e-8.

@@ -1,0 +1,97 @@
+namespace load
+
+priv fn sp(file_offset: u64, len: u64, dst_offset: u64) -> Span { Span { file_offset, len, dst_offset } }
+
+/// One pass of returning a lent range: copy each read's pieces from the file into `card`.
+priv fn bring(mut l: Lease, path: str, mut card: Vec<u8>, slots: [u64], batches: u64) needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error, PlanError } {
+    for _ in 0..batches {
+        let .Some(b) = l.next(2) else { return }
+        let Batch { reads, first, turn } = move b
+        let count = reads.len()
+        with_loader(path, move reads, slots, 4096, Config { readers: 2 }) { r =>
+            while true {
+                let .Some(c) = r.next()? else { break }
+                let bytes = std.ffi.Ptr.from_raw<u8>(c.address)
+                for p in c.pieces {
+                    for i in 0..p.len { card[p.dst_offset + i] = bytes.read_at(p.src_offset + i) }
+                }
+                r.recycle(move c)
+            }
+        }?
+        l.landed(first, count, turn)?
+    }
+}
+
+test "lending comes back byte for byte, also after a second borrower and a failed read" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in(base(), "eng-load-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("data.bin")?
+        let file = pattern(60000)
+        std.sys.Fs.write(path, file)?
+        // Placed in another order than in the file, with converted bytes between and state behind.
+        let spans = [sp(30001, 20000, 0), sp(5, 9000, 20016), sp(12000, 15000, 29100)]
+        let card: Vec<u8> = Vec.filled(50000, 9u8)
+        for s in spans { for i in 0..s.len { card[s.dst_offset + i] = file[s.file_offset + i] } }
+        let before = card.clone()
+        let slots = slots_new(3, 4096)
+        defer { slots_free(slots) }
+        let .Some(l) = lease(spans, 24000, 256, 200, 4096)? else { assert false; return }
+        assert l.usable() && l.start % 256 == 0 && l.start + l.len <= 44100
+        assert l.lend() && !l.usable()
+        let saved = l.gaps.map { g => card[g.dst_offset..g.dst_offset + g.len].to_vec() }
+        for i in l.start..l.start + l.len { card[i] = 0xEE }
+        // Part of the way back, then lent again: nothing brought back so far counts.
+        bring(mut l, path, mut card, slots, 1)?
+        let stale = l.turn()
+        assert !l.lend() && !l.usable()
+        for i in l.start..l.start + l.len { card[i] = 0x55 }
+        assert (try l.landed(0, 1, stale)).is_err() && (try l.gaps_landed(stale)).is_err()
+        // A cut file fails the read and leaves the model unusable.
+        std.sys.Fs.write(path, pattern(100))?
+        let cut: Option<()> = try bring(mut l, path, mut card, slots, 100)
+        assert cut.is_none() && !l.usable()
+        std.sys.Fs.write(path, file)?
+        bring(mut l, path, mut card, slots, 100)?
+        assert l.next(1).is_none() && !l.usable()
+        for k in 0..l.gaps.len() { for i in 0..l.gaps[k].len { card[l.gaps[k].dst_offset + i] = saved[k][i] } }
+        l.gaps_landed(l.turn())?
+        assert l.usable() && card == before
+    }
+}
+
+test "the lease avoids gaps and never leaves the weights" {
+    // 100 bytes of something else between two runs, state from 3000 on.
+    let spans = [sp(0, 1000, 0), sp(5000, 1900, 1100)]
+    let .Some(l) = lease(spans, 1500, 16, 0, 4096)? else { assert false; return }
+    assert l.start == 1104 && l.gaps.is_empty()
+    assert lease(spans, 2000, 16, 99, 4096)?.is_none()
+    let .Some(wide) = lease(spans, 2000, 16, 100, 4096)? else { assert false; return }
+    assert wide.start == 0 && wide.gaps == [Gap { dst_offset: 1000, len: 100 }]
+    assert lease(spans, 3001, 16, 5000, 4096)?.is_none()
+    assert lease([], 10, 16, 0, 4096)?.is_none()
+}
+
+test "bad lease requests are refused" {
+    assert (try lease([sp(0, 10, 0)], 0, 16, 0, 4096)).is_err()
+    assert (try lease([sp(0, 10, 0)], 5, 0, 0, 4096)).is_err()
+    assert (try lease([sp(0, 10, 0), sp(50, 10, 5)], 5, 1, 0, 4096)).is_err()
+    assert (try lease([sp(0, 10, std.u64.MAX - 5)], 5, 1, 0, 4096)).is_err()
+}
+
+test "a lent model asked to run fails until the last byte is back" {
+    let .Some(l) = lease([sp(0, 9000, 0), sp(20000, 9000, 9100)], 18000, 1, 200, 4096)? else { assert false; return }
+    l.require()?
+    let _ = l.lend()
+    let total = l.back.len()
+    let refused = try { l.require()?; "" } catch { Error { message, .. } => message }
+    assert refused == "model memory is lent: 0 of $total reads back, saved bytes not restored"
+    l.gaps_landed(l.turn())?
+    for i in 0..total {
+        assert (try l.require()).is_err()
+        l.landed(i, 1, l.turn())?
+    }
+    l.require()?
+    let _ = l.lend()
+    assert (try l.require()).is_err()
+}

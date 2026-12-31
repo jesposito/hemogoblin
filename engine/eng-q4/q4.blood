@@ -93,8 +93,8 @@ pub struct Mix {
     pub up: quant.Matrix,
 }
 
-pub fn Mix.view(m: Mix) -> q4moe.Mixer<quant.Matrix> {
-    q4moe.Mixer { norm: m.norm, down: m.down, up: m.up }
+pub fn Mix.view(m: Mix, n: u64 = 1) -> q4moe.Mixer<quant.Matrix> {
+    q4moe.Mixer { norm: m.norm, down: m.down.over(n), up: m.up.over(n) }
 }
 
 pub struct Recurrent {
@@ -222,7 +222,7 @@ pub fn bind(a: arch.Arch, f: Files) -> Model from { f } fails { Error } {
     let rec: Vec<Recurrent> = []
     let idx: Vec<Indexed> = []
     let ple: Option<Ple> = .None
-    let softmax = attention.Config { embed: d, heads: z.heads, kv_heads: 1, head_size: 1, rope_dim: 0, rope_base: 0.0, norm_eps: eps }
+    let softmax = attention.Config { embed: d, heads: z.heads, kv_heads: 1, head_size: 1, rope_dim: 0, rope_base: 0.0, norm_eps: eps, ggml: f.ggml }
     for i in 0..a.main_layers.to_u64() {
         let l = a.layers[i]
         let p = "blk.$i"
@@ -286,11 +286,53 @@ pub struct State {
 
 /// `slots` is how many block runs one token makes: `m.layers` without looping.
 pub fn State.new(m: Model, slots: u64) -> State fails { Error } {
+    let scratch = q4moe.Scratch.new()
+    scratch.ggml = m.ggml
+    let ple = q4_ple.State.new()
+    ple.ggml = m.ggml
     State {
         recurrent: recurrent.Cache.new(m.delta, slots, 1, if m.ggml { .Ggml } else { .Exact }) catch { cause => fail .Recurrent { cause } },
         attention: attention.Cache.new(m.softmax, slots, 1) catch { cause => fail .Attention { cause } },
-        ple: q4_ple.State.new(), scratch: q4moe.Scratch.new(),
+        ple, scratch,
     }
+}
+
+/// Bytes this sequence has live: recurrent state, keys, values, index keys and the n-gram window.
+/// Lengths, not capacities, and without the scratch.
+pub fn State.bytes(s: State) -> u64 fails { Error } {
+    let n = s.attention.bytes() + s.ple.bytes()
+    for i in 0..s.attention.count() {
+        let matrix = s.recurrent.matrix(i, 0) catch { cause => fail .Recurrent { cause } }
+        let history = s.recurrent.history(i, 0) catch { cause => fail .Recurrent { cause } }
+        n += (matrix.len() + history.len()) * 4
+    }
+    n
+}
+
+/// Whether both would continue alike: everything `bytes` counts is equal, bit for bit. The
+/// logits alone cannot tell, since the output products round small differences away.
+pub fn State.same(a: State, b: State) -> bool fails { Error } {
+    if !a.attention.same(b.attention) || !a.ple.same(b.ple) { return false }
+    for i in 0..a.attention.count() {
+        let am = a.recurrent.matrix(i, 0) catch { cause => fail .Recurrent { cause } }
+        let bm = b.recurrent.matrix(i, 0) catch { cause => fail .Recurrent { cause } }
+        let ah = a.recurrent.history(i, 0) catch { cause => fail .Recurrent { cause } }
+        let bh = b.recurrent.history(i, 0) catch { cause => fail .Recurrent { cause } }
+        if !attention.equal(am, bm) || !attention.equal(ah, bh) { return false }
+    }
+    true
+}
+
+/// Zeroes the buffers that hold the conversation and leaves an empty state. It cannot reach
+/// clones, or copies freed when keys and values grew. The scratch, activations of the last call,
+/// is only dropped.
+pub fn State.wipe(mut s: State) {
+    s.recurrent.wipe()
+    s.attention.wipe()
+    s.ple.wipe()
+    let ggml = s.scratch.ggml
+    s.scratch = q4moe.Scratch.new()
+    s.scratch.ggml = ggml
 }
 
 /// The unscaled embedding row of `token`, `m.embed` floats.
@@ -314,8 +356,9 @@ pub fn Model.start(m: Model, tokens: [u32]) -> Vec<f32> fails { Error } {
 }
 
 /// Runs block `phys` on the residuals `x` of `tokens`, which follow what cache slot `slot` has
-/// seen. Loop passes run a block again with the same weights and a slot of their own.
-pub fn Model.block(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: [f32], workers: u64)
+/// seen. Loop passes run a block again with the same weights and a slot of their own. With
+/// `last_only` just the last token's residual is finished; the others are left part way.
+pub fn Model.block(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: [f32], workers: u64, last_only: bool = false)
     needs { std.tasks.Tasks } fails { Error } requires phys < m.layers && x.len() == tokens.len() * m.embed * m.streams {
     let n = tokens.len()
     if n == 0 { return }
@@ -323,43 +366,55 @@ pub fn Model.block(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32],
     if m.ple is .Some(p) && p.at == phys {
         let layer = q4_ple.Layer {
             config: q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: m.eps },
-            key: p.key, value: p.value, norm_key: p.norm_key, norm_query: p.norm_query, norm_conv: p.norm_conv, conv1d: p.conv1d,
+            key: p.key.over(n), value: p.value.over(n), norm_key: p.norm_key, norm_query: p.norm_query, norm_conv: p.norm_conv, conv1d: p.conv1d,
         }
         q4_ple.apply(layer, Table { m: p.table }, mut st.ple, tokens, mut x, [], workers) catch { cause => fail .Ple { cause } }
     }
     let mixed = Vec.filled(n * m.embed, 0.0f32)
     let inject = Vec.filled(n * m.streams, 0.0f32)
-    q4moe.mix_all(b.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    q4moe.mix_all(b.attn.view(n), x, mut st.scratch, mut mixed, mut inject, workers)
     let out = Vec.filled(n * m.embed, 0.0f32)
     if b.recurrent {
         let r = m.recurrent[b.at]
         let w = recurrent.Weights {
-            inputs: recurrent.Projections.Fused { qkvz: r.qkvz, beta_alpha: r.beta_alpha },
-            kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm }, out: r.out,
+            inputs: recurrent.Projections.Fused { qkvz: r.qkvz.over(n), beta_alpha: r.beta_alpha.over(n) },
+            kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm }, out: r.out.over(n),
         }
         st.recurrent.eval(slot, 0, w, mixed, mut out, workers) catch { cause => fail .Recurrent { cause } }
     } else {
         let i = m.indexed[b.at]
         let w = attention.Weights {
-            q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
-            indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
+            q: i.q.over(n), k: i.k.over(n), v: i.v.over(n), output: i.output.over(n), q_norm: i.q_norm, k_norm: i.k_norm,
+            indexer: .Some(attention.IndexerWeights { q: i.iq.over(n), k: i.ik.over(n), q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
         }
         st.attention.eval(slot, 0, w, mixed, mut out, workers) catch { cause => fail .Attention { cause } }
     }
-    q4moe.inject_all(mut x, out, inject, n)
-    q4moe.mix_all(b.ffn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    q4moe.inject_all(mut x, out, inject, n, m.ggml)
+    let rows = if last_only { 1u64 } else { n }
+    let from = (n - rows) * m.embed * m.streams
+    let end = x.len()
+    m.feed_forward(b, mut st, rows, mut x[from..end], workers)
+}
+
+/// The half of a block that treats each of the `n` tokens in `x` on its own: mixer and experts.
+priv fn Model.feed_forward(m: Model, b: Block, mut st: State, n: u64, mut x: [f32], workers: u64) needs { std.tasks.Tasks } {
+    let mixed = Vec.filled(n * m.embed, 0.0f32)
+    let inject = Vec.filled(n * m.streams, 0.0f32)
+    let out = Vec.filled(n * m.embed, 0.0f32)
+    q4moe.mix_all(b.ffn.view(n), x, mut st.scratch, mut mixed, mut inject, workers)
     let experts = q4moe.Moe {
-        router: b.router, gate: b.gate, up: b.up, down: b.down,
-        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+        router: b.router.over(n), gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate.over(n), shared_up: b.shared_up.over(n), shared_down: b.shared_down.over(n),
     }
     q4moe.moe_all(experts, m.used, mixed, mut st.scratch, mut out, workers)
-    q4moe.inject_all(mut x, out, inject, n)
+    q4moe.inject_all(mut x, out, inject, n, m.ggml)
 }
 
 /// Logits for each token's finished residual in `x`, `m.vocab` floats a token.
 pub fn Model.logits(m: Model, mut st: State, x: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks }
     requires x.len() % (m.embed * m.streams) == 0 && out.len() == x.len() / (m.embed * m.streams) * m.vocab {
-    q4moe.head_all(m.head.view(), m.output, x, mut st.scratch, mut out, workers)
+    let n = x.len() / (m.embed * m.streams)
+    q4moe.head_all(m.head.view(n), m.output.over(n), x, mut st.scratch, mut out, workers)
 }
 
 /// Feeds `tokens`, which follow what `st` has seen, through every block once and returns each
@@ -375,7 +430,9 @@ pub fn Model.hidden(m: Model, mut st: State, tokens: [u32], workers: u64) -> Vec
 /// `Model.hidden`, then the logits after the last token.
 pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
     needs { std.tasks.Tasks } fails { Error } requires tokens.len() > 0 {
-    let x = m.hidden(mut st, tokens, workers)?
+    // Only the last token's logits are read, so the last block finishes only that token.
+    let x = m.start(tokens)?
+    for i in 0..m.layers { m.block(mut st, i, i, tokens, mut x, workers, i + 1 == m.layers)? }
     let out = Vec.filled(m.vocab, 0.0f32)
     m.logits(mut st, x[x.len() - m.embed * m.streams..x.len()], mut out, workers)
     out

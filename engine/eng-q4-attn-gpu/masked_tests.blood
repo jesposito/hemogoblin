@@ -1,0 +1,26 @@
+namespace q4_attn_gpu
+
+test "causal tiles need no pool flags through the first 2048 rows" {
+    assert masked_rows(true, 512, 0, 512, 0)
+    assert masked_rows(true, 4096, 1536, 512, 0)
+    assert masked_rows(true, 8192, 1984, 64, 0)
+    assert !masked_rows(true, 4096, 1544, 512, 0)
+    assert !masked_rows(false, 4096, 0, 512, 0)
+    assert !masked_rows(true, 4095, 0, 512, 0)
+    assert !masked_rows(true, 4096, 4, 512, 0)
+    assert !masked_rows(true, 4096, 0, 63, 0)
+}
+
+test "masked attention uses only aligned complete pieces through 8192" {
+    assert masked_rows(true, 65536, 2560, 512, 512)
+    assert masked_rows(true, 8192, 8128, 64, 512)
+    assert !masked_rows(true, 65536, 7688, 512, 512)
+    assert !masked_rows(true, 65536, 8192, 64, 512)
+    assert !masked_rows(false, 65536, 2560, 512, 512)
+    assert !masked_rows(true, 65535, 2560, 512, 512)
+    assert !masked_rows(true, 65536, 2564, 512, 512)
+    assert !masked_rows(true, 65536, 2560, 61, 512)
+    assert !masked_rows(true, 65536, 2560, 1, 512)
+    assert !masked_rows(true, 65536, 2560, 512, 0)
+    assert !masked_rows(true, 65536, 2560, 512, 256)
+}

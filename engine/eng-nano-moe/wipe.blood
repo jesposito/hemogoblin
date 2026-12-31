@@ -1,0 +1,21 @@
+namespace nanomoe
+
+priv fn clear_activations(mut s: Scratch) {
+    std.mem.volatile_zero_slice(mut s.probs)
+    std.mem.volatile_zero_slice(mut s.z)
+    std.mem.volatile_zero_slice(mut s.h)
+    std.mem.volatile_zero_slice(mut s.o)
+    std.mem.volatile_zero_slice(mut s.sum)
+    std.mem.volatile_zero_slice(mut s.y)
+    std.mem.volatile_zero_slice(mut s.order)
+    std.mem.volatile_zero_slice(mut s.weights)
+}
+
+/// Wipe live activations and the last route. Pool hints and routing settings
+/// belong to the caller and are independent of the sequence.
+pub fn Scratch.wipe(mut s: Scratch) {
+    clear_activations(mut s)
+    s.order.clear()
+    s.weights.clear()
+    s.moved = 0
+}

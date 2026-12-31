@@ -1,0 +1,172 @@
+namespace server
+
+priv fn cached_turn(mut c: Card, m: eng_model.Model, mib: u64) -> Vec<u32>
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let ids = [12u32, 34, 11, 9, 22, 43, 67, 12]
+    let at = std.sys.Clock.now() / 1000000000
+    let a = c.acquire(0, m, 64, ids, at, false, mib)? ?? fail eng_gpu.Error { message: "unexpected wait" }
+    assert a.fed == 0
+    let out = bits(c.eval(0, m, ids)?)
+    c.finish(0, true)?
+    out
+}
+
+priv fn cached_switch(mut c: Card, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    c.sizes[0] = c.session.capacity()
+    c.sizes[1] = c.session.capacity()
+    let want = cached_turn(mut c, models[0], 4)?
+    let (size, initial_hits, initial_reads) = c.host_usage(0)
+    assert size > 0 && initial_hits + initial_reads > 0
+    let _ = enter_chat(mut c, models[1], 1, 64, [4, 5])?
+    let _ = c.eval(1, models[1], [4, 5])?
+    c.finish(1, true)?
+    assert !c.session.contains(0) && c.caches[0].usage() == (size, initial_hits, initial_reads)
+    assert !c.books[0].base.is_empty() && c.books[0].latest.is_empty()
+    let before: u64 = 0
+    for row in c.books[0].base { before += row.count }
+    assert before == initial_hits + initial_reads
+    assert cached_turn(mut c, models[0], 4)? == want
+    let (ready, hits, reads) = c.host_usage(0)
+    assert ready == size && hits > initial_hits && reads == initial_reads
+    let no_cache = (0u64, 0u64, 0u64)
+    assert c.caches[0].usage() == no_cache
+    c.evict(0)?
+    let counted: u64 = 0
+    for row in c.books[0].base { counted += row.count }
+    assert counted == hits + reads
+    let all = Erase { cpu: true, gpu: true, counts: true }
+    assert c.erase(0, all)?
+    assert c.caches[0].usage() == no_cache && c.books[0].base.is_empty()
+    assert cached_turn(mut c, models[0], 4)? == want
+    assert c.erase(0, all)?
+    assert c.host_usage(0) == no_cache
+    assert cached_turn(mut c, models[0], 4)? == want
+    c.evict(0)?
+    assert c.caches[0].usage() != no_cache
+    assert cached_turn(mut c, models[0], 0)? == want
+    assert c.caches[0].usage() == no_cache && c.host_usage(0) == no_cache
+    c.pressure = true
+    assert cached_turn(mut c, models[0], 4)? == want
+    assert c.host_usage(0) == no_cache
+    std.sys.Stdio.eprintln("host cache switch verified bytes=$size hits=$hits reads=$reads")
+}
+
+test "GPU Nano keeps expert weights across a switch and clears them on demand" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let c = Card.open(models, [64, 64], Policy { learned_fill: true }, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try cached_switch(mut c, models)
+                c.close()?
+                result?
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}
+
+priv fn fixed_cache(mut c: Card, ctx: Context, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let limits = [64u64, 64]
+    // The coder can be the first to load. Do not require a voice upload
+    // to prepare its RAM cache. A pending chat pauses the parked fill.
+    ctx.board.with { mut b =>
+        b.stats[0].host_tier_mib = 4
+        b.stats[0].host_tier_auto = false
+    }
+    let _ = enter_chat(mut c, models[1], 1, 64, [4, 5])?
+    let _ = c.eval(1, models[1], [4, 5])?
+    c.finish(1, true)?
+    ctx.board.with { mut b => b.flights.insert(40, Flight { model: 1 }) }
+    c.idle(ctx, models, limits)?
+    assert c.ahead[0].checking && c.caches[0].budget() == 0
+    ctx.board.with { mut b => let _ = b.flights.remove(40) }
+    for _ in 0..32 {
+        c.idle(ctx, models, limits)?
+        if c.caches[0].budget() > 0 { break }
+    }
+    assert !c.ahead[0].checking
+    assert c.holders[0] is .Empty && c.caches[0].budget() == 4 * 1048576
+    assert c.caches[0].occupancy().0 == 0 && c.books[0].filling
+    ctx.board.with { mut b => b.flights.insert(41, Flight { model: 1 }) }
+    c.idle(ctx, models, limits)?
+    assert c.caches[0].occupancy().0 == 0
+    ctx.board.with { mut b => let _ = b.flights.remove(41) }
+    for _ in 0..32 {
+        if !c.books[0].filling { break }
+        c.idle(ctx, models, limits)?
+    }
+    assert !c.books[0].filling && c.caches[0].occupancy().0 > 0
+    assert !c.ahead[0].checking
+    assert !c.session.contains(0) && c.session.contains(1)
+    let want = cached_turn(mut c, models[0], 4)?
+    assert c.caches[0].budget() == 0 && c.host_usage(0).0 > 0
+    assert c.holders[0] is .Idle { device, .. } && device.misses().is_empty()
+    c.evict(0)?
+    assert c.ahead[0].checking
+    c.idle(ctx, models, limits)?
+    assert c.caches[0].occupancy().0 > 0
+    assert c.erase(0, Erase { cpu: false, gpu: true, counts: true })?
+    assert c.caches[0].budget() == 0 && c.books[0].has_lists()
+    assert cached_turn(mut c, models[0], 4)? == want
+    assert c.erase(0, Erase { cpu: false, gpu: true, counts: true })?
+    // A request on the other model prevents even the first step.
+    ctx.board.with { mut b => b.flights.insert(42, Flight { model: 1 }) }
+    c.idle(ctx, models, limits)?
+    assert c.books[0].steps == 0 && c.host_usage(0).0 == 0
+    ctx.board.with { mut b => let _ = b.flights.remove(42) }
+    c.idle(ctx, models, limits)?
+    assert c.host_usage(0).0 > 0
+    c.idle(ctx, models, limits)?
+    assert c.books[0].steps == 1 && c.books[0].filling
+    ctx.board.with { mut b => b.flights.insert(43, Flight { model: 1 }) }
+    c.idle(ctx, models, limits)?
+    assert c.books[0].steps == 1
+    ctx.board.with { mut b => let _ = b.flights.remove(43) }
+    for _ in 0..32 {
+        if !c.books[0].filling { break }
+        c.idle(ctx, models, limits)?
+    }
+    assert !c.books[0].filling && c.books[0].steps > 1
+    assert c.holders[0] is .Idle { device, .. } && device.occupancy().0 > 0
+    let steps = c.books[0].steps
+    c.idle(ctx, models, limits)?
+    assert c.books[0].steps == steps
+    assert cached_turn(mut c, models[0], 4)? == want
+    assert c.books[0].latest.is_empty() && !c.books[0].dirty
+    std.sys.Stdio.eprintln("fixed ranking filled without learning in $steps steps")
+}
+
+test "GPU fixed expert lists begin immediately, pause for another model and preserve logits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu) catch { Bad { message } => fail eng_gpu.Error { message } }
+                defer ctx.close()
+                let ids: Vec<(u64, u64)> = []
+                for block in 0..16 { for expert in 0..16 { ids.push((block, expert)) } }
+                let rank = Ranking { track: false, fixed: ids.clone(), slots: ids }
+                let c = Card.open(models, [64, 64], Policy { idle_after_s: 3600 }, [.F32, .F32], [false, false], [move rank, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try fixed_cache(mut c, ctx, models)
+                c.close()?
+                result?
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}

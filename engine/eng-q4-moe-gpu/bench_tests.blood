@@ -89,12 +89,12 @@ priv fn measure(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.
     std.sys.Stdio.eprintln("bench arena: ${s.used()} bytes resident")
     for tokens in [1u64, BENCH_TOKENS] {
         for old in [true, false] {
-            let path = if old { "5/11-launch" } else { "fused" }
+            let path = if old { "earlier" } else { "current" }
             let reps: u64 = if tokens == 1 { 200 } else { 30 }
-            if old { mix_tiled(mut s, w, block, x, mixed, logits, tokens)? } else { mix(mut s, w, block, x, mixed, logits, tokens)? }
+            if old { fused(mut s, w, block, x, mixed, logits, w.shape.streams, tokens)? } else { mix(mut s, w, block, x, mixed, logits, tokens)? }
             s.sync()?
             let start = std.perf.now_ns()
-            for _ in 0..reps { if old { mix_tiled(mut s, w, block, x, mixed, logits, tokens)? } else { mix(mut s, w, block, x, mixed, logits, tokens)? } }
+            for _ in 0..reps { if old { fused(mut s, w, block, x, mixed, logits, w.shape.streams, tokens)? } else { mix(mut s, w, block, x, mixed, logits, tokens)? } }
             s.sync()?
             report("mix $path", tokens, reps, std.perf.now_ns() - start)
 

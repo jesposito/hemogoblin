@@ -1,0 +1,55 @@
+namespace eng_gpu
+
+test "normalized residual matches three separate kernels" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(2*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let x = s.alloc_f32(8194)?
+        let branch = s.alloc_f32(8194)?
+        let scales = s.alloc_f32(8194)?
+        let input: Vec<f32> = []
+        let other: Vec<f32> = []
+        let weights: Vec<f32> = []
+        let seed = 5112u64
+        for _ in 0..8194 {
+            input.push((gg_random(mut seed)%1001).to_f32()/100.0f32-5.0f32)
+            other.push((gg_random(mut seed)%1101).to_f32()/160.0f32-3.0f32)
+            weights.push((gg_random(mut seed)%131).to_f32()/64.0f32-1.0f32)
+        }
+        s.upload(scales.offset(),weights)?
+        let calls = s.stats().launches
+        assert !s.fast_post_norm(x,branch,scales,0.00001,1.0)?
+        assert (try s.fast_post_norm(x,x,scales.slice(0,512)?,0.00001,1.0)) is .Err(_)
+        assert (try s.fast_post_norm(x,branch,x.slice(3,512)?,0.00001,1.0)) is .Err(_)
+        assert s.stats().launches == calls
+        for k in [63u64,2816,3583,3584,3840,6656,8192] {
+            let gain = scales.slice(0,k)?
+            let a = x.slice(1,k)?
+            let b = branch.slice(1,k)?
+            for factor in [0.9375f32,1.0f32] {
+                let eps = if factor == 1.0 { 0.00000001f32 } else { 0.00001f32 }
+                s.upload(x.offset(),input)?
+                s.upload(branch.offset(),other)?
+                s.fast_rms(b,gain,b,eps,1)?
+                s.core(c"combine",[a.arg(),b.arg(),.Value { bits:k },.Value { bits:0 }],k)?
+                if factor != 1.0 {
+                    s.core(c"scale_values",[a.arg(),.Value { bits:k },.Value { bits:factor.to_bits().to_u64() }],k)?
+                }
+                let want = s.download(x.offset(),k+2)?
+                let norm = s.download(branch.offset(),k+2)?
+                s.upload(x.offset(),input)?
+                s.upload(branch.offset(),other)?
+                let before = s.stats().launches
+                assert s.fast_post_norm(a,b,gain,eps,factor)?
+                assert s.stats().launches == before+1
+                let got = s.download(x.offset(),k+2)?
+                let saved = s.download(branch.offset(),k+2)?
+                for i in 0..k+2 {
+                    assert got[i].to_bits() == want[i].to_bits()
+                    assert saved[i].to_bits() == norm[i].to_bits()
+                }
+            }
+        }
+    }
+}

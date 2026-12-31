@@ -12,7 +12,7 @@ priv fn list(text: str) -> Vec<u32> fails { std.Malformed, std.Overflow } {
 }
 
 priv fn real_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: [u32], slots: u64, fast: bool)
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
     let began = std.perf.now_ns()
     let g = upload(mut s, m, std.num.max(prompt.len(), 1), prompt.len() + want.len() + 1, fast)?
     if g.fast { std.sys.Stdio.eprintln("NANO_FAST=1: int8 activations (not exact) everywhere but the routers, attention K, V and indexer rows, and these types left exact: [${exact_kinds(m)}]") }
@@ -36,10 +36,22 @@ priv fn real_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: [u3
     let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
     std.sys.Stdio.eprintln("nano window ids: $got")
     std.sys.Stdio.eprintln("nano window: the card's next id equals the CPU's at $same of ${got.len()} steps; $steps steps in $took s (${steps.to_f64() / took} tokens/s, $slots expert slots a block)")
-    assert want.len() == 0 || same == got.len()
+    // The same steps again with every expert resident: the unprofiled warm speed.
+    st.reset()?
+    let _ = g.greedy(mut s, m, mut st, prompt)?
+    let had: u64 = 0
+    for p in st.pools { had += p.fetched() }
+    began = std.perf.now_ns()
+    for i in 0..steps { let _ = g.greedy(mut s, m, mut st, want[i..i + 1])? }
+    took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+    let now: u64 = 0
+    for p in st.pools { now += p.fetched() }
+    std.sys.Stdio.eprintln("nano window warm, unprofiled: $steps steps in $took s (${took * 1000.0 / steps.to_f64()} ms a token, ${steps.to_f64() / took} tokens/s); $slots expert slots a block, ${now - had} experts fetched during these steps (above zero, the pools are too small and this is not a warm number)")
+    // Exact mode must match every id. Fast mode rounds, so one near tie may fall the other way.
+    assert want.len() == 0 || same + if fast { 1 } else { 0 } >= got.len()
 }
 
-priv fn window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+priv fn window() needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
     if (std.sys.Env.var("NANO_GPU_FULL") ?? "") != "1" {
         std.test.skip("NANO_GPU_FULL is not 1")
@@ -52,7 +64,7 @@ priv fn window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, st
     defer { file.close() ?? () }
     let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
     let need = required(m, std.num.max(prompt.len(), 1))
-    let slots = std.num.parse_u64(std.sys.Env.var("NANO_SLOTS") ?? "16")?
+    let slots = std.num.parse_u64(std.sys.Env.var("NANO_SLOTS") ?? "224")?
     let history = prompt.len() + want.len() + 1
     let sized = need + state_bytes(m, std.num.max(prompt.len(), 1), history, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1")? + 64 * 1024 * 1024
     let arena = if std.sys.Env.var("NANO_ARENA_MIB") is .Some(mib) { std.num.parse_u64(mib)? * 1024 * 1024 } else { sized }
@@ -67,5 +79,5 @@ priv fn window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, st
 }
 
 test "GPU Nano, real file: sizing, upload and greedy ids equal the CPU package's" {
-    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { window()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { window()? }
 }

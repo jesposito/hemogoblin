@@ -321,6 +321,7 @@ priv fn compile_pre_patterns(pre: PreKind) -> Vec<regex.PcreMatcher> fails { Err
             r"\p{N}",
         ],
         .Nano => [r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
+        .Gpt4o => [r"[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))*((?=[\p{L}\p{M}])([^A-Z]))+(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|[^\r\n\p{L}\p{N}]?((?=[\p{L}\p{M}])([^a-z]))+((?=[\p{L}\p{M}])([^A-Z]))*(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"],
         _ => [],
     }
     let out: Vec<regex.PcreMatcher> = []
@@ -371,7 +372,7 @@ priv fn split_text(t: Tokenizer, text: str) -> Vec<str> {
         },
         .Falcon => apply_three_digits(apply_gpt2(t, split_punctuation_one(t, text))),
         .Gemma4 => split_newlines_one(text),
-        .DeepseekLlm | .DeepseekCoder | .Nano => split_pre_patterns(t.regex_patterns.view_of(), text),
+        .DeepseekLlm | .DeepseekCoder | .Nano | .Gpt4o => split_pre_patterns(t.regex_patterns.view_of(), text),
     }
 }
 

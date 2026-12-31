@@ -1,0 +1,96 @@
+namespace eng_gpu
+
+// Duplicate each KV head so the two-head group runs the original warp
+// kernel with exactly the same inputs as the four-head group.
+priv fn prompt_kv(mut s: Session, d: u64, data: [f32], copies: u64) -> DevicePtr<u8>
+    needs { std.Unsafe, Driver } fails { Error } {
+    let raw: Vec<u8> = Vec.with_capacity(data.len()*copies*2)
+    for row in 0..data.len()/d {
+        for _ in 0..copies {
+            for j in 0..d { raw.push_u16_le(data[row*d+j].to_f16().to_bits()) }
+        }
+    }
+    let p = s.alloc_bytes(raw.len())?
+    s.upload_bytes(p.offset(), raw)?
+    p
+}
+
+priv fn compare_prompt(mut s: Session, op: Kernel, d: u64)
+    needs { std.Unsafe, Driver } fails { Error } {
+    let rng = std.rand.seeded(543)
+    // Binary fractions that survive narrowing to F16 without rounding.
+    let q: Vec<f32> = []
+    let k: Vec<f32> = []
+    let v: Vec<f32> = []
+    for _ in 0..80*8*d { q.push(rng.range_i32(-1773,1773).to_f32()/1024.0f32) }
+    for _ in 0..128*2*d {
+        k.push(rng.range_i32(-1773,1773).to_f32()/1024.0f32)
+        v.push(rng.range_i32(-1773,1773).to_f32()/1024.0f32)
+    }
+    let k1 = prompt_kv(mut s,d,k,1)?
+    let v1 = prompt_kv(mut s,d,v,1)?
+    let k2 = prompt_kv(mut s,d,k,2)?
+    let v2 = prompt_kv(mut s,d,v,2)?
+    let x = s.alloc_f32(q.len())?
+    let y = s.alloc_f32(q.len())?
+    s.upload(x.offset(),q)?
+    let scale = 1.0f32/d.to_f32().sqrt()
+    for n in [16u64,17u64,31u64,64u64,65u64] {
+        let past: u64 = if n <= 17 { 0 } else { 37 }
+        let original: Vec<f32> = []
+        for heads in [4u64,2u64] {
+            let key = if heads == 2 { k1 } else { k2 }
+            let value = if heads == 2 { v1 } else { v2 }
+            s.upload_u32(y.offset(),Vec.filled(y.len(),0x7fc00000u32))?
+            s.dispatch(op,[x.arg(),key.arg(),value.arg(),y.arg(),.Value { bits: 8 },
+                .Value { bits: heads },.Value { bits: past+n },.Value { bits: n },
+                .Value { bits: scale.to_bits().to_u64() }], ((n+15)/16)*8*32)?
+            let got = s.download(y.offset(),y.len())?
+            for i in n*8*d..y.len() { assert got[i].to_bits() == 0x7fc00000 }
+            if heads == 4 { original = move got; continue }
+            for i in 0..n*8*d {
+                assert got[i].is_finite()
+                assert got[i].to_bits() == original[i].to_bits()
+            }
+            // An independent causal sum checks the first and last rows
+            // and one interior row on both sides of the KV boundary.
+            for t in [0u64,n/2,n-1] {
+                for head in [3u64,4u64] {
+                    let at = (t*8+head)*d
+                    let len = past+t+1
+                    let weights = Vec.filled(len,0.0f32)
+                    let peak = -1.0e30f32
+                    for i in 0..len {
+                        let src = (i*2+head/4)*d
+                        let dot = 0.0f32
+                        for j in 0..d { dot += q[at+j]*k[src+j] }
+                        weights[i] = dot*scale
+                        peak = std.f32.max(peak,weights[i])
+                    }
+                    let row = Vec.filled(d,0.0f32)
+                    let total = 0.0f32
+                    for i in 0..len {
+                        let a = (weights[i]-peak).exp()
+                        let src = (i*2+head/4)*d
+                        total += a
+                        for j in 0..d { row[j] += a*v[src+j] }
+                    }
+                    for j in 0..d { assert (got[at+j]-row[j]/total).abs() < 0.001 }
+                }
+            }
+        }
+    }
+}
+
+test "gpu shared prefill keeps causal rows and partial tiles" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(4*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let m = s.load_module(fast_ptx())?
+        let a = s.lookup(m,c"flash64")?
+        let b = s.lookup(m,c"flash128")?
+        compare_prompt(mut s,a,64)?
+        compare_prompt(mut s,b,128)?
+    }
+}

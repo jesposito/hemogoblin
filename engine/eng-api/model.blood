@@ -59,6 +59,32 @@ impl std.Json for Device {
     }
 }
 
+/// Weakest arithmetic or routing mode used by a reply.
+@derive(Copy, Eq)
+pub enum Precision { Exact, Int8, Biased }
+
+impl std.Json for Precision {
+    fn to_json(p: Self, mut out: [u8], mut at: u64) {
+        let name = match p { .Exact => "exact", .Int8 => "int8", .Biased => "biased" }
+        std.json.put_str(mut out, mut at, name)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Precision fails { std.json.Bad } {
+        Precision.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Precision fails { std.json.Bad } {
+        let start = at
+        let value = std.json.get_str(bytes, mut at)?
+        if value == "exact" { return .Exact }
+        if value == "int8" { return .Int8 }
+        if value == "biased" { return .Biased }
+        let offset = start
+        fail std.json.Bad { at: start, field: .None, expected: "exact, int8 or biased", found: std.json.lex(bytes, mut offset) }
+    }
+    fn absent() -> Precision fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "execution class", found: .Missing }
+    }
+}
+
 /// Per-request server timings. Rates count only tokens evaluated during this request.
 @derive(std.Json, Copy, Eq)
 pub struct Timings {
@@ -70,9 +96,15 @@ pub struct Timings {
     pub first_decode_us: u32,
     pub prompt_tokens_per_second: f32,
     pub decode_tokens_per_second: f32,
+    @std.Json(omit_empty)
+    pub write_tokens_per_second: Option<f32> = .None,
+    @std.Json(omit_empty)
+    pub class: Option<Precision> = .None,
+    @std.Json(omit_empty)
+    pub substituted_experts: Option<u64> = .None,
 }
 
-@derive(std.Json, Copy, Eq)
+@derive(std.Json, Eq)
 pub struct Usage {
     pub prompt_tokens: u64 = 0,
     pub completion_tokens: u64 = 0,

@@ -35,7 +35,7 @@ priv fn tap(mut s: eng_gpu.Session, root: str, name: str, p: eng_gpu.DevicePtr<f
 }
 
 /// One oracle folder: opens the model and a session, runs `compare`, closes the session.
-priv fn oracle(root: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+priv fn oracle(root: str) needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
     let ids: Vec<u32> = []
     for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
@@ -54,7 +54,7 @@ priv fn oracle(root: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sy
     result?
 }
 
-priv fn compare(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+priv fn compare(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio }
     fails { eng_gpu.Error, std.sys.IoError } {
     let g = upload(mut s, m, ids.len(), 64)?
     let st = State.new(mut s, g, m, 16)?
@@ -116,9 +116,94 @@ priv fn compare(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) ne
     let best: u64 = 0
     for i in 0..g.vocab { if all[(n - 1) * g.vocab + i] > all[(n - 1) * g.vocab + best] { best = i } }
     assert pick.to_u64() == best
+    marks(mut s, g, m, mut st, root, ids)?
+    forgotten(mut s, g, m, mut st, root, ids)?
 }
 
-priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+// The bits of the logits after each of `ids`, a token a call.
+priv fn singly(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, ids: [u32]) -> Vec<u32>
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let bits: Vec<u32> = []
+    for t in 0..ids.len() { for v in g.eval(mut s, m, mut st, ids[t..t + 1])? { bits.push(v.to_bits()) } }
+    bits
+}
+
+// Marks every place in the prompt, strays from it into other tokens and comes back: the rest
+// must give the same bits as a conversation that never strayed.
+priv fn marks(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, root: str, ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let n = ids.len()
+    let other: Vec<u32> = []
+    for i in 0..7 { other.push(ids[(i * 5 + 2) % n]) }
+    let size: u64 = 0
+    for cut in 1..n {
+        st.reset()?
+        let _ = g.eval(mut s, m, mut st, ids[0..cut])?
+        let want = singly(mut s, g, m, mut st, ids[cut..n])?
+        st.reset()?
+        let _ = g.eval(mut s, m, mut st, ids[0..cut])?
+        size = st.mark_bytes()
+        let at = st.mark(mut s)?
+        assert at.bytes() == size
+        let _ = g.eval(mut s, m, mut st, other)?
+        let stray = st.mark(mut s)?
+        st.rewind(mut s, at)?
+        assert st.len() == cut
+        assert singly(mut s, g, m, mut st, ids[cut..n])? == want
+        // The rewind cut the stray tokens off, so their mark is refused; a reset ends them all.
+        assert !st.reaches(stray) && (try st.rewind(mut s, stray)).is_err() && st.len() == n
+        st.rewind(mut s, at)?
+        assert singly(mut s, g, m, mut st, ids[cut..n])? == want
+        st.reset()?
+        assert (try st.rewind(mut s, at)).is_err()
+        at.wipe()
+    }
+    std.sys.Stdio.eprintln("GPU nano on $root: marked at ${n - 1} places, rewound twice from each with the same logits; $size bytes a mark")
+}
+
+// Bytes of `now` that are neither zero nor what `before` holds there, and the first such place.
+priv fn leftover(now: [u8], before: [u8]) -> (u64, u64) {
+    assert now.len() == before.len()
+    let n: u64 = 0
+    let first: u64 = 0
+    for i in 0..now.len() {
+        if now[i] != 0 && now[i] != before[i] {
+            if n == 0 { first = i }
+            n += 1
+        }
+    }
+    (n, first)
+}
+
+// Two conversations, each forgotten: whatever either left behind in any buffer would differ
+// between the two pictures of the whole arena. Both ran before, so their experts are resident.
+priv fn forgotten(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, root: str, ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let other: Vec<u32> = []
+    for i in 0..ids.len() { other.push(ids[(i * 5 + 2) % ids.len()]) }
+    st.reset()?
+    assert st.save_bytes() == 0
+    let fresh = singly(mut s, g, m, mut st, other)?
+    let size = st.save_bytes()
+    st.reset()?
+    let _ = singly(mut s, g, m, mut st, ids)?
+    let mark = st.mark(mut s)?
+    g.forget(mut s, mut st)?
+    s.wipe_transfers()?
+    assert !st.reaches(mark) && st.len() == 0 && st.save_bytes() == 0
+    let clean = s.download_bytes(0, s.used())?
+    assert singly(mut s, g, m, mut st, other)? == fresh && st.save_bytes() == size && size > 0
+    let (dirty, _) = leftover(s.download_bytes(0, s.used())?, clean)
+    assert dirty > 0
+    g.forget(mut s, mut st)?
+    s.wipe_transfers()?
+    let (left, at) = leftover(s.download_bytes(0, s.used())?, clean)
+    if left > 0 { fail fault("$left bytes of a forgotten conversation remain, the first at $at of ${s.used()}") }
+    assert singly(mut s, g, m, mut st, other)? == fresh
+    std.sys.Stdio.eprintln("GPU nano on $root: forgotten conversation, $dirty of ${clean.len()} arena bytes were its own, none after; the next one gives the logits of a fresh start")
+}
+
+priv fn oracles() needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
     if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
         std.test.skip("HEMO_GPU_TEST is not 1")
@@ -130,5 +215,5 @@ priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, s
 }
 
 test "GPU Nano: stream taps, branch inputs and outputs, prefill and step logits equal the Strata host oracle to 1e-4" {
-    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { oracles()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { oracles()? }
 }

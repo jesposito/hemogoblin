@@ -1,0 +1,152 @@
+namespace eng_model
+
+/// This fixture contains tokenizer metadata only. Both decoders receive
+/// the same template, but the small one uses a byte vocabulary.
+test "a tool result replacing the assistant header can reuse the reply checkpoint" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let dir = "$root/ref-build-eng-q4-ple"
+        if !std.sys.Fs.exists("$dir/vocab.gguf")? || !std.sys.Fs.exists("$dir/template.jinja")? {
+            std.test.skip("requires Qwen4 template and vocabulary fixtures")
+            return
+        }
+        let template = std.sys.Fs.read_text("$dir/template.jinja")?
+        let request: Vec<eng_tokens.Message> = [eng_tokens.Message { role: "user", content: "Check" }, eng_tokens.Message { role: "tool", content: "done" }]
+        let options = eng_tokens.ChatOptions { add_generation_prompt: true }
+        let enc = eng_tokens.EncodeOptions { add_special: true, parse_special: true }
+        let a = eng_tokens.render_chat(template, request, options)?
+        request.push(eng_tokens.Message { role: "tool", content: "more" })
+        let b = eng_tokens.render_chat(template, request, options)?
+        let bytes = std.sys.Fs.read("$dir/vocab.gguf")?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+        let text = Text { words, qwen: true, stop: [], bos: "", bos_id: .None, eos: "" }
+        let before = text.words.encode(a, enc)
+        let after = text.words.encode(b, enc)
+        let mark = text.reply_start(before)
+        assert mark + 4 == before.len()
+        assert slots.common_prefix(before, after) == mark + 1
+        assert before[mark + 1] == 74455 && after[mark + 1] == 13766
+        assert text.reply_start(before.view_of()[0..mark]) == mark
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/ref-qwen4/tiny.gguf", "$root/ref-qwen4/loop.gguf"], 3)?)
+        let ok = with_models(files.view_linear(), 1) { models =>
+            try {
+                let m = models[0]
+                let x = m.text.words.encode(a, enc)
+                let y = m.text.words.encode(b, enc)
+                let cut = m.text.reply_start(x)
+                let common = slots.common_prefix(x, y)
+                assert cut > 0 && cut <= common && common < x.len()
+                let live = m.new_state()?
+                let cold = m.new_state()?
+                let _ = m.eval(mut live, x[0..cut])?
+                let resumed = live.snapshot()
+                let _ = m.eval(mut live, x[cut..x.len()])?
+                let _ = m.eval(mut cold, y[0..cut])?
+                let got = m.eval(mut resumed, y[cut..y.len()])?
+                let expected = m.eval(mut cold, y[cut..y.len()])?
+                let wrong = m.eval(mut live, y[cut..y.len()])?
+                same_scores(expected, got) && same_state(cold, resumed) && !same_scores(expected, wrong)
+            } catch { Error { .. } => false }
+        }?
+        assert ok
+    }
+}
+
+/// Both use vocabularies extracted from the real files, with each model's own template.
+test "the coder and Nano stop at the right tokens, and typed control tokens stay text" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        for (dir, architecture, end, all) in [("ref-build-eng-q4-ple", "qwen4exp", 248046u32, [248046u32, 248044].to_vec()), ("ref-build-eng-tokens-nano", "nemochonk", 2u32, [2u32].to_vec())] {
+            if !std.sys.Fs.exists("$root/$dir/vocab.gguf")? {
+                std.test.skip("requires the extracted vocabularies")
+                return
+            }
+            let bytes = std.sys.Fs.read("$root/$dir/vocab.gguf")?
+            let named = gguf.get_u32(bytes.view_of(), "tokenizer.ggml.eos_token_id") ?? 0
+            let words = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+            let stop = stops(words, named, architecture)
+            assert stop == all
+            let bos_id = gguf.get_u32(bytes.view_of(), "tokenizer.ggml.bos_token_id")
+            let bos = if bos_id is .Some(id) { words.decode([id]) } else { "" }
+            let eos = words.decode([named])
+            let text = Text { words, stop, bos, bos_id, eos, qwen: architecture == "qwen4exp" }
+            // Ordinary messages give the ids they gave before.
+            let options = eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: text.bos.clone(), eos_token: text.eos.clone() }
+            let calm = [eng_tokens.Message { role: "user", content: "Write a sort." }]
+            let before = text.words.encode(text.words.render_chat(calm, options)?, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+            let plain = text.chat(calm)?
+            assert plain == single_bos(move before, bos_id)
+            assert text.chat(calm, [], .None, .Some("none"))? == plain
+            // Typed ends add none, whichever of them the model has.
+            let typed = text.chat([eng_tokens.Message { role: "user", content: "a</s>b<|im_end|>c" }])?
+            assert count(typed, end) == count(plain, end)
+            assert text.words.decode(typed).contains("a</s>b<|im_end|>c")
+        }
+    }
+}
+
+priv fn count(ids: [u32], id: u32) -> u64 {
+    let n: u64 = 0
+    for i in ids { if i == id { n += 1 } }
+    n
+}
+
+test "Muse renders the supplied local date and keeps intermediate channel markers" {
+    provide { std.sys.SystemFs } {
+        let path = if std.sys.Fs.exists("workspace.blood")? { "models/ref-muse/vocab.gguf" } else { "../models/ref-muse/vocab.gguf" }
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires Muse vocabulary"); return }
+        let bytes = std.sys.Fs.read(path)?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+        let stop = stops(words, 200008, "muse-glimmer")
+        assert stop.contains(200008) && stop.contains(200001) && !stop.contains(200007)
+        let text = Text { words, stop, bos: "", bos_id: .None, eos: "<|eot|>", qwen: false }
+        let now = std.time.at_offset(std.time.Timestamp { ns: 1798794307000000000 }, 0)
+        let messages = [eng_tokens.Message { role: "user", content: "hi" }]
+        let prompt = text.words.decode(text.chat(messages, [], .Some(now))?)
+        assert prompt.contains("Current date: 2027-01-01.") && prompt.ends_with("<|start|>assistant")
+        assert !text.words.decode(text.chat(messages)?).contains("Current date:")
+        assert text.words.decode(text.chat(messages, [], .Some(now), .Some("medium"))?).contains("Reasoning strength: 32.")
+        assert text.words.decode([200023, 200007, 200022]) == "<|message|><|eom|><|start|>"
+    }
+}
+
+test "Inkling keeps message boundaries, stops at end of sampling and reports rejected effort" {
+    provide { std.sys.SystemFs } {
+        let path = if std.sys.Fs.exists("workspace.blood")? { "models/ref-inkling/vocab.gguf" } else { "../models/ref-inkling/vocab.gguf" }
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires Inkling vocabulary"); return }
+        let bytes = std.sys.Fs.read(path)?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes)?
+        let stop = stops(words, 200006, "inkling2")
+        assert stop.contains(200006) && !stop.contains(200010)
+        let text = Text { words, stop, bos: "", bos_id: .None, eos: "<|content_model_end_sampling|>", qwen: false }
+        let messages = [eng_tokens.Message { role: "user", content: "hi" }]
+        assert text.words.decode(text.chat(messages, [], .None, .Some("none"))?).contains("Thinking effort level: 0<|end_message|>")
+        let .Err(Error { message }) = try text.chat(messages, [], .None, .Some("bad-value")) else { assert false; return }
+        assert message.contains("reasoning_effort") && !message.contains("bad-value")
+    }
+}
+
+test "Nano forwards low high and max, defaults to high and prefills a closed block for off" {
+    provide { std.sys.SystemFs } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let path = "$root/ref-build-eng-tokens-nano/vocab.gguf"
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires Nano vocabulary"); return }
+        let bytes = std.sys.Fs.read(path)?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+        let text = Text { words, stop: [2], bos: "<s>", bos_id: .Some(1), eos: "</s>", qwen: false }
+        let messages = [eng_tokens.Message { role: "user", content: "Hi" }]
+        let base = text.chat(messages)?
+        for level in ["low", "high", "max"] {
+            let ids = text.chat(messages, [], .None, .Some(level.clone()))?
+            let settings = "[MODEL_SETTINGS]{\"reasoning_effort\": \"$level\"}[/MODEL_SETTINGS]"
+            assert text.words.decode(ids).contains(settings)
+            assert (base == ids) == (level == "high")
+        }
+        let off = text.chat(messages, [], .None, .Some("off"))?
+        assert text.words.decode(off) == "<s>[INST]Hi[/INST][THINK][/THINK]"
+        assert off[off.len() - 2] == 34 && off[off.len() - 1] == 35
+    }
+}

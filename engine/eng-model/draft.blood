@@ -1,0 +1,53 @@
+/// A plain Qwen4 target verifies the predictions of its own NextN layer.
+namespace eng_model
+
+pub fn Model.can_draft(m: Model) -> bool {
+    let .Qwen4(host) = m.decoder else { return false }
+    if !m.loops.is_empty() { return false }
+    let name = "blk.${host.layers}.nextn.eh_proj.weight"
+    m.tensors.any { t => t.name == name }
+}
+
+pub struct Drafted {
+    pub tokens: Vec<u32> = [],
+    pub evaluated: u64 = 0,
+}
+
+/// Use fresh target and draft histories. Include EOS in the returned ids so
+/// the caller can distinguish an early stop from a length limit.
+pub fn Model.draft(m: Model, prompt: [u32], limit: u64, ready: || -> (), cancelled: || -> bool) -> Drafted
+    needs { std.tasks.Tasks } fails { Error } {
+    if !m.can_draft() { fail Error { message: "draft requires a plain Qwen4 model with NextN" } }
+    if prompt.is_empty() || prompt.len() > m.context || limit > m.context - prompt.len() {
+        fail Error { message: "invalid draft context" }
+    }
+    for id in prompt { if id.to_u64() >= m.vocab { fail Error { message: "invalid draft token" } } }
+    let .Qwen4(host) = m.decoder else { fail Error { message: "missing Qwen4 target" } }
+    let options = q4_draft.Options { limit, lookahead: 3, stop: m.text.stop.view_of(), workers: m.workers }
+    let result = Drafted {}
+    try {
+        q4_draft.with_mapped(m.bytes, m.tensors, host) { layer =>
+            result = run_draft(host, layer, prompt, options, ready, cancelled)?
+        }?
+    } catch {
+        Error { message } => fail Error { message },
+        _ => fail Error { message: "cannot bind NextN or create draft state" },
+    }
+    result
+}
+
+priv fn run_draft(host: q4.Model, layer: nextn.Layer<quant.Matrix>, prompt: [u32], options: q4_draft.Options, ready: || -> (), cancelled: || -> bool) -> Drafted
+    needs { std.tasks.Tasks } fails { Error } {
+    try {
+        let target = q4.State.new(host, host.layers)?
+        let cache = nextn.State.new(host.softmax, 1)?
+        let out = q4_draft.qwen_controlled(host, mut target, layer, mut cache, prompt, options, { => ready() }, { => cancelled() }) catch {
+            e => fail Error { message: "draft failed: $e" },
+        }
+        let evaluated = out.tokens.len() + out.stats.proposed - out.stats.accepted
+        Drafted { evaluated, tokens: std.mem.take(mut out.tokens) }
+    } catch {
+        Error { message } => fail Error { message },
+        _ => fail Error { message: "cannot create draft state" },
+    }
+}

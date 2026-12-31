@@ -1,0 +1,208 @@
+/// A conversation saved in one session and continued in another, against the same conversation
+/// left alone. Needs `HEMO_GPU_TEST=1`.
+namespace q4_gpu
+
+// The logits after each call of `size` tokens.
+priv fn calls(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, tokens: [u32], size: u64) -> Vec<u32>
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let bits: Vec<u32> = []
+    let at: u64 = 0
+    while at < tokens.len() {
+        let n = std.num.min(size, tokens.len() - at)
+        if l is .Some(add) {
+            g.looped(mut s, m, add, mut st, tokens[at..at + n], 1)?
+            g.logits(mut s, n, 1)?
+            for v in s.download(g.scores.offset(), g.vocab)? { bits.push(v.to_bits()) }
+        } else {
+            for v in g.eval(mut s, m, mut st, tokens[at..at + n], 1)? { bits.push(v.to_bits()) }
+        }
+        at += n
+    }
+    bits
+}
+
+priv fn ready(mut s: eng_gpu.Session, m: q4.Model, first: [u8], host: Option<q4.Loop>, batch: u64) -> (Model, Option<Loop>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, first, batch)?
+    let l: Option<Loop> = if host is .Some(h) { .Some(upload_loop(mut s, g, m, h)?) } else { .None }
+    (move g, move l)
+}
+
+priv fn slot_blocks(g: Model, l: Option<Loop>) -> Vec<u64> { if l is .Some(add) { add.runs(g.layers) } else { g.slots() } }
+
+const READ: u64 = 10
+
+// Reads ten tokens in calls of five, saves, and goes on in calls of three without a break.
+priv fn before(mut s: eng_gpu.Session, m: q4.Model, first: [u8], host: Option<q4.Loop>, tokens: [u32]) -> (Snapshot, Snapshot, Vec<u32>)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let (g, l) = ready(mut s, m, first, host, 5)?
+    let st = State.new(mut s, g, m, slot_blocks(g, l), 64)?
+    let _ = calls(mut s, g, m, l, mut st, tokens[0..READ], 5)?
+    let size = st.save_bytes()
+    let saved = st.save(mut s)?
+    assert saved.bytes() == size
+    let want = calls(mut s, g, m, l, mut st, tokens[READ..tokens.len()], 3)?
+    let last = st.save(mut s)?
+    assert !saved.same(last)
+    (move saved, move last, move want)
+}
+
+// Goes on from `saved` in a session with calls of three and just enough room for the tokens.
+priv fn after(mut s: eng_gpu.Session, m: q4.Model, first: [u8], host: Option<q4.Loop>, tokens: [u32], saved: Snapshot, last: Snapshot, want: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let (g, l) = ready(mut s, m, first, host, 3)?
+    // One token too few is refused, and what the state held stays.
+    let small = State.new(mut s, g, m, slot_blocks(g, l), READ - 1)?
+    let _ = calls(mut s, g, m, l, mut small, tokens[0..4], 3)?
+    let held = small.save(mut s)?
+    assert (try small.restore(mut s, saved)).is_err()
+    assert small.save(mut s)?.same(held)
+    let st = State.new(mut s, g, m, slot_blocks(g, l), tokens.len())?
+    // Another conversation was here before.
+    let _ = calls(mut s, g, m, l, mut st, tokens[3..9], 3)?
+    st.restore(mut s, saved)?
+    assert st.save(mut s)?.same(saved)
+    assert calls(mut s, g, m, l, mut st, tokens[READ..tokens.len()], 3)? == want
+    let now = st.save(mut s)?
+    assert now.same(last)
+    now.wipe()
+    assert (try st.restore(mut s, now)).is_err()
+    assert st.save(mut s)?.same(last)
+}
+
+priv fn moved(from: str, passes: u32) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    let file = weights.open("$from/tiny.gguf")?
+    defer { file.close() ?? () }
+    let addon = weights.open("$from/loop.gguf")?
+    defer { addon.close() ?? () }
+    let f = q4.Files { first: file.bytes(), addon: addon.bytes() }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let host: Option<q4.Loop> = if passes == 1 { .None } else { .Some(q4.bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?) }
+    let m = q4.bind(a, f)?
+    let tokens = ids("$from/tokens.txt")?
+    assert tokens.len() > READ + 3
+    let one = eng_gpu.new_session(arena())?
+    let first = try before(mut one, m, file.bytes(), host, tokens)
+    one.close()?
+    let (saved, last, want) = first?
+    let two = eng_gpu.new_session(arena())?
+    let second = try after(mut two, m, file.bytes(), host, tokens, saved, last, want)
+    two.close()?
+    second?
+    let three = eng_gpu.new_session(arena())?
+    let third = try strayed(mut three, m, file.bytes(), host, tokens, want, last)
+    three.close()?
+    let four = eng_gpu.new_session(arena())?
+    let fourth = try forgotten(mut four, m, file.bytes(), host, tokens)
+    four.close()?
+    let (bytes, dirty) = fourth?
+    std.sys.Stdio.eprintln("forgotten conversation, $from, $passes passes: $dirty of $bytes arena bytes were its own, none after; the next one gives the logits of a fresh start")
+    std.sys.Stdio.eprintln("marked conversation, $from, $passes passes: ${third?} bytes a mark, rewound five times with the same logits and the same state")
+    std.sys.Stdio.eprintln("saved conversation, $from, $passes passes: ${saved.bytes()} bytes, continued in a new session with the same ${want.len()} logits and the same state")
+}
+
+test "GPU Qwen4Exp: a conversation saved, its session closed, continues in another bit for bit" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.r#test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+        let r = std.sys.Env.var("QWEN4_REF") ?? local
+        for from in [r, "$r/quant"] {
+            for passes in [1u32, 3u32] { moved(from, passes)? }
+        }
+    }
+}
+
+// Reads ten tokens, marks, strays into other tokens and comes back: the rest must give `want`.
+priv fn strayed(mut s: eng_gpu.Session, m: q4.Model, first: [u8], host: Option<q4.Loop>, tokens: [u32], want: [u32], last: Snapshot) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let (g, l) = ready(mut s, m, first, host, 5)?
+    let st = State.new(mut s, g, m, slot_blocks(g, l), 64)?
+    // A mark before the first token, and one inside a group of four pooled index keys.
+    let empty = st.mark(mut s)?
+    let _ = calls(mut s, g, m, l, mut st, tokens[0..READ], 5)?
+    let size = st.mark_bytes()
+    let at = st.mark(mut s)?
+    assert at.bytes() == size
+    let other: Vec<u32> = []
+    for i in 0..11 { other.push(tokens[(i * 5 + 2) % tokens.len()]) }
+    let _ = calls(mut s, g, m, l, mut st, other, 4)?
+    let stray = st.mark(mut s)?
+    // Twice from one mark: after other tokens, and after the right ones.
+    for _ in 0..2 {
+        st.rewind(mut s, at)?
+        assert calls(mut s, g, m, l, mut st, tokens[READ..tokens.len()], 3)? == want
+        assert st.save(mut s)?.same(last)
+    }
+    // The rewind cut the stray tokens off, so their mark is refused and nothing changes.
+    assert (try st.rewind(mut s, stray)).is_err() && st.save(mut s)?.same(last)
+    // A mark outlives a save, another conversation and the restore.
+    let saved = st.save(mut s)?
+    st.reset()?
+    assert !st.reaches(at) && (try st.rewind(mut s, at)).is_err()
+    let _ = calls(mut s, g, m, l, mut st, other, 4)?
+    st.restore(mut s, saved)?
+    st.rewind(mut s, at)?
+    assert calls(mut s, g, m, l, mut st, tokens[READ..tokens.len()], 3)? == want
+    // Back to nothing at all: the whole prompt again.
+    st.rewind(mut s, empty)?
+    let _ = calls(mut s, g, m, l, mut st, tokens[0..READ], 5)?
+    assert calls(mut s, g, m, l, mut st, tokens[READ..tokens.len()], 3)? == want
+    assert !st.reaches(at) && st.reaches(empty)
+    empty.wipe()
+    assert !st.reaches(empty)
+    size
+}
+
+// Bytes of `now` that are neither zero nor what `before` holds there, and the first such place.
+priv fn leftover(now: [u8], before: [u8]) -> (u64, u64) {
+    assert now.len() == before.len()
+    let n: u64 = 0
+    let first: u64 = 0
+    for i in 0..now.len() {
+        if now[i] != 0 && now[i] != before[i] {
+            if n == 0 { first = i }
+            n += 1
+        }
+    }
+    (n, first)
+}
+
+// Two conversations, each forgotten: whatever either left behind in any buffer would differ
+// between the two pictures of the whole arena.
+priv fn forgotten(mut s: eng_gpu.Session, m: q4.Model, first: [u8], host: Option<q4.Loop>, tokens: [u32]) -> (u64, u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let (g, l) = ready(mut s, m, first, host, 5)?
+    let st = State.new(mut s, g, m, slot_blocks(g, l), 64)?
+    st.reserve_verify(mut s, 3)?
+    let other: Vec<u32> = []
+    for i in 0..tokens.len() { other.push(tokens[(i * 5 + 3) % tokens.len()]) }
+    let fresh = calls(mut s, g, m, l, mut st, other, 5)?
+    st.reset()?
+    let _ = calls(mut s, g, m, l, mut st, tokens, 5)?
+    if l.is_none() {
+        let _ = g.verify_greedy(mut s, m, mut st, tokens[0..3], 1)?
+        st.keep(mut s, 1)?
+    }
+    let mark = st.mark(mut s)?
+    g.forget(mut s, mut st, l)?
+    s.wipe_transfers()?
+    assert !st.reaches(mark) && (try st.rewind(mut s, mark)).is_err()
+    let clean = s.download_bytes(0, s.used())?
+    assert calls(mut s, g, m, l, mut st, other, 5)? == fresh
+    if l.is_none() {
+        // Forgotten while a verification waits for `keep`.
+        let _ = g.verify_greedy(mut s, m, mut st, other[0..3], 1)?
+    }
+    let (dirty, _) = leftover(s.download_bytes(0, s.used())?, clean)
+    assert dirty > 0
+    g.forget(mut s, mut st, l)?
+    s.wipe_transfers()?
+    let (left, at) = leftover(s.download_bytes(0, s.used())?, clean)
+    if left > 0 { fail fault("$left bytes of a forgotten conversation remain, the first at $at of ${s.used()}") }
+    assert calls(mut s, g, m, l, mut st, other, 5)? == fresh
+    (clean.len(), dirty)
+}

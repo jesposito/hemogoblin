@@ -43,10 +43,11 @@ priv const PAD: u64 = 16
 priv struct Guards { floats: Vec<eng_gpu.DevicePtr<f32>>, words: Vec<eng_gpu.DevicePtr<u32>>, bytes: Vec<eng_gpu.DevicePtr<u8>> }
 
 priv fn guarded(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let storage = s.alloc_f32(n + 2)?
-    s.upload(storage.offset(), Vec.filled(n + 2, std.f32.NAN))?
+    // Four floats in front keep the buffer 16-byte aligned, as the constructors' buffers are.
+    let storage = s.alloc_f32(n + 5)?
+    s.upload(storage.offset(), Vec.filled(n + 5, std.f32.NAN))?
     g.floats.push(storage)
-    storage.slice(1, n)?
+    storage.slice(4, n)?
 }
 
 priv fn guarded_words(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
@@ -66,7 +67,7 @@ priv fn guarded_bytes(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.
 /// Every guard still holds what it was given.
 priv fn intact(mut s: eng_gpu.Session, g: Guards) -> bool needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     for p in g.floats {
-        if !s.download(p.offset(), 1)?[0].is_nan() || !s.download(p.offset() + (p.len() - 1) * 4, 1)?[0].is_nan() { return false }
+        if !s.download(p.offset() + 12, 1)?[0].is_nan() || !s.download(p.offset() + (p.len() - 1) * 4, 1)?[0].is_nan() { return false }
     }
     for p in g.words {
         if s.download_u32(p.offset(), 1)?[0] != 0x7fc00000 || s.download_u32(p.offset() + (p.len() - 1) * 4, 1)?[0] != 0x7fc00000 { return false }
@@ -114,6 +115,17 @@ priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> 
     p
 }
 
+/// How many bytes of the working buffers and of the whole cache are not zero.
+priv fn left(mut s: eng_gpu.Session, w: Work, c: Cache) -> u64 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n: u64 = 0
+    for p in [w.xn, w.q, w.raw, w.iq, w.head, w.scores, w.probs, w.attended] {
+        for b in s.download_bytes(p.offset(), p.len() * 4)? { if b != 0 { n += 1 } }
+    }
+    for p in [w.selected, w.count] { for b in s.download_bytes(p.offset(), p.len() * 4)? { if b != 0 { n += 1 } } }
+    for p in [c.keys, c.values, c.index] { for b in s.download_bytes(p.offset(), p.len())? { if b != 0 { n += 1 } } }
+    n
+}
+
 /// A tensor of the mapped file as a resident matrix.
 priv fn resident(mut s: eng_gpu.Session, model: weights.Model, name: str) -> eng_gpu.Matrix
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
@@ -130,13 +142,26 @@ priv fn weights_of(mats: [eng_gpu.Matrix], norms: [eng_gpu.DevicePtr<f32>]) -> W
 }
 
 /// The largest gaps one fixture showed.
+/// How far one matrix's outputs for a batch are from its outputs a token at a time, relative to
+/// the largest output. The driver may sum the two in a different order.
+priv fn orders(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, tokens: u64) -> f32
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let y = s.alloc_f32(tokens * m.rows)?
+    s.project_matrix(m, x, y, tokens)?
+    let batch = s.download(y.offset(), tokens * m.rows)?
+    for t in 0..tokens { s.project_matrix(m, x.slice(t * m.k, m.k)?, y.slice(t * m.rows, m.rows)?, 1)? }
+    let top: f32 = 0.0
+    for v in batch { top = std.f32.max(top, v.abs()) }
+    worst(batch, s.download(y.offset(), tokens * m.rows)?) / top
+}
+
 @derive(Copy)
 priv struct Gap { cpu: f32, taps: f32, flips: u64, index: u64 }
 
 /// Sparse block `b` of a fixture file at `top_k` `top`: prefill, steps, snapshot and restore
 /// against the CPU package and the oracle's `u_mix` and `selected` taps.
 priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, top: u64, mut gap: Gap)
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, nanoattn.Error, std.sys.IoError } {
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, nanoattn.Error, std.sys.IoError } {
     let x = read("$root/taps/blk.$b.x_mix.f32")?
     let want = read("$root/taps/blk.$b.u_mix.f32")?
     let picks = read("$root/taps/blk.$b.selected.f32")?
@@ -180,6 +205,7 @@ priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, t
     let whole = cache(mut s, mut g, c, tokens)?
     eval(mut s, w, m, mut whole, input, out, tokens)?
     let prefill = s.download(out.offset(), tokens * embed)?
+    std.sys.Stdio.eprintln("GPU nanoattn batch against single sums, block $b, relative: q ${orders(mut s, m.q, input, tokens)?}, output ${orders(mut s, m.output, w.attended, tokens)?}")
     gap.cpu = std.f32.max(gap.cpu, worst(prefill, cpu))
     gap.taps = std.f32.max(gap.taps, worst(prefill, want))
     for t in 0..tokens { assert selected(mut s, w, t)? == chosen(picks, t, top) }
@@ -212,6 +238,17 @@ priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, t
     stepped.reset()
     eval(mut s, w, m, mut stepped, input, out, tokens)?
     assert stepped.len() == tokens && s.download(out.offset(), tokens * embed)? == prefill
+    // A wipe also reaches the rows a truncate left behind, and the next prompt is a fresh one.
+    stepped.truncate(1)?
+    let held = left(mut s, w, stepped)?
+    assert held > 0
+    stepped.wipe(mut s)?
+    w.wipe(mut s)?
+    s.sync()?
+    assert stepped.len() == 0 && left(mut s, w, stepped)? == 0
+    eval(mut s, w, m, mut stepped, input, out, tokens)?
+    assert s.download(out.offset(), tokens * embed)? == prefill
+    std.sys.Stdio.eprintln("GPU nanoattn wipe, block $b: $held bytes were not zero before, none after; the same prompt gives the same floats")
 
     // Negative control, when some token sees more cells than top_k: one cell fewer is a
     // different answer.
@@ -272,7 +309,7 @@ priv fn boundary(mut s: eng_gpu.Session, dir: str) -> f32 needs { eng_gpu.Driver
 }
 
 priv fn fixture(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, top: u64) -> Gap
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
     let gap = Gap { cpu: 0.0, taps: 0.0, flips: 0, index: 0 }
     block(mut s, model, root, b, top, mut gap) catch {
         eng_gpu.Error { message } => fail eng_gpu.Error { message },

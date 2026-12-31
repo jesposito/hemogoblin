@@ -2,16 +2,19 @@ namespace q4moe_gpu
 
 // Finite synthetic weights, randomized F32 router and activations. Build
 // whole blocks so the binary16 scales stay finite across chunk boundaries.
+/// The byte that keeps a stored block's scale, or its minimum, small: the high half of an F16.
+priv fn tame(kind: u64, i: u64, stride: u64) -> Option<u8> {
+    let scale = if kind == 14 { stride - 1 } else { 1u64 }
+    if i == scale { return .Some(if kind == 8 { 12 } else { 2 }) }
+    if (kind == 12 || kind == 13) && i == 3 { .Some(7) } else { .None }
+}
+
 priv fn bank(mut s: eng_gpu.Session, kind: u64, rows: u64, k: u64, mut seed: u64) -> eng_gpu.Matrix
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let stride = eng_gpu.row_bytes(kind, if kind == 8 { 32 } else { 256 })?
     let data: Vec<u8> = Vec.with_capacity(stride * 4093)
     for _ in 0u64..4093u64 {
-        data.push((step(mut seed) % 256).to_u8())
-        data.push(if kind == 8 { 12 } else { 2 })
-        for i in 2..stride {
-            data.push(if kind == 12 && i == 3 { 7 } else { (step(mut seed) % 256).to_u8() })
-        }
+        for i in 0..stride { data.push(tame(kind, i, stride) ?? (step(mut seed) % 256).to_u8()) }
     }
     synthetic(mut s, data, kind, rows, k)?
 }

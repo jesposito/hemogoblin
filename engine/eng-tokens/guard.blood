@@ -1,0 +1,96 @@
+/// Control tokens typed in a message stay text: only the template may open or close a turn.
+/// llama.cpp parses the whole rendered prompt and lets them through.
+namespace eng_tokens
+
+/// A Unicode noncharacter, which no text should hold.
+priv const HIDE: str = "\u{fdd0}"
+
+/// Reasoning and tool call markers a model writes itself. An assistant message may hold them.
+priv const MARKERS: [str; 14] = [
+    "<think>", "</think>", "<tool_call>", "</tool_call>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]",
+    "<|python_tag|>", "<|tool_call>", "<tool_call|>", "<|channel>", "<channel|>",
+]
+
+/// Breaks up every control token in `text` by putting `mark` after its first character. A
+/// one-character name cannot be broken up and stays.
+priv fn guarded(text: str, controls: [str], mark: str) -> str {
+    let out = text.clone()
+    for name in controls {
+        let first: u64 = 1
+        while !name.is_char_boundary(first) { first += 1 }
+        if first == name.len() { continue }
+        let broken = "${name[0..first]}$mark${name[first..name.len()]}"
+        // Again while one is left: two that share a letter are not both replaced at once.
+        while out.contains(name) { out = out.replace(name, broken) }
+    }
+    out
+}
+
+priv fn guarded_value(value: std.json.Value, controls: [str], mark: str) -> std.json.Value {
+    match value {
+        .Str { value: text } => std.json.Value.Str { value: guarded(text, controls, mark) },
+        .List { items } => {
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..items.len() { out.push(guarded_value(items[i], controls, mark)) }
+            std.json.Value.List { items: out }
+        },
+        .Object { keys, values } => {
+            let names = std.buf.new<str>()
+            let out = std.buf.new<std.json.Value>()
+            for i in 0..keys.len() {
+                names.push(guarded(keys[i], controls, mark))
+                out.push(guarded_value(values[i], controls, mark))
+            }
+            std.json.Value.Object { keys: names, values: out }
+        },
+        _ => value.clone(),
+    }
+}
+
+priv fn guarded_message(m: Message, controls: [str], mark: str) -> Message {
+    let safe = m.clone()
+    safe.content = guarded(m.content, controls, mark)
+    if m.content_value is .Some(v) { safe.content_value = .Some(guarded_value(v, controls, mark)) }
+    if m.reasoning_content is .Some(v) { safe.reasoning_content = .Some(guarded_value(v, controls, mark)) }
+    if m.tool_call_id is .Some(id) { safe.tool_call_id = .Some(guarded(id, controls, mark)) }
+    safe
+}
+
+/// The ids of a conversation in `template`. Only system text can hold any control token. An
+/// assistant's text can hold `MARKERS`, but the template writes those around its tool calls, so
+/// in a call's name and arguments they are text too.
+pub fn Tokenizer.chat_ids(t: Tokenizer, template: str, messages: [Message], options: ChatOptions = ChatOptions {}) -> Vec<u32> fails { TemplateError } {
+    let plain = render_chat(template, messages, options)?
+    let controls: Vec<str> = []
+    let turns: Vec<str> = []
+    for id in 0..t.tokens.len() {
+        let name = t.tokens[id]
+        let ty = t.token_types[id]
+        if ty < 2 || ty > 4 || name.is_empty() || !plain.contains(name) { continue }
+        let marker = MARKERS.any({ m => m == name })
+        // Qwen3 has the markers as user-defined tokens. Gemma has HTML's tags so, and those may stay.
+        let turn = name.starts_with("<|message_") || name.starts_with("<|content_") || name == "<|end_message|>"
+        if ty == USER && !turn && !marker && name != "<tool_response>" && name != "</tool_response>" { continue }
+        controls.push(name.clone())
+        if !marker { turns.push(name.clone()) }
+    }
+    // One longer than all there are already, so that only these are taken out again.
+    let hidden = plain.split(HIDE).len()
+    let mark = HIDE.repeat(hidden)
+    let safe: Vec<Message> = []
+    let typed = false
+    for m in messages {
+        if m.role == "system" || m.role == "developer" { safe.push(m.clone()); continue }
+        let c = guarded_message(m, if m.role == "assistant" { turns } else { controls }, mark)
+        if m.tool_calls is .Some(calls) {
+            let out: Vec<std.json.Value> = []
+            for call in calls { out.push(guarded_value(call, controls, mark)) }
+            c.tool_calls = .Some(out)
+        }
+        typed = typed || c.content != m.content || c.content_value != m.content_value
+            || c.reasoning_content != m.reasoning_content || c.tool_calls != m.tool_calls || c.tool_call_id != m.tool_call_id
+        safe.push(c)
+    }
+    if !typed { return t.encode(plain, EncodeOptions { add_special: true, parse_special: true }) }
+    t.encode(render_chat(template, safe, options)?, EncodeOptions { add_special: true, parse_special: true, hidden })
+}

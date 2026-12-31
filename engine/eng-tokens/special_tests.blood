@@ -1,0 +1,64 @@
+namespace eng_tokens
+
+priv fn settled(names: [str], types: [i32], named: [u32], marked: [Option<u32>]) -> (Vec<i32>, Vec<u32>) {
+    let ids = Map.new<str, u32>()
+    for i in 0..names.len() { ids.insert(names[i].clone(), i.to_u32()) }
+    let out = types.to_vec()
+    let ends = settle_special(ids, mut out, named, marked)
+    (out, ends)
+}
+
+priv const UNMARKED: [Option<u32>; 6] = [.None, .None, .None, .None, .None, .None]
+
+test "Known control tokens are repaired and every end of a reply is listed" {
+    // Qwen2.5 and Qwen3 mark `</s>` as an ordinary token and name only `<|im_end|>`.
+    let names = ["a", "</s>", "<|endoftext|>", "<|im_end|>", "<|im_start|>", "<|fim_prefix|>", "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>"]
+    let (types, ends) = settled(names, [1, 1, 3, 3, 3, 1, 3, 3, 3], [3], UNMARKED)
+    assert types == [1, 3, 3, 3, 3, 3, 3, 3, 3]
+    ends.sort()
+    // `</s>` is repaired but, as HTML's closing tag, ends nothing unless the file says so.
+    assert ends == [2, 3, 6, 7, 8]
+    let (_, marked) = settled(["</s>", "a"], [3, 1], [], UNMARKED)
+    assert marked == [0]
+    let (_, named) = settled(["</s>", "a"], [1, 1], [0], UNMARKED)
+    assert named == [0]
+}
+
+test "An ordinary </s> and an inner <|end|> do not end a reply" {
+    let (types, ends) = settled(["</s>", "<|tool_response>", "<eos>"], [3, 3, 3], [2], UNMARKED)
+    assert types == [1, 3, 3] && !ends.contains(0) && ends.contains(1) && ends.contains(2)
+    let (inner, stops) = settled(["<|end|>", "<|return|>", "<|call|>", "<|channel|>"], [3, 3, 3, 3], [1], UNMARKED)
+    assert inner == [4, 3, 3, 4] && !stops.contains(0) && stops.contains(1) && stops.contains(2)
+    let (_, plain) = settled(["<|end|>", "a"], [3, 1], [1], UNMARKED)
+    assert plain.contains(0) && plain.contains(1)
+}
+
+test "Fill-in-the-middle ids the file names replace the search by name" {
+    let (types, ends) = settled(["<|fim_pad|>", "x"], [1, 1], [], [.None, .None, .None, .Some(1), .None, .None])
+    assert types == [1, 1] && ends == [1]
+}
+
+/// `ZOO_FILES` is `model.gguf=reference directory` pairs separated by commas; each directory has the
+/// `tokens.txt` llama.cpp wrote for these texts, first with BOS and plain, then with special tokens.
+test "Real files split special tokens as llama.cpp does" {
+    provide { std.sys.Host } {
+        let .Some(files) = std.sys.Env.var("ZOO_FILES") else { std.test.skip("ZOO_FILES is not set"); return }
+        let texts = ["The capital of France is", "Hello, world! 123 + 4.5 = ?", "  leading spaces\tand a tab\nnew line\n\n",
+            "naïve café — 日本語 🙂", "def f(x):\n    return x**2  # square", "<s>[INST] <|im_start|>user <|endoftext|></s>"]
+        let wrong: u64 = 0
+        for pair in files.split(",") {
+            let parts = pair.split("=")
+            let file = std.sys.Fs.read(parts[0])?
+            let t = Tokenizer.from_gguf(file.view_of())?
+            let lines = std.sys.Fs.read_text("${parts[1]}/tokens.txt")?.lines()
+            for i in 0..texts.len() {
+                let plain = t.encode(texts[i], EncodeOptions { add_special: true })
+                let parsed = t.encode(texts[i], EncodeOptions { parse_special: true })
+                for (got, want) in [(plain, parse_ids(lines[2 * i])?), (parsed, parse_ids(lines[2 * i + 1])?)] {
+                    if got != want { wrong += 1; std.sys.Stdio.eprintln("${parts[1]} text $i\nwant $want\n got $got") }
+                }
+            }
+        }
+        assert wrong == 0
+    }
+}

@@ -236,6 +236,32 @@ test "per-layer settings retain signed dimensions booleans and wide PLE numbers"
     }
 }
 
+test "a head count may repeat for each layer but must not vary" {
+    provide { std.sys.MemFs } {
+        for last in [4u32, 2] {
+            let b = header(0, 5)
+            string_field(mut b, "general.architecture")
+            b.push_u32_le(gguf.ValueType.String.to_u32())
+            string_field(mut b, "toy")
+            item(mut b, "block_count", .Uint32, 2)
+            item(mut b, "embedding_length", .Uint32, 64)
+            item(mut b, "context_length", .Uint32, 512)
+            array_header(mut b, "attention.head_count", .Int32, 2)
+            b.push_u32_le(4)
+            b.push_u32_le(last)
+            align(mut b)
+            std.sys.Fs.write("/heads", b)?
+            let file = open("/heads")?
+            defer { file.close() ?? () }
+            let got = try file.metadata()
+            match got {
+                .Ok(m) => assert last == 4 && m.head_count == 4 && m.head_count_kv == 4,
+                .Err(e) => assert last == 2 && e == .MetadataKey { key: "toy.attention.head_count" },
+            }
+        }
+    }
+}
+
 test "split identifiers are zero based and require the complete triple" {
     provide { std.sys.MemFs } {
         let b = header(0, 3)

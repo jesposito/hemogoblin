@@ -1,0 +1,60 @@
+namespace nanoattn_gpu
+
+/// A host copy of the filled cells.
+pub struct Snapshot {
+    priv keys: Vec<u8>,
+    priv values: Vec<u8>,
+    priv index: Vec<u8>,
+    priv len: u64,
+}
+
+pub fn Snapshot.bytes(saved: Snapshot) -> u64 { saved.keys.len() + saved.values.len() + saved.index.len() }
+
+/// Cells held.
+pub fn Snapshot.len(saved: Snapshot) -> u64 { saved.len }
+
+pub fn Snapshot.same(saved: Snapshot, other: Snapshot) -> bool {
+    saved.len == other.len && saved.keys == other.keys && saved.values == other.values && saved.index == other.index
+}
+
+/// Overwrites the contents with zeros. `restore` refuses the snapshot from then on, unless it
+/// held no cells.
+pub fn Snapshot.wipe(mut saved: Snapshot) {
+    saved.keys.zeroize()
+    saved.values.zeroize()
+    saved.index.zeroize()
+    saved.keys = []
+    saved.values = []
+    saved.index = []
+}
+
+pub fn Cache.snapshot(c: Cache, mut s: eng_gpu.Session) -> Snapshot needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let wide = c.len * (c.keys.len() / c.cells)
+    let saved = Snapshot { keys: Vec.filled(wide, 0), values: Vec.filled(wide, 0), index: Vec.filled(c.len * (c.index.len() / c.cells), 0), len: c.len }
+    if c.len == 0 { return move saved }
+    errdefer { saved.wipe() }
+    s.download_bytes_into(c.keys.offset(), mut saved.keys)?
+    s.download_bytes_into(c.values.offset(), mut saved.values)?
+    s.download_bytes_into(c.index.offset(), mut saved.index)?
+    move saved
+}
+
+/// Fails if `restore` would refuse `from`: other row sizes, more cells than fit, or wiped.
+pub fn Cache.validate(c: Cache, from: Snapshot) fails { eng_gpu.Error } {
+    let wide = from.len * (c.keys.len() / c.cells)
+    if from.len > c.cells || from.keys.len() != wide || from.values.len() != wide || from.index.len() != from.len * (c.index.len() / c.cells) {
+        fail eng_gpu.Error { message: "snapshot does not fit the cache" }
+    }
+}
+
+/// Puts a snapshot of a cache with the same row sizes back. If a copy fails, the cache is empty.
+pub fn Cache.restore(mut c: Cache, mut s: eng_gpu.Session, from: Snapshot) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    c.validate(from)?
+    c.reset()
+    if from.len > 0 {
+        s.upload_bytes_direct(c.keys.offset(), from.keys)?
+        s.upload_bytes_direct(c.values.offset(), from.values)?
+        s.upload_bytes_direct(c.index.offset(), from.index)?
+    }
+    c.len = from.len
+}

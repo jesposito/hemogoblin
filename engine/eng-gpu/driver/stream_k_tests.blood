@@ -1,0 +1,69 @@
+namespace eng_gpu
+
+test "stream k counts partial tiles and preserves the packing guard" {
+    let need = gg_packed(8192, 512) + 82 * 64 * 128 * 4
+    assert gg_split(82, 8, 260, 8192, 512, need) == 82
+    assert gg_split(82, 8, 2048, 512, 64, need) == 0
+    assert gg_split(82, 18, 4096, 768, 64, need) == 0
+    assert gg_split(82, 8, 512, 2048, 512, need) == 82
+    assert gg_split(82, 8, 1024, 2048, 512, need) == 0
+    assert gg_split(82, 12, 1024, 2560, 64, need) == 82
+    assert gg_split(82, 12, 1024, 4096, 512, need) == 0
+    assert gg_split(82, 14, 1024, 5120, 512, need) == 0
+    assert gg_split(82, 23, 12288, 5120, 64, need) == 82
+    assert gg_split(82, 22, 768, 4096, 512, need) == 82
+    assert gg_split(82, 8, 260, 8192, 512, need - 1) == 0
+    assert gg_split(82, 8, 260, 8192, 512, 0) == 0
+    assert gg_split(82, 8, 128, 1152, 512, need) == 0
+    assert gg_split(82, 12, 128, 8192, 1, need) == 0
+    assert gg_split(82, 12, 128, 8192, 8, need) == 0
+    assert gg_split(82, 12, 128, 256, 64, need) == 0
+    assert gg_split(82, 12, 82*128, 4096, 64, need) == 0
+    assert gg_split(82, 12, 74*128, 4096, 64, need) == 0
+    assert gg_split(82, 12, 73*128, 4096, 64, need) == 82
+    assert gg_split(82, 22, 128, 4096, 64, gg_packed(4096,64) + 82*32*128*4) == 82
+}
+
+priv fn split_case(mut s: Session, weights: DevicePtr<u8>, inputs: DevicePtr<f32>, outputs: DevicePtr<f32>,
+    kind: u64, rows: u64, k: u64, n: u64) needs { std.Unsafe, Driver, std.sys.Stdio } fails { Error } {
+    let w = gg_fixture(mut s, weights, kind, rows, k)?
+    let y = outputs.slice(1, n*rows)?
+    let sentinel = -117.0f32
+    s.upload(outputs.offset(), Vec.filled(n*rows+2, sentinel))?
+    let calls = s.stats().launches
+    s.fast_rows(w,inputs,y,n)?
+    let blocks = gg_split(s.owner.gg.sm, kind, rows, k, n, s.mv_bytes)
+    assert blocks > 0 && s.stats().launches == calls + 3
+    let got = s.download(outputs.offset(), n*rows+2)?
+    assert got[0] == sentinel && got[n*rows+1] == sentinel
+    let bytes = s.mv_bytes
+    s.mv_bytes = gg_packed(k,n)
+    s.fast_rows(w,inputs,y,n)?
+    s.mv_bytes = bytes
+    assert s.stats().launches == calls + 5
+    let expected = s.download(y.offset(), n*rows)?
+    let delta = gg_delta(got.view_of()[1..n*rows+1], expected)
+    std.sys.Stdio.eprintln("stream k type $kind rows $rows k $k n $n max delta $delta")
+    assert delta < 0.0001
+}
+
+test "stream k dense fixup respects tails, short workspace and wipe" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(24 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(4 * 1024 * 1024)?
+        let x = s.alloc_f32(1024 * 512)?
+        let y = s.alloc_f32(512 * 260 + 2)?
+        s.upload(x.offset(), gg_inputs(x.len()))?
+        for kind in [8u64, 12, 13, 14, 18, 21, 22, 23] {
+            let rows = if kind == 8 || kind == 12 || kind == 13 { 260u64 } else { 128u64 }
+            split_case(mut s, w, x, y, kind, rows, 1024, 129)?
+        }
+        let buf: Vec<u8> = Vec.filled(s.mv_bytes, 11u8)
+        let ptr = s.owner.b
+        s.wipe_transfers()?
+        read_bytes(mut s, ptr, mut buf)?
+        for byte in buf { assert byte == 0 }
+    }
+}

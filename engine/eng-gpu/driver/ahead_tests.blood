@@ -1,0 +1,75 @@
+namespace eng_gpu
+
+test "prefetch accepts empty and unaligned ranges without changing bytes" {
+    provide { Driver, std.Unsafe } {
+        let sample = Vec.filled(8193, 7u8)
+        ahead([])
+        ahead(sample.view_of()[1..8192])
+        assert sample == Vec.filled(8193, 7u8)
+    }
+}
+
+test "pages of several ranges are whole, in order, and joined where they touch" {
+    provide { Driver, std.Unsafe } {
+        let sample = Vec.filled(12 * 4096, 7u8)
+        let all = sample.view_of()
+        let base = identity(all)
+        let low = base - base % 4096
+        let skew = low + 4096 - base
+        // Pages 1, 2 and 3 touch or overlap; page 6 stands alone; the empty range is left out.
+        let got = page_ranges([all[skew + 5 * 4096 + 9..skew + 5 * 4096 + 10], all[skew + 4095..skew + 4097],
+            all[0..0], all[skew..skew + 1], all[skew + 2 * 4096..skew + 3 * 4096]])
+        assert got == [(low + 4096, 3u64 * 4096), (low + 6 * 4096, 4096u64)]
+        assert page_ranges([]).is_empty()
+    }
+}
+
+test "several ranges, one or none are accepted by any number of workers and change no byte" {
+    provide { Driver, std.Unsafe, std.tasks.PoolTasks } {
+        let sample = Vec.filled(12 * 4096, 7u8)
+        let all = sample.view_of()
+        for workers in [0u64, 1, 2, 8] {
+            ahead_all([], workers)
+            ahead_all([all[5..9000]], workers)
+            ahead_all([all[5..9], all[0..0], all[20000..20001], all[40000..12 * 4096]], workers)
+        }
+        assert sample == Vec.filled(12 * 4096, 7u8)
+    }
+}
+
+/// Pages of files the process has mapped in; `path` is the kernel's page counts of this process.
+priv fn shared_pages(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let word = std.sys.Fs.read_text(path)?.split(" ")[2]
+    (try std.num.parse_u64(word)).ok() ?? 0
+}
+
+// The counts cover the whole process, so run this test alone, with HEMO_PAGE_COUNTS naming the
+// process's `statm`.
+test "several ranges of a mapped file are in memory when the call returns" {
+    provide { std.sys.Host, Driver, std.Unsafe, std.tasks.PoolTasks } {
+        let counts = std.os.env("HEMO_PAGE_COUNTS") ?? ""
+        if counts == "" { std.test.skip("HEMO_PAGE_COUNTS is not set"); return }
+        let path = "ahead-${std.perf.now_ns()}.tmp"
+        let part: u64 = 1048576
+        std.sys.Fs.write(path, Vec.filled(16 * part, 7u8))?
+        // The mapping keeps the bytes; the name goes at once, so a failure leaves no file.
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer { map.close() ?? () }
+        std.sys.Fs.remove(path)?
+        let all = map.view_of()
+        if Driver.advise_address(identity(all), 4096, 22) != 0 { std.test.skip("the kernel has no MADV_POPULATE_READ"); return }
+        let ranges: Vec<[u8]> = []
+        for i in 0..8 { ranges.push(all[i * 2 * part + 5..(i * 2 + 1) * part]) }
+        let before = shared_pages(counts)?
+        ahead_all([], 8)
+        ahead_all(ranges, 0)
+        ahead_all(ranges[0..1], 8)
+        let hinted = shared_pages(counts)?
+        ahead_all(ranges, 8)
+        let after = shared_pages(counts)?
+        // Advice alone maps nothing.
+        assert hinted < before + 512
+        assert after >= hinted + 1536
+        for r in ranges { assert r[0] == 7 && r[r.len() - 1] == 7 }
+    }
+}

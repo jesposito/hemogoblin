@@ -1,0 +1,85 @@
+namespace q4_attn_gpu
+
+// Reuse one graph across changes of partition count, including saturation.
+// A stale cursor would leave the current slot poisoned and overwrite the past.
+priv fn replay_prefixes(mut s: eng_gpu.Session, heads: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = attention.Config { embed: 256, heads, kv_heads: 1, head_size: 256,
+        rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let cache = Cache.new(mut s, c, .None, 8200, 1, 1, 8)?
+    let w = Weights {
+        q: projection_fixture(mut s, 12, heads*512, 256)?,
+        k: projection_fixture(mut s, 12, 256, 256)?,
+        v: projection_fixture(mut s, 14, 256, 256)?,
+        output: projection_fixture(mut s, 12, 256, heads*256)?,
+        q_norm: dense_data(mut s, 256, 73)?, k_norm: dense_data(mut s, 256, 79)?, indexer: .None,
+    }
+    let x = dense_data(mut s, 256, 91)?
+    let y = s.alloc_f32(256)?
+    let cursor = s.alloc_u32(1)?
+    let rng = std.rand.seeded(211)
+    let rows: Vec<f32> = []
+    for _ in 0..256*100 { rows.push(rng.range_i32(-1000,1000).to_f32() / 1000.0f32) }
+    for i in 0..82 {
+        s.upload(cache.k.offset() + i*256*100*4, rows)?
+        s.upload(cache.v.offset() + i*256*100*4, rows)?
+    }
+    cache.lens[0] = 510
+    assert !cache.can_replay(510)
+    cache.eval(mut s, 0, 0, w, x, y, 1, true)?
+    assert cache.can_replay(511)
+    let active = s.capture_step(|mut dst: eng_gpu.Session| {
+        try cache.record_dense(mut dst, 0, w, x, y, cursor)
+    })?
+    let .Some(key) = active else { fail fault("dense graph capture refused") }
+    assert cache.len(0, 0)? == 511
+    let poison = Vec.filled(256, 0x7fc00000u32)
+    for pos in [511u64, 512, 575, 576, 4095, 4096, 8191, 8192, 8199] {
+        cache.lens[0] = pos
+        cache.eval(mut s, 0, 0, w, x, y, 1, true)?
+        let k = cache.k.offset() + pos*1024
+        let v = cache.v.offset() + pos*1024
+        let words = heads * 258 * dense_parts(cache.probs.len(),heads,pos+1)
+        let partial = s.download_u32(cache.probs.offset(),words)?
+        let attended = s.download_u32(cache.attended.offset(),heads*256)?
+        let expected: Vec<Vec<u32>> = []
+        for offset in [k, v, y.offset()] {
+            let data = s.download(offset, 256)?
+            let bits: Vec<u32> = []
+            for f in data { assert f.is_finite(); bits.push(f.to_bits()) }
+            expected.push(move bits)
+            s.upload_u32(offset, poison)?
+        }
+        cache.lens[0] = pos
+        if pos == 511 {
+            s.upload_u32(cursor.offset(), [510u32])?
+            s.launch_step(key)?
+            assert s.download_u32(k, 256)? == poison && s.download_u32(v, 256)? == poison
+        }
+        // Poison after the control launch as it also rewrites scratch.
+        s.upload_u32(cache.probs.offset(), Vec.filled(words,0x7fc00000u32))?
+        s.upload_u32(cache.attended.offset(), Vec.filled(heads*256,0x7fc00000u32))?
+        s.upload_u32(cursor.offset(), [pos.to_u32()])?
+        s.launch_step(key)?
+        assert s.download_u32(k, 256)? == expected[0]
+        assert s.download_u32(v, 256)? == expected[1]
+        assert s.download_u32(cache.probs.offset(),words)? == partial
+        assert s.download_u32(cache.attended.offset(),heads*256)? == attended
+        assert s.download_u32(y.offset(), 256)? == expected[2]
+        cache.commit_replay(pos)?
+        assert cache.len(0, 0)? == pos + 1
+        assert (try cache.commit_replay(pos)) is .Err(_)
+    }
+    assert !cache.can_replay(8200)
+    s.release_step(key)?
+}
+
+test "dense replay preserves paired attention across partition boundaries" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(96 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        for h in [4u64, 6] { replay_prefixes(mut s, h)? }
+        std.sys.Stdio.eprintln("dense replay verified 18 positions, 4 and 6 heads, stale cursor control")
+    }
+}

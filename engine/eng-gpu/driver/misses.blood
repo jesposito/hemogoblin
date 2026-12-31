@@ -1,0 +1,132 @@
+namespace eng_gpu
+
+/// A session lends its pinned ring to one host gather at a time. The first
+/// page carries destination slot IDs. The other bytes hold up/down pairs.
+priv const PAIR_HEADER: u64 = 4096
+pub const MISS_BYTES: u64 = 33554432 - PAIR_HEADER
+
+pub struct MissBatch {
+    priv table: DevicePtr<u32>,
+    priv up: DevicePtr<u8>,
+    priv down: DevicePtr<u8>,
+    priv ticket: u64,
+    priv clock: u64,
+    priv host: u64,
+    priv ids: Vec<u32>,
+    priv slots: Vec<u32>,
+}
+
+pub fn MissBatch.experts(b: MissBatch) -> [u32] { b.ids.view_of() }
+pub fn MissBatch.address(b: MissBatch) -> u64 { b.host + PAIR_HEADER }
+
+/// Choose a distinct victim for each missing expert. Reservations live only
+/// in the batch until the host gather succeeds. A stamp equal to the current
+/// clock protects every hit in the round and any earlier batch of that round.
+priv fn victims(b: ExpertBook, ids: [u32], limit: u64) -> (Vec<u32>, Vec<u32>) fails { Error } {
+    let missing: Vec<u32> = []
+    let slots: Vec<u32> = []
+    let taken = Vec.filled(b.held.len(), false)
+    for id in ids {
+        if id.to_u64() >= b.mapping.len() { fail Error { message: "invalid expert id" } }
+        if b.slot(id.to_u64()) is .Some(_) || missing.contains(id) { continue }
+        if missing.len() == limit { fail Error { message: "split expert misses into smaller batches" } }
+        let best = b.held.len()
+        for i in 0..b.held.len() {
+            if taken[i] || b.pending[i] != MISS { continue }
+            if b.held[i] == MISS { best = i; break }
+            if b.stamp[i] == b.clock { continue }
+            if best == b.held.len() || b.stamp[i] < b.stamp[best] { best = i }
+        }
+        if best == b.held.len() { fail Error { message: "all expert slots protected" } }
+        taken[best] = true
+        missing.push(id)
+        slots.push(best.to_u32())
+    }
+    (move missing, move slots)
+}
+
+priv fn prepare_misses(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    if !prepare_ring(mut s) { fail Error { message: "pinned expert staging unavailable" } }
+    if s.owner.c == 0 { s.owner.c = allocate(s.api, (MISS_BYTES + PAIR_HEADER) / 4)? }
+    if s.scatter == 0 { s.scatter = function(s.api, s.owner.module, c"scatter_pairs")? }
+}
+
+/// Call touch once for the entire round first. Fill the returned host buffer
+/// in experts() order, each up immediately followed by its down bytes.
+/// Do not submit other session work until finish_misses or cancel_misses.
+pub fn ExpertPool.begin_misses(mut p: ExpertPool, mut s: Session, ids: [u32]) -> MissBatch
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_pool(p, s)?
+    let (a, b) = p.strides()
+    if a == 0 || b == 0 || p.up.data.start % 4 != 0 || p.down.data.start % 4 != 0 {
+        fail Error { message: "invalid expert pair buffers" }
+    }
+    if p.gate is .Some(_) || p.book.filling != 0 || a % 4 != 0 || b % 4 != 0 || a+b > MISS_BYTES {
+        fail Error { message: "gather needs complete word-aligned up/down pairs" }
+    }
+    let (missing, slots) = victims(p.book, ids, std.num.min(MISS_BYTES/(a+b), PAIR_HEADER/4))?
+    enter(s)?
+    let result = try prepare_misses(mut s)
+    leave(s, move result)?
+    s.miss_ticket += 1
+    s.gathering = true
+    MissBatch { table: p.table, up: p.up.data, down: p.down.data, ticket: s.miss_ticket, clock: p.book.clock,
+        host: s.owner.rings[0].pin, ids: move missing, slots: move slots }
+}
+
+priv fn release_ticket(p: ExpertPool, mut s: Session, batch: MissBatch) fails { Error } {
+    if !s.gathering || s.miss_ticket != batch.ticket || !s.owns(batch.table) || !s.owns(p.table) ||
+       batch.table.start != p.table.start {
+        fail Error { message: "foreign or expired expert batch" }
+    }
+    s.gathering = false
+}
+
+/// Release the host ring after all writers have stopped. Nothing was evicted.
+pub fn ExpertPool.cancel_misses(mut p: ExpertPool, mut s: Session, batch: MissBatch) fails { Error } {
+    release_ticket(p, mut s, batch)?
+}
+
+/// One blocking upload and one in-order scatter. The packed slots are private
+/// to this model. No other kernel can use them ahead of the scatter.
+pub fn ExpertPool.finish_misses(mut p: ExpertPool, mut s: Session, batch: MissBatch)
+    needs { Driver, std.Unsafe } fails { Error } {
+    release_ticket(p, mut s, batch)?
+    check_pool(p, s)?
+    if batch.clock != p.book.clock || batch.up.start != p.up.data.start || batch.down.start != p.down.data.start ||
+       batch.up.len() != p.up.data.len() || batch.down.len() != p.down.data.len() || p.gate is .Some(_) {
+        fail Error { message: "pool changed during expert gather" }
+    }
+    let n = batch.ids.len()
+    if n == 0 { return }
+    let (a, b) = p.strides()
+    if a == 0 || b == 0 || p.up.data.start % 4 != 0 || p.down.data.start % 4 != 0 {
+        fail Error { message: "invalid expert pair buffers" }
+    }
+    let bytes = (a+b)*n
+    if bytes > MISS_BYTES || n > PAIR_HEADER/4 { fail Error { message: "invalid gather payload" } }
+    let _ = Driver.copy_prompt(batch.host, batch.slots, n*4)
+    enter(s)?
+    let outcome = try {
+        check_status("upload expert pairs", Driver.transfer(s.api.upload, s.owner.c, batch.host, bytes + PAIR_HEADER))?
+        count_upload(mut s)
+        enqueue(s.api, s.scatter, [s.owner.c, s.base + p.up.data.start, s.base + p.down.data.start, a/4, b/4, n], bytes/4)?
+        s.counts.launches += 1
+    }
+    // An error after submitting the scatter may leave some writes in
+    // flight. Never allow those slots to serve a previous mapping.
+    let finished = try leave(s, move outcome)
+    if finished is .Err(e) {
+        for slot in batch.slots { clear_slot(mut p.book, slot.to_u64(), MISS) }
+        p.dirty = true
+        fail e
+    }
+    for i in 0..n {
+        let at = batch.slots[i].to_u64()
+        clear_slot(mut p.book, at, batch.ids[i])
+        record_slot(mut p.book, at, batch.ids[i].to_u64())
+    }
+    p.dirty = true
+    s.counts.fetches += n
+    s.counts.bytes += bytes
+}

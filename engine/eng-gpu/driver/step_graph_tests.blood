@@ -1,0 +1,99 @@
+namespace eng_gpu
+
+priv struct ScaleStep {
+    kernel: Kernel,
+    values: DevicePtr<f32>,
+    stop: bool,
+}
+
+@derive(Copy)
+priv struct SwitchStep { kind: u64 }
+
+priv fn SwitchStep.encode_step(t: SwitchStep, mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    match t.kind {
+        0 => {
+            s.activate(8)?
+            s.activate(9)?
+        },
+        1 => { let _ = s.reserve(11, 32)? },
+        2 => s.drop_model(8)?,
+        3 => s.begin_upload([1u8])?,
+        4 => s.wipe_bytes(0, 4)?,
+        5 => s.mark_lent(9, 0, 16)?,
+        6 => { let _ = s.alloc_f32(1)? },
+        7 => { let _ = s.trim()? },
+        _ => s.upload(0, [99.0f32])?,
+    }
+}
+
+priv fn ScaleStep.encode_step(t: ScaleStep, mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    s.dispatch(t.kernel, [t.values.arg(), .Value { bits: 1 }, .Value { bits: 1073741824 }], 1)?
+    if t.stop { fail Error { message: "test failure after first kernel" } }
+}
+
+test "custom step capture restores the stream and rejects lent, evicted and replaced keys" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let cap = s.capacity()
+        let _ = s.reserve(8, cap / 4)?
+        let _ = s.reserve(9, cap / 4)?
+        let v = s.alloc_f32(4)?
+        let step = ScaleStep { kernel: s.core_kernel(c"scale_values")?, values: v, stop: false }
+        s.upload(v.offset(), [1.0f32])?
+        step.encode_step(mut s)?
+        assert s.download(v.offset(), 1)? == [2.0f32]
+        let first = s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "first capture refused" }
+        assert s.owner.replay.exec == 0 && s.has_step(first)
+        let other = ScaleStep { kernel: s.core_kernel(c"scale_values")?, values: v.slice(1, 1)?, stop: false }
+        s.upload(other.values.offset(), [3.0f32])?
+        let tail = s.append_step(first, |mut dst: Session| { try other.encode_step(mut dst) })? ?? fail Error { message: "continuation refused" }
+        assert s.has_step(first) && s.has_step(tail)
+        s.launch_step(tail)?
+        assert s.download(v.offset(), 2)? == [2.0f32, 6.0f32]
+        let clock = s.pool.clock
+        let used = s.used()
+        for kind in 0..9u64 {
+            assert (try s.capture_step(|mut dst: Session| { try SwitchStep { kind }.encode_step(mut dst) })).is_err()
+            assert s.pool.clock == clock && s.contains(8) && s.owns(v) && s.has_step(first)
+            assert s.batch.base == 0 && s.used() == used && s.api.stream == 0
+            assert s.download(v.offset(), 1)? == [2.0f32]
+        }
+        step.stop = true
+        assert (try s.append_step(first, |mut dst: Session| { try step.encode_step(mut dst) })).is_err()
+        assert s.has_step(first) && s.has_step(tail) && s.owner.step_tail.len() == 1
+        assert (try s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })).is_err()
+        assert s.api.stream == 0 && s.has_step(first)
+        assert s.download(v.offset(), 1)? == [2.0f32]
+        s.launch_step(first)?
+        assert s.download(v.offset(), 1)? == [4.0f32]
+        step.stop = false
+        let second = s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "second capture refused" }
+        assert (try s.launch_step(first)).is_err()
+        assert (try s.launch_step(tail)).is_err()
+        assert (try s.append_step(tail, |mut dst: Session| { try other.encode_step(mut dst) })).is_err()
+        assert s.owner.step_tail.is_empty()
+        let more = s.append_step(second, |mut dst: Session| { try other.encode_step(mut dst) })? ?? fail Error { message: "second continuation refused" }
+        s.mark_lent(9, v.offset(), 16)?
+        assert (try s.launch_step(second)).is_err()
+        assert (try s.launch_step(more)).is_err()
+        s.activate_return(9)?
+        s.finish_return(9)?
+        s.launch_step(second)?
+        assert s.download(v.offset(), 1)? == [8.0f32]
+        assert s.reserve(10, cap, true)? == [8, 9]
+        assert !s.has_step(more) && s.owner.step_tail.is_empty()
+        assert (try s.launch_step(second)).is_err()
+        assert s.owner.step_graph.exec == 0 && s.step_bytes() == 0
+        step.values = s.alloc_f32(4)?
+        let third = s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "third capture refused" }
+        assert s.has_step(third)
+        let last = s.append_step(third, |mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "last continuation refused" }
+        s.release_step(last)?
+        assert !s.has_step(third) && !s.has_step(last) && s.owner.step_tail.is_empty()
+        let final_key = s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "final capture refused" }
+        s.drop_model(10)?
+        assert !s.has_step(final_key) && s.owner.step_graph.exec == 0
+    }
+}

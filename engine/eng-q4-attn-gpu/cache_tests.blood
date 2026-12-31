@@ -1,0 +1,101 @@
+namespace q4_attn_gpu
+
+test "one pooled key per complete pool and one scratch area across slots" {
+    let c = attention.Config {
+        embed: 2048, heads: 16, kv_heads: 2, head_size: 256,
+        rope_dim: 64, rope_base: 10000000.0, norm_eps: 1.0e-6,
+    }
+    let index = Option.Some(attention.Indexer { heads: 4, head_size: 128, top_k: 2048 })
+    for n in [1u64, 3u64, 4u64, 7u64, 8u64, 2105u64, 65536u64] {
+        let pools = std.num.max(1, n / 4)
+        let rows = n * (512 + 512 + 128) + pools * 128
+        let full = cache_bytes(c, index, n, 1, 1, 64)
+        let half = cache_bytes(c, index, n, 1, 1, 64, true)
+        assert cache_bytes(c, index, n, 1, 2, 64) - full == 4 * rows
+        assert cache_bytes(c, index, n, 2, 1, 64, true) - half == 2 * rows
+        // Conversion staging for V and raw index keys, plus one allocation.
+        assert half + 2 * rows == full + 4 * 64 * (512 + 128) + 15
+        let dense = cache_bytes(c, .None, n, 1, 1, 64, true)
+        assert cache_bytes(c, .None, n, 2, 1, 64, true) - dense == 2 * n * 1024
+    }
+}
+
+// Nine positions leave a one-token tail after two complete pools. Zero
+// queries tie the pools, so the first four rows and the tail stay visible.
+priv fn replay_pools(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = attention.Config {
+        embed: 1, heads: 1, kv_heads: 1, head_size: 256,
+        rope_dim: 2, rope_base: 10000.0, norm_eps: 1.0e-6,
+    }
+    let ic = attention.Indexer { heads: 1, head_size: 2, top_k: 4 }
+    let unit = Vec.filled(256, 0.0f32)
+    unit[0] = 1.0
+    let unit_bytes = packed_f32(unit)
+    let w = Weights {
+        q: eng_gpu.matrix(mut s, packed_f32(Vec.filled(512, 0.0f32)), 0, 512, 1)?,
+        k: eng_gpu.matrix(mut s, unit_bytes, 0, 256, 1)?,
+        v: eng_gpu.matrix(mut s, unit_bytes, 0, 256, 1)?,
+        output: eng_gpu.matrix(mut s, unit_bytes, 0, 1, 256)?,
+        q_norm: floats(mut s, Vec.filled(256, 1.0f32))?,
+        k_norm: floats(mut s, Vec.filled(256, 1.0f32))?,
+        indexer: .Some(IndexerWeights {
+            q: eng_gpu.matrix(mut s, packed_f32([0.0, 0.0]), 0, 2, 1)?,
+            k: eng_gpu.matrix(mut s, packed_f32([1.0, 0.0]), 0, 2, 1)?,
+            q_norm: floats(mut s, [1.0, 1.0])?, k_norm: floats(mut s, [1.0, 1.0])?, config: ic,
+        }),
+    }
+    let x = floats(mut s, [1.0, 1.0, -3.0, -3.0, 2.0, 2.0, 2.0, 2.0, 9.0])?
+    let original = floats(mut s, Vec.filled(9, 1.0f32))?
+    let y = s.alloc_f32(9)?
+    for half in [false, true] {
+        let before = s.used()
+        let cache = Cache.new(mut s, c, .Some(ic), 9, 1, 2, 8, half)?
+        assert s.used() - before <= cache_bytes(c, .Some(ic), 9, 1, 2, 8, half)
+        cache.eval(mut s, 0, 0, w, original, y, 9)?
+        cache.eval(mut s, 0, 1, w, x, y, 9)?
+        let want = s.download(y.offset(), 9)?
+        let _ = compare(want.view_of()[7..9], [-0.5, 0.5])
+        // Complete a different first pool after discarding the previous suffix.
+        cache.truncate(0, 0, 2)?
+        cache.eval(mut s, 0, 0, w, x.slice(2, 7)?, y, 7)?
+        assert s.download(y.offset(), 7)? == want.view_of()[2..9]
+        let (keys, values) = cache.stored(mut s, 0, 0)?
+        let (expected_k, expected_v) = cache.stored(mut s, 0, 1)?
+        assert keys == expected_k && values == expected_v
+        assert keys.len() == 9*256 && values.len() == 9*256
+        assert keys[0] > 15.0 && values[0] == 1.0 && values[512] == -3.0 && values[2048] == 9.0
+        cache.truncate(0, 1, 3)?
+        let (prefix_k, prefix_v) = cache.stored(mut s, 0, 1)?
+        assert prefix_k == keys.view_of()[0..768] && prefix_v == values.view_of()[0..768]
+        let .Some(pooled) = cache.pooled else { assert false; return }
+        let words = pooled.len() / 2
+        assert s.download_u32(pooled.offset(), words)? == s.download_u32(pooled.offset() + words * 4, words)?
+    }
+}
+
+// Exercise both sides of 1,024 scores and include ties at the cutoff.
+priv fn threshold_masks(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let wide = s.load_module(attn_ptx())?
+    let heap = s.alloc_u32(32 * 512)?
+    let cases: u64 = 32
+    let stride: u64 = 1193
+    let values: Vec<f32> = []
+    let rng = std.rand.seeded(1001)
+    for t in 0..cases {
+        for _ in 0..stride {
+            values.push(rng.range_i32(0, if t % 3 == 0 { 2 } else if t % 3 == 1 { 250 } else { 1000000 }).to_f32())
+        }
+    }
+    let mask = s.alloc_u32(stride*cases)?
+    let old = s.alloc_u32(stride*cases)?
+    let scores = floats(mut s, values)?
+    for width in [655u64, stride] {
+        let args: Vec<eng_gpu.Arg> = [scores.arg(), old.arg(), heap.arg(), word(stride), word(512), word(4), word(width*4-cases), word(cases)]
+        s.upload_u32(mask.offset(), Vec.filled(stride*cases, 0u32))?
+        s.upload_u32(old.offset(), Vec.filled(stride*cases, 0u32))?
+        s.launch(wide, c"keep_pools", args, cases)?
+        args[1] = mask.arg()
+        s.launch(wide, c"threshold_pools", args, cases*32)?
+        assert s.download_u32(old.offset(), stride*cases)? == s.download_u32(mask.offset(), stride*cases)?
+    }
+}

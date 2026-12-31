@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How predictable is expert routing? Reads a hemo-trace 1 file and prints four tables.
 
-Usage: predict.py <trace>
+Usage: predict.py <trace> [--chat]
 
 The trace lists expert-layer calls in the order the engine made them. A prompt is fed block by
 block (each block's line repeats once per prompt token), generated tokens one at a time. So a
@@ -10,6 +10,11 @@ than one token starts a new prompt.
 """
 import sys
 from collections import Counter, defaultdict
+
+
+class Turn(list):
+    """The tokens of one prompt; `width` is how many of them were fed in the first pass."""
+    width = 0
 
 
 def read(path):
@@ -35,9 +40,35 @@ def prompts_of(calls):
     out = []
     for p in passes:
         if len(p) > 1 or not out:
-            out.append([])
+            out.append(Turn())
+            out[-1].width = len(p)
         out[-1].extend(p)
     return out
+
+
+def turns_of(calls):
+    """For a chat trace, where every turn feeds the whole chat again and then generates:
+    -> list of conversations, each a list of turns, each (prefill tokens, generated tokens)."""
+    out, last = [], None
+    for p in prompts_of(calls):
+        # prompts_of starts a new prompt at every pass wider than one token: that pass is the prefill.
+        width = p.width
+        if last is None or width < last:
+            out.append([])
+        out[-1].append((p[:width], p[width:]))
+        last = width
+    return out
+
+
+
+
+def load(path, chat=False):
+    """The prompts of a trace. With `chat`, one prompt per conversation (all its turns joined),
+    so that a split by prompt never puts one conversation on both sides."""
+    calls = read(path)
+    if not chat:
+        return prompts_of(calls)
+    return [[tok for fed, said in conv for tok in fed + said] for conv in turns_of(calls)]
 
 
 def hottest(train, blocks):
@@ -141,7 +172,7 @@ def co_use_order(train, block):
 
 
 def main(path):
-    prompts = prompts_of(read(path))
+    prompts = load(path, '--chat' in sys.argv)
     blocks = sorted(prompts[0][0])
     tokens = sum(len(p) for p in prompts)
     k = len(prompts[0][0][blocks[0]])

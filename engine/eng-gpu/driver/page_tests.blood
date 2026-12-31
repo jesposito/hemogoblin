@@ -1,0 +1,11 @@
+namespace eng_gpu
+
+test "read ahead page offsets wrap across consecutive slices" {
+    provide { std.Unsafe, Driver } {
+        let bytes = Vec.filled(8193,0u8)
+        let start = page_offset(bytes)
+        assert start < 4096
+        for i in 0..bytes.len() { assert page_offset(bytes[i..i+1]) == (start+i)%4096 }
+        assert page_offset(bytes[7..7]) == 0
+    }
+}

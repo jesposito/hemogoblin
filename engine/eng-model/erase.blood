@@ -1,0 +1,42 @@
+namespace eng_model
+
+pub fn Device.retained(d: Device) -> (u64, u64) {
+    let n = d.held.len()
+    if n == 0 { return (0, 0) }
+    let bytes = match d.decoder {
+        .Llama(g) => g.state_bytes(),
+        .Qwen35(g) => g.state_bytes(),
+        .Gemma4(g) => g.state_bytes(),
+        .Inkling(g) => g.state_bytes(),
+        .Qwen4 { state, .. } => state.save_bytes(),
+        .Nano { state, .. } => state.save_bytes(),
+        .Empty => 0u64,
+    }
+    (n, bytes + n * 4)
+}
+
+/// On failure the caller must close the session. Restore ownership of
+/// the decoder even on failure so its host tier can still be closed.
+pub fn Device.erase(mut d: Device, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    d.forget()
+    let result: Result<(), eng_gpu.Error> = .Ok(())
+    let old = std.mem.replace(mut d.decoder, Resident.Empty)
+    d.decoder = match move old {
+        .Llama(g) => { result = try g.forget(mut s); Resident.Llama(move g) },
+        .Qwen35(g) => { result = try g.wipe(mut s); Resident.Qwen35(move g) },
+        .Gemma4(g) => { result = try g.wipe(mut s); Resident.Gemma4(move g) },
+        .Inkling(g) => { result = try g.wipe(mut s); Resident.Inkling(move g) },
+        .Qwen4 { model, state, plan } => {
+            result = try model.forget(mut s, mut state, plan)
+            Resident.Qwen4 { model: move model, state: move state, plan }
+        },
+        .Nano { model, state } => {
+            result = try model.forget(mut s, mut state)
+            Resident.Nano { model: move model, state: move state }
+        },
+        .Empty => fail eng_gpu.Error { message: "invalid device state" },
+    }
+    result?
+    if d.decoder is .Qwen4 { .. } || d.decoder is .Nano { .. } { s.wipe_transfers()? }
+}

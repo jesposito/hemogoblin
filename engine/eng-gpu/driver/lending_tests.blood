@@ -1,0 +1,84 @@
+namespace eng_gpu
+
+test "gpu lent owner rejects stale launches and accepts only a finished restore" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { std.test.skip("requires HEMO_GPU_TEST")
+            return }
+        let s = new_session(4*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let _ = s.reserve(0, 1024*1024)?
+        let c = tiny_config()
+        let m = tiny_resident(mut s,c,forward.load(random_model(c,true),c)?,.F32)?
+        let want = m.eval(mut s,[2,4,6])?
+        m.reset()
+        let at = s.alloc_bytes(256)?.offset()
+        s.upload_bytes(at,Vec.filled(256,7u8))?
+        s.mark_lent(0,at,256)?
+        assert (try m.eval(mut s,[2,4,6])).is_err() && m.len() == 0
+        assert (try m.replay(mut s,true)).is_err()
+        assert (try s.activate(0)).is_err()
+        assert (try s.trim()).is_err()
+        s.wipe_bytes(at,256)?
+        s.reserve_lent(0,1,128)?
+        let data = s.alloc_bytes(128)?
+        s.upload_bytes(0,Vec.filled(128,3u8))?
+        assert s.reserved() == 1024*1024 && s.owns(data)
+        assert (try s.activate(0)).is_err() && s.owns(data)
+        assert (try s.activate_return(0)).is_err() && s.owns(data)
+        s.drop_model(1)?
+        s.activate_return(0)?
+        assert (try m.eval(mut s,[2,4,6])).is_err()
+        assert s.download_bytes(at,128)? == Vec.filled(128,3u8)
+        s.upload_bytes(at,Vec.filled(256,7u8))?
+        s.finish_return(0)?
+        assert m.eval(mut s,[2,4,6])? == want
+        s.mark_lent(0,at,256)?
+        s.reserve_lent(0,1,128)?
+        s.upload_bytes(0,Vec.filled(128,6u8))?
+        assert (try s.activate_wipe(1)).is_err()
+        s.activate_wipe(0)?
+        assert (try s.wipe_bytes(at-1,2)).is_err()
+        assert (try s.wipe_bytes(at+128,1)).is_err()
+        assert (try s.upload_bytes(at,[8u8])).is_err()
+        assert (try s.download_bytes(at,1)).is_err()
+        assert (try s.begin_upload([1u8])).is_err()
+        assert (try s.alloc_bytes(16)).is_err()
+        assert (try m.eval(mut s,[2])).is_err()
+        assert (try s.finish_return(0)).is_err()
+        m.forget(mut s)?
+        assert m.len() == 0
+        s.activate(1)?
+        assert s.download_bytes(0,128)? == Vec.filled(128,6u8)
+        s.activate_wipe(0)?
+        s.drop_model_wiped(0)?
+        assert s.reserved() == 128 && !s.contains(0)
+        assert (try s.download_bytes(0,128)).is_err()
+        s.activate(1)?
+        assert s.download_bytes(0,128)? == Vec.filled(128,6u8)
+        s.drop_model(1)?
+        let _ = s.reserve(2,1024*1024)?
+        assert s.download_bytes(at-16,16)? == Vec.filled(16,0u8)
+        assert s.download_bytes(at+128,128)? == Vec.filled(128,0u8)
+    }
+}
+
+test "gpu lent packed payload excludes scratch in a nonzero reservation" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let file = weights.open("$root/engine/testdata/llama_freqs.gguf")?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let bytes = plan_gguf(file.bytes(), c, 64)?
+        let s = new_session(bytes + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let _ = s.reserve(1, 4096)?
+        let _ = s.reserve(2, bytes)?
+        let m = resident_gguf(mut s, file.bytes(), c, 64)?
+        let p = m.payload()
+        assert p.file_offset == gguf.inspect_strict(file.bytes(), file.bytes().len()).data_offset
+        assert p.len == file.bytes().len() - p.file_offset
+        assert p.dst_offset >= m.state_bytes() && p.dst_offset + p.len <= bytes
+        assert s.download_bytes(p.dst_offset, p.len)? == file.bytes()[p.file_offset..file.bytes().len()]
+    }
+}

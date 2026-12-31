@@ -29,5 +29,15 @@ fetch, call by call, for a fetch bench.
 `splits.py <trace>` compares an equal slot count per block with a greedy uneven split of the
 same total, chosen on half the prompts and scored on the other half.
 
+`memory.py <prompt trace> <chat trace>` replays card slots and host tier sizes together and
+estimates the drive reads and speed of each combination.
+
+`policies.py <ranking trace> <scored trace>` compares what a host tier should keep: least
+recently used, the same started with popular experts, or a kept share of them.
+
+`rank.py` writes the experts fetched most, `firsts.py` counts the misses of a turn's first
+generated tokens, and `groups.py` counts distinct experts when tokens run together. Each
+script's opening comment gives its arguments.
+
 The traces these scripts read are recorded from a model on the card and are not part of the
 repository. Record one with the engine's routing recorder (`eng-routing`).

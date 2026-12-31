@@ -1,0 +1,232 @@
+/// Fast reading against exact reading on the real coder: time, logits, stored state and the ids
+/// that follow. Fast mode acts on calls of eight tokens and more, so a short prompt would show
+/// nothing. Called by the window run when `Q4_FAST=1`.
+namespace q4_gpu
+
+/// What one way of reading leaves behind.
+struct Reading {
+    seconds: f64,
+    logits: Vec<f32>,
+    /// Every slot's recurrent matrix, then every slot's keys and values.
+    recurrent: Vec<Vec<f32>>,
+    stored: Vec<Vec<f32>>,
+}
+
+priv fn reading(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, tokens: [u32]) -> Reading
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let took: Vec<f64> = []
+    // The first of four pays for n-gram rows that are not in memory yet.
+    for _ in 0..4 {
+        st.reset()?
+        s.sync()?
+        let began = std.perf.now_ns()
+        let at: u64 = 0
+        while at < tokens.len() {
+            let n = std.num.min(g.capacity, tokens.len() - at)
+            let _ = feed(mut s, g, m, l, mut st, tokens[at..at + n])?
+            at += n
+        }
+        took.push(seconds(began))
+    }
+    let best = std.num.min(took[1], std.num.min(took[2], took[3]))
+    let r = Reading { seconds: best, logits: s.download(g.scores.offset(), g.vocab)?, recurrent: [], stored: [] }
+    let rec = st.dense.len() - st.indexed_slots
+    for i in 0..rec { r.recurrent.push(st.recurrent.state(mut s, i, 0)?) }
+    for i in 0..st.indexed_slots {
+        let (keys, values) = st.indexed.stored(mut s, i, 0)?
+        r.stored.push(move keys)
+        r.stored.push(move values)
+    }
+    move r
+}
+
+/// The largest over the pairs of |got - want| / |want|, each as a length.
+priv fn drift(got: [Vec<f32>], want: [Vec<f32>]) -> f64 {
+    assert got.len() == want.len()
+    let most: f64 = 0.0
+    for k in 0..got.len() {
+        assert got[k].len() == want[k].len() && want[k].len() > 0
+        let off: f64 = 0.0
+        let all: f64 = 0.0
+        for i in 0..want[k].len() {
+            let a = got[k][i].to_f64()
+            let b = want[k][i].to_f64()
+            assert a.is_finite()
+            off += (a - b) * (a - b)
+            all += b * b
+        }
+        most = std.num.max(most, (off / all).sqrt())
+    }
+    most
+}
+
+/// The likeliest id and how far its logit lies above the next.
+priv fn lead(logits: [f32]) -> (u64, f32) {
+    let best: u64 = 0
+    for i in 0..logits.len() { if logits[i] > logits[best] { best = i } }
+    let next = std.f32.NEG_INFINITY
+    for i in 0..logits.len() { if i != best && logits[i] > next { next = logits[i] } }
+    (best, logits[best] - next)
+}
+
+/// The logits after each of `ids`, fed one at a time.
+priv fn written(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, ids: [u32], mut launches: u64) -> Vec<Vec<f32>>
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let out: Vec<Vec<f32>> = []
+    let before = s.stats().launches
+    for t in 0..ids.len() {
+        let _ = feed(mut s, g, m, l, mut st, ids[t..t + 1])?
+        out.push(s.download(g.scores.offset(), g.vocab)?)
+    }
+    launches = s.stats().launches - before
+    out
+}
+
+/// Tokens a second over 64 greedy steps, after one that is not counted.
+priv fn writing(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, first: u32) -> f64
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let next = feed(mut s, g, m, l, mut st, [first])?
+    let began = std.perf.now_ns()
+    for _ in 0..64 { next = feed(mut s, g, m, l, mut st, [next])? }
+    64.0 / seconds(began)
+}
+
+/// Says how far `got`, the logits before each of 32 ids, is from `want`, and each other choice.
+priv fn compared(who: str, got: [Vec<f32>], want: [Vec<f32>]) needs { std.sys.Stdio } {
+    let same: u64 = 0
+    let most: f32 = 0.0
+    let at: u64 = 0
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    let lines: Vec<str> = []
+    for t in 0..want.len() {
+        for i in 0..want[t].len() {
+            let d = (got[t][i] - want[t][i]).abs()
+            if d > most {
+                most = d
+                at = t
+            }
+            off += d.to_f64() * d.to_f64()
+            all += want[t][i].to_f64() * want[t][i].to_f64()
+        }
+        let (id, margin) = lead(want[t])
+        let (guess, by) = lead(got[t])
+        if id == guess { same += 1 } else { lines.push("fast steps, $who: step $t gave $guess by $by, exact $id by $margin, over $guess by ${want[t][id] - want[t][guess]}") }
+    }
+    std.sys.Stdio.eprintln("fast steps, $who: same id at $same of ${want.len()}, largest logit difference $most at step $at, relative ${(off / all).sqrt()}")
+    for line in lines { std.sys.Stdio.eprintln(line) }
+}
+
+/// Writing speed, exact and fast, once the conversation holds each of `sizes` tokens. The prompt
+/// itself is read in fast mode.
+priv fn written_at(mut s: eng_gpu.Session, mut g: Model, m: q4.Model, l: Option<Loop>, mut st: State, sizes: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let at: u64 = 0
+    for size in sizes {
+        g.work.fast = true
+        while at < size.to_u64() {
+            let tokens: Vec<u32> = []
+            for i in at..std.num.min(at + g.capacity, size.to_u64()) { tokens.push(((i * 7919 + 1000) % 200000).to_u32()) }
+            let _ = feed(mut s, g, m, l, mut st, tokens)?
+            at += tokens.len()
+        }
+        let mark = st.mark(mut s)?
+        for name in ["exact", "fast", "exact again", "fast again"] {
+            g.work.fast = name.starts_with("fast")
+            st.rewind(mut s, mark)?
+            let before = s.stats().launches
+            let speed = writing(mut s, g, m, l, mut st, 1000)?
+            std.sys.Stdio.eprintln("fast writing at $size tokens, $name: $speed tokens/s, ${(s.stats().launches - before) / 65} launches a token")
+        }
+        st.rewind(mut s, mark)?
+    }
+}
+
+priv fn judged(mut s: eng_gpu.Session, mut g: Model, m: q4.Model, l: Option<Loop>, mut st: State, sizes: [u32], first: [u8])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError, std.Malformed } {
+    let c = g.work.shape
+    let ready: u64 = 0
+    for b in g.blocks {
+        let e = b.experts
+        if s.supports_fast_experts(e.gate, e.up, e.down, c.experts, c.used, g.capacity * c.used) { ready += 1 }
+    }
+    std.sys.Stdio.eprintln("fast judged: $ready of ${g.layers} blocks have the int8 expert product at ${g.capacity} tokens a call")
+    if ready != g.layers { fail fault("a block would fall back to the exact experts") }
+    for size in sizes {
+        let tokens: Vec<u32> = []
+        for i in 0..size.to_u64() { tokens.push(((i * 7919 + 1000) % 200000).to_u32()) }
+        judge(mut s, mut g, m, l, mut st, tokens, "$size made-up tokens")?
+    }
+    let words = eng_tokens.Tokenizer.from_gguf(first) catch { _ => fail fault("the file has no usable tokenizer") }
+    let all = words.encode(std.sys.Fs.read_text(env("Q4_ROUTE_TEXT"))?)
+    if all.len() < g.capacity { fail fault("the text is shorter than a call") }
+    judge(mut s, mut g, m, l, mut st, all[0..g.capacity], "${g.capacity} tokens of text")?
+}
+
+/// Reading `tokens` exact and fast, then 32 steps after each with every one-token piece alone.
+priv fn judge(mut s: eng_gpu.Session, mut g: Model, m: q4.Model, l: Option<Loop>, mut st: State, tokens: [u32], label: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let names = ["other pieces only", "experts", "mixers", "all"]
+    g.work.fast = false
+    let exact = reading(mut s, g, m, l, mut st, tokens)?
+    let mark = st.mark(mut s)?
+    // Exact mode's own next 32 ids; `want` holds the logits that chose each.
+    let ids: Vec<u32> = [lead(exact.logits).0.to_u32()]
+    let want: Vec<Vec<f32>> = [exact.logits.clone()]
+    let before = s.stats().launches
+    for t in 0..31 {
+        let _ = feed(mut s, g, m, l, mut st, ids[t..t + 1])?
+        want.push(s.download(g.scores.offset(), g.vocab)?)
+        ids.push(lead(want[t + 1]).0.to_u32())
+    }
+    let plain = s.stats().launches - before
+    st.rewind(mut s, mark)?
+    let slow = writing(mut s, g, m, l, mut st, ids[0])?
+    g.work.fast = true
+    let launches = Vec.filled(4, 0u64)
+    for parts in 0..4 {
+        g.work.one_parts = parts
+        st.rewind(mut s, mark)?
+        let got: Vec<Vec<f32>> = [exact.logits.clone()]
+        for row in written(mut s, g, m, l, mut st, ids[0..31], mut launches[parts])? { got.push(row.clone()) }
+        compared("$label read exact, written fast (${names[parts]})", got, want)
+    }
+    // Which kernels ran, by count: the fast experts are 6 launches a block for 4, the fast mixers 3
+    // for 5, two mixers a block and one before the output, and the fast loop 1 for the norms of
+    // all its mixers in a pass, and fast attention 4 for 3. So the exact side ran none of them.
+    let runs = st.dense.len()
+    let saved = if l is .Some(add) { (add.passes - 1) * (add.steers.len() - 1) } else { 0u64 }
+    let attending: u64 = 0
+    for i in 0..g.layers {
+        if !m.blocks[i].recurrent {
+            attending += if l is .Some(add) && i >= add.start && i < add.end { add.passes } else { 1 }
+        }
+    }
+    let base = launches[0]
+    std.sys.Stdio.eprintln("fast steps, $label: launches over 31 steps, exact $plain, fast without either ${launches[0]}, experts ${launches[1]}, mixers ${launches[2]}, all ${launches[3]}")
+    assert base + 31 * saved == plain + 31 * attending && launches[1] == base + 31 * 2 * runs
+    assert launches[2] <= base - 31 * 4 * runs && launches[2] + 31 * 2 + 31 * 4 * runs >= base
+    assert launches[3] + base == launches[1] + launches[2]
+    let fast = reading(mut s, g, m, l, mut st, tokens)?
+    let after = st.mark(mut s)?
+    let apart: f32 = 0.0
+    for i in 0..g.vocab { apart = std.f32.max(apart, (fast.logits[i] - exact.logits[i]).abs()) }
+    let n = tokens.len().to_f64()
+    std.sys.Stdio.eprintln("fast judged, $label: exact ${n / exact.seconds} tokens/s, fast ${n / fast.seconds} tokens/s, ${g.capacity} a call, best of three")
+    std.sys.Stdio.eprintln("fast judged, $label: after reading, largest logit difference $apart; worst slot off by ${drift(fast.recurrent, exact.recurrent)} in recurrent state, ${drift(fast.stored, exact.stored)} in keys and values, relative")
+    for parts in 0..5 {
+        // Four is exact writing after fast reading.
+        g.work.fast = parts < 4
+        g.work.one_parts = parts % 4
+        st.rewind(mut s, after)?
+        let got: Vec<Vec<f32>> = [fast.logits.clone()]
+        let ran: u64 = 0
+        for row in written(mut s, g, m, l, mut st, ids[0..31], mut ran)? { got.push(row.clone()) }
+        assert ran == (if parts == 4 { plain } else { launches[parts] })
+        compared("$label read fast, written ${if parts == 4 { "exact" } else { "fast (${names[parts]})" }}", got, want)
+    }
+    g.work.fast = true
+    g.work.one_parts = 3
+    st.rewind(mut s, after)?
+    std.sys.Stdio.eprintln("fast judged, $label: writing, exact $slow tokens/s, fast ${writing(mut s, g, m, l, mut st, ids[0])?} tokens/s, 64 steps")
+}

@@ -186,7 +186,7 @@ priv fn vector(row: [u8], kind: u32, x: [f32], fused: bool) -> f32 {
                 at += 32
             }
         },
-        10 | 11 | 34 | 35 | 41 | 42 => {
+        10 | 11 | 34 | 35 | 40 | 41 | 42 => {
             packed_vector(row,kind,x,mut sums)
             at = x.len()
         },

@@ -109,7 +109,9 @@ pub trait Rows {
     /// `out[j] = row (first + j) . x` for the matrix `part` of block `layer` (no block for
     /// `.Head`), plus that row's bias when the model has `Config.attn_bias` and `part` is `.Q`,
     /// `.K` or `.V`.
-    fn rows(m: Self, layer: u64, part: Part, x: [f32], first: u64, mut out: [f32])
+    /// `columns` is how many tokens the product this column belongs to takes. Only a model that
+    /// follows llama.cpp's sum order reads it.
+    fn rows(m: Self, layer: u64, part: Part, x: [f32], first: u64, mut out: [f32], columns: u64 = 1)
 }
 
 /// What the pass needs from a model besides its products. `Model` is the `f32` one; a model
@@ -144,7 +146,7 @@ priv fn copy(from: [f32], mut out: [f32]) {
 }
 
 impl Rows for Model {
-    fn rows(m: Model, layer: u64, part: Part, x: [f32], first: u64, mut out: [f32]) {
+    fn rows(m: Model, layer: u64, part: Part, x: [f32], first: u64, mut out: [f32], _columns: u64) {
         match part {
             .Q => {
                 dense_rows(m.layers[layer].q, x, first, mut out)
@@ -196,7 +198,7 @@ impl Weighted for Model {
 priv struct Slice { w: [f32] }
 
 impl Rows for Slice {
-    fn rows(m: Slice, _layer: u64, _part: Part, x: [f32], first: u64, mut out: [f32]) { dense_rows(m.w, x, first, mut out) }
+    fn rows(m: Slice, _layer: u64, _part: Part, x: [f32], first: u64, mut out: [f32], _columns: u64) { dense_rows(m.w, x, first, mut out) }
 }
 
 /// Keys and values of every token seen so far, per layer, `kv_heads * head_size` floats a token.
@@ -210,12 +212,42 @@ pub fn Cache.new(layers: u64) -> Cache {
     Cache { len: 0, k: Vec.filled(layers, []), v: Vec.filled(layers, []) }
 }
 
-/// Forgets every token after the first `n`.
+/// Shortens `v` to `len` values and zeroes the ones it drops, so that none are left in memory
+/// past the end where a later wipe could not see them.
+pub fn cut(mut v: Vec<f32>, len: u64) {
+    let end = v.len()
+    if len >= end { return }
+    std.mem.volatile_zero_slice(mut v[len..end])
+    v.truncate(len)
+}
+
+/// Bytes of live keys and values, not the allocations' capacity.
+pub fn Cache.bytes(cache: Cache) -> u64 {
+    let n: u64 = 0
+    for l in 0..cache.k.len() { n += cache.k[l].len() + cache.v[l].len() }
+    n * 4
+}
+
+/// Zeroes the buffers held now and empties the cache, which stays usable. It cannot reach
+/// clones, nor copies freed earlier when a buffer grew.
+pub fn Cache.wipe(mut cache: Cache) {
+    for l in 0..cache.k.len() {
+        cut(mut cache.k[l], 0)
+        cut(mut cache.v[l], 0)
+        cache.k[l] = []
+        cache.v[l] = []
+    }
+    cache.len = 0
+}
+
+/// Forgets every token after the first `n`, and zeroes its keys and values.
 pub fn Cache.keep(mut cache: Cache, n: u64) requires n <= cache.len {
     if cache.len == 0 { return }
     for l in 0..cache.k.len() {
-        cache.k[l].truncate(cache.k[l].len() / cache.len * n)
-        cache.v[l].truncate(cache.v[l].len() / cache.len * n)
+        let k = cache.k[l].len() / cache.len * n
+        cut(mut cache.k[l], k)
+        let v = cache.v[l].len() / cache.len * n
+        cut(mut cache.v[l], v)
     }
     cache.len = n
 }
@@ -304,6 +336,17 @@ pub fn dot(a: [f32], b: [f32]) -> f32 requires a.len() == b.len() {
     s
 }
 
+/// llama.cpp keeps just the last row before the last FFN when asked for the final logits.
+priv fn ffn_product<W: Rows>(m: W, l: u64, part: Part, x: [f32], width: u64, mut out: [f32], workers: u64, single: bool)
+    needs { std.tasks.Tasks } {
+    if !single { product(m, l, part, x, width, mut out, workers); return }
+    let count = x.len() / width
+    let rows = out.len() / count
+    for i in 0..count {
+        product(m, l, part, x[i * width..(i + 1) * width], width, mut out[i * rows..(i + 1) * rows], workers)
+    }
+}
+
 /// Multiply-adds a thread should have to itself; smaller products use fewer threads or one.
 priv const PAR_MIN: u64 = 200000
 
@@ -313,13 +356,13 @@ pub const MAX_WORKERS: u64 = 8
 /// `out[r * t + c] = row (first + r) . x row c` for the rows `out` holds.
 priv fn fill<W: Rows>(m: W, layer: u64, part: Part, x: [f32], n: u64, t: u64, first: u64, mut out: [f32]) {
     if t == 1 {
-        m.rows(layer, part, x, first, mut out)
+        m.rows(layer, part, x, first, mut out, 1)
         return
     }
     let rows = out.len() / t
     let col: Vec<f32> = Vec.filled(rows, 0.0f32)
     for c in 0..t {
-        m.rows(layer, part, x[c * n..(c + 1) * n], first, mut col)
+        m.rows(layer, part, x[c * n..(c + 1) * n], first, mut col, t)
         for r in 0..rows { out[r * t + c] = col[r] }
     }
 }
@@ -354,6 +397,9 @@ pub trait Mat {
     fn outputs(w: Self) -> u64
     /// `out[j] = row (first + j) . x`. Callers may split `out` across threads.
     fn rows(w: Self, x: [f32], first: u64, mut out: [f32])
+    /// `rows` when `tokens` tokens of one call are routed to this matrix. Only a kernel that
+    /// follows llama.cpp's sum order cares.
+    fn routed(w: Self, x: [f32], first: u64, mut out: [f32], tokens: u64) { w.rows(x, first, mut out) }
 }
 
 /// Row-major `f32` rows, each `inputs` wide.
@@ -372,16 +418,18 @@ impl Mat for Dense {
 }
 
 /// `out[j] = row (first + j) of m . x`, split by row across at most `workers` threads when the
-/// work is worth a thread each.
-pub fn apply<M: Mat>(m: M, x: [f32], first: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+/// work is worth a thread each. `tokens` is 0, or how many tokens of the call are routed to `m`.
+pub fn apply<M: Mat>(m: M, x: [f32], first: u64, mut out: [f32], workers: u64, tokens: u64 = 0) needs { std.tasks.Tasks }
     requires x.len() == m.inputs() && first + out.len() <= m.outputs() {
     let split = std.num.min(std.num.min(workers, MAX_WORKERS), out.len() * x.len() / PAR_MIN)
     if split <= 1 {
-        m.rows(x, first, mut out)
+        if tokens == 0 { m.rows(x, first, mut out) } else { m.routed(x, first, mut out, tokens) }
         return
     }
     let per = (out.len() + split - 1) / split
-    std.tasks.par_for_chunks_mut(mut out, per, |i: u64, mut ch: [f32]| -> () { m.rows(x, first + i * per, mut ch) })
+    std.tasks.par_for_chunks_mut(mut out, per, |i: u64, mut ch: [f32]| -> () {
+        if tokens == 0 { m.rows(x, first + i * per, mut ch) } else { m.routed(x, first + i * per, mut ch, tokens) }
+    })
 }
 
 /// `product` for a bare row-major matrix `w` with `n` columns.
@@ -614,15 +662,15 @@ pub fn advance<W: Rows + Weighted>(m: W, mut cache: Cache, tokens: [u32]) -> Vec
         for i in 0..n * d { x[i] += h[i] }
         m.norm(l, .Ffn, mut w)
         norm_rows(x, w, c.norm_eps, mut h)
-        product(m, l, .Gate, h, d, mut g, workers)
-        product(m, l, .Up, h, d, mut u, workers)
+        let single = c.attn_ggml && l + 1 == c.layers && n > 1
+        ffn_product(m, l, .Gate, h, d, mut g, workers, single)
+        ffn_product(m, l, .Up, h, d, mut u, workers, single)
         if variant.gelu {
             for i in 0..n * c.ff { g[i] = gelu(g[i]) * u[i] }
         } else {
-            // ggml's vector SiLU covers a row's whole groups of eight; the tail uses the plain one.
-            for i in 0..n * c.ff { g[i] = (if c.attn_ggml && i % c.ff < c.ff / 8 * 8 { silu_ggml(g[i]) } else { silu(g[i]) }) * u[i] }
+            for i in 0..n * c.ff { g[i] = (if c.attn_ggml { silu_row_ggml(g[i], i % c.ff, c.ff) } else { silu(g[i]) }) * u[i] }
         }
-        product(m, l, .Down, g, c.ff, mut h, workers)
+        ffn_product(m, l, .Down, g, c.ff, mut h, workers, single)
         if variant.post_ffn_norm {
             m.norm(l, .PostFfn, mut w)
             norm_heads(mut h, w, c.norm_eps, mut post)

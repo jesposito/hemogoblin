@@ -3,7 +3,9 @@
 For a plain model with a bound NextN block, call the CPU adapter from a
 function with `needs { std.tasks.Tasks }`. The caller keeps all weight
 mappings open. Use `q4_draft.with_layer(first, model, { layer => ... })?` to borrow
-the NextN matrices and decode only the small vectors.
+the NextN matrices and decode only the small vectors. A shared model owner
+can call `q4_draft.with_mapped(bytes, tensors, model, body)?` with the same
+first shard’s bytes and tensor table. Keep both alive for the entire callback.
 
 ```blood
 let state = q4.State.new(model, model.layers)?
@@ -12,8 +14,11 @@ let out = q4_draft.qwen(model, mut state, layer, mut cache, prompt,
     q4_draft.Options { limit: 64, lookahead: 3, workers: 1, eos: .Some(eos) })?
 ```
 
-`out.tokens` contains only generated IDs. A generated EOS counts toward the
-limit and ends generation. EOS in the prompt is ordinary input. With zero
+`out.tokens` contains only generated IDs. Pass multiple end IDs with
+`Options { limit: 64, stop: end_ids.view_of() }`. Any generated ID in
+`stop` or matching `eos` ends generation and counts toward the limit.
+The last returned ID is the stop itself. Stop IDs in the prompt and
+rejected draft proposals do not end generation. With zero
 lookahead only the target runs. A zero limit still ingests the prompt.
 Use fresh states for each call. On success the target cache contains the
 prompt and every emitted token. The draft cache covers the same positions
@@ -24,6 +29,12 @@ are mutually exclusive.
 rollbacks and the cumulative and peak snapshot payload in bytes. `rate()` returns accepted / proposed or
 zero if no tokens were proposed. A target correction or bonus token never
 counts as an accepted proposal.
+
+For request timing and cancellation use `qwen_controlled` with the same arguments
+as `qwen`, followed by `ready` and `cancelled`. The driver calls `ready()` once after
+the target and any enabled draft have processed the prompt. It checks
+`cancelled()` before prefill and after each completed round, including prefill.
+A true result returns `Error.Backend { message: "cancelled" }`. Discard both states.
 
 ## Verification and recovery
 

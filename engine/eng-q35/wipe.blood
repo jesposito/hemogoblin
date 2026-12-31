@@ -1,0 +1,22 @@
+namespace q35
+
+/// Live recurrent and attention payload, excluding temporary activations.
+pub fn Gpu.state_bytes(g: Gpu) -> u64 {
+    if g.pos == 0 { return 0 }
+    let rec = std.num.max(1u64, g.delta.len())
+    let attn = std.num.max(1u64, g.full.len())
+    g.state.snapshot_bytes(0) - rec + g.kv.snapshot_bytes(0) - 8 * attn
+}
+
+/// Discard pending output and clear sequence storage and activations. No
+/// weights are changed. On a driver error the caller must close the session.
+pub fn Gpu.wipe(mut g: Gpu, mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    g.pos = 0
+    g.pending = false
+    g.state.wipe(mut s)?
+    g.kv.wipe(mut s)?
+    s.wipe(g.ids)?
+    for p in [g.x, g.input, g.branch, g.gate, g.up, g.logits] { s.wipe(p)? }
+    s.wipe_transfers()?
+}

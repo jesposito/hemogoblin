@@ -6,11 +6,21 @@ namespace eng_gpu
 pub enum Mode { Exact, Fast }
 
 priv struct FastKernels {
+    module: u64 = 0,
+    best_index: u64 = 0,
+    plain_pack: u64 = 0,
+    paired_gate: u64 = 0,
+    packed_qkv: u64 = 0,
+    packed_residual: u64 = 0,
+    rotate: u64 = 0,
+    gg: Upstream = Upstream {},
     flash: u64 = 0,
     step: u64 = 0,
+    part: u64 = 0, join: u64 = 0,
     pack: u64 = 0,
     gemm: u64 = 0,
     dense: u64 = 0,
+    dense64: u64 = 0,
     quant: u64 = 0,
     one: u64 = 0,
     mv: Vec<u64> = [],
@@ -32,17 +42,18 @@ priv fn load_fast(api: Api, mut r: Resources, dev: i32, mode: Mode, c: forward.C
     // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
     check_status("cuDeviceGetAttribute", Driver.attribute(api.attribute, mut major, 75, dev))?
     if !supported(mode, major) { return FastKernels {} }
+    let gg = load_upstream(api, mut r, dev)?
     let module = cached
     if module == 0 {
         check_status("load fast module", Driver.load(api.load, mut module, fast_ptx()))?
         r.modules.push(module)
     }
-    let flash = match c.embed / c.heads {
+    let flash = match head_width(c) {
         64 => function(api, module, c"flash64")?,
         128 => function(api, module, c"flash128")?,
         _ => 0,
     }
-    let step = match c.embed / c.heads {
+    let step = match head_width(c) {
         64 => function(api, module, c"step64")?,
         128 => function(api, module, c"step128")?,
         _ => 0,
@@ -77,7 +88,14 @@ priv fn load_fast(api: Api, mut r: Resources, dev: i32, mode: Mode, c: forward.C
     mv[23] = function(api, module, c"mv23")?
     let bytes = group_bytes(c, capacity, flash != 0)
     FastKernels {
-        dense: function(api, module, c"dense_half")?,
+        best_index: function(api, module, c"best_index")?,
+        plain_pack: function(api, module, c"plain_pack")?,
+        paired_gate: function(api, module, c"paired_gate")?, packed_qkv: function(api, module, c"packed_qkv")?,
+        packed_residual: function(api, module, c"packed_residual")?, rotate: function(api, module, c"step_rotate")?,
+        module, gg, dense: function(api, module, c"dense_half")?,
+        dense64: function(api, module, c"dense_half64")?,
+        part: if head_width(c) == 128 { function(api, module, c"partial128")? } else { function(api, module, c"partial64")? },
+        join: function(api, module, c"join_step")?,
         flash, step, pack: function(api, module, c"cache_half")?, gemm: function(api, module, c"half_gemm")?,
         one: function(api, module, c"quantize_one")?, mv,
         quant: function(api, module, c"quantize")?, mmq, bytes,
@@ -86,17 +104,23 @@ priv fn load_fast(api: Api, mut r: Resources, dev: i32, mode: Mode, c: forward.C
 
 priv fn fused_heads(c: forward.Config, mode: Mode) -> bool {
     if mode != .Fast || c.heads == 0 { return false }
-    let head = c.embed / c.heads
+    let head = head_width(c)
     head == 64 || head == 128
 }
 
 /// Stream long prompts through a bounded workspace. The cache and the
 /// rotation table still cover the complete context.
-priv fn chunk_size(n: u64, flash: bool) -> u64 {
-    if flash && n > 512 { 512 } else { n }
+// Bound the workspace by query rows. Each exact attention score uses
+// one warp, so 2^27 scores use the full 32-bit thread index space.
+// Zero means even a single query row would exceed the index range.
+priv fn chunk_size(capacity: u64, flash: bool, heads: u64) -> u64 {
+    let rows = std.num.min(512u64, capacity)
+    if flash { return rows }
+    if heads == 0 || capacity == 0 { return 0 }
+    std.num.min(rows, 134217728u64 / heads / capacity)
 }
 
 priv fn group_bytes(c: forward.Config, capacity: u64, flash: bool) -> u64 {
-    let width = if c.ff > c.embed { c.ff } else { c.embed }
-    (width + 31) / 32 * chunk_size(capacity, flash) * 40
+    let width = std.num.max(c.ff, std.num.max(c.embed, head_width(c) * c.heads))
+    (width + 31) / 32 * chunk_size(capacity, flash, c.heads) * 40
 }

@@ -1,0 +1,112 @@
+namespace eng_gpu
+
+test "one token expert products use whole quant blocks and bounded packs" {
+    assert fused_expert_scratch(2816, 704, 128, 8, 8)? == 1584
+    assert fused_expert_scratch(2816, 704, 128, 1, 1)? == 792
+    assert expert_grid(12, 1408, 2816) == 1408
+    assert expert_grid(7, 2816, 704) == 704 && expert_grid(8, 2816, 704) == 704
+    assert expert_grid(12, 1408, 2048) == 352 && expert_grid(12, 1408, 2304) == 1408
+    assert expert_grid(7, 2816, 2048) == 704 && expert_grid(7, 2816, 2080) == 2816
+    assert expert_grid(8, 2816, 1024) == 704 && expert_grid(8, 2816, 1056) == 2816
+    assert !single_shape(2816, 703, 128, 8, 8)
+    assert !single_shape(2816, 704, 128, 0, 0)
+    assert !single_shape(2815, 704, 128, 8, 8)
+    assert !single_shape(2816, 704, 128, 8, 16)
+    assert !single_shape(2816, 704, 128, 8, 72)
+    assert !single_shape(std.u64.MAX, 704, 128, 8, 8)
+    assert !single_shape(2816, std.u64.MAX, 128, 8, 8)
+}
+
+priv fn single_round(mut s: Session, d: u64, banks: u64, kind: u64)
+    needs { Driver, std.Unsafe, std.test.Asserts, std.sys.Stdio } fails { Error } {
+    let ff = 704u64
+    let n = 8u64
+    let gate = gg_fixture(mut s, s.alloc_bytes(banks * 2 * ff * row_bytes(12, d)?)?, 12, banks * 2 * ff, d)?
+    // The final 22-block row has no padding. Read it first.
+    let down = padded_fixture(mut s, kind, banks * d, ff, [])?
+    let x = s.alloc_f32(d)?
+    s.upload(x.offset(), gg_inputs(d))?
+    let ids = s.alloc_u32(n)?
+    let last = (banks - 1).to_u32()
+    s.upload_u32(ids.offset(), [last, 3, 0, 1, 5, 2, 6, 4])?
+    let words = s.alloc_u32(route_words(n, banks)?)?
+    let g = s.alloc_f32(n * ff)?
+    let u = s.alloc_f32(n * ff)?
+    let ref = s.alloc_f32(n * d)?
+    let gelu = s.core_kernel(c"gelu_gate")?
+    let size = fused_expert_scratch(d, ff, banks, n, n)?
+    let all_a = fenced(mut s, n * 2 * ff)?
+    let all_y = fenced(mut s, n * d)?
+    let all_q = fenced(mut s, size)?
+    let a = all_a.slice(4, n * 2 * ff)?
+    let y = all_y.slice(4, n * d)?
+    let q = all_q.slice(4, size)?
+    let before = s.stats().launches
+    assert s.supports_fused_experts(gate, down, banks, n, n)
+    let short = Matrix { kind, rows: down.rows, k: ff, data: down.data.slice(0, down.data.len() - 1)? }
+    assert !s.fused_experts(gate, short, x, ids, banks, n, a, y, q)?
+    assert !s.fused_experts(gate, down, x, ids, banks, 4, a, y, q)?
+    assert (try s.fused_experts(gate, down, x, ids, banks, n, a, y, q.slice(0, size - 1)?)).is_err()
+    assert (try s.fused_experts(gate, down, x, ids, banks, n, a, y, a)).is_err()
+    assert s.stats().launches == before
+    assert s.fused_experts(gate, down, x, ids, banks, n, a, y, q)?
+    assert s.stats().launches == before + 4
+    let slow: Vec<f64> = []
+    let quick: Vec<f64> = []
+    for i in 0..18 {
+        s.sync()?
+        let start = std.perf.now_ns()
+        let routes = s.route_tiles(ids, banks, n, words)?
+        fused_exact(mut s, gate, down, x, routes, gelu, n, g, u, ref)?
+        s.sync()?
+        let middle = std.perf.now_ns()
+        assert s.fused_experts(gate, down, x, ids, banks, n, a, y, q)?
+        s.sync()?
+        if i > 0 {
+            slow.push((middle - start).to_f64() / 1000.0)
+            quick.push((std.perf.now_ns() - middle).to_f64() / 1000.0)
+        }
+    }
+    slow.sort()
+    quick.sort()
+    let hidden = s.download(g.offset(), g.len())?
+    let up = s.download(u.offset(), u.len())?
+    let packed = s.download(a.offset(), a.len())?
+    let want = s.download(ref.offset(), ref.len())?
+    let got = s.download(y.offset(), y.len())?
+    let worst = 0.0f64
+    let branch = 0.0f64
+    for i in 0..n {
+        let start = i * 2 * ff
+        branch = std.f64.max(branch, routed_difference(hidden[i*ff..(i+1)*ff], packed[start..start+ff]))
+        branch = std.f64.max(branch, routed_difference(up[i*ff..(i+1)*ff], packed[start+ff..start+2*ff]))
+        worst = std.f64.max(worst, routed_difference(want[i*d..(i+1)*d], got[i*d..(i+1)*d]))
+    }
+    std.sys.Stdio.eprintln("one token d=$d banks=$banks down=$kind exact_us=${slow[8]} fast_us=${quick[8]} hidden_up_l2=$branch down_l2=$worst")
+    assert branch < 0.002 && worst < 0.05
+    // Reorder, repeat and omit slots. The two invalid slots retain their old bytes.
+    s.upload_u32(ids.offset(), [3u32, std.u32.MAX, last, 4, 3, banks.to_u32(), 1, 5])?
+    assert s.fused_experts(gate, down, x, ids, banks, n, a, y, q)?
+    let reordered = s.download(y.offset(), y.len())?
+    let new_hidden = s.download(a.offset(), a.len())?
+    let old = [1u64, 1, 0, 7, 1, 5, 3, 4]
+    for i in 0..n {
+        let j = old[i]
+        assert same_bits(reordered[i*d..(i+1)*d], got[j*d..(j+1)*d])
+        assert same_bits(new_hidden[i*2*ff..(i+1)*2*ff], packed[j*2*ff..(j+1)*2*ff])
+    }
+    assert fence_holds(mut s, all_a)? && fence_holds(mut s, all_y)? && fence_holds(mut s, all_q)?
+}
+
+test "one token expert products agree with exact GELU and down rows" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        for (d, banks) in [(256u64, 8u64), (2816, 128)] {
+            for kind in [7u64, 8] {
+                let s = new_session(640 * 1024 * 1024)?
+                defer { assert (try s.close()) is .Ok(_) }
+                single_round(mut s, d, banks, kind)?
+            }
+        }
+    }
+}

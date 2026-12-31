@@ -12,41 +12,130 @@ priv fn lap(mut s: eng_gpu.Session, mut since: u64) -> f64 needs { eng_gpu.Drive
     ms
 }
 
-/// `Model.block` with a sync after each step; the steps and their order are the same.
-priv fn timed_block(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, i: u64, tokens: [u32])
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+/// `Model.block` on cache `slot` with a sync after each step, in the same order. Returns the
+/// milliseconds of `STEPS`; a block has one of the two mixers, the other reads zero.
+priv fn timed_block(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, i: u64, slot: u64, tokens: [u32]) -> [f64; 7]
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let sum: [f64; 7] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let first: u64 = 0
+    while first < tokens.len() {
+        let part = std.num.min(tokens.len() - first, PREFILL_ROWS)
+        let ms = timed_start(g, mut s, m, mut st, i, slot, tokens[first..first + part], first)?
+        for k in 0..7 { sum[k] += ms[k] }
+        first += part
+    }
+    let most = expert_rows(g, s, st, i, tokens.len())
+    first = 0
+    while first < tokens.len() {
+        let part = std.num.min(tokens.len() - first, most)
+        let at = std.perf.now_ns()
+        expert_call(g, mut s, m, mut st, i, first, part)?
+        sum[5] += lap(mut s, mut at)?
+        q4moe_gpu.inject(mut s, g.work, rows_of(g.x, g.embed * g.streams, first, part)?, g.branch, rows_of(g.inject, g.streams, first, part)?, part)?
+        sum[6] += lap(mut s, mut at)?
+        first += part
+    }
+    sum
+}
+
+/// `before_experts` with a sync after each step.
+priv fn timed_start(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, i: u64, slot: u64, tokens: [u32], first: u64) -> [f64; 7]
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = tokens.len()
     let b = g.blocks[g.at[i]]
     let host = m.blocks[i]
+    let x = rows_of(g.x, g.embed * g.streams, first, n)?
+    let into = rows_of(g.mixed, g.embed, first, n)?
+    let logits = rows_of(g.inject, g.streams, first, n)?
     let at = std.perf.now_ns()
     let ple: f64 = 0.0
+    if i == 0 {
+        ask_ahead(m, mut st, tokens)
+        ple = lap(mut s, mut at)?
+    }
     if m.ple is .Some(p) && p.at == i {
         let .Some(r) = g.ple else { fail fault("model uploaded without its n-gram embedding") }
         let layer = q4_ple_gpu.Layer {
-            config: q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: m.eps },
+            config: ngram(p, m.eps),
             table: .Host { matrix: p.table }, key: r.key, value: r.value,
             norm_key: r.norm_key, norm_query: r.norm_query, norm_conv: r.norm_conv, conv1d: r.conv1d,
         }
-        q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens, g.x)?
-        ple = lap(mut s, mut at)?
+        q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens, x, [], g.work.fast)?
+        ple += lap(mut s, mut at)?
     }
-    q4moe_gpu.mix(mut s, g.work, b.attn, g.x, g.mixed, g.inject, n)?
+    q4moe_gpu.mix(mut s, g.work, b.attn, x, into, logits, n)?
     let mix = lap(mut s, mut at)?
     if host.recurrent {
-        st.recurrent.eval(mut s, st.dense[i], 0, g.recurrent[b.branch], g.mixed, g.branch, n)?
+        st.recurrent.eval(mut s, st.dense[slot], 0, g.recurrent[b.branch], into, g.branch, n, g.work.fast)?
     } else {
-        st.indexed.eval(mut s, st.dense[i], 0, g.indexed[b.branch], g.mixed, g.branch, n)?
+        st.indexed.eval(mut s, st.dense[slot], 0, g.indexed[b.branch], into, g.branch, n, g.work.fast)?
     }
     let mixer = lap(mut s, mut at)?
-    q4moe_gpu.inject(mut s, g.work, g.x, g.branch, g.inject, n)?
-    q4moe_gpu.mix(mut s, g.work, b.ffn, g.x, g.mixed, g.inject, n)?
+    q4moe_gpu.inject(mut s, g.work, x, g.branch, logits, n)?
+    q4moe_gpu.mix(mut s, g.work, b.ffn, x, into, logits, n)?
     let second = lap(mut s, mut at)?
-    q4moe_gpu.moe(mut s, g.work, b.experts, g.mixed, g.branch, n)?
-    let moe = lap(mut s, mut at)?
-    q4moe_gpu.inject(mut s, g.work, g.x, g.branch, g.inject, n)?
-    let last = lap(mut s, mut at)?
-    let kind = if host.recurrent { "recurrent" } else { "indexed" }
-    std.sys.Stdio.eprintln("profile $n tokens, block $i ($kind): n-gram embedding $ple ms, mix $mix, mixer $mixer, inject+mix $second, experts $moe, inject $last")
+    [ple, mix, if host.recurrent { mixer } else { 0.0 }, if host.recurrent { 0.0 } else { mixer }, second, 0.0, 0.0]
+}
+
+priv const STEPS: [str; 7] = ["n-gram embedding", "mix", "recurrent", "indexed", "inject+mix", "experts", "inject"]
+
+priv fn told(sum: [f64]) -> str {
+    let out = ""
+    let all = 0.0f64
+    for i in 0..7 {
+        out = "$out${STEPS[i]} ${sum[i]}, "
+        all += sum[i]
+    }
+    "${out}steps $all ms"
+}
+
+/// Milliseconds of looped calls: the blocks' first runs, the core's extra runs, and what only the
+/// loop does (copies with the entry, then steering).
+priv struct Laps { once: Vec<f64>, again: Vec<f64>, own: Vec<f64>, whole: f64 }
+
+priv fn laps() -> Laps { Laps { once: Vec.filled(7, 0.0f64), again: Vec.filled(7, 0.0f64), own: Vec.filled(2, 0.0f64), whole: 0.0 } }
+
+/// `Model.looped` and `pick` with a sync after every step, added to `t`. Returns the next id.
+priv fn timed_looped(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: State, tokens: [u32], mut t: Laps) -> u32
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    s.sync()?
+    let began = std.perf.now_ns()
+    let at = began
+    g.start_from(mut s, m, tokens)?
+    for i in 0..g.layers {
+        if i == l.start {
+            let _ = lap(mut s, mut at)?
+            g.keep(mut s, l, g.x, l.anchor, n)?
+            t.own[0] += lap(mut s, mut at)?
+        }
+        if i == l.end {
+            for pass in 1..l.passes {
+                let _ = lap(mut s, mut at)?
+                g.keep(mut s, l, g.x, l.prev, n)?
+                g.enter(mut s, l, pass, n)?
+                t.own[0] += lap(mut s, mut at)?
+                for j in l.start..l.end {
+                    let _ = lap(mut s, mut at)?
+                    g.steer(mut s, l, pass, j, n)?
+                    t.own[1] += lap(mut s, mut at)?
+                    let ms = timed_block(g, mut s, m, mut st, j, l.slot(g.layers, pass, j), tokens)?
+                    for k in 0..7 { t.again[k] += ms[k] }
+                }
+            }
+        }
+        let ms = timed_block(g, mut s, m, mut st, i, i, tokens)?
+        for k in 0..7 { t.once[k] += ms[k] }
+    }
+    let next = g.pick(mut s, n)?
+    t.whole += (std.perf.now_ns() - began).to_f64() / 1.0e6
+    next
+}
+
+priv fn print_laps(t: Laps, g: Model, l: Loop, label: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("window steps $label, ${g.layers} blocks once: ${told(t.once)}")
+    std.sys.Stdio.eprintln("window steps $label, core blocks ${l.start} to ${l.end} again ${l.passes - 1} times: ${told(t.again)}")
+    std.sys.Stdio.eprintln("window steps $label: copies and entry ${t.own[0]}, steering ${t.own[1]}, all ${t.whole} ms")
 }
 
 priv fn profile_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32])
@@ -64,7 +153,8 @@ priv fn profile_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u
             if round == 1 { std.sys.Stdio.eprintln("profile $n tokens: start $start ms") }
             for i in 0..g.layers {
                 if round == 1 {
-                    timed_block(g, mut s, m, mut st, i, batch)?
+                    let ms = timed_block(g, mut s, m, mut st, i, i, batch)?
+                    std.sys.Stdio.eprintln("profile $n tokens, block $i: ${told(ms)}")
                 } else {
                     g.block(mut s, m, mut st, i, i, batch, 2)?
                 }

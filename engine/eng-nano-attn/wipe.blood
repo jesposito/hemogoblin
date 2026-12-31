@@ -1,0 +1,37 @@
+namespace nanoattn
+
+/// Bytes of live BF16 keys and values and FP8 index keys across every sequence.
+pub fn Cache.bytes(cache: Cache) -> u64 {
+    let n: u64 = 0
+    for s in cache.states { n += 2 * (s.k.len() + s.v.len()) + s.index.len() }
+    n
+}
+
+// Wipe discarded rows before shortening the vectors. A later wipe cannot see
+// data beyond the logical length.
+priv fn scrub_tail(mut s: State, c: Config, len: u64) {
+    let kv = len * c.head_size
+    let index = len * c.index_size
+    std.mem.volatile_zero_slice(mut s.k[kv..s.k.len()])
+    std.mem.volatile_zero_slice(mut s.v[kv..s.v.len()])
+    std.mem.volatile_zero_slice(mut s.index[index..s.index.len()])
+    std.mem.volatile_zero_slice(mut s.selected)
+}
+
+priv fn trim_state(mut s: State, c: Config, len: u64) {
+    scrub_tail(mut s, c, len)
+    s.k.truncate(len * c.head_size)
+    s.v.truncate(len * c.head_size)
+    s.index.truncate(len * c.index_size)
+    s.selected.clear()
+    s.len = len
+}
+
+/// Overwrite live cache rows and selections and empty every slot. Independent
+/// copies and allocations already released during growth are outside this cache.
+pub fn Cache.wipe(mut cache: Cache) {
+    for i in 0..cache.states.len() {
+        trim_state(mut cache.states[i], cache.config, 0)
+        cache.states[i] = blank()
+    }
+}

@@ -1,0 +1,188 @@
+/// Binds a Gemma 4 GGUF. Matrices borrow the file; only the short F32 vectors are copied.
+namespace gemma4
+
+@derive(Show)
+pub enum Error {
+    /// A setting this decoder does not support, such as key/value layers shared between blocks.
+    Config,
+    Shape { name: str },
+    /// The file holds tensors the decoder does not know, so its output could not be trusted.
+    Extra,
+    InvalidToken { id: u32 },
+    Context,
+}
+
+@derive(Copy)
+pub struct Config {
+    pub embed: u64,
+    pub vocab: u64,
+    pub context: u64,
+    pub heads: u64,
+    pub eps: f32,
+    /// How many tokens a windowed layer sees, the current one included.
+    pub window: u64,
+    pub softcap: f32,
+    pub kind: Kind = .Gemma,
+    /// Multiplies the logits before their cap.
+    pub logit_scale: f32 = 1.0,
+}
+
+/// Where the two decoders differ apart from their tensors. `Muse` norms the embedding instead of
+/// scaling it, leaves the values without a norm, divides the attention scores by the root of the
+/// head size, uses SiLU, and has its own epsilon for the norms after a block's two halves.
+@derive(Copy, Eq)
+pub enum Kind { Gemma, Muse }
+
+priv struct Mlp { gate: quant.Matrix, up: quant.Matrix, down: quant.Matrix }
+
+/// The mixture of experts that runs beside the dense feed-forward.
+priv struct Experts {
+    router: quant.Matrix,
+    router_scale: Vec<f32>,
+    /// `2 * width` rows an expert: its gate, then its up projection.
+    gate_up: quant.Matrix,
+    down: quant.Matrix,
+    down_scale: Vec<f32>,
+    dense_post: Vec<f32>,
+    pre: Vec<f32>,
+    post: Vec<f32>,
+    used: u64,
+    width: u64,
+}
+
+priv struct Layer {
+    windowed: bool,
+    head: u64,
+    kv_heads: u64,
+    /// Zero where the layer has no rotation.
+    rope_base: f32,
+    attn_norm: Vec<f32>,
+    q: quant.Matrix,
+    k: quant.Matrix,
+    /// Index into `Model.values`. `.None` where the values are the keys before their norm.
+    v: Option<u64>,
+    /// Index into `Model.values` of the matrix whose sigmoid multiplies the heads' output.
+    gate: Option<u64> = .None,
+    output: quant.Matrix,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    attn_post: Vec<f32>,
+    ffn_norm: Vec<f32>,
+    dense: Mlp,
+    /// Index into `Model.experts`.
+    experts: Option<u64>,
+    ffn_post: Vec<f32>,
+    scale: f32,
+}
+
+pub struct Model {
+    pub config: Config,
+    /// Also the output head unless `head` names one in `values`. No Gemma 4 file has its own.
+    priv embedding: quant.Matrix,
+    priv head: Option<u64> = .None,
+    priv output_norm: Vec<f32>,
+    /// Divides the RoPE angles of the layers without a window.
+    priv factors: Vec<f32>,
+    priv layers: Vec<Layer>,
+    priv values: Vec<quant.Matrix>,
+    priv experts: Vec<Experts>,
+}
+
+@derive(Copy)
+priv struct Binder { kernel: quant.Kernel, bound: u64 }
+
+priv fn matrix(mut b: Binder, file: weights.Model, name: str, cols: u64, rows: u64, slices: u64 = 1) -> quant.Matrix from { file }
+    fails { Error, weights.Error, quant.Error } {
+    let t = file.tensor(name)?
+    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != slices || t.dims[3] != 1 { fail Error.Shape { name: name.clone() } }
+    b.bound += 1
+    quant.Matrix.from_bytes(file.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, cols, rows * slices, b.kernel)?
+}
+
+priv fn vector(mut b: Binder, file: weights.Model, name: str, n: u64) -> Vec<f32> fails { Error, weights.Error } {
+    let t = file.tensor(name)?
+    if t.elem_type != 0 || t.n_dims != 1 || t.dims[0] != n { fail Error.Shape { name: name.clone() } }
+    b.bound += 1
+    file.values(name)?
+}
+
+priv fn has(a: arch.Arch, name: str) -> bool { a.names.contains(name) }
+
+/// Keep `file` open for as long as the model is used. `.Ggml` sums as llama.cpp's CPU build does.
+pub fn load(file: weights.Model, kernel: quant.Kernel = .Fused) -> Model from { file }
+    fails { Error, weights.Error, quant.Error, arch.Error } {
+    if file.metadata()?.architecture == "muse-glimmer" { return load_muse(file, kernel)? }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let .Gemma4 { ffn, window, shared_kv_layers, softcap } = a.family else { fail .Config }
+    let m = a.metadata
+    let .Some(eps) = m.layer_norm_rms_epsilon else { fail .Config }
+    if shared_kv_layers != 0 || (m.embedding_length_per_layer_input ?? 0) != 0 || !(eps > 0.0) || !(softcap >= 0.0) ||
+        !eps.is_finite() || !softcap.is_finite() { fail .Config }
+    let e = m.embedding_length.to_u64()
+    let heads = m.head_count.to_u64()
+    let wide = ffn.to_u64()
+    let b = Binder { kernel, bound: 0 }
+    let layers: Vec<Layer> = []
+    let values: Vec<quant.Matrix> = []
+    let experts: Vec<Experts> = []
+    let full: u64 = 0
+    for i in 0..a.layers.len() {
+        let p = "blk.$i"
+        let l = a.layers[i]
+        let head = l.key_dim.to_u64()
+        let kv = l.kv_heads.to_u64() * head
+        if l.value_dim != l.key_dim || l.rope_dim != l.key_dim || !(l.rope_base > 0.0) { fail .Config }
+        let windowed = l.attention == .Sliding
+        if !windowed {
+            if full != 0 && full != head { fail .Config }
+            full = head
+        }
+        let mixed = has(a, "$p.ffn_gate_inp.weight")
+        if mixed {
+            let n = (m.expert_count ?? 0).to_u64()
+            let used = (m.expert_used_count ?? 0).to_u64()
+            let width = (m.expert_feed_forward_length ?? 0).to_u64()
+            if used == 0 || used > n || width == 0 { fail .Config }
+            experts.push(Experts {
+                router: matrix(mut b, file, "$p.ffn_gate_inp.weight", e, n)?,
+                router_scale: vector(mut b, file, "$p.ffn_gate_inp.scale", e)?,
+                gate_up: matrix(mut b, file, "$p.ffn_gate_up_exps.weight", e, 2 * width, n)?,
+                down: matrix(mut b, file, "$p.ffn_down_exps.weight", width, e, n)?,
+                down_scale: vector(mut b, file, "$p.ffn_down_exps.scale", n)?,
+                dense_post: vector(mut b, file, "$p.post_ffw_norm_1.weight", e)?,
+                pre: vector(mut b, file, "$p.pre_ffw_norm_2.weight", e)?,
+                post: vector(mut b, file, "$p.post_ffw_norm_2.weight", e)?,
+                used, width,
+            })
+        }
+        if l.separate_v { values.push(matrix(mut b, file, "$p.attn_v.weight", e, kv)?) }
+        layers.push(Layer {
+            windowed, head, kv_heads: l.kv_heads.to_u64(), rope_base: l.rope_base,
+            attn_norm: vector(mut b, file, "$p.attn_norm.weight", e)?,
+            q: matrix(mut b, file, "$p.attn_q.weight", e, heads * head)?,
+            k: matrix(mut b, file, "$p.attn_k.weight", e, kv)?,
+            v: if l.separate_v { .Some(values.len() - 1) } else { .None },
+            output: matrix(mut b, file, "$p.attn_output.weight", heads * head, e)?,
+            q_norm: vector(mut b, file, "$p.attn_q_norm.weight", head)?,
+            k_norm: vector(mut b, file, "$p.attn_k_norm.weight", head)?,
+            attn_post: vector(mut b, file, "$p.post_attention_norm.weight", e)?,
+            ffn_norm: vector(mut b, file, "$p.ffn_norm.weight", e)?,
+            dense: Mlp {
+                gate: matrix(mut b, file, "$p.ffn_gate.weight", e, wide)?,
+                up: matrix(mut b, file, "$p.ffn_up.weight", e, wide)?,
+                down: matrix(mut b, file, "$p.ffn_down.weight", wide, e)?,
+            },
+            experts: if mixed { .Some(experts.len() - 1) } else { .None },
+            ffn_post: vector(mut b, file, "$p.post_ffw_norm.weight", e)?,
+            scale: if has(a, "$p.layer_output_scale.weight") { vector(mut b, file, "$p.layer_output_scale.weight", 1)?[0] } else { 1.0 },
+        })
+    }
+    let output_norm = vector(mut b, file, "output_norm.weight", e)?
+    let factors: Vec<f32> = if full > 0 { vector(mut b, file, "rope_freqs.weight", full / 2)? } else { [] }
+    if b.bound + 1 != file.tensors().len() { fail .Extra }
+    Model {
+        config: Config { embed: e, vocab: a.vocab, context: m.context_length.to_u64(), heads, eps, window: window.to_u64(), softcap },
+        embedding: matrix(mut b, file, "token_embd.weight", e, a.vocab)?,
+        output_norm, factors, layers, values, experts,
+    }
+}

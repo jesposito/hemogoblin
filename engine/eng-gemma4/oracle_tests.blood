@@ -1,0 +1,193 @@
+namespace gemma4
+
+priv fn tap(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    out
+}
+
+/// Values whose bits differ, after printing how many and by how much.
+priv fn differ(what: str, got: [f32], want: [f32]) -> u64 needs { std.sys.Stdio } {
+    if got.len() != want.len() {
+        std.sys.Stdio.eprintln("$what: ${got.len()} values against ${want.len()}")
+        return got.len()
+    }
+    let count: u64 = 0
+    let peak: f32 = 0.0
+    for i in 0..got.len() {
+        if got[i].to_bits() == want[i].to_bits() { continue }
+        count += 1
+        peak = std.f32.max(peak, (got[i] - want[i]).abs())
+    }
+    if count > 0 { std.sys.Stdio.eprintln("$what: $count of ${got.len()} differ, by up to $peak") }
+    count
+}
+
+/// Differing values over the stages the pass kept, in the order it computed them. llama.cpp saves
+/// a tensor under its last name only, so a layer without a value matrix or a rotation lacks a few.
+priv fn stages(what: str, trace: Trace, dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u64 = 0
+    let compared: u64 = 0
+    let layers: u64 = 0
+    for s in trace.stages {
+        if s.name.starts_with("l_out-") { layers += 1 }
+        if !std.sys.Fs.exists("$dir/${s.name}.f32")? { continue }
+        bad += differ("$what ${s.name}", s.rows, tap("$dir/${s.name}.f32")?)
+        compared += 1
+    }
+    assert layers > 0 && compared >= 10 * layers
+    bad
+}
+
+/// Every stage of every layer and every row of logits, in one call and a token a call. The first
+/// differing stage is the first line printed.
+priv fn compare(root: str, name: str, workers: u64) -> u64 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error } {
+    let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+    let file = weights.open("$root/$name.gguf")?
+    defer { file.close() ?? () }
+    let bad: u64 = 0
+    let m = load(file, .Ggml)?
+    let n = ids.len()
+    let st = State.new(m)
+    let trace = Trace { on: true, stages: [] }
+    let x = pass(m, mut st, ids, workers, false, mut trace)?
+    bad += stages("$name prefill", trace, "$root/$name/prefill")?
+    bad += differ("$name prefill logits", logits(m, x, workers), tap("$root/$name/prefill/logits.f32")?)
+    let last = m.eval(mut st, [ids[0]], workers)?
+    assert last.len() == m.config.vocab && st.len() == n + 1
+    st.wipe()
+    let rows: Vec<f32> = []
+    for t in 0..n {
+        trace.stages = []
+        let y = pass(m, mut st, [ids[t]], workers, false, mut trace)?
+        bad += stages("$name step $t", trace, "$root/$name/step/$t")?
+        rows.append_copy(logits(m, y, workers))
+    }
+    bad += differ("$name step logits", rows, tap("$root/$name/step/logits.f32")?)
+    bad
+}
+
+// The reference build is llama.cpp 4066b9d. The files' window is 5 tokens and the prompt 16.
+test "every layer and logit has llama.cpp's bits, dense and with experts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        if !std.sys.Fs.exists("$root/dense.gguf")? { std.test.skip("reference files are absent"); return }
+        let bad: u64 = 0
+        for name in ["dense", "experts", "dense_packed", "experts_packed"] {
+            for workers in [1u64, 2] { bad += compare(root, name, workers)? }
+        }
+        assert bad == 0
+    }
+}
+
+test "every layer and logit of Muse Glimmer has llama.cpp's bits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("MUSE_REF") ?? "models/ref-muse"
+        if !std.sys.Fs.exists("$root/muse.gguf")? { std.test.skip("reference files are absent"); return }
+        let bad: u64 = 0
+        for name in ["muse", "muse_packed"] {
+            for workers in [1u64, 2] { bad += compare(root, name, workers)? }
+        }
+        assert bad == 0
+        for (name, want) in [("scale", "Config"), ("extra", "Extra")] {
+            let file = weights.open("$root/bad_$name.gguf")?
+            defer { file.close() ?? () }
+            assert refusal(file)? == want
+        }
+    }
+}
+
+/// Compares a real file with the stages models/arrivals/stages.py saved for it: a prompt in one
+/// call, then one token. The first line printed names the first stage that differs.
+test "a real model has llama.cpp's stages" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var("STAGES_MODEL") else { std.test.skip("STAGES_MODEL is not set"); return }
+        let dir = std.sys.Env.var("STAGES_DIR") ?? "."
+        let raw = std.sys.Fs.read("$dir/prompt.u32")?
+        let ids: Vec<u32> = []
+        for i in 0..raw.len() / 4 { ids.push(std.bytes.load_u32_le(raw, 4 * i)) }
+        let n = ids.len() - 1
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file, .Ggml)?
+        let st = State.new(m)
+        let bad: u64 = 0
+        for (way, from, to) in [("prefill", 0u64, n), ("step", n, n + 1)] {
+            let trace = Trace { on: true, stages: [] }
+            let x = pass(m, mut st, ids.view_of()[from..to], 8, false, mut trace)?
+            bad += stages(way, trace, "$dir/$way")?
+            // All rows at once, as llama.cpp was asked: one row alone sums in another order.
+            let rows = logits(m, x, 8)
+            bad += differ("$way logits", rows[rows.len() - m.config.vocab..rows.len()], tap("$dir/$way/logits.f32")?)
+            std.sys.Stdio.eprintln("$way: ${trace.stages.len()} stages, $bad values differ so far")
+        }
+        assert bad == 0
+    }
+}
+
+// 100 tokens put the window well past cell 32, and only the last logits are asked for.
+test "a long prompt and the steps after it have llama.cpp's bits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let gemma = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        let muse = std.sys.Env.var("MUSE_REF") ?? "models/ref-muse"
+        for (root, name) in [(gemma.clone(), "dense_packed"), (gemma, "experts_packed"), (muse.clone(), "muse"), (muse, "muse_packed")] {
+            if !std.sys.Fs.exists("$root/long/$name/step.f32")? { std.test.skip("reference files are absent"); return }
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file, .Ggml)?
+            let v = m.config.vocab
+            let raw = std.sys.Fs.read("$root/long/$name/prompt.u32")?
+            let ids: Vec<u32> = []
+            for i in 0..raw.len() / 4 { ids.push(std.bytes.load_u32_le(raw, 4 * i)) }
+            let st = State.new(m)
+            for (way, size) in [("step", 1u64), ("prefill", ids.len())] {
+                let want = tap("$root/long/$name/$way.f32")?
+                let y: Vec<f32> = []
+                for at in 0..ids.len() / size { y = m.eval(mut st, ids.view_of()[at * size..(at + 1) * size], 2)? }
+                for i in 0..want.len() / v {
+                    let row = want.view_of()[i * v..(i + 1) * v]
+                    assert differ("$name long $way row $i", y, row) == 0
+                    y = m.eval(mut st, [forward.greedy(row)], 2)?
+                }
+                // Dropping the replies and taking the first again gives the same row.
+                st.keep(ids.len())
+                y = m.eval(mut st, [forward.greedy(want.view_of()[0..v])], 2)?
+                assert differ("$name long $way again", y, want.view_of()[v..2 * v]) == 0
+                st.wipe()
+                assert st.len() == 0 && st.bytes() == 0
+            }
+        }
+    }
+}
+
+priv fn refusal(file: weights.Model) -> str fails { weights.Error, quant.Error, arch.Error, Error } {
+    let _ = load(file) catch {
+        Error.Config => return "Config",
+        Error.Shape { name } => return "Shape $name",
+        Error.Extra => return "Extra",
+        e => fail e,
+    }
+    "loaded"
+}
+
+test "files and tokens the decoder cannot follow are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        if !std.sys.Fs.exists("$root/bad_extra.gguf")? { std.test.skip("reference files are absent"); return }
+        for (name, want) in [("shared", "Config"), ("shape", "Shape output_norm.weight"), ("extra", "Extra")] {
+            let file = weights.open("$root/bad_$name.gguf")?
+            defer { file.close() ?? () }
+            assert refusal(file)?.contains(want)
+        }
+        let file = weights.open("$root/dense.gguf")?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let st = State.new(m)
+        assert (try m.eval(mut st, [260])) is .Err(.InvalidToken { id: 260 })
+        assert (try m.eval(mut st, [])) is .Err(.Context)
+        assert (try m.eval(mut st, Vec.filled(513, 1u32))) is .Err(.Context)
+        assert st.len() == 0
+    }
+}

@@ -1,0 +1,66 @@
+namespace q4_attn_gpu
+
+priv fn bf16(mut s: eng_gpu.Session, rows: u64, seed: u64) -> eng_gpu.Matrix
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let x = std.rand.seeded(seed)
+    let buf: Vec<u8> = Vec.with_capacity(rows*4096)
+    for _ in 0..rows*2048 {
+        let f = x.range_i32(-64,64).to_f32()/2048.0f32
+        buf.push_u16_le((f.to_bits()>>16).to_u16())
+    }
+    eng_gpu.matrix(mut s,buf,30,rows,2048)?
+}
+
+// Compare every score bit, including a partial tile with sentinel padding.
+priv fn compare_tiles(mut s: eng_gpu.Session, half: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256,
+        rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let ic = attention.Indexer { heads: 4, head_size: 128, top_k: 2048 }
+    let cache = Cache.new(mut s, c, .Some(ic), 2304, 1, 1, 16, half)?
+    let rng = std.rand.seeded(15)
+    let data: Vec<f32> = []
+    for _ in 0..576*128 { data.push(rng.range_i32(-96,96).to_f32()/128.0f32) }
+    let x = floats(mut s, data)?
+    for r in [128u64, 512u64] {
+        let m = bf16(mut s, r, 47)?
+        let dst = s.alloc_f32(16*r)?
+        let to: Vec<Target> = [Target { m, y: dst }]
+        s.batched_rows(m, x, dst, 0, r, 16, 0, 0, .None, .Four)?
+        let exact = s.download_u32(dst.offset(), dst.len())?
+        s.upload_u32(dst.offset(), Vec.filled(dst.len(), 0x7fc00000u32))?
+        projected(mut s, cache, x, to, 16, true)?
+        assert exact == s.download_u32(dst.offset(), dst.len())?
+    }
+    let .Some(keys) = cache.pooled else { assert false; return }
+    if half {
+        let bits: Vec<u8> = []
+        for v in data { bits.push_u16_le(v.to_f16().to_bits()) }
+        s.upload_bytes(keys.offset(),bits)?
+    } else { s.upload(keys.offset(),data)? }
+    s.upload(cache.iq.offset(), data.view_of()[0..cache.iq.len()])?
+    let dst = cache.scores
+    let poison = Vec.filled(dst.len(), 0x7fc00000u32)
+    for rows in [1u64, 13u64] {
+        let exact: Vec<u32> = []
+        for tiled in [false,true] {
+            s.upload_u32(dst.offset(), poison)?
+            index_scores(mut s, cache, keys, 551, 2205-rows, rows, 4, 128, tiled)?
+            let bits = s.download_u32(dst.offset(), dst.len())?
+            if !tiled { exact = move bits } else { assert bits == exact }
+        }
+    }
+}
+
+test "index projections and causal pool tiles preserve every score bit" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(64*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        compare_tiles(mut s,false)?
+        compare_tiles(mut s,true)?
+    }
+}

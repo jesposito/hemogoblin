@@ -1,0 +1,62 @@
+namespace q4_attn_gpu
+
+priv fn compare_one(mut s: eng_gpu.Session)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio } fails { eng_gpu.Error } {
+    let module = s.load_module(attn_ptx())?
+    let threshold = s.lookup(module,c"threshold_pools")?
+    let compact = s.lookup(module,c"compact_pools")?
+    let fused = s.lookup(module,c"select_one")?
+    let rng = std.rand.seeded(431)
+    let guard = 0x7fc00000u32
+    for n in [513u64,541u64,750u64,1024u64,1025u64,1500u64,7500u64,8192u64,16383u64,16384u64] {
+        let scores = halo(mut s, Vec.filled(n,0.0f32))?
+        let flags = halo_words(mut s,Vec.filled(n,guard))?
+        let picked = halo_words(mut s,Vec.filled(512,guard))?
+        let pos = 4*n-1+n%4
+        let old: Vec<eng_gpu.Arg> = [scores.arg(),flags.arg(),picked.arg(),word(n),word(512),word(4),word(pos),word(1)]
+        let pack: Vec<eng_gpu.Arg> = [flags.arg(),picked.arg(),word(n),word(512),word(pos),word(1)]
+        let fresh: Vec<eng_gpu.Arg> = [scores.arg(),flags.arg(),picked.arg(),word(n)]
+        for mode in 0..6 {
+            let row: Vec<f32> = []
+            for i in 0..n {
+                let f = rng.range_i32(1,10000000).to_f32()/1000000.0
+                row.push(if mode == 0 { f } else if mode == 1 { 0.0f32 }
+                    else if mode == 2 { (i%7).to_f32() } else if mode == 3 { std.f32.from_bits(0x3f800000u32+i.to_u32()) }
+                    else if mode == 4 { if i < 512 { 0.125f32 } else { 0.0f32 } }
+                    else { if i < 511 { 0.125f32 } else { 0.0f32 } })
+            }
+            s.upload(scores.offset(),row)?
+            s.dispatch(threshold,old,32)?
+            s.dispatch(compact,pack,32)?
+            let bits = s.download_u32(flags.offset(),n)?
+            let list = s.download_u32(picked.offset(),512)?
+            s.upload_u32(flags.offset(),Vec.filled(n,guard))?
+            s.upload_u32(picked.offset(),Vec.filled(512,guard))?
+            s.dispatch(fused,fresh,128)?
+            let actual = s.download_u32(flags.offset()-4,n+2)?
+            let selected = s.download_u32(picked.offset()-4,514)?
+            assert actual[0] == guard && actual[n+1] == guard && selected[0] == guard && selected[513] == guard
+            for i in 0..n { assert bits[i] == actual[i+1] }
+            for i in 0..512 { assert list[i] == selected[i+1] }
+            if mode == 0 || (mode == 1 && n == 513) {
+                let start = std.perf.now_ns()
+                for _ in 0..64 { s.dispatch(threshold,old,32)?; s.dispatch(compact,pack,32)? }
+                s.sync()?
+                let next = std.perf.now_ns()
+                for _ in 0..64 { s.dispatch(fused,fresh,128)? }
+                s.sync()?
+                let end = std.perf.now_ns()
+                std.sys.Stdio.eprintln("select pools=$n mode=$mode old_us=${(next-start).to_f64()/64000.0} fused_us=${(end-next).to_f64()/64000.0}")
+            }
+        }
+    }
+}
+
+test "one token pool selection preserves heap ties and ordered indices" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(32*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        compare_one(mut s)?
+    }
+}

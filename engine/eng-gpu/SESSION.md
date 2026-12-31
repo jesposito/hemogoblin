@@ -38,6 +38,8 @@ modules and any test-specific GPU limits.
   F32. Use the suffixes `_bytes` or `_u32` for the other types. These
   byte-offset interfaces check the whole arena. Use `s.owns(p)` and
   `p.len()` before passing offsets from another component.
+  Use `s.download_bytes_into(offset, mut bytes)?` to fill a caller-owned
+  byte slice directly. Clear or discard that slice on a driver error.
 - `eng_gpu.matrix(mut s, bytes, kind, rows, k)?` uploads one packed
   [Matrix](driver/matrix.blood). Use the numeric GGML type and one row per
   output, with expert banks folded into rows. `eng_gpu.row_bytes(kind, k)?`
@@ -45,6 +47,20 @@ modules and any test-specific GPU limits.
 - `s.project_matrix(m, x, y, batch)?` computes X times the transpose of W.
   `s.project_rows(kind, w, x, y, first, count, k, batch)?` selects a contiguous
   range of a weight buffer. Inputs and outputs are F32.
+  For one input, supported packed formats with a multiple of 256 columns
+  use two groups of 16 lanes per warp. Q4_K, for example, applies scales
+  and minima after each group sum. Reordering changes the last bits.
+  The batched path can use another reduction to improve throughput.
+  Use `s.batched_rows` with `.Warp` or `s.project_many` for the original
+  reduction order. To compare complete models, rebuild the reference
+  module with `make ptx REFERENCE_DOT=1` and restore it with `make ptx`.
+- `s.vector_rows(m, x, y, batch)?` uses the single-vector reduction for
+  every input, including a batch. Use this when a step must match its
+  batch row bit for bit. The input must start at a 16-byte boundary.
+  Session allocations meet this requirement. Slice at multiples of four floats.
+- `s.vector_many(matrices, x, y)?` takes the same aligned input through
+  one to five matrices of equal width. It writes contiguous rows in
+  matrix order. Each result uses the reduction from `s.vector_rows`.
 - `s.gather_matrix(m, x, y, ids, banks, per_group)?` selects expert banks on
   the device. Each ID generates `m.rows / banks` outputs. Set `per_group`
   for one input per ID or leave it false to reuse the same input.
@@ -126,7 +142,8 @@ in least-recently-activated order until one contiguous gap fits. The driver
 does not compact buffers, so fragmentation can cost an extra eviction.
 On a failed upload drop the partial region. Dropping a region waits for
 earlier GPU work, invalidates its handles and retains the context, modules
-and allocation for reuse. Erasure of previous contents is outside this API.
+and allocation for reuse. Use `s.drop_model_wiped(key)?` to erase the
+region before releasing it. Clear shared transfer buffers separately.
 
 Use `s.capacity()`, `s.reserved()`, `s.contains(key)`, `s.model_bytes(key)`
 and `s.used()` for the arena, sum of reservations, membership, size per
@@ -135,6 +152,44 @@ Typed pointers carry context and generation. Check `s.owns(p)` before
 using a saved offset. A ResidentModel also checks its generation on every
 call. Like Device it supports reset, truncate, len, capacity and mode.
 `model.eval(mut s, tokens)?` returns the final logits.
+
+### Lending part of an idle region
+
+Only lend bytes the owner can restore. The caller chooses a reloadable
+range of weights and saves any gaps. Exclude live state and scratch
+buffers whose contents cannot be reconstructed.
+
+1. Finish any staged upload or gather. Call `s.mark_lent(owner, offset, len)?`
+   with a 16-byte aligned offset relative to the owner and a nonempty
+   range within its used bytes. This waits for earlier work and immediately
+   blocks computation on the owner, even when it was already selected.
+   Trying to activate the owner leaves the current selection unchanged.
+2. Call `s.reserve_lent(owner, borrower, bytes)?` to select a new region
+   starting at that offset. The borrower has its own generation. Its size
+   cannot exceed the loan. The pool counts the shared bytes once and
+   protects both models from automatic eviction.
+3. Drop the borrower on every exit, including upload failure. Then call
+   `s.activate_return(owner)?` to select the owner for transfers. Restore
+   all spans and gaps, wait for the uploads and check `Lease.require()`
+   before calling `s.finish_return(owner)?`. The driver can check transfer
+   completion. Only the caller knows whether all the original bytes are
+   back. The owner keeps its generation and becomes runnable again.
+
+If restoration fails, leave the owner blocked. Retry the restore or call
+`mark_lent` again with the same range to lend it again. Explicitly dropping
+the owner leaves a live borrower as an independent region. A wiped drop
+preserves the borrower's bytes.
+
+For a packed resident model, `model.payload()` returns the file offset,
+region-relative destination and byte length of the GGUF tensor data.
+It excludes rotation tables, the attention cache and temporary buffers.
+
+To forget a chat while the owner is blocked, call
+`s.activate_wipe(owner)?` and then `model.forget(mut s)?`. This selection
+allows wipes outside the entire lent range and waits for completion.
+Allocations, launches, uploads and downloads stay blocked. Select the
+borrower again before using it. To restore the owner after the borrower
+leaves, start with `activate_return` even if a previous restore had begun.
 
 ## Uploading resident weights
 
@@ -263,3 +318,176 @@ card. `host_ns` includes first-touch page faults and the host copy.
 steps. Use `s.profile(false)` for throughput measurements. `fetches`
 counts completed expert loads, and `bytes` sums the actual bank sizes
 for those loads. Count prewarming separately.
+
+### Batch missing experts
+
+For a pool with up and down banks, call `p.touch(ids)` once for the
+whole round. Split the missing IDs into groups of at most 1024 pairs
+and at most `eng_gpu.MISS_BYTES` bytes. Both strides must be multiples
+of four bytes. Keep each round within the number of available slots.
+
+1. Call `let batch = p.begin_misses(mut s, ids)?`. The returned
+   `batch.experts()` omits duplicate and resident IDs. It preserves
+   the order of first occurrence.
+2. Fill the pinned buffer at `batch.address()` in that order. For each
+   expert write its up bytes followed immediately by its down bytes.
+   The address is valid only during this gather. Join all writers before
+   finishing, cancelling or closing the session. Keep the pool and session
+   idle until the writers return.
+3. Call `p.finish_misses(mut s, batch)?` for one synchronous transfer
+   and an ordered scatter. On a host failure use
+   `p.cancel_misses(mut s, batch)?` instead. Cancellation preserves
+   existing residents. A failed submission invalidates affected slots.
+
+The first gather can allocate a 32 MiB pinned host ring and a separate
+32 MiB device buffer outside the arena. The session reuses them across
+blocks. Counters include the payload bytes and one fetch per installed
+expert. Measure the caller's host gather separately.
+
+## Replaying a decode step
+
+Exact mode tries CUDA graph replay at upload. Fast mode does the same
+for attention with 64 or 128 channels per head. If capture is unavailable,
+decode uses individual launches. Check `d.replay_enabled()` or `m.replay_enabled(s)`. Call
+`d.replay(false)?` or `m.replay(mut s, false)?` to release a graph.
+Passing true requests capture explicitly and reports failures. Both
+calls need `eng_gpu.Driver` and `std.Unsafe` and can return `eng_gpu.Error`.
+
+The graph includes the embedding through the output logits. Each step
+supplies its token and position on the ordered stream. The graph combines
+rotation with the cache write. Exact mode keeps both rows in F32 and
+uses the same softmax reduction as eager execution on either side of
+the 64-token threshold. Sampling remains outside it.
+For a 2048-channel exact step, each lane keeps 16 inputs and gains
+in registers across RMS normalization. The kernel retains the original
+128-lane sum of rounded squares in double precision. For at least 128
+channels and 8192 vocabulary entries, both modes select the greedy token
+in two passes. The second pass chooses the first maximum among the
+128 winning IDs. Both passes reuse scratch storage after the output
+projection.
+
+Multi-token prompts still use the regular batched path. A session holds
+one graph, keyed by the region generation. Other models run normally.
+Capturing for another resident replaces the prior graph. Closing the
+owner releases the graph and its cursor before unloading the modules.
+
+In the 1.7B Q4_K_M fast-mode test, capture took 0.894 ms. Median decode
+over four 64-token trials rose from 308 to 344 tokens/s on an RTX 3090.
+The test compares logits and greedy IDs to the same mode without replay,
+then checks truncation and replacement of a model in the same region.
+
+## Page-locked host storage for experts
+
+Call `let r = s.open_tier(bytes, limit)?` for each independent tier. The optional
+limit caps all bytes requested by that tier including alignment loss. A limit
+of zero leaves budgeting to the caller. An initial allocation of
+zero disables the tier. The allocation must leave at least 6 GB of
+available host memory. The driver checks Linux MemAvailable before
+and after allocation. Use `r.address()` and `r.len()` for the usable
+range, rounded inward to 4096-byte pages. Opening needs `std.sys.Fs`,
+`eng_gpu.Driver` and `std.Unsafe`.
+
+After the reader fills a pair of disjoint ranges, call
+`p.load_host(mut s, slot, expert, r, up, down)?` with their absolute
+addresses. The pool checks both ranges against its row strides and the
+current session allocation before evicting a slot. On return the reader
+can reuse the storage. Stop all readers and close the backing file before
+`s.close_tier(r)?` or `s.close()?`. Closing invalidates every copy of the
+handle, even if a later allocation returns the same address.
+
+
+To extend a live tier between requests, call `let piece = s.grow_tier(bytes, r)?`.
+Charge the full allocation size to the caller's budget. Each request
+checks the 6 GB reserve. Pass `piece.address()` and `piece.len()` to the
+reader's grow operation. The original handle remains valid if growth is
+refused. Pass the original handle to `load_host` and `close_tier`. An up/down
+pair must fit within one piece. Closing releases only this tier and its pieces.
+Omit the root on growth only when a single tier is open.
+
+Use `eng_gpu.ahead(bytes)` to request Linux read-ahead for mapped bytes
+before transfer. It accepts unaligned slices and needs only `eng_gpu.Driver`.
+The kernel can ignore the hint.
+
+### Exchanging experts between a tier and a device pool
+
+Reserve one spare slot on each side. Before the first exchange, fill at
+most `pool.slots - 1` device slots. Use `s.write_host(root, address, bytes)?`
+for an initial CPU copy into a live piece. The caller owns the host slot
+map and must exclude other readers or writers during a transfer.
+
+After `pool.touch(ids)`, `pool.victim()` returns the oldest occupied slot
+outside the current round, or `.None` if no such slot exists. Call
+`pool.exchange(mut s, spare, leaving, entering, root, out, from)?`.
+Both `spare` and `leaving` are device slot indices. `entering` is the new
+expert ID. Each address list contains three disjoint ranges in up, down,
+gate order. Use zero for an absent gate. Each range must fit in a live
+piece of the indicated tier. The driver checks both lists for overlap.
+
+One CUDA stream downloads the leaving expert into the free host ranges
+in `out`. A second stream uploads the expert in `from` into the device
+spare. The call waits for both streams. After success, update the host
+map and use `leaving` and `from` as the next spares. On failure retain
+both old mappings and retry with the original spares. A successful
+exchange increments the session byte count by the uploaded bytes. The
+download transfers the same number of bytes.
+
+### Queueing a pair on the inference stream
+
+Use `p.load_host_async(mut s, slot, expert, root, up, down)?` for an
+ungated pair. The driver queues both copies on the stream that runs the
+kernels. A kernel already queued can finish reading the old slot. A later
+kernel sees the new contents. The host mapping changes only after both
+copies have been queued. An enqueue failure leaves the slot unpublished.
+
+Treat **all storage of that tier as read-only until `s.sync()?` succeeds**.
+This includes later blocks and any other reader using the same root.
+`s.write_host` refuses a premature write to that tier. It still accepts
+writes to an independent tier. The driver cannot intercept a direct
+write through a raw address. Synchronize before a reader can refill
+or evict any slot in the tier. Stop external readers before closing.
+Both `s.close_tier(root)?` and `s.close()?` drain pending copies before
+releasing storage. Queued transfers count toward uploads and bytes.
+Their host enqueue time does not count as device copy time.
+## Erasing live sequence data
+
+Stop new work and join any readers using the session's host buffers.
+For a resident generic model, call `m.forget(mut s)?` before eviction.
+It resets the sequence position, clears the full state and scratch ranges
+reported by `m.state_bytes()`, and waits for transfer buffers to be cleared.
+The rotation table, weights and host expert tiers stay loaded.
+
+For a custom model, invalidate the sequence first. Queue `s.wipe(ptr)?`
+for every token-dependent allocation, including unused history slots.
+`s.wipe_bytes(offset, len)?` clears a checked byte range in the active
+region. Both enqueue on the session stream. Finish with
+`s.wipe_transfers()?` to wait for pending work, clear staging rings,
+readback storage, activation groups, scatter scratch and replay state,
+and wait for the clears. On failure discard the session and report the error.
+
+Use `s.download_bytes_into(offset, mut bytes)?` and
+`s.upload_bytes_direct(offset, bytes)?` to transfer a snapshot without
+retaining a copy in the staging rings. The caller owns and clears the
+snapshot and any host token arrays. Reset and eviction alone provide no
+erasure guarantee. These calls cannot clear freed heap memory, logs,
+swap, saved files or information about which experts are warm.
+
+
+### Recording an application decoder
+
+`s.capture_step(|mut dst: eng_gpu.Session| { try encode(mut dst) })?`
+records warm kernel launches only. Keep changing inputs on the device.
+No transfers, synchronization, lifecycle changes or region switches are
+allowed inside the callback. An unsupported capture returns `.None`.
+Caller errors, failed cleanup and failed launches propagate. Use
+`s.launch_step(key)?` only when `s.has_step(key)` is true.
+
+One custom executable can coexist with the built-in decoder graph. A new
+custom capture replaces the previous one. Each key identifies the session,
+region epoch and capture. Dropping or evicting the region releases the
+executable. `s.release_step(key)?` drops it early. The model arena excludes
+driver allocations. `s.step_bytes()` gives the observed change in free
+device memory after graph upload, which can include cached allocations or
+be zero on reuse. Keep headroom when sizing the session.
+
+See NVIDIA's [stream capture](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__STREAM.html)
+and [graph management](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html) references.

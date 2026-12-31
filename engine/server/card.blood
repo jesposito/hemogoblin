@@ -4,18 +4,40 @@ namespace server
 
 @derive(Copy)
 pub struct Policy {
+    pub forget_after_minutes: u32 = 0,
+    pub learned_fill: bool = false,
+    pub lock_experts: bool = false,
+    pub suspend_mib: u32 = 4096,
     pub trace: bool = false,
+    pub nano_slots: u32 = 16,
+    pub headroom_mib: u32 = 512,
     pub linger_s: u64 = 0,
     pub drain_s: u64 = 30,
     pub ttl_s: u64 = 0,
-    pub home: Option<u64> = .None,
-    pub home_after_s: u64 = 0,
+    pub idle_after_s: u64 = 30,
 }
 
 priv enum Seat {
     Empty,
     Idle { device: eng_model.Device, last: u64 },
     Busy(eng_model.Device),
+}
+
+priv fn Seat.usage(seat: Seat) -> (u64, u64, u64) {
+    match seat {
+        .Empty => (0, 0, 0),
+        .Idle { device, .. } => device.host_usage(),
+        .Busy(device) => device.host_usage(),
+    }
+}
+
+priv fn Seat.release(move seat: Seat, mut session: eng_gpu.Session)
+    needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
+    match move seat {
+        .Empty => {},
+        .Idle { device, .. } => { device.forget(); device.close_tier(mut session)? },
+        .Busy(device) => { device.forget(); device.close_tier(mut session)? },
+    }
 }
 
 priv fn Seat.idle_since(seat: Seat) -> Option<u64> {
@@ -35,134 +57,1035 @@ priv fn victim(count: u64, p: Policy, now: u64, waited: u64, idle_since: |u64| -
     best
 }
 
-priv fn expired(idle: Option<u64>, i: u64, p: Policy, now: u64) -> bool {
-    idle is .Some(last) && p.ttl_s != 0 && p.home != .Some(i) && now - last >= p.ttl_s
+/// Time alone can end a linger or the request's drain period. A model
+/// finishing its answer wakes waiters before either deadline.
+pub fn Card.retry_at(c: Card, started: u64, now_ns: u64) -> u64 {
+    retry_ns(c.holders.len(), c.policy, started, now_ns, |i: u64| -> Option<u64> { c.holders[i].idle_since() })
+}
+
+priv fn retry_ns(count: u64, p: Policy, started: u64, now_ns: u64, idle_since: |u64| -> Option<u64>) -> u64 {
+    let now = now_ns / 1000000000
+    let due = started.saturating_add(p.drain_s)
+    for i in 0..count {
+        if idle_since(i) is .Some(last) {
+            let ready = last.saturating_add(p.linger_s)
+            if ready > now { due = std.num.min(due, ready) }
+        }
+    }
+    due.saturating_mul(1000000000)
+}
+
+priv fn expired(idle: Option<u64>, keep: bool, p: Policy, now: u64) -> bool {
+    idle is .Some(last) && p.ttl_s != 0 && !keep && now - last >= p.ttl_s
 }
 
 @derive(Copy)
 pub struct Admission {
     pub fed: u64,
+    pub nano_slots: u64 = 0,
     pub gpu: bool = false,
+    pub fast: bool = false,
     pub resident_hit: bool = false,
+    /// `fed` came from a saved start: a new chat, not a continued one.
+    pub fresh: bool = false,
     pub load_us: u32 = 0,
 }
 
+@derive(Copy, Eq)
+priv struct PoolPlan {
+    slots: u64 = 0,
+    layout: eng_model.PoolLayout = .Standard,
+}
+
+priv struct Ahead {
+    reader: eng_model.Warmer,
+    checking: bool = true,
+}
+
+priv fn Ahead.restart(mut a: Ahead) {
+    a.reader.restart()
+    a.checking = true
+}
+
 pub linear struct Card {
+    priv ahead: Vec<Ahead>,
+    priv caches: Vec<eng_model.HostCache>,
+    priv pressure: bool = false,
+    priv checked_s: u64 = 0,
+    priv loans: Vec<Credit>,
+    priv targets: Vec<u64>,
+    priv marks: eng_model.Marks<eng_model.DeviceMark>,
+    priv suspended: eng_model.Shelf<eng_model.DeviceImage>,
+    priv starts: Vec<eng_model.Start<eng_model.DeviceImage>>,
     priv session: eng_gpu.Session,
+    priv books: Vec<Ranking>,
     priv holders: Vec<Seat>,
     priv sizes: Vec<u64>,
+    priv pools: Vec<PoolPlan>,
+    priv ram: Vec<bool>,
+    priv deficit: u64 = 0,
+    priv formats: Vec<eng_model.Cache>,
+    priv q4_rows: u64,
+    priv exact_slots: u64,
+    priv fast_slots: u64,
     priv policy: Policy,
-    priv empty_since: u64 = 0,
+    priv fast_sizes: Vec<u64>,
+    priv restocking: bool = false,
+    priv timer: Idle = Idle {},
 }
 
-pub fn Card.open(models: [eng_model.Model], limits: [u64], policy: Policy) -> Card
-    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+priv const RESERVE_KIB: u64 = 16777216
+
+priv fn spare_bytes(available_kib: u64) -> u64 {
+    if available_kib <= RESERVE_KIB { return 0 }
+    (available_kib - RESERVE_KIB) * 1024
+}
+
+priv fn tier_target(mib: u64, automatic: bool, borrowed: bool, fixed: bool = false) -> u64 {
+    if automatic && (borrowed || fixed) { 8192u64 * 1048576 } else { mib * 1048576 }
+}
+
+// An existing tier already counts against MemAvailable. Reuse it across
+// turns. Check each additional piece separately, including learned fills.
+priv fn tier_limit_bytes(available_kib: u64, target: u64, existing: u64, same_target: bool) -> u64 {
+    if available_kib < RESERVE_KIB || target == 0 { return 0 }
+    if existing == target || (same_target && existing > 0 && existing < target) {
+        return existing
+    }
+    std.num.min(target, spare_bytes(available_kib))
+}
+
+priv fn Card.tier_limit(c: Card, i: u64) -> u64 {
+    let limit = match c.holders[i] {
+        .Idle { device, .. } => device.host_budget,
+        .Busy(device) => device.host_budget,
+        .Empty => 0u64,
+    }
+    std.num.max(limit, c.caches[i].budget())
+}
+
+test "Nano borrowing defaults yield to settings and leave sixteen GiB free" {
+    let mib: u64 = 1048576
+    let large = tier_target(166, true, true)
+    assert large == 8192 * mib && tier_target(166, true, false) == 166 * mib
+    assert tier_target(166, true, false, true) == large
+    assert tier_target(0, false, false, true) == 0 && tier_target(192, false, true, true) == 192 * mib
+    assert tier_target(0, false, true) == 0 && tier_target(166, false, true) == 166 * mib
+    assert tier_limit_bytes(RESERVE_KIB, large, 0, true) == 0
+    assert tier_limit_bytes(RESERVE_KIB + 300 * 1024, large, 0, true) == 300 * mib
+    assert tier_limit_bytes(RESERVE_KIB + 9000 * 1024, large, 0, true) == large
+    assert tier_limit_bytes(RESERVE_KIB + 1024, large, large, true) == large
+    assert tier_limit_bytes(RESERVE_KIB + 9000 * 1024, large, 166 * mib, false) == large
+    assert tier_limit_bytes(RESERVE_KIB + 9000 * 1024, large, 166 * mib, true) == 166 * mib
+    assert tier_limit_bytes(RESERVE_KIB - 1, large, large, true) == 0
+    assert tier_limit_bytes(RESERVE_KIB + 1, 0, large, false) == 0
+}
+
+priv fn aligned(bytes: u64) -> u64 { (bytes + 15) / 16 * 16 }
+
+/// Keep the preferred size if even the smallest pool cannot avoid a swap.
+/// In that case shrink only as far as needed to fit each model on its own.
+priv fn fit_slots(capacity: u64, floor: u64, target: u64, required: |u64| -> (u64, u64)) -> u64 {
+    let (minimum, _) = required(floor)
+    let lo = floor
+    let hi = std.num.max(floor, target)
+    while lo < hi {
+        let n = lo + (hi - lo + 1) / 2
+        let (total, largest) = required(n)
+        let bytes = if minimum <= capacity { total } else { largest }
+        if bytes > capacity { hi = n - 1 } else { lo = n }
+    }
+    lo
+}
+
+/// Prefer co-residency with the requested Nano budget, then with its
+/// minimum budget. Otherwise size each model to run alone.
+priv fn fit_rows(capacity: u64, required: |u64| -> (u64, u64, u64)) -> u64 {
+    let rows = eng_model.Q4_WIDE
+    let together: u64 = 0
+    let alone: u64 = 0
+    while rows > 0 {
+        let (target, floor, largest) = required(rows)
+        if target <= capacity { return rows }
+        if together == 0 && floor <= capacity { together = rows }
+        if alone == 0 && largest <= capacity { alone = rows }
+        rows /= 2
+    }
+    if together != 0 { together } else { std.num.max(1u64, alone) }
+}
+
+priv fn batch_size(models: [eng_model.Model], limits: [u64], sizes: [u64], rows: u64, floor: u64, formats: [eng_model.Cache], pools: [PoolPlan]) -> (u64, u64, u64) {
+    let full: u64 = 0
+    let small: u64 = 0
+    let largest: u64 = 0
+    for i in 0..models.len() {
+        let bytes = if models[i].family() == .Qwen4 {
+            models[i].device_bytes(limits[i], false, floor, rows, formats[i], pools[i].slots, pools[i].layout) ?? sizes[i]
+        } else { sizes[i] }
+        let minimum = if models[i].family() == .Nano {
+            models[i].device_bytes(limits[i], false, floor) ?? bytes
+        } else { bytes }
+        full += aligned(bytes)
+        small += aligned(minimum)
+        largest = std.num.max(largest, aligned(minimum))
+    }
+    (full, small, largest)
+}
+
+priv fn cache_size(models: [eng_model.Model], limits: [u64], sizes: [u64], targets: [u64], count: u64, fast: bool) -> (u64, u64) {
+    let total: u64 = 0
+    let largest: u64 = 0
+    for i in 0..models.len() {
+        let bytes = if models[i].family() == .Nano {
+            models[i].device_bytes(limits[i], fast, std.num.min(count, targets[i])) ?? sizes[i]
+        } else { sizes[i] }
+        total += aligned(bytes)
+        largest = std.num.max(largest, aligned(bytes))
+    }
+    (total, largest)
+}
+
+priv fn plan_cache(models: [eng_model.Model], limits: [u64], sizes: [u64], targets: [u64], capacity: u64, target: u64, floor: u64, fast: bool) -> u64
+    needs { std.sys.Stdio } {
+    if floor == 0 { return 0 }
+    let count = fit_slots(capacity, floor, target) { n => cache_size(models, limits, sizes, targets, n, fast) }
+    let (before, _) = cache_size(models, limits, sizes, targets, target, fast)
+    let (after, _) = cache_size(models, limits, sizes, targets, count, fast)
+    let gap = std.num.max(after, capacity) - capacity
+    std.sys.Stdio.eprintln("server: Nano fast=$fast nano_target=$target nano_floor=$floor nano_budget=$count saved_bytes=${before - after} planned_bytes=$after deficit_bytes=$gap co_resident=${gap == 0}")
+    count
+}
+
+/// Each model's exact and fast bytes, and the arena to ask for: room for either mode of every model,
+/// with the widest batch. The driver caps the request at measured free memory.
+priv fn asked(models: [eng_model.Model], limits: [u64], targets: [u64]) -> (Vec<u64>, Vec<u64>, u64) {
     let sizes: Vec<u64> = []
+    let fast_sizes: Vec<u64> = []
     let total: u64 = 0
     for i in 0..models.len() {
-        let bytes = models[i].device_bytes(limits[i]) ?? 0
+        let bytes = models[i].device_bytes(limits[i], false, targets[i], eng_model.Q4_WIDE) ?? 0
+        let fast = models[i].device_bytes(limits[i], true, targets[i], eng_model.Q4_WIDE) ?? 0
         sizes.push(bytes)
-        total += (bytes + 15) / 16 * 16
+        fast_sizes.push(fast)
+        total += aligned(std.num.max(bytes, fast))
     }
-    // fit=true caps the sum at the free memory measured after opening the context.
-    let session = eng_gpu.new_session(total, .Index { index: 0 }, true)?
-    Card { session: move session, holders: Vec.filled<Seat>(models.len(), .Empty), sizes, policy }
+    (sizes, fast_sizes, total)
 }
 
-pub fn Card.close(move card: Card) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    let Card { session, holders: _, sizes: _, policy: _, empty_since: _ } = move card
+pub fn Card.open(models: [eng_model.Model], limits: [u64], policy: Policy, formats: [eng_model.Cache], ram: [bool], books: [Ranking], requested: [u64] = []) -> Card
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio } fails { eng_gpu.Error } {
+    for i in 0..books.len() {
+        if !books[i].warning.is_empty() { std.sys.Stdio.eprintln("server: ignoring routing file model_index=$i (${books[i].warning})") }
+    }
+    let targets = if requested.len() == models.len() { requested.to_vec() } else { Vec.filled(models.len(), policy.nano_slots.to_u64()) }
+    let ahead: Vec<Ahead> = []
+    for model in models { ahead.push(Ahead { reader: model.warmer() }) }
+    let (sizes, fast_sizes, total) = asked(models, limits, targets)
+    let session = eng_gpu.new_session(total, .Index { index: 0 }, true, policy.headroom_mib.to_u64() * 1048576)?
+    let capacity = session.capacity()
+    std.sys.Stdio.eprintln("server: GPU headroom_mib=${policy.headroom_mib} capacity_bytes=$capacity requested_bytes=$total")
+    let suspended = eng_model.Shelf.new<eng_model.DeviceImage>(policy.suspend_mib.to_u64() * 1048576)
+    let starts: Vec<eng_model.Start<eng_model.DeviceImage>> = []
+    for _ in models { starts.push(eng_model.Start.new<eng_model.DeviceImage>()) }
+    let card = Card { starts: move starts, ahead: move ahead, caches: Vec.filled(models.len(), eng_model.HostCache.new()), targets, loans: Vec.filled(models.len(), Credit {}), marks: eng_model.Marks.new<eng_model.DeviceMark>(), suspended: move suspended, ram: ram.to_vec(), pools: Vec.filled(models.len(), PoolPlan {}), books: books.to_vec(), session: move session, holders: Vec.filled<Seat>(models.len(), .Empty), sizes, fast_sizes, policy, formats: formats.to_vec(), q4_rows: 0, exact_slots: 0, fast_slots: 0 }
+    card.plan(models, limits)
+    move card
+}
+
+pub fn Card.select(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [u64], i: u64, cache: eng_model.Cache, ram: bool)
+    needs { std.sys.Stdio } {
+    let changed = ctx.board.with { mut b =>
+        let different = false
+        for j in 0..models.len() {
+            c.loans[j].enabled = b.stats[j].lend
+            c.loans[j].auto_slots = b.stats[j].nano_slots_auto
+            c.loans[j].auto_tier = b.stats[j].host_tier_auto
+            if c.targets[j] != b.stats[j].nano_slots_target {
+                c.targets[j] = b.stats[j].nano_slots_target
+                different = true
+            }
+        }
+        different
+    }
+    if !changed && c.formats[i] == cache && c.ram[i] == ram { return }
+    c.ram[i] = ram
+    c.formats[i] = cache
+    c.plan(models, limits)
+    c.report(ctx, models, limits)
+}
+
+/// Select a smaller card pool in steps of eight. Small models use
+/// single-expert steps down to the number each token actually needs.
+priv fn next_pool(current: u64, low: u64, high: u64) -> u64 {
+    if high <= low { return current }
+    let step: u64 = if high > 64 { 8 } else { 1 }
+    let floor = if high > 64 { std.num.max(64u64, low) } else { low }
+    let start = if current == 0 { high } else { current }
+    if start <= floor { return current }
+    std.num.max(start - step, floor)
+}
+
+// A small shortfall can be covered by a single pool. Search for the
+// largest number of resident slots, allowing one spare for exchanges.
+// Returning zero leaves the existing multi-block planner in control.
+priv fn last_slots(used: u64, experts: u64, budget: u64, bytes: |u64| -> u64) -> u64 {
+    if experts <= used + 1 { return 0 }
+    let lo = used + 1
+    let hi = experts - 1
+    if bytes(lo) > budget { return 0 }
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2
+        if bytes(mid) <= budget { lo = mid } else { hi = mid - 1 }
+    }
+    lo
+}
+
+priv fn plan_pools(models: [eng_model.Model], limits: [u64], sizes: [u64], floor: u64,
+    formats: [eng_model.Cache], ram: [bool], capacity: u64) -> Vec<PoolPlan> {
+    let pools = Vec.filled(models.len(), PoolPlan {})
+    if !(ram.any { enabled => enabled }) { return pools }
+    let (preferred, _, _) = batch_size(models, limits, sizes, eng_model.Q4_BATCH, floor, formats, pools)
+    if preferred <= capacity { return pools }
+
+    // Keep the other models at their target sizes. If a single final
+    // block covers the shortfall, preserve all earlier blocks in full.
+    let shortfall = preferred - capacity
+    for i in 0..models.len() {
+        if !ram[i] { continue }
+        let (used, experts) = models[i].expert_range()
+        let full = aligned(models[i].device_bytes(limits[i], false, floor, eng_model.Q4_BATCH, formats[i]) ?? 0)
+        if full <= shortfall { continue }
+        let count = last_slots(used, experts, full - shortfall) { n =>
+            aligned(models[i].device_bytes(limits[i], false, floor, eng_model.Q4_BATCH, formats[i], n, .Last) ?? full)
+        }
+        if count != 0 {
+            pools[i] = PoolPlan { slots: count, layout: .Last }
+            return pools
+        }
+    }
+
+    // A larger shortfall or a loop uses the existing multi-block plan.
+    while true {
+        let changed = false
+        for i in 0..models.len() {
+            if !ram[i] { continue }
+            let (low, high) = models[i].expert_range()
+            let next = next_pool(pools[i].slots, low, high)
+            if next != pools[i].slots { changed = true }
+            pools[i] = PoolPlan { slots: next }
+        }
+        if !changed { break }
+        let (total, _, _) = batch_size(models, limits, sizes, eng_model.Q4_BATCH, floor, formats, pools)
+        if total <= capacity { break }
+    }
+    move pools
+}
+
+priv fn Card.plan(mut c: Card, models: [eng_model.Model], limits: [u64]) needs { std.sys.Stdio } {
+    let capacity = c.session.capacity()
+    let floor: u64 = 0
+    for model in models { floor = std.num.max(floor, model.minimum_slots()) }
+    let target = floor
+    for n in c.targets { target = std.num.max(target, n) }
+    let sizes = c.sizes.clone()
+    for i in 0..models.len() {
+        if models[i].family() == .Nano { sizes[i] = models[i].device_bytes(limits[i], false, c.targets[i]) ?? 0 }
+    }
+    c.pools = plan_pools(models, limits, sizes, floor, c.formats, c.ram, capacity)
+    c.deficit = 0
+    if (c.ram.any { enabled => enabled }) {
+        let (_, minimum, _) = batch_size(models, limits, sizes, 1, floor, c.formats, c.pools)
+        c.deficit = std.num.max(capacity, minimum) - capacity
+    }
+    let q4_rows = fit_rows(capacity) { n => batch_size(models, limits, sizes, n, floor, c.formats, c.pools) }
+    for i in 0..models.len() {
+        if models[i].family() == .Qwen4 {
+            sizes[i] = models[i].device_bytes(limits[i], false, target, q4_rows, c.formats[i], c.pools[i].slots, c.pools[i].layout) ?? 0
+            c.fast_sizes[i] = sizes[i]
+            std.sys.Stdio.eprintln("server: Qwen4 model_index=$i ram=${c.ram[i]} expert_pool=${c.pools[i].slots} pool_layout=${c.pools[i].layout} deficit_bytes=${c.deficit} cache=${c.formats[i]} prefill_batch=${models[i].batch_rows(limits[i], q4_rows)} plan_bytes=${sizes[i]}")
+        }
+    }
+    let exact_slots = plan_cache(models, limits, sizes, c.targets, capacity, target, floor, false)
+    let fast_slots = plan_cache(models, limits, sizes, c.targets, capacity, target, floor, true)
+    for i in 0..models.len() {
+        if models[i].family() == .Nano {
+            sizes[i] = models[i].device_bytes(limits[i], false, std.num.min(exact_slots, c.targets[i])) ?? 0
+            c.fast_sizes[i] = models[i].device_bytes(limits[i], true, std.num.min(fast_slots, c.targets[i])) ?? 0
+        }
+    }
+    c.sizes = move sizes
+    c.q4_rows = q4_rows
+    c.exact_slots = exact_slots
+    c.fast_slots = fast_slots
+}
+
+/// Publish the completed step count with the resulting size and status
+/// under one board lock. A poll during the first step still sees zero.
+priv fn Stats.report_tier(mut row: Stats, book: Ranking, bytes: u64, hits: u64, reads: u64) {
+    row.host_tier_steps = book.steps
+    row.host_tier_filling = book.filling
+    row.host_tier_known = book.known
+    row.host_tier_ready_mib = bytes / 1048576
+    row.host_tier_hits = hits
+    row.host_tier_reads = reads
+}
+
+test "tier step count describes the published fill result" {
+    let row = Stats { model: "voice" }
+    let rank = Ranking {}
+    row.report_tier(rank, 165 * 1048576, 3, 4)
+    rank.known = 120
+    rank.filling = true
+    rank.steps = 1
+    assert row.host_tier_steps == 0 && !row.host_tier_filling && row.host_tier_known == 0
+    row.report_tier(rank, 165 * 1048576, 3, 4)
+    assert row.host_tier_steps == 1 && row.host_tier_filling && row.host_tier_known == 120
+    rank.filling = false
+    rank.steps += 1
+    row.report_tier(rank, 410 * 1048576, 3, 4)
+    assert row.host_tier_steps == 2 && !row.host_tier_filling && row.host_tier_ready_mib == 410
+}
+
+pub fn Card.record(c: Card, ctx: Context, i: u64, fed: u64, now: u64) {
+    let (tokens, bytes) = match c.holders[i] {
+        .Idle { device, .. } => device.retained(),
+        _ => (0u64, 0u64),
+    }
+    ctx.board.with { mut b => b.registry.note(i, true, tokens, bytes + c.marks.bytes_for(i) + c.starts[i].bytes(), fed, now) }
+}
+
+/// Called under the session lock after every targeted owner was found
+/// idle. An individual erase preserves learned counts. Nano clears its
+/// current counters during the wipe, so fold them into the base once.
+pub fn Card.erase(mut c: Card, i: u64, command: Erase) -> bool
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, tier.Disk } fails { eng_gpu.Error } {
+    if !command.gpu { return true }
+    if c.holders[i] is .Busy(_) { fail eng_gpu.Error { message: "cannot erase a busy sequence" } }
+    c.marks.cut(i, 0)
+    c.suspended.forget(i)
+    c.starts[i].wipe()
+    if !command.counts { c.books[i].detach() }
+    let removed = !command.counts || c.books[i].erase()
+    if command.counts { c.caches[i].close(mut c.session)? }
+    if c.holders[i] is .Idle { .. } {
+        if c.loans[i].held.is_some() { c.session.activate_wipe(i)? } else { c.session.activate(i)? }
+        let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
+        let .Idle { device, last } = move seat else { fail eng_gpu.Error { message: "expected idle model" } }
+        let result: Result<(), eng_gpu.Error> = try {
+            device.erase(mut c.session)?
+            if command.counts && device.host_budget > 0 { device.close_tier(mut c.session)? }
+        }
+        c.holders[i] = .Idle { device: move device, last }
+        result?
+    } else {
+        c.session.wipe_transfers()?
+    }
+    removed
+}
+
+priv fn admission_error(name: str, required: u64, capacity: u64, deficit: u64) -> str {
+    if required == 0 { return "no GPU plan for $name" }
+    if required > capacity { return "GPU reservation for $name exceeds capacity, requested_bytes=$required capacity_bytes=$capacity" }
+    if deficit != 0 { return "RAM overflow cannot fit $name with the configured models, deficit_bytes=$deficit" }
+    ""
+}
+
+test "GPU readiness needs a usable plan for every configured model" {
+    assert admission_error("a", 128, 128, 0) == ""
+    assert admission_error("b", 0, 128, 0).contains("no GPU plan")
+    assert admission_error("c", 129, 128, 0).contains("requested_bytes=129 capacity_bytes=128")
+    assert admission_error("d", 60, 128, 21).contains("deficit_bytes=21")
+}
+
+pub fn Card.host_usage(c: Card, i: u64) -> (u64, u64, u64) { c.holders[i].usage() }
+
+pub fn Card.report(c: Card, ctx: Context, models: [eng_model.Model], limits: [u64]) {
+    ctx.board.with { mut b =>
+        b.unavailable = ""
+        for i in 0..models.len() {
+            if !ctx.fallback && b.unavailable.is_empty() {
+                let required = if b.stats[i].fast { c.fast_sizes[i] } else { c.sizes[i] }
+                b.unavailable = admission_error(b.stats[i].model, required, c.session.capacity(), if c.ram[i] { c.deficit } else { 0 })
+            }
+            let (host, found, fetched) = c.caches[i].usage()
+            let (bytes, hits, reads) = if host > 0 { (host, found, fetched) } else { c.host_usage(i) }
+            let (used, total) = match c.holders[i] {
+                .Idle { device, .. } => device.occupancy(),
+                .Busy(device) => device.occupancy(),
+                .Empty => c.caches[i].occupancy(),
+            }
+            b.stats[i].host_tier_used_slots = used
+            b.stats[i].host_tier_slots = total
+            b.stats[i].host_tier_next_bytes = match c.holders[i] {
+                .Idle { device, .. } => device.next_piece(),
+                .Busy(device) => device.next_piece(),
+                .Empty => c.caches[i].next_piece(),
+            }
+            b.stats[i].host_tier_held = host > 0
+            b.stats[i].host_tier_limit_mib = c.tier_limit(i) / 1048576
+            b.stats[i].lent_bytes = if c.loans[i].held is .Some(loan) { let (_, size) = loan.range(); size } else { 0 }
+            b.stats[i].checkpoint_bytes = c.marks.bytes_for(i) + c.starts[i].bytes()
+            b.stats[i].suspended_bytes = c.suspended.bytes_for(i)
+            if !(c.holders[i] is .Busy(_)) {
+                let (n, live) = match c.holders[i] {
+                    .Idle { device, .. } => device.retained(),
+                    _ => (0u64, 0u64),
+                }
+                if n == 0 && b.stats[i].suspended_bytes == 0 { b.registry.lanes[i].gpu = Kept {} }
+                else { b.registry.lanes[i].gpu.bytes = live + b.stats[i].suspended_bytes + b.stats[i].checkpoint_bytes }
+            }
+            b.stats[i].report_tier(c.books[i], bytes, hits, reads)
+            b.stats[i].expert_pool = c.pools[i].slots
+            b.stats[i].expert_locked_mib = match c.holders[i] {
+                .Idle { device, .. } => device.locked / 1048576,
+                .Busy(device) => device.locked / 1048576,
+                .Empty => 0,
+            }
+            b.stats[i].prefill_batch = models[i].batch_rows(limits[i], c.q4_rows)
+            b.stats[i].nano_slots = match c.holders[i] {
+                .Idle { device, .. } => device.slots,
+                .Busy(device) => device.slots,
+                .Empty => models[i].cache_slots(c.planned_slots(i, b.stats[i].fast)),
+            }
+        }
+    }
+}
+
+pub fn Card.close(move card: Card) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, tier.Disk } fails { eng_gpu.Error } {
+    let Card { starts, ahead: _, caches, pressure: _, checked_s: _, targets: _, loans, restocking: _, marks, suspended, ram: _, pools: _, deficit: _, books, session, formats: _, holders, sizes: _, q4_rows: _, exact_slots: _, fast_slots: _, policy: _, fast_sizes: _, timer: _ } = move card
+    marks.trim(0)
+    suspended.clear()
+    for i in 0..starts.len() { starts[i].wipe() }
+    let failure: Option<eng_gpu.Error> = .None
+    for i in 0..holders.len() {
+        caches[i].close(mut session) catch { eng_gpu.Error { message } => failure = .Some(eng_gpu.Error { message }) }
+        loans[i].clear()
+        if books[i].dirty { let _ = books[i].save() }
+        let seat = std.mem.replace(mut holders[i], Seat.Empty)
+        seat.release(mut session) catch { eng_gpu.Error { message } => failure = .Some(eng_gpu.Error { message }) }
+    }
     session.close()?
+    if failure is .Some(e) { fail e }
 }
 
-priv fn Card.drop(mut c: Card, i: u64, now: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    c.session.drop_model(i)?
-    c.holders[i] = .Empty
-    if c.session.reserved() == 0 { c.empty_since = now }
+/// A model with no chat, live or saved, keeps no checkpoints and no start: nothing would expire
+/// them. A busy model is left alone.
+priv fn Card.sweep(mut c: Card) {
+    for j in 0..c.holders.len() {
+        let live = match c.holders[j] {
+            .Busy(_) => true,
+            .Idle { device, .. } => device.retained().0 != 0,
+            .Empty => false,
+        }
+        if !live && c.suspended.bytes_for(j) == 0 {
+            c.marks.cut(j, 0)
+            c.starts[j].wipe()
+        }
+    }
+}
+
+priv fn Card.drop(mut c: Card, i: u64) needs { std.Unsafe, eng_gpu.Driver, tier.Disk } fails { eng_gpu.Error } {
+    let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
+    c.books[i].detach()
+    c.sweep()
+    let closed: Result<(), eng_gpu.Error> = try seat.release(mut c.session)
+    c.session.drop_model_wiped(i)?
+    c.ahead[i].restart()
+    c.unlink(i)
+    c.session.wipe_transfers()?
+    closed?
+    c.timer.since = .None
+}
+
+/// Whole chats, this one and those already saved, go before starts. One that can not be saved at
+/// all wipes nothing.
+priv fn starts_yield(limit: u64, used: u64, need: u64, starts: u64) -> bool {
+    need <= limit && used.saturating_add(need).saturating_add(starts) > limit
+}
+
+test "saved chats go before starts, and a chat too large to save costs nothing" {
+    assert starts_yield(100, 50, 40, 20) && starts_yield(100, 0, 90, 20)
+    assert !starts_yield(100, 50, 30, 20) && !starts_yield(100, 0, 101, 20)
+}
+
+/// Saved starts count toward the same limit as saved chats and checkpoints.
+priv fn Card.start_bytes(c: Card) -> u64 {
+    let bytes: u64 = 0
+    for start in c.starts { bytes += start.bytes() }
+    bytes
+}
+
+/// What is left of the limit after saved chats, checkpoints and starts.
+priv fn Card.start_room(c: Card) -> u64 {
+    (c.suspended.limit() - c.suspended.used).saturating_sub(c.marks.used + c.start_bytes())
+}
+
+/// A failed save must never prevent the next model from loading.
+pub fn Card.evict(mut c: Card, i: u64, save: bool = true)
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, tier.Disk } fails { eng_gpu.Error } {
+    if save && c.holders[i] is .Idle { device, .. } {
+        let need = device.suspend_bytes()
+        if starts_yield(c.suspended.limit(), c.suspended.used, need, c.start_bytes()) {
+            for j in 0..c.starts.len() { c.starts[j].wipe() }
+        }
+        let budget = c.suspended.limit().saturating_sub(c.start_bytes())
+        if need <= budget { c.marks.trim(budget - need) }
+        let size = device.suspend(mut c.session, mut c.suspended, i, c.marks.used + c.start_bytes(), c.loans[i].held.is_some()) catch {
+            eng_gpu.Error { message } => {
+                std.sys.Stdio.eprintln("server: skipping conversation save model_index=$i ($message)")
+                0u64
+            },
+        }
+        if size != 0 { std.sys.Stdio.eprintln("server: suspended model_index=$i bytes=$size") }
+    }
+    if !c.pressure && c.holders[i] is .Idle { device, .. } && device.host_budget > 0 && eng_model.host_room(0) {
+        c.books[i].detach()
+        let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
+        if move seat is .Idle { device, last } {
+            let taken: Result<(), eng_gpu.Error> = try device.retain_tier(mut c.session, mut c.caches[i])
+            c.holders[i] = .Idle { device: move device, last }
+            taken?
+        }
+    }
+    c.drop(i)?
+}
+
+priv fn shortage(bytes: u64, free: u64) -> str {
+    if bytes <= free { "fragmentation" } else { "capacity" }
 }
 
 /// False means retry after another generation step. Never evict an active reply.
-priv fn Card.load(mut c: Card, i: u64, m: eng_model.Model, limit: u64, now: u64, waited: u64) -> bool
-    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+priv fn Card.load(mut c: Card, i: u64, m: eng_model.Model, limit: u64, now: u64, waited: u64, fast: bool, evict: bool) -> bool
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, std.sys.Stdio, load.Disk, tier.Disk } fails { eng_gpu.Error } {
+    if c.ram[i] && c.deficit > 0 {
+        fail eng_gpu.Error { message: "RAM overflow cannot fit the configured models together, deficit_bytes=${c.deficit}" }
+    }
     if c.holders[i] is .Idle { .. } { return true }
     if c.holders[i] is .Busy(_) { fail eng_gpu.Error { message: "model is busy" } }
-    let bytes = c.sizes[i]
+    let bytes = if fast { c.fast_sizes[i] } else { c.sizes[i] }
     if bytes == 0 { fail eng_gpu.Error { message: "no device plan for ${m.family()}" } }
-    if bytes > c.session.capacity() { fail eng_gpu.Error { message: "$bytes bytes needed, ${c.session.capacity()} available" } }
-    while (try c.session.reserve(i, bytes)).is_err() {
-        let .Some(other) = victim(c.holders.len(), c.policy, now, waited, |n: u64| -> Option<u64> { c.holders[n].idle_since() }) else {
-            if waited >= c.policy.drain_s { fail eng_gpu.Error { message: "device still busy after drain deadline" } }
+    if bytes > c.session.capacity() {
+        fail eng_gpu.Error { message: "reservation exceeds capacity, requested_bytes=$bytes capacity_bytes=${c.session.capacity()} free_bytes=${c.session.capacity() - c.session.reserved()}" }
+    }
+    let slots = c.planned_slots(i, fast)
+    while true {
+        // A driver failure or a duplicate key cannot be fixed by eviction.
+        let reservation: Result<Vec<u64>, eng_gpu.Error> = try c.session.reserve(i, bytes)
+        let .Err(problem) = move reservation else { break }
+        if !problem.no_space() { fail problem }
+        if !evict { return false }
+        let free = c.session.capacity() - c.session.reserved()
+        if c.ram[i] {
+            fail eng_gpu.Error { message: "RAM overflow cannot reserve a contiguous region without eviction, requested_bytes=$bytes free_bytes=$free" }
+        }
+        // Try a larger pool only when a loan is already necessary. Keep
+        // the smaller plan if no idle lender has that much contiguous room.
+        let preferred = if c.loans[i].auto_slots { m.cache_slots(64) } else { slots }
+        if preferred > slots {
+            let larger = m.device_bytes(limit, fast, preferred) ?? 0
+            if larger > 0 && c.borrow(i, aligned(larger), now, waited)? {
+                bytes = larger
+                slots = preferred
+                c.loans[i].borrowed_slots = slots
+                break
+            }
+        }
+        if c.borrow(i, aligned(bytes), now, waited)? {
+            c.loans[i].borrowed_slots = slots
+            break
+        }
+        let gap = std.num.max(bytes, free) - free
+        let reason = shortage(bytes, free)
+        let .Some(other) = victim(c.holders.len(), c.policy, now, waited, |n: u64| -> Option<u64> { if c.ram[n] { .None } else { c.holders[n].idle_since() } }) else {
+            if waited >= c.policy.drain_s { fail eng_gpu.Error { message: "device still busy after drain deadline, requested_bytes=$bytes free_bytes=$free reason=$reason" } }
             return false
         }
-        c.drop(other, now)?
+        let released = c.session.model_bytes(other)
+        c.evict(other)?
+        std.sys.Stdio.eprintln("server: evict model_index=$other freed_bytes=$released for_index=$i reason=$reason requested_bytes=$bytes free_bytes=$free deficit_bytes=$gap")
     }
-    errdefer { c.session.drop_model(i) ?? () }
-    let device = m.upload(mut c.session, limit)?
+    errdefer { c.session.drop_model(i) ?? (); c.unlink(i) }
+    let start = std.perf.now_ns()
+    let device = m.upload(mut c.session, limit, fast, eng_model.UploadOptions { lock_experts: c.policy.lock_experts, expert_pool: c.pools[i].slots, pool_layout: c.pools[i].layout, expert_slots: slots, cache: c.formats[i], trace: c.policy.trace, q4_rows: c.q4_rows })?
+    errdefer { device.close_tier(mut c.session) ?? () }
+    let bound = std.perf.now_ns()
+    // All decode buffers belong to this sequence and are allocated at upload.
+    let actual = c.session.trim()?
+    if c.policy.trace {
+        let end = std.perf.now_ns()
+        std.sys.Stdio.eprintln("switch family=${m.family()} upload_us=${(bound - start) / 1000} trim_us=${(end - bound) / 1000} plan_bytes=$bytes used_bytes=$actual released_bytes=${aligned(bytes) - actual}")
+    }
     c.holders[i] = .Idle { device: move device, last: now }
     true
 }
 
-pub fn Card.acquire(mut c: Card, i: u64, m: eng_model.Model, limit: u64, prompt: [u32], started: u64) -> Option<Admission>
-    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio } fails { eng_gpu.Error } {
+priv fn Card.planned_slots(c: Card, i: u64, fast: bool) -> u64 {
+    if c.loans[i].auto_slots && c.loans[i].borrowed_slots > 0 { return c.loans[i].borrowed_slots }
+    std.num.min(c.targets[i], if fast { c.fast_slots } else { c.exact_slots })
+}
+
+priv fn Card.allowance(mut c: Card, i: u64, host_mib: u64, present: u64) -> u64 needs { std.sys.Fs } {
+    let target = tier_target(host_mib, c.loans[i].auto_tier, c.loans[i].borrowed_slots > 0, c.books[i].has_lists())
+    let old = std.num.max(present, c.caches[i].budget())
+    let allowed: u64 = 0
+    if target != 0 && !c.pressure {
+        let available = eng_model.host_available_kib()
+        if available < RESERVE_KIB { c.pressure = true }
+        allowed = tier_limit_bytes(available, target, old, c.loans[i].last_tier_target == target)
+        c.loans[i].last_tier_target = target
+    }
+    allowed
+}
+
+priv fn Card.attach(mut c: Card, i: u64, m: eng_model.Model, mut device: eng_model.Device, host_mib: u64)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Stdio, tier.Disk } fails { eng_gpu.Error } {
+    let allowed = c.allowance(i, host_mib, device.host_budget)
+    if device.host_budget != allowed { c.books[i].detach() }
+    if c.pressure { c.caches[i].close(mut c.session)? }
+    device.attach_tier(mut c.session, m, mut c.caches[i], allowed, c.policy.learned_fill)?
+}
+
+/// Startup lists run one step at a time as soon as no request is pending.
+/// Loading a tier and reading experts are separate steps.
+priv fn Card.fixed_step(mut c: Card, i: u64, m: eng_model.Model, mut device: eng_model.Device, mib: u64) -> bool
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Stdio, std.tasks.Tasks, tier.Disk } fails { eng_gpu.Error } {
+    c.session.activate(i)?
+    if device.host_budget == 0 {
+        c.attach(i, m, mut device, mib)?
+        return device.host_budget > 0
+    }
+    c.books[i].steps += 1
+    device.seed_step(mut c.session, m, c.books[i].slots, c.books[i].fixed)?
+}
+
+pub fn Card.acquire(mut c: Card, i: u64, m: eng_model.Model, limit: u64, prompt: [u32], started: u64, fast: bool, host_mib: u64) -> Option<Admission>
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, tier.Disk } fails { eng_gpu.Error } {
     let before = std.sys.Clock.now()
     let now = before / 1000000000
+    // Fast kernels use a different workspace. A running reply keeps its mode.
+    if c.holders[i] is .Idle { device, .. } && (device.fast() != fast || device.cache != c.formats[i]) { c.drop(i)? }
+    if c.holders[i] is .Idle { device, .. } && (device.expert_pool != c.pools[i].slots || device.pool_layout != c.pools[i].layout || device.slots != m.cache_slots(c.planned_slots(i, fast))) { c.evict(i)? }
+    if !c.reclaim(i, m, false)? {
+        if now - started >= c.policy.drain_s { fail eng_gpu.Error { message: "borrower still busy after drain deadline" } }
+        return .None
+    }
     let hit = c.holders[i] is .Idle { .. }
-    if !c.load(i, m, limit, now, now - started)? { return .None }
+    if !c.load(i, m, limit, now, now - started, fast, true)? { return .None }
     c.session.activate(i)?
-    errdefer { c.drop(i, now) ?? () }
+    errdefer { c.drop(i) ?? () }
     let current = std.mem.replace(mut c.holders[i], Seat.Empty)
     let .Idle { device, .. } = move current else { fail eng_gpu.Error { message: "model is busy" } }
-    let fed = device.prepare(prompt)?
+    errdefer { device.close_tier(mut c.session) ?? () }
+    c.attach(i, m, mut device, host_mib)?
+    let fed = device.start(mut c.session, mut c.suspended, mut c.marks, i, prompt, limit)?
+    let begun = device.use_start(mut c.session, mut c.starts[i], prompt) catch {
+        eng_gpu.Error { .. } => { std.sys.Stdio.eprintln("server: start model_index=$i restore_failed=1"); 0u64 },
+    }
+    let fresh = begun != 0
+    if fresh {
+        fed = begun
+        std.sys.Stdio.eprintln("server: started model_index=$i tokens=$fed")
+    }
     let us = elapsed_us(std.sys.Clock.now() - before)
     if c.policy.trace {
-        std.sys.Stdio.eprintln("switch family=${m.family()} resident=$hit acquire_us=$us context=$limit plan_bytes=${c.sizes[i]} used_bytes=${c.session.used()} reserved_bytes=${c.session.reserved()} capacity_bytes=${c.session.capacity()}")
+        let budget = device.slots
+        std.sys.Stdio.eprintln("switch family=${m.family()} expert_budget=$budget prefill_batch=${m.batch_rows(limit, c.q4_rows)} resident=$hit acquire_us=$us context=$limit fast=$fast region_bytes=${c.session.model_bytes(i)} used_bytes=${c.session.used()} reserved_bytes=${c.session.reserved()} capacity_bytes=${c.session.capacity()}")
     }
+    let slots = device.slots
     c.holders[i] = .Busy(move device)
-    .Some(Admission { fed, gpu: true, resident_hit: hit, load_us: us })
+    .Some(Admission { fed, fast, nano_slots: slots, gpu: true, resident_hit: hit, fresh, load_us: us })
 }
 
 pub fn Card.eval(mut c: Card, i: u64, m: eng_model.Model, ids: [u32]) -> Vec<f32>
-    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks } fails { eng_gpu.Error } {
+    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    c.eval_checked(i, m, ids, false) { => false }?
+}
+
+pub fn Card.eval_checked(mut c: Card, i: u64, m: eng_model.Model, ids: [u32], interruptible: bool, cancelled: || -> bool) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    if c.loans[i].held is .Some(loan) { loan.require()? }
     c.session.activate(i)?
     let current = std.mem.replace(mut c.holders[i], Seat.Empty)
     let .Busy(device) = move current else { fail eng_gpu.Error { message: "inactive model" } }
-    let scores = device.eval(m, mut c.session, ids)?
+    let scores: Result<Vec<f32>, eng_gpu.Error> = try device.eval_checked(m, mut c.session, ids, interruptible, cancelled)
     c.holders[i] = .Busy(move device)
+    scores?
+}
+
+/// Try a reduced result under the same loan and region checks as eval.
+pub fn Card.predict(mut c: Card, i: u64, m: eng_model.Model, token: u32, k: u64) -> Option<forward.Prediction>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if c.loans[i].held is .Some(loan) { loan.require()? }
+    c.session.activate(i)?
+    let current = std.mem.replace(mut c.holders[i], Seat.Empty)
+    let .Busy(device) = move current else { fail eng_gpu.Error { message: "inactive model" } }
+    let picked: Result<Option<forward.Prediction>, eng_gpu.Error> = try device.predict(m, mut c.session, token, k)
+    c.holders[i] = .Busy(move device)
+    picked?
+}
+
+/// Reading stops at a checkpoint before continuing the same prompt. The
+/// resulting call boundaries are also used by the uninterrupted reference.
+pub fn Card.read(mut c: Card, i: u64, m: eng_model.Model, ids: [u32], fed: u64, system: u64, reply: u64 = 0) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, load.Memory, tier.Disk, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    if c.suspended.limit() == 0 || (m.family() != .Qwen4 && m.family() != .Nano) {
+        return c.eval(i, m, ids)?
+    }
+    let pos = fed
+    let end = fed + ids.len()
+    let stop = if reply == 0 { end } else { std.num.min(reply, end) }
+    let scores: Vec<f32> = []
+    let start: u64 = 0
+    let free = c.start_room()
+    if c.holders[i] is .Busy(device) {
+        start = device.follow_start(mut c.starts[i], ids, system, m.text.user_marker().len(), free)
+    }
+    while pos < stop {
+        let (next, kind) = eng_model.next_boundary(pos, stop, system)
+        let early = start > pos && start < next
+        if early { next = start }
+        scores = c.eval(i, m, ids[pos - fed..next - fed])?
+        let current = std.mem.replace(mut c.holders[i], Seat.Empty)
+        let .Busy(device) = move current else { fail eng_gpu.Error { message: "inactive model" } }
+        if next == start {
+            let room = c.start_room()
+            let kept = device.keep_start(mut c.session, mut c.starts[i], i, room) catch {
+                eng_gpu.Error { .. } => { std.sys.Stdio.eprintln("server: start model_index=$i save_failed=1"); 0u64 },
+            }
+            if kept != 0 { std.sys.Stdio.eprintln("server: kept start model_index=$i tokens=$next bytes=$kept") }
+        }
+        let size = if early { 0u64 } else { device.mark_bytes() }
+        let available = (c.suspended.limit() - c.suspended.used).saturating_sub(c.start_bytes())
+        if size > 0 && size <= available {
+            c.marks.trim(available - size)
+            if eng_model.host_room(size) {
+                device.mark(mut c.session, mut c.marks, i, kind) catch {
+                    eng_gpu.Error { .. } => std.sys.Stdio.eprintln("prefix model_index=$i mark_failed=1"),
+                }
+            }
+        }
+        c.holders[i] = .Busy(move device)
+        pos = next
+    }
+    if pos < end { return c.eval(i, m, ids[pos - fed..ids.len()])? }
     scores
 }
 
 pub fn Card.finish(mut c: Card, i: u64, valid: bool)
-    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock } fails { eng_gpu.Error } {
+    needs { std.Unsafe, eng_gpu.Driver, tier.Disk, std.sys.Clock } fails { eng_gpu.Error } {
     let now = std.sys.Clock.now() / 1000000000
-    if !valid { c.drop(i, now)?; return }
+    if !valid { c.drop(i)?; return }
     let current = std.mem.replace(mut c.holders[i], Seat.Empty)
     let .Busy(device) = move current else { fail eng_gpu.Error { message: "inactive model" } }
+    if c.policy.learned_fill && device.host_budget > 0 { c.books[i].update(device.misses()) }
     c.holders[i] = .Idle { device: move device, last: now }
+    c.sweep()
 }
 
-/// The home model is loaded at startup and after an empty interval.
-pub fn Card.idle(mut c: Card, models: [eng_model.Model], limits: [u64])
-    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock } fails { eng_gpu.Error } {
-    let now = std.sys.Clock.now() / 1000000000
+/// An idle upload may only claim free space. A busy, queued or streaming
+/// request restarts the delay, even if it finishes between maintenance ticks.
+pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [u64])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, tier.Disk } fails { eng_gpu.Error } {
+    c.restocking = false
+    let ns = std.sys.Clock.now()
+    let now = ns / 1000000000
+    let (stats, epoch, active) = ctx.board.with { mut b => (b.stats.clone(), b.epoch, b.registry.clearing || !b.flights.is_empty()) }
+    // Only check the machine once a second. Locked regions, including
+    // the coder's overflow weights, already reduce MemAvailable.
+    let inspect = now != c.checked_s
+    if inspect {
+        c.checked_s = now
+        c.pressure = eng_model.host_available_kib() < RESERVE_KIB + (if c.pressure { 262144u64 } else { 0u64 })
+    }
+    let busy = active
     for i in 0..c.holders.len() {
-        if expired(c.holders[i].idle_since(), i, c.policy, now) { c.drop(i, now)? }
-    }
-    if c.policy.home is .Some(i) && c.session.reserved() == 0 && (c.empty_since == 0 || now - c.empty_since >= c.policy.home_after_s) {
-        // Don't continuously retry a home model that doesn't fit.
-        c.policy.home = .None
-        let _ = c.load(i, models[i], limits[i], now, 0) catch {
-            eng_gpu.Error { message } => fail eng_gpu.Error { message: "home model disabled ($message)" },
+        if c.holders[i] is .Busy(_) { busy = true }
+        if !active { c.select(ctx, models, limits, i, stats[i].format(), stats[i].overflow == "ram") }
+        if expired(c.holders[i].idle_since(), stats[i].idle_load, c.policy, now) {
+            c.evict(i)?
+            ctx.changes.signal()
+            c.report(ctx, models, limits)
         }
-        c.policy.home = .Some(i)
+        let budget = if c.pressure { 0u64 } else if stats[i].host_tier_auto || c.loans[i].last_tier_target == stats[i].host_tier_mib * 1048576 {
+            c.tier_limit(i)
+        } else { stats[i].host_tier_mib * 1048576 }
+        if (inspect || budget == 0) && !c.caches[i].valid(budget) {
+            c.caches[i].close(mut c.session)?
+            c.report(ctx, models, limits)
+        }
+        if c.holders[i] is .Idle { device, .. } && device.host_budget > budget {
+            let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
+            if move seat is .Idle { device, last } {
+                c.books[i].detach()
+                let closed: Result<(), eng_gpu.Error> = try device.close_tier(mut c.session)
+                c.holders[i] = .Idle { device: move device, last }
+                c.report(ctx, models, limits)
+                closed?
+            }
+        }
+    }
+    let free = c.session.capacity() - c.session.reserved()
+    // Reclaim a loan one read group at a time. Release the mutex and
+    // recheck admission before each group, including after a partial return.
+    if !busy {
+        for i in 0..models.len() {
+            if c.loans[i].held.is_none() || (!stats[i].idle_load && stats[i].lend) { continue }
+            if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
+            c.restocking = !c.reclaim(i, models[i], true)?
+            c.report(ctx, models, limits)
+            return
+        }
+    }
+    let timer = std.mem.replace(mut c.timer, Idle {})
+    let next = timer.pick(stats, epoch, busy, ns, c.policy.idle_after_s, free) { i =>
+        if !(c.holders[i] is .Empty) { 0u64 } else if stats[i].fast { c.fast_sizes[i] } else { c.sizes[i] }
+    }
+    c.timer = move timer
+    if next is .Some(i) {
+        let current = ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch && b.stats[i].idle_load }
+        if current && c.load(i, models[i], limits[i], now, 0, stats[i].fast, false)? { c.report(ctx, models, limits) }
+        return
+    }
+    if busy { return }
+    for i in 0..models.len() {
+        if c.pressure || stats[i].host_tier_mib == 0 || c.loans[i].held.is_some() { continue }
+        if !c.books[i].has_lists() { continue }
+        if c.holders[i] is .Empty {
+            if c.books[i].fixed.is_empty() { continue }
+            // Bring the weights outside the expert banks into the page
+            // cache first. Release the lock between every 16 MiB read.
+            if c.ahead[i].checking {
+                if spare_bytes(eng_model.host_available_kib()) < 16 * 1048576 { continue }
+                if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
+                let more = c.ahead[i].reader.step()
+                c.ahead[i].checking = more
+                if more || c.caches[i].seed_fill == .Done {
+                    c.restocking = more
+                    c.books[i].filling = more
+                    c.report(ctx, models, limits)
+                    return
+                }
+            }
+            if c.caches[i].seed_fill == .Done { continue }
+            if c.caches[i].next_piece() > spare_bytes(eng_model.host_available_kib()) { continue }
+            let allowed = c.allowance(i, stats[i].host_tier_mib, 0)
+            if allowed == 0 { continue }
+            if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
+            c.books[i].steps += 1
+            c.restocking = c.caches[i].seed_step(mut c.session, models[i], allowed, c.books[i].fixed) catch {
+                eng_gpu.Error { message } => { std.sys.Stdio.eprintln("server: parked expert fill stopped ($message)"); false },
+            }
+            if !c.restocking {
+                let (held, total) = c.caches[i].occupancy()
+                if held == total && total > 0 {
+                    c.ahead[i].restart()
+                    c.restocking = true
+                }
+            }
+            c.books[i].filling = c.restocking
+            c.report(ctx, models, limits)
+            return
+        }
+        let .Idle { device, .. } = c.holders[i] else { continue }
+        if device.seed_fill == .Done { continue }
+        let next = device.next_piece()
+        // The slot reader locks a small temporary buffer in addition to
+        // any new piece of the host cache.
+        let scratch = if device.seed_fill == .Pending && !c.books[i].slots.is_empty() { 32u64 * 1048576 } else { 0u64 }
+        if next + scratch > spare_bytes(eng_model.host_available_kib()) { continue }
+        if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
+        let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
+        if move seat is .Idle { device, last } {
+            c.restocking = c.fixed_step(i, models[i], mut device, stats[i].host_tier_mib) catch {
+                eng_gpu.Error { message } => {
+                    device.seed_fill = .Done
+                    std.sys.Stdio.eprintln("server: fixed expert fill stopped ($message)")
+                    false
+                },
+            }
+            c.books[i].filling = c.restocking
+            c.holders[i] = .Idle { device: move device, last }
+            c.report(ctx, models, limits)
+            return
+        }
+    }
+    let .Some(since) = c.timer.since else { return }
+    if (ns - since) / 1000000000 < c.policy.idle_after_s { return }
+    for i in 0..models.len() {
+        let learn = c.books[i].dirty || c.books[i].filling
+        let next = if c.holders[i] is .Idle { device, .. } { device.next_piece() } else { 0u64 }
+        if !learn && next == 0 { continue }
+        if next > 0 && next > spare_bytes(eng_model.host_available_kib()) { continue }
+        let current = ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }
+        if !current { return }
+        let ranked = if c.books[i].dirty { c.books[i].save() } else { [] }
+        c.books[i].filling = false
+        if !(c.holders[i] is .Idle { device, .. } && device.host_budget > 0) { continue }
+        // A request may have arrived while sorting or writing the counts.
+        if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) {
+            c.books[i].dirty = true
+            return
+        }
+        let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
+        if move seat is .Idle { device, last } {
+            if learn {
+                c.books[i].filling = device.fill_step(mut c.session, ranked) catch {
+                    eng_gpu.Error { message } => { std.sys.Stdio.eprintln("server: idle host fill stopped ($message)"); false },
+                }
+                c.books[i].steps += 1
+            } else {
+                c.restocking = device.grow_step(mut c.session) catch {
+                    eng_gpu.Error { message } => { std.sys.Stdio.eprintln("server: host cache growth stopped ($message)"); false },
+                }
+            }
+            c.holders[i] = .Idle { device: move device, last }
+            c.report(ctx, models, limits)
+            return
+        }
     }
 }
 
-test "residency respects busy, linger, drain deadline, TTL and home" {
-    let p = Policy { linger_s: 5, drain_s: 10, ttl_s: 20, home: .Some(2) }
+test "RAM overflow tries 248 through 64 and respects tiny routers" {
+    assert next_pool(0, 8, 256) == 248
+    assert next_pool(72, 8, 256) == 64 && next_pool(64, 8, 256) == 64
+    assert next_pool(0, 3, 8) == 7 && next_pool(3, 3, 8) == 3
+    assert next_pool(0, 4, 4) == 0
+}
+
+test "residency respects busy, linger, drain deadline, TTL and idle loading" {
+    let p = Policy { linger_s: 5, drain_s: 10, ttl_s: 20 }
     let group: Vec<Option<u64>> = [.None, .Some(9), .Some(8)]
+    // Earliest linger ends at 13. A request started at 2 drains first.
+    assert retry_ns(3, p, 10, 10500000000, |i| group[i]) == 13000000000
+    assert retry_ns(3, p, 2, 10500000000, |i| group[i]) == 12000000000
+    assert retry_ns(1, p, 10, 10500000000, |i| group[i]) == 20000000000
+    // A seat whose linger already expired must not cause a busy loop.
+    assert retry_ns(3, p, 10, 13000000000, |i| group[i]) == 14000000000
     assert victim(3, p, 10, 9, |i: u64| -> Option<u64> { group[i] }).is_none()
     assert victim(3, p, 10, 10, |i: u64| -> Option<u64> { group[i] }) == .Some(2)
     assert victim(3, p, 13, 0, |i: u64| -> Option<u64> { group[i] }) == .Some(2)
     assert victim(1, p, 100, 100, |i: u64| -> Option<u64> { group[i] }).is_none()
-    assert !expired(.None, 0, p, 100) && !expired(.Some(8), 2, p, 100)
-    assert !expired(.Some(8), 1, p, 27) && expired(.Some(8), 1, p, 28)
+    assert !expired(.None, false, p, 100) && !expired(.Some(8), true, p, 100)
+    assert !expired(.Some(8), false, p, 27) && expired(.Some(8), false, p, 28)
+}
+
+test "choose the largest Nano pool that leaves room for other models" {
+    assert aligned(16) == 16 && aligned(17) == 32
+    assert shortage(200, 199) == "capacity"
+    assert shortage(200, 200) == "fragmentation"
+    let full = fit_slots(260, 10, 16) { n => (100 + 10 * n, 10 * n) }
+    let reduced = fit_slots(209, 10, 16) { n => (100 + 10 * n, 10 * n) }
+    let over = fit_slots(199, 10, 16) { n => (100 + 10 * n, 10 * n) }
+    let single = fit_slots(149, 10, 16) { n => (100 + 10 * n, 10 * n) }
+    assert full == 16 && reduced == 10 && over == 16 && single == 14
+}
+
+test "Qwen4 selects the largest co-resident batch before allowing a swap" {
+    assert fit_rows(1124) { n => (n + 100, n + 80, n) } == 1024
+    assert fit_rows(1123) { n => (n + 100, n + 80, n) } == 512
+    assert fit_rows(612) { n => (n + 100, n + 80, n) } == 512
+    assert fit_rows(611) { n => (n + 100, n + 80, n) } == 256
+    assert fit_rows(228) { n => (n + 100, n + 80, n) } == 128
+    assert fit_rows(96) { n => (n + 100, n + 80, n) } == 16
+    assert fit_rows(78) { n => (n + 100, n + 80, n) } == 64
 }

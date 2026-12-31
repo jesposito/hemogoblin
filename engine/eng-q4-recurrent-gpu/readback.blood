@@ -1,0 +1,14 @@
+namespace recurrent_gpu
+
+/// Copy the current matrix in new_state order for comparison with a
+/// reference. A new or reset slot has no stored matrix.
+pub fn Cache.state(cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64) -> Vec<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let h: view History = cache.history
+    let i = index(h, slot, sequence)?
+    if !s.owns(h.state) { fail eng_gpu.Error { message: "recurrent state belongs to another session" } }
+    if !h.active[i] { return [] }
+    let n = cache.dims.inner * cache.config.head_size
+    let matrix = h.state.slice((i+1)*h.width - n, n)?
+    s.download(matrix.offset(), n)?
+}

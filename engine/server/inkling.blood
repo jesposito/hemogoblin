@@ -1,0 +1,92 @@
+/// Inkling writes a separate message for each thought, answer and tool call.
+/// Only the end-of-sampling token stops the reply.
+namespace server
+
+priv const MODEL_TAG: str = "<|message_model|>"
+priv const MESSAGE_END: str = "<|end_message|>"
+priv const TEXT_TAG: str = "<|content_text|>"
+priv const THINK_TAG: str = "<|content_thinking|>"
+priv const INVOKE_TAG: str = "<|content_invoke_tool_json|>"
+
+priv fn inkling_rules(tools: [std.json.Value]) -> grammar.Grammar fails { grammar.Bad } {
+    let schema = grammar.schema_to_gbnf(r#"{"type":"object"}"#)?
+    let rules = r#"thought ::= "<|message_model|><|content_thinking|>" body "<|end_message|>"
+body ::= [^<]* ("<"+ [^<|] [^<]*)* "<"*
+"#
+    if tools.is_empty() {
+        rules.push("answer ::= \"<|message_model|><|content_text|>\" root \"<|end_message|>\"\n")
+        rules.push("turn ::= thought* answer\n")
+        rules.push(schema)
+        return grammar.Grammar.parse_rooted(rules, "turn")?
+    }
+    rules.push("turn ::= thought* (answer call* | call+)\nanswer ::= \"<|message_model|><|content_text|>\" body \"<|end_message|>\"\n")
+    let calls: Vec<str> = []
+    for tool in tools {
+        let .Some(name) = (function(tool).get("name") ?? std.json.Value.Null).as_str() else {
+            fail grammar.Bad { why: "tool needs a name" }
+        }
+        if name.is_empty() || name.contains("<") { fail grammar.Bad { why: "invalid Inkling tool name" } }
+        let start = std.json.encode("$MODEL_TAG$name$INVOKE_TAG")
+        let encoded = std.json.encode(std.json.encode(name))
+        calls.push("$start gap \"{\" gap \"\\\"name\\\"\" gap \":\" gap $encoded gap \",\" gap \"\\\"args\\\"\" gap \":\" gap root gap \"}\" gap \"$MESSAGE_END\"")
+    }
+    let choices = std.text.join(calls, " | ")
+    rules.push("call ::= $choices\ngap ::= [ \\t\\r\\n]*\n")
+    rules.push(schema)
+    grammar.Grammar.parse_rooted(rules, "turn")?
+}
+
+priv fn inkling_call(body: str, target: str, tools: [std.json.Value]) -> eng_api.ToolCall fails { Bad } {
+    let call = std.json.Value.parse(body) catch { _ => fail Bad { message: "invalid Inkling tool JSON" } }
+    if (call.get("name") ?? std.json.Value.Null).as_str() != .Some(target.clone()) {
+        fail Bad { message: "Inkling tool name differs from its header" }
+    }
+    let args = call.get("args") ?? fail Bad { message: "missing Inkling args" }
+    checked_call(target, move args, tools)?
+}
+
+priv fn inkling_events(mut o: ToolOutput, tools: [std.json.Value], delta: str, end: bool) -> Vec<eng_api.StreamEvent> fails { Bad } {
+    o.pending.push(delta)
+    let events: Vec<eng_api.StreamEvent> = []
+    while !o.pending.is_empty() {
+        if o.section is .Header {
+            let (n, found) = settled(o.pending, [THINK_TAG, TEXT_TAG, INVOKE_TAG])
+            if !found {
+                if end && !MODEL_TAG.starts_with(o.pending) && !o.pending.starts_with(MODEL_TAG) {
+                    fail Bad { message: "invalid Inkling message header" }
+                }
+                break
+            }
+            let header = o.pending[0..n]
+            if !header.starts_with(MODEL_TAG) { fail Bad { message: "missing Inkling model role" } }
+            let name = header[MODEL_TAG.len()..n].clone()
+            let rest = o.pending[n..o.pending.len()]
+            if rest.starts_with(INVOKE_TAG) {
+                let _ = parameters(tools, name)?
+                o.target = move name
+                o.section = .Call
+                o.pending = rest[INVOKE_TAG.len()..rest.len()].clone()
+            } else {
+                let think = rest.starts_with(THINK_TAG)
+                o.section = if think { Section.Thinking } else { Section.Prose }
+                let skip = if think { THINK_TAG.len() } else { TEXT_TAG.len() }
+                o.pending = rest[skip..rest.len()].clone()
+            }
+            continue
+        }
+        let (n, found) = settled(o.pending, [MESSAGE_END])
+        if o.section is .Call {
+            if !found { break }
+            events.push(.ToolCall(inkling_call(o.pending[0..n], o.target, tools)?))
+        } else if n > 0 {
+            let part = o.pending[0..n].clone()
+            events.push(if o.section is .Thinking { eng_api.StreamEvent.Reasoning(part) } else { eng_api.StreamEvent.Content(part) })
+        }
+        let consumed = if found { n + MESSAGE_END.len() } else { n }
+        o.pending = o.pending[consumed..o.pending.len()].clone()
+        if !found { break }
+        o.section = .Header
+    }
+    if end && o.section is .Call { fail Bad { message: "unfinished Inkling tool call" } }
+    events
+}

@@ -24,6 +24,7 @@ pub struct Matrix {
     priv stride: u64,
     priv kind: u32,
     priv kernel: Kernel = .Fused,
+    priv columns: u64 = 1,
 }
 
 /// Borrow a rank-two tensor. Keep model open for the lifetime of the view.
@@ -36,7 +37,7 @@ pub fn matrix(model: weights.Model, name: str) -> Matrix from { model } fails { 
 /// The slice must contain the exact little-endian tensor payload, excluding padding.
 pub fn Matrix.from_bytes(data: [u8], kind: u32, inputs: u64, outputs: u64, kernel: Kernel = .Fused) -> Matrix from { data } fails { Error } {
     match kind {
-        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 16 | 17 | 18 | 22 | 20 | 21 | 23 | 30 | 10 | 11 | 34 | 35 | 41 | 42 => (),
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 16 | 17 | 18 | 22 | 20 | 21 | 23 | 30 | 10 | 11 | 34 | 35 | 40 | 41 | 42 => (),
         _ => fail .UnsupportedType { kind },
     }
     let .Some(layout) = gguf.block_layout(kind) else { fail .UnsupportedType { kind } }
@@ -45,6 +46,12 @@ pub fn Matrix.from_bytes(data: [u8], kind: u32, inputs: u64, outputs: u64, kerne
     if data.len() % stride != 0 || data.len() / stride != outputs { fail .PayloadLength }
     Matrix { data, kind, inputs, outputs, stride, kernel }
 }
+
+/// Mark this view as part of a product over `columns` tokens. Only `.Ggml` reads the mark.
+/// At two or more columns the sum order changes for IQ4_NL, and for F32 and BF16 when the
+/// row count is a multiple of four. At eight or more columns the 4066b9d kernel also changes
+/// the sum order for Q2_K through Q6_K, IQ3_S and IQ4_XS.
+pub fn Matrix.over(w: Matrix, columns: u64) -> Matrix from { w } { Matrix { columns, ..w } }
 
 pub fn Matrix.inputs(w: Matrix) -> u64 { w.inputs }
 pub fn Matrix.outputs(w: Matrix) -> u64 { w.outputs }
@@ -55,13 +62,14 @@ pub fn Matrix.matvec(w: Matrix, x: [f32], mut out: [f32], kernel: Kernel = .Defa
 
 /// Write rows [first, first + count) into out[0..count]. Callers can partition
 /// the output among workers. The matrix and input are read-only.
-pub fn Matrix.rows(w: Matrix, x: [f32], first: u64, count: u64, mut out: [f32], kernel: Kernel = .Default) fails { Error } {
+/// In .Ggml mode set batched for one column of a multi-token matrix product.
+pub fn Matrix.rows(w: Matrix, x: [f32], first: u64, count: u64, mut out: [f32], kernel: Kernel = .Default, batched: bool = false) fails { Error } {
     if first > w.outputs || count > w.outputs - first { fail .RowRange }
     if x.len() != w.inputs { fail .InputLength }
     if out.len() != count { fail .OutputLength }
     let mode = if kernel == .Default { w.kernel } else { kernel }
     if mode == .Ggml {
-        ggml_rows(w, x, first, mut out)
+        ggml_rows(w, x, first, mut out, batched || w.columns > 1)
         return
     }
     for j in 0..count {
@@ -93,6 +101,12 @@ impl forward.Mat for Matrix {
     fn rows(w: Matrix, x: [f32], first: u64, mut out: [f32]) {
         let result = try w.rows(x, first, out.len(), mut out)
         assert result.is_ok()
+    }
+    /// ggml takes routed tokens one at a time, except in its kernel for eight or more over
+    /// blocks of 256 weights.
+    fn routed(w: Matrix, x: [f32], first: u64, mut out: [f32], tokens: u64) {
+        let one = tokens < 8 || w.kind == 0 || w.kind == 1 || w.kind == 30 || w.kind == 20
+        forward.Mat.rows(w.over(if one { 1 } else { tokens }), x, first, mut out)
     }
 }
 

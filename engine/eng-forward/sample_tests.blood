@@ -139,3 +139,83 @@ test "sample only returns tokens the filters kept" {
     for _ in 0..2000 { flat[sample(three(), [], s, mut rng).to_u64()] += 1 }
     assert flat[0] == 0 && flat[1] > 900 && flat[1] < 1100
 }
+
+/// Full-sort reference for seeded equivalence, including draw count.
+priv fn sorted_draw(logits: [f32], history: [u32], s: Sampling, mut rng: std.rand.Rng) -> u32 {
+    let l = logits.to_vec()
+    penalize(mut l, history, s.repeat_penalty, s.repeat_last_n)
+    let c = candidates(l)
+    top_k(mut c, s.top_k)
+    top_p(mut c, s.top_p)
+    min_p(mut c, s.min_p)
+    if s.temperature <= 0.0 { return c[0].token }
+    c[pick(probabilities(c, s.temperature), rng.unit_f32())].token
+}
+
+test "selection matches a full sort for seeded draws, ties, penalties and masked tokens" {
+    let gen = std.rand.seeded(123)
+    let history = [0u32, 2, 1, 2, 4, 8, 500]
+    for seed in 0..32 {
+        let a = std.rand.seeded(seed)
+        let b = std.rand.seeded(seed)
+        for n in [1u64, 2, 9, 40, 41, 137, 513] {
+            let l = Vec.filled(n, std.f32.NEG_INFINITY)
+            for i in 0..n {
+                if seed % 5 == 0 && i % 3 == 0 { continue }
+                l[i] = if seed % 2 == 0 { (gen.unit_f32() * 8.0).floor() } else { gen.unit_f32() * 144.0 - 72.0 }
+            }
+            for k in [0u64, 1, 4, 40, n - 1, n, n + 1] {
+                for p in [0.5f32, 0.95, 1.0] {
+                    let s = Sampling { temperature: if seed % 7 == 0 { 0.0 } else { 0.2 + gen.unit_f32() * 1.7 },
+                        top_k: k, top_p: p, min_p: if seed % 3 == 0 { 0.05 } else { 0.0 },
+                        repeat_penalty: if seed % 4 == 0 { 1.0 } else { 1.1 }, repeat_last_n: 6 }
+                    assert sample(l, history, s, mut a) == sorted_draw(l, history, s, mut b)
+                }
+            }
+        }
+        assert a.unit_f32() == b.unit_f32()
+    }
+    let masked = Vec.filled(1024, std.f32.NEG_INFINITY)
+    masked[27] = 1.0
+    masked[87] = 1.0
+    assert tokens(best(masked, 4)) == [27, 87, 0, 1]
+    assert tokens(best(masked, 4)) != [87, 27, 0, 1]
+}
+
+test "without a k limit the shortcut gives the full sort's tokens, or says it cannot tell" {
+    // Halfway between two f32 values, so the order of the sum decides.
+    assert settled(1.0 / (0.5 + 1.0 / 33554432.0), 248320).is_none()
+    assert settled(3.0, 248320) == .Some((1.0f64 / 3.0).to_f32())
+    let dead = Vec.filled(1024, std.f32.NEG_INFINITY)
+    assert leading(dead, 1.0, 0.9, false).is_none()
+    let gen = std.rand.seeded(77)
+    let short: u64 = 0
+    let long: u64 = 0
+    for seed in 0..60 {
+        // From a peaked row to a nearly flat one, with ties in every third.
+        let n: u64 = [600u64, 3000, 9000][seed % 3]
+        let width = [40.0f32, 12.0, 4.0, 0.5][seed % 4]
+        let l: Vec<f32> = []
+        for _ in 0..n {
+            let x = gen.unit_f32() * width
+            l.push(if seed % 3 == 0 { (x * 4.0).floor() / 4.0 } else { x })
+        }
+        for p in [0.05f32, 0.5, 0.95, 1.0] {
+            let s = Sampling { temperature: 0.3 + gen.unit_f32() * 1.7, top_k: if seed % 2 == 0 { 0 } else { n }, top_p: p,
+                min_p: if seed % 5 == 0 { 0.1 } else { 0.0 }, repeat_penalty: 1.0, repeat_last_n: 0 }
+            let a = std.rand.seeded(seed)
+            let b = std.rand.seeded(seed)
+            assert sample(l, [], s, mut a) == sorted_draw(l, [], s, mut b)
+            assert a.unit_f32() == b.unit_f32()
+            if p < 1.0 {
+                let whole = candidates(l)
+                top_p(mut whole, p)
+                match leading(l, 1.0, p, false) {
+                    .Some(run) => { short += 1; assert tokens(run) == tokens(whole) },
+                    .None => { long += 1 },
+                }
+            }
+        }
+    }
+    assert short > 40 && long > 10
+}

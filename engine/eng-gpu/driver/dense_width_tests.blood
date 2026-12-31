@@ -1,0 +1,181 @@
+namespace eng_gpu
+
+test "dense widths guard single Q3 and wide tiles" {
+    assert supports_fast_rows(11,5120,1) && !supports_fast_rows(11,5121,1)
+    assert gg_shape(11,17408,5120,1,false,2)
+    assert !gg_shape(11,17408,5120,1,false,1)
+    assert !gg_shape(11,17408,5120,1,true,2)
+    for n in [2u64,8] {
+        assert !gg_shape(11,17408,5120,n,false,2)
+        assert !supports_fast_rows(11,5120,n)
+    }
+    let g = Upstream { wide12: 1, wide_tail12: 2, wide13: 3, wide_tail13: 4, wide23: 5 }
+    for kind in [12u64,13,23] {
+        assert gg_wide_kernel(g,kind,10240,5120,512,0) != 0
+        assert (gg_wide_kernel(g,kind,17408,5120,512,0) == 0) == (kind == 13)
+        assert gg_wide_kernel(g,kind,1024,5120,512,0) == 0
+        assert gg_wide_kernel(g,kind,833,5120,512,0) == 0
+        assert gg_wide_kernel(g,kind,5120,17408,240,0) != 0
+        assert gg_wide_kernel(g,kind,5120,17408,208,0) != 0
+        assert gg_wide_kernel(g,kind,5120,17408,64,0) == 0
+        assert gg_wide_kernel(g,kind,5120,17408,128,0) == 0
+        assert gg_wide_kernel(g,kind,5120,17408,512,82) == 0
+        assert gg_wide_kernel(Upstream {},kind,5120,17408,512,0) == 0
+        assert gg_wide_kernel(g,kind,5120,256,512,0) == 0
+    }
+    assert gg_wide_kernel(g,12,5121,8192,512,0) == 2
+    assert gg_wide_kernel(g,13,5121,8192,512,0) == 4
+    assert gg_wide_kernel(g,23,5121,8192,512,0) == 0
+}
+
+test "dense widths Q3 vector and short batches" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(96*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(40*1024*1024)?
+        let x = s.alloc_f32(5120*8)?
+        let out = s.alloc_f32(17408*8+2)?
+        let ids = s.alloc_u32(1)?
+        s.upload_u32(ids.offset(),[0u32])?
+        for (rows,k) in [(128u64,768u64),(129,1792),(17408,5120)] {
+            let m = gg_fixture(mut s,w.slice(2,w.len()-2)?,11,rows,k)?
+            assert (try s.fast_rows(m,x,out,1,.Some(ids))) is .Err(_)
+            s.upload(x.offset(),gg_inputs(x.len()))?
+            for n in [1u64,2,8] {
+                let y = out.slice(1,n*rows)?
+                s.project_matrix(m,x,y,n)?
+                let expected = s.download(y.offset(),n*rows)?
+                s.upload(out.offset(),Vec.filled(n*rows+2,-125.5f32))?
+                let before = s.stats().launches
+                s.fast_rows(m,x,y,n)?
+                if n == 1 { assert s.stats().launches == before + 2 }
+                let got = s.download(out.offset(),n*rows+2)?
+                assert got[0] == -125.5 && got[n*rows+1] == -125.5
+                let delta = gg_delta(expected,got[1..n*rows+1])
+                assert delta < 0.0001
+                if n != 1 {
+                    for i in 0..n*rows { assert expected[i].to_bits() == got[1+i].to_bits() }
+                }
+                std.sys.Stdio.eprintln("dense Q3 rows=$rows k=$k n=$n max_abs=$delta")
+            }
+            if k != 5120 { continue }
+            let seed = 411u64
+            let ordinary: Vec<f32> = Vec.with_capacity(k)
+            for _ in 0..k { ordinary.push((gg_random(mut seed)%200001).to_f32()/100000.0f32-1.0f32) }
+            s.upload(x.offset(),ordinary)?
+            s.project_matrix(m,x,out,1)?
+            let ref = s.download(out.offset(),rows)?
+            s.fast_rows(m,x,out,1)?
+            let got = s.download(out.offset(),rows)?
+            let peak = 0.0f32
+            for v in ref { peak = std.f32.max(peak,v.abs()) }
+            let delta = gg_delta(ref,got)
+            std.sys.Stdio.eprintln("dense Q3 ordinary max_abs=$delta max_abs_over_peak=${delta/peak}")
+            assert delta > 0.0 && delta < 0.02*peak
+        }
+    }
+}
+
+test "dense widths 128 columns match 64 on full rows and tails" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(192*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(64*1024*1024)?
+        let x = s.alloc_f32(17408*512)?
+        let buffer = s.alloc_f32(512*17408+2)?
+        let seed = 111u64
+        let input: Vec<f32> = Vec.with_capacity(x.len())
+        for _ in 0..x.len() { input.push((gg_random(mut seed)%200001).to_f32()/100000.0f32-1.0f32) }
+        s.upload(x.offset(),input)?
+        for kind in [23u64,13,12] {
+            for (rows,k) in [(17408u64,5120u64),(5120,17408),(10240,5120),(5120,5120),(5121,5120)] {
+                if rows == 5121 && kind == 23 { continue }
+                if rows == 17408 && kind == 13 { continue }
+                let m = gg_fixture(mut s,w,kind,rows,k)?
+                let n = rows*512
+                let y = buffer.slice(1,n)?
+                let fence = -1197.25f32
+                s.upload(buffer.offset(),[fence])?
+                s.upload(buffer.offset()+(n+1)*4,[fence])?
+                s.fast_rows(m,x,y,512,.None,1,1,false)?
+                let g = s.owner.gg.clone()
+                if gg_wide_kernel(g,kind,rows,k,fast_piece(k,512),0) == 0 {
+                    std.test.skip("device did not opt into 57,856 bytes of shared memory")
+                    return
+                }
+                let narrow = g.clone()
+                narrow.wide12 = 0
+                narrow.wide_tail12 = 0
+                narrow.wide13 = 0
+                narrow.wide_tail13 = 0
+                narrow.wide23 = 0
+                s.owner.gg = narrow.clone()
+                s.fast_rows(m,x,y,512,.None,1,1,false)?
+                let expected = s.download(y.offset(),n)?
+                s.owner.gg = g.clone()
+                s.upload(y.offset(),Vec.filled(n,fence))?
+                s.fast_rows(m,x,y,512,.None,1,1,false)?
+                let got = s.download(y.offset(),n)?
+                assert s.download(buffer.offset(),1)?[0] == fence
+                assert s.download(buffer.offset()+(n+1)*4,1)?[0] == fence
+                let changed = 0u64
+                for i in 0..n {
+                    assert got[i].is_finite()
+                    if got[i].to_bits() != expected[i].to_bits() { changed += 1 }
+                }
+                std.sys.Stdio.eprintln("dense parity type=$kind rows=$rows k=$k changed=$changed of $n")
+                assert changed == 0
+                s.owner.gg = g
+            }
+        }
+    }
+}
+
+test "dense widths Q5 vector against routed and exact" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(96*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(64*1024*1024)?
+        let x = s.alloc_f32(17408)?
+        let out = s.alloc_f32(17410)?
+        let ids = s.alloc_u32(1)?
+        s.upload_u32(ids.offset(),[0u32])?
+        for (rows,k) in [(128u64,768u64),(129,1792),(17408,5120),(5120,17408),(10240,5120),(5120,5120),(1024,5120)] {
+            let m = gg_fixture(mut s,w,13,rows,k)?
+            let y = out.slice(1,rows)?
+            assert gg_shape(13,rows,k,1,false,0) && !gg_shape(13,rows,k,1,true,0)
+            s.upload(x.offset(),gg_inputs(x.len()))?
+            s.project_matrix(m,x,y,1)?
+            let expected = s.download(y.offset(),rows)?
+            s.upload(out.offset(),Vec.filled(rows+2,-77.0f32))?
+            s.fast_rows(m,x,y,1)?
+            let got = s.download(out.offset(),rows+2)?
+            assert got[0] == -77.0 && got[rows+1] == -77.0
+            let delta = gg_delta(expected,got[1..rows+1])
+            s.fast_rows(m,x,y,1,.Some(ids))?
+            let prior = gg_delta(expected,s.download(y.offset(),rows)?)
+            std.sys.Stdio.eprintln("dense Q5 rows=$rows k=$k max_abs=$delta previous=$prior")
+            assert delta < 0.0001 && prior < 0.0001
+            if rows < 1024 { continue }
+            let seed = 477u64
+            let ordinary: Vec<f32> = Vec.with_capacity(k)
+            for _ in 0..k { ordinary.push((gg_random(mut seed)%200001).to_f32()/100000.0f32-1.0f32) }
+            s.upload(x.offset(),ordinary)?
+            s.project_matrix(m,x,y,1)?
+            let ref = s.download(y.offset(),rows)?
+            s.fast_rows(m,x,y,1)?
+            let single = s.download(y.offset(),rows)?
+            s.fast_rows(m,x,y,1,.Some(ids))?
+            let old = s.download(y.offset(),rows)?
+            let peak = 0.0f32
+            for v in ref { peak = std.f32.max(peak,v.abs()) }
+            let error = gg_delta(ref,single)
+            let base = gg_delta(ref,old)
+            std.sys.Stdio.eprintln("dense Q5 ordinary rows=$rows k=$k peak=$peak max_abs=$error previous=$base new_vs_previous=${gg_delta(old,single)}")
+            assert error > 0.0 && error < 0.02*peak && gg_delta(old,single) < 0.0001*peak
+        }
+    }
+}

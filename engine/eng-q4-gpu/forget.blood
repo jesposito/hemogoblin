@@ -1,0 +1,25 @@
+namespace q4_gpu
+
+/// Ends the conversation in `st` and queues zeroes over everything on the card that was computed
+/// from it: keys, values, recurrent state, residuals, logits and token ids. Weights
+/// and the experts held in pools stay.
+/// The bytes are gone once `s.wipe_transfers()` has returned after this. If either call fails,
+/// some may remain: close the session, which frees all of it.
+/// `l` is the loop the conversation used. The caller wipes its own marks and snapshots. A `Draft`
+/// has buffers of its own, which this does not reach.
+pub fn Model.forget(g: Model, mut s: eng_gpu.Session, mut st: State, l: Option<Loop>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    // The host's part first: it cannot fail, so the conversation is over whatever happens next.
+    std.mem.volatile_zero_slice(mut st.live)
+    st.live.clear()
+    st.pending = 0
+    st.routes.wipe()
+    st.attention.wipe()
+    st.recurrent.wipe(mut s)?
+    st.indexed.wipe(mut s)?
+    st.ple.wipe(mut s)?
+    if g.ple is .Some(p) { p.work.wipe(mut s)? }
+    g.work.wipe(mut s)?
+    for p in [g.x, g.mixed, g.inject, g.branch, g.scores] { s.wipe(p)? }
+    s.wipe(g.ids)?
+    if l is .Some(add) { for p in [add.anchor, add.prev, add.cat, add.mid, add.delta] { s.wipe(p)? } }
+}

@@ -1,0 +1,58 @@
+// Single-precision tanh, ported from FreeBSD (https://github.com/freebsd/freebsd-src, commit
+// 59b19ff14a36bb975819fff8c7bd8648a9b29537: lib/msun/src/s_tanhf.c and lib/msun/src/s_expm1f.c).
+//
+// Conversion to float by Ian Lance Taylor, Cygnus Support, ian@cygnus.com.
+// ====================================================
+// Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+//
+// Developed at SunPro, a Sun Microsystems, Inc. business.
+// Permission to use, copy, modify, and distribute this
+// software is freely granted, provided that this notice
+// is preserved.
+// ====================================================
+namespace forward
+
+/// `tanh(x)` with the bits of the C library's `tanhf` (glibc 2.39 on x86-64), which are not the
+/// correctly rounded ones.
+pub fn tanh_c(x: f32) -> f32 {
+    let a = x.abs()
+    if x.is_nan() || a < std.f32.from_bits(0x24000000) { return x }
+    let z = if a >= 22.0 { 1.0f32 } else if a >= 1.0 { 1.0f32 - 2.0f32 / (expm1(2.0f32 * a) + 2.0f32) } else {
+        let t = expm1(-2.0f32 * a)
+        -t / (t + 2.0f32)
+    }
+    if x < 0.0 { -z } else { z }
+}
+
+/// `exp(x) - 1` for `-2 < x < 44`. Changed from the original: no overflow or underflow cases.
+priv fn expm1(x: f32) -> f32 {
+    let hx = x.to_bits() & 0x7fffffff
+    if hx < 0x33000000 { return x }
+    let k: i32 = 0
+    let c: f32 = 0.0
+    let r = x
+    if hx > 0x3eb17218 {
+        k = if hx < 0x3f851592 { if x > 0.0 { 1 } else { -1 } } else {
+            (std.f32.from_bits(0x3fb8aa3b) * x + (if x > 0.0 { 0.5f32 } else { -0.5f32 })).to_i32()
+        }
+        let hi = x - k.to_f32() * std.f32.from_bits(0x3f317180)
+        let lo = k.to_f32() * std.f32.from_bits(0x3717f7d1)
+        r = hi - lo
+        c = (hi - r) - lo
+    }
+    let half = 0.5f32 * r
+    let hxs = r * half
+    let r1 = 1.0f32 + hxs * (std.f32.from_bits(0xbd088889) + hxs * (std.f32.from_bits(0x3ad00d01) +
+        hxs * (std.f32.from_bits(0xb8a670cd) + hxs * (std.f32.from_bits(0x36867e54) + hxs * std.f32.from_bits(0xb457edbb)))))
+    let t = 3.0f32 - r1 * half
+    let e = hxs * ((r1 - t) / (6.0f32 - r * t))
+    if k == 0 { return r - (r * e - hxs) }
+    e = r * (e - c) - c
+    e -= hxs
+    if k == -1 { return 0.5f32 * (r - e) - 0.5f32 }
+    if k == 1 { return if r < -0.25 { -2.0f32 * (e - (r + 0.5f32)) } else { 1.0f32 + 2.0f32 * (r - e) } }
+    let power = std.f32.from_bits((127 + k).to_u32() << 23)
+    if k <= -2 || k > 56 { return (1.0f32 - (e - r)) * power - 1.0f32 }
+    let tiny = std.f32.from_bits((127 - k).to_u32() << 23)
+    if k < 23 { ((1.0f32 - tiny) - (e - r)) * power } else { (r - (e + tiny) + 1.0f32) * power }
+}

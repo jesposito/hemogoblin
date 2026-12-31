@@ -1,0 +1,50 @@
+namespace q4_attn_gpu
+
+/// Only the warmed, paired dense F32 path has position-independent launches.
+/// All layers of this single sequence must have consumed the same prefix.
+pub fn Cache.can_replay(cache: Cache, pos: u64) -> bool {
+    if cache.half || cache.indexer.is_some() || cache.dense.is_none() ||
+        !dense_shape(cache.config) || cache.lens.len() != cache.slots ||
+        pos < 511 || pos >= cache.capacity ||
+        !dense_fits(cache.config, cache.probs.len(), pos + 1, 1) { return false }
+    for n in cache.lens { if n != pos { return false } }
+    true
+}
+
+/// Record a single paired step without advancing the host cache. The caller
+/// uploads the validated zero-based position before each graph launch.
+pub fn Cache.record_dense(cache: Cache, mut s: eng_gpu.Session, slot: u64, w: Weights,
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, cursor: eng_gpu.DevicePtr<u32>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = cache.config
+    if !cache.can_replay(cache.len(slot, 0)?) || w.indexer.is_some() ||
+        cursor.len() != 1 || !s.owns(cursor) || x.len() < c.embed || out.len() < c.embed {
+        fail fault("invalid dense replay input")
+    }
+    check_weights(w, c)?
+    let .Some(g) = cache.dense else { fail fault("dense attention is cold") }
+    let h = c.heads
+    let b = c.kv_heads
+    let span = cache.capacity * b * 256
+    let keys = cache.k.slice(slot * span, span)?
+    let values = cache.v.slice(slot * span, span)?
+    let v = cache.attended.slice(0, b * 256)?
+    projected(mut s, cache, x, [Target { m: w.q, y: cache.q_full },
+        Target { m: w.k, y: cache.k_raw }, Target { m: w.v, y: v }], 1, true)?
+    let limit = dense_parts(cache.probs.len(), h, cache.capacity)
+    s.dispatch(cache.step_store, [cache.q_full.arg(), cache.k_raw.arg(), v.arg(),
+        w.q_norm.arg(), w.k_norm.arg(), cache.q.arg(), keys.arg(), values.arg(),
+        cursor.arg(), word(cache.capacity), word(h), word(b), word(c.rope_dim), real(c.norm_eps),
+        real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32()))], (h + b) * 128)?
+    s.dispatch(g.step_pair, [cache.q.arg(), keys.arg(), values.arg(), cache.probs.arg(),
+        word(h), word(b), cursor.arg(), word(cache.capacity), word(limit)], (h / 2) * limit * 128)?
+    s.dispatch(g.step_join, [cache.probs.arg(), cache.q_full.arg(), cache.attended.arg(),
+        word(h), cursor.arg(), word(cache.capacity), word(limit)], h * 128)?
+    projected(mut s, cache, cache.attended, [Target { m: w.output, y: out }], 1, true)?
+}
+
+/// Publish one completed graph step across all slots after readback succeeds.
+pub fn Cache.commit_replay(mut cache: Cache, pos: u64) fails { eng_gpu.Error } {
+    if !cache.can_replay(pos) { fail fault("stale replay position") }
+    for i in 0..cache.slots { cache.lens[i] = pos + 1 }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Two replays of a hemo-trace 1 file. Usage: tiers.py <trace>
+"""Two replays of a hemo-trace 1 file. Usage: tiers.py <trace> [--chat]
 
 1. A pinned host tier of capped size in front of the page cache: of the experts the card's
    small pools have to fetch, how many are already in pinned memory.
@@ -11,9 +11,10 @@ import sys
 from collections import OrderedDict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from predict import hottest, prompts_of, read
+from predict import hottest, load
 
-PAIR = 2_284_000  # bytes of one expert's up and down matrices
+PAIR = 2_250_000  # bytes of one expert on the host, the average fetch measured on the card run
+SLOT = 2_703_360  # bytes of one pool slot on the card (sized for the widest block)
 REFILL = 7.5e9  # measured bytes per second, host to card
 
 
@@ -73,7 +74,7 @@ def turn_misses(prompts, slots, tokens):
 
 
 def main(path):
-    prompts = prompts_of(read(path))
+    prompts = load(path, '--chat' in sys.argv)
     blocks = sorted(prompts[0][0])
     used = len({(b, e) for p in prompts for tok in p for b in blocks for e in tok[b]})
     print(f"{len(prompts)} prompts, {sum(len(p) for p in prompts)} tokens, {used} distinct experts "
@@ -86,10 +87,18 @@ def main(path):
         _, warm = host_tier(prompts, 16, gb * 10**9, True)
         print(f"   {gb:2d} GB  {gb * 10**9 // PAIR:6d}  {100 * cold / f:15.1f}%  {100 * warm / f:10.1f}%"
               f"   ({f / 2 / sum(len(p) for p in prompts) * 2:.0f} fetches a token)")
+    print("\n1b. The same tier cut into uniform slots of the card's slot size (%d bytes, the widest pair)," % SLOT)
+    print("    hits from an empty start, for card pools of 16, 64 and 224 slots a block (fetches a token in brackets):")
+    for gb in (4, 8, 12, 16, 24):
+        cells = []
+        for card in (16, 64, 224):
+            f, hit = host_tier(prompts, card, gb * 10**9 // SLOT * PAIR, False)
+            cells.append(f"{100 * hit / f:5.1f}% ({f / sum(len(p) for p in prompts):5.1f})")
+        print(f"   {gb:2d} GB  {gb * 10**9 // SLOT:6d} slots  " + "  ".join(cells))
     print("\n2. Borrowing card space for a voice turn (pools start empty; 16 slots are the voice model's own):")
     print("   slots  borrowed   refill   misses in the first 20 / 50 / 100 tokens (of picks)   MB fetched")
     for slots in (16, 64, 128, 224):
-        borrowed = (slots - 16) * len(blocks) * PAIR
+        borrowed = (slots - 16) * len(blocks) * SLOT
         cells, mb = [], []
         for n in (20, 50, 100):
             m, picks = turn_misses(prompts, slots, n)

@@ -32,10 +32,11 @@ priv struct Guards { floats: Vec<eng_gpu.DevicePtr<f32>>, words: Vec<eng_gpu.Dev
 
 /// `n` floats, all NaN, between two NaN guards.
 priv fn guarded(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let storage = s.alloc_f32(n + 2)?
-    s.upload(storage.offset(), Vec.filled(n + 2, std.f32.NAN))?
+    // Four floats in front keep the buffer 16-byte aligned, as the constructors' buffers are.
+    let storage = s.alloc_f32(n + 5)?
+    s.upload(storage.offset(), Vec.filled(n + 5, std.f32.NAN))?
     g.floats.push(storage)
-    storage.slice(1, n)?
+    storage.slice(4, n)?
 }
 
 priv fn guarded_words(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
@@ -48,7 +49,7 @@ priv fn guarded_words(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.
 /// Every guard still holds what `guarded` put there.
 priv fn intact(mut s: eng_gpu.Session, g: Guards) -> bool needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     for p in g.floats {
-        if !s.download(p.offset(), 1)?[0].is_nan() || !s.download(p.offset() + (p.len() - 1) * 4, 1)?[0].is_nan() { return false }
+        if !s.download(p.offset() + 12, 1)?[0].is_nan() || !s.download(p.offset() + (p.len() - 1) * 4, 1)?[0].is_nan() { return false }
     }
     for p in g.words {
         if s.download_u32(p.offset(), 1)?[0] != NAN_BITS || s.download_u32(p.offset() + (p.len() - 1) * 4, 1)?[0] != NAN_BITS { return false }
@@ -71,9 +72,11 @@ priv fn work(mut s: eng_gpu.Session, mut g: Guards, c: Shape) -> Work needs { en
         rows: s.lookup(module, c"nmoe_rows")?,
         act: s.lookup(module, c"nmoe_act")?,
         mix: s.lookup(module, c"nmoe_mix")?,
+        cols: s.lookup(module, c"nmoe_cols")?,
         add: s.lookup(module, c"nmoe_add")?,
-        tmp: guarded(mut s, mut g, if c.fast { 2 * t * c.d } else { 1 })?,
-        parts: guarded(mut s, mut g, if c.fast { t * c.used * c.latent } else { 1 })?,
+        sigmoid: s.lookup(module, c"nmoe_sigmoid")?,
+        tmp: guarded(mut s, mut g, if c.fast || c.units { 2 * t * c.d } else { 1 })?,
+        parts: guarded(mut s, mut g, if c.fast || c.units { t * c.used * c.latent } else { 1 })?,
         probs: guarded(mut s, mut g, t * c.experts)?,
         z: guarded(mut s, mut g, t * c.latent)?,
         shared: guarded(mut s, mut g, t * c.shared_ff)?,
@@ -100,11 +103,85 @@ priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> 
     p
 }
 
+/// The same tokens with missing experts read from the file through a host tier that holds
+/// fewer than one round misses: ids and floats as before, and different floats when the down
+/// bank's offset is one expert off.
+priv fn tiered(mut s: eng_gpu.Session, w: Work, m: Moe, c: Shape, cfg: Config, root: str, b: u64, up: weights.Tensor, down: weights.Tensor,
+    sc: eng_gpu.DevicePtr<f32>, sh: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, ids: [u32], whole: [f32], size: u64)
+    needs { tier.Disk, std.tasks.Tasks, eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    let slot = tier.slot_bytes(c.ff * eng_gpu.row_bytes(up.elem_type.to_u64(), c.latent)?, c.latent * eng_gpu.row_bytes(down.elem_type.to_u64(), c.ff)?)
+    let memory = s.open_tier(2 * c.used * slot + 4096)?
+    assert memory.len() >= 2 * c.used * slot
+    let keys = (b + 1) * c.experts
+    let spent = Profile {}
+    let tokens = c.tokens
+    let down_stride = down.byte_len / c.experts
+    // Half of one token's experts, so a round takes several reads, then room for two tokens'.
+    for held in [std.num.max(1, c.used / 2), 2 * c.used] {
+        let small = pool(mut s, c, c.used, up.elem_type.to_u64(), down.elem_type.to_u64())?
+        let host = tier.HostTier.open("$root/tiny.gguf", memory.address(), held * slot, slot, keys) catch { tier.Error { message } => fail eng_gpu.Error { message } }
+        assert host.slots() == held
+        let from = Source { up: up.offset, down: down.offset, key: b * c.experts, memory }
+        spent = Profile {}
+        let got = moe_tiered(mut s, w, m, mut small, cfg, mut host, from, sc, sh, out, tokens, mut spent)?
+        assert got == ids && s.download(out.offset(), tokens * c.d)? == whole
+        assert spent.fetches == small.fetched() && host.reads + host.hits == spent.fetches && small.evicted() == small.fetched() - c.used
+        host.close()
+    }
+
+    let other = pool(mut s, c, c.used, up.elem_type.to_u64(), down.elem_type.to_u64())?
+    let wrong = tier.HostTier.open("$root/tiny.gguf", memory.address(), memory.len(), slot, keys) catch { tier.Error { message } => fail eng_gpu.Error { message } }
+    let shifted = Source { up: up.offset, down: down.offset - down_stride, key: b * c.experts, memory }
+    let _ = moe_tiered(mut s, w, m, mut other, cfg, mut wrong, shifted, sc, sh, out, tokens, mut spent)?
+    assert s.download(out.offset(), tokens * c.d)? != whole
+    wrong.close()
+
+    // One missing expert's range runs past the end of the file, so its read fails among good
+    // ones: the call fails, that expert is not in the pool, and the session still works.
+    let last: u32 = 0
+    for id in ids { last = std.num.max(last, id) }
+    let broken = tier.HostTier.open("$root/tiny.gguf", memory.address(), memory.len(), slot, keys) catch { tier.Error { message } => fail eng_gpu.Error { message } }
+    let past = Source { up: up.offset, down: size - last.to_u64() * down_stride, key: b * c.experts, memory }
+    let hurt = pool(mut s, c, c.used, up.elem_type.to_u64(), down.elem_type.to_u64())?
+    assert (try moe_tiered(mut s, w, m, mut hurt, cfg, mut broken, past, sc, sh, out, tokens, mut spent)).is_err()
+    assert hurt.slot(last.to_u64()).is_none()
+    s.sync()?
+    broken.close()
+    let mended = tier.HostTier.open("$root/tiny.gguf", memory.address(), memory.len(), slot, keys) catch { tier.Error { message } => fail eng_gpu.Error { message } }
+    let clean = pool(mut s, c, c.used, up.elem_type.to_u64(), down.elem_type.to_u64())?
+    let right = Source { up: up.offset, down: down.offset, key: b * c.experts, memory }
+    assert moe_tiered(mut s, w, m, mut clean, cfg, mut mended, right, sc, sh, out, tokens, mut spent)? == ids
+    assert s.download(out.offset(), tokens * c.d)? == whole
+    mended.close()
+    s.close_tier(memory)?
+}
+
 /// What the blocks showed: the largest gaps, and the small pools' counters added up.
-priv struct Seen { cpu: f32, taps: f32, routed: u64, fetched: u64, evicted: u64, times: Vec<u64> }
+/// How far one matrix's outputs for a batch are from its outputs a token at a time, relative to
+/// the largest output. The driver may sum the two in a different order.
+priv fn orders(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, tokens: u64) -> f32
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let y = s.alloc_f32(tokens * m.rows)?
+    s.project_matrix(m, x, y, tokens)?
+    let batch = s.download(y.offset(), tokens * m.rows)?
+    for t in 0..tokens { s.project_matrix(m, x.slice(t * m.k, m.k)?, y.slice(t * m.rows, m.rows)?, 1)? }
+    let top: f32 = 0.0
+    for v in batch { top = std.f32.max(top, v.abs()) }
+    worst(batch, s.download(y.offset(), tokens * m.rows)?) / top
+}
+
+priv struct Seen { cpu: f32, taps: f32, routed: u64, fetched: u64, evicted: u64, times: Vec<u64>, runs: u64 = 0, visits: u64 = 0, int8: f32 = -1.0 }
+
+/// How many bytes of the working buffers are not zero.
+priv fn left(mut s: eng_gpu.Session, w: Work) -> u64 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n: u64 = 0
+    for p in [w.tmp, w.parts, w.probs, w.z, w.shared, w.h, w.sum, w.weights] { for b in s.download_bytes(p.offset(), p.len() * 4)? { if b != 0 { n += 1 } } }
+    for p in [w.slots, w.ids] { for b in s.download_bytes(p.offset(), p.len() * 4)? { if b != 0 { n += 1 } } }
+    n
+}
 
 priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, used: u64, most: u64, pools: [u64], bench: bool, mut seen: Seen)
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, std.sys.IoError } {
+    needs { load.Memory, tier.Disk, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, std.sys.IoError } {
     let dir = "$root/taps/blk.$b"
     let x_sc = tap(dir, "x_sc")?
     let x_sh = tap(dir, "x_sh")?
@@ -170,7 +247,6 @@ priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, u
         let old = s.download(out.offset(), d)?
         for t in timed(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out)? { seen.times.push(t) }
         seen.cpu = worst(old, s.download(out.offset(), d)?)
-        for t in probed(mut s, w, full)? { seen.times.push(t) }
         // The int8 rows on the same experts, and how far their output is from the exact one.
         let exact = s.download(out.offset(), d)?
         let quick = Work.new(mut s, Shape { d: c.d, experts: c.experts, used: c.used, latent: c.latent, ff: c.ff, shared_ff: c.shared_ff, tokens: c.tokens, fast: true })?
@@ -182,6 +258,21 @@ priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, u
         seen.routed = (top * 1.0e6f32).to_u64()
         return
     }
+    // The gap between the last expert taken and the first left out, over the tokens.
+    let scores = s.download(w.probs.offset(), tokens * c.experts)?
+    let margin: f32 = 1.0e30
+    for t in 0..tokens {
+        let last: f32 = 1.0e30
+        let next: f32 = -1.0e30
+        for e in 0..c.experts {
+            let v = scores[t * c.experts + e] + bias[e]
+            let taken = false
+            for i in 0..used { if r[t * used + i].to_u64() == e { taken = true } }
+            if taken { last = std.f32.min(last, v) } else { next = std.f32.max(next, v) }
+        }
+        margin = std.f32.min(margin, last - next)
+    }
+    std.sys.Stdio.eprintln("GPU nanomoe batch against single sums, block $b, relative: router ${orders(mut s, m.router, sc, tokens)?}, latent_down ${orders(mut s, m.latent_down, sc, tokens)?}, shared_up ${orders(mut s, m.shared_up, sh, tokens)?}, latent_up ${orders(mut s, m.latent_up, w.z, tokens)?}, shared_down ${orders(mut s, m.shared_down, w.shared, tokens)?}; closest routing margin $margin")
     seen.cpu = std.f32.max(seen.cpu, worst(whole, cpu))
     seen.taps = std.f32.max(seen.taps, worst(whole, want))
     assert full.fetched() > 0 && full.routed == tokens * used
@@ -202,20 +293,67 @@ priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, u
         assert s.download(out.offset(), d)? == whole[t * d..(t + 1) * d]
     }
 
+    // A wipe leaves no working byte behind, keeps the pool, and the same tokens give the same floats.
+    let _ = moe(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out, tokens)?
+    let held = left(mut s, w)?
+    let kept = full.fetched()
+    w.wipe(mut s)?
+    s.sync()?
+    assert held > 0 && left(mut s, w)? == 0
+    assert moe(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out, tokens)? == r
+    assert s.download(out.offset(), tokens * d)? == whole
+    if full.evicted() == 0 { assert full.fetched() == kept }
+    std.sys.Stdio.eprintln("GPU nanomoe wipe, block $b: $held bytes were not zero before, none after; the same tokens give the same floats")
+
     // Pools too small for the batch, down to one token's worth: experts are fetched and pushed
-    // out between tokens of one call, and every float is the one the full pool gave.
+    // out inside one call, and every float is the one the full pool gave, whether the call is
+    // cut by expert or into runs of tokens.
+    let by_run = c
+    by_run.by_expert = false
+    let runs = work(mut s, mut g, by_run)?
     for slots in pools {
         let small = pool(mut s, c, slots, up_kind, down_kind)?
+        let old = pool(mut s, c, slots, up_kind, down_kind)?
         for pass in 0u64..2u64 {
-            let again = moe(mut s, w, m, mut small, cfg, up_bytes, down_bytes, sc, sh, out, tokens)?
+            let resident: Vec<bool> = []
+            for e in 0..c.experts { resident.push(small.slot(e).is_some()) }
+            let (held, absent) = visits(r, resident)
+            let before = small.fetched()
+            // The second pass fetches a round's missing experts as one batch.
+            let again = moe(mut s, w, m, mut small, cfg, up_bytes, down_bytes, sc, sh, out, tokens, 2 * pass)?
             assert again == r && s.download(out.offset(), tokens * d)? == whole
-            let _ = pass
+            // By expert, each one that was not there is copied once and no other is.
+            if parted(c, small) && held.len() + absent.len() > slots {
+                assert small.fetched() - before == absent.len()
+                seen.visits += 1
+            }
+            let again = moe(mut s, runs, m, mut old, cfg, up_bytes, down_bytes, sc, sh, out, tokens, 2 * pass)?
+            assert again == r && s.download(out.offset(), tokens * d)? == whole
         }
         assert small.fetched() > slots && small.evicted() == small.fetched() - slots
+        assert small.routed == 2 * tokens * used && old.routed == small.routed && small.fetched() <= old.fetched()
         seen.routed += small.routed
         seen.fetched += small.fetched()
         seen.evicted += small.evicted()
+        seen.runs += old.fetched()
     }
+    // The int8 rows, both ways of cutting: the same experts and the same rounded inputs.
+    if used == 10 {
+        let fast = c
+        fast.fast = true
+        let fast_runs = fast
+        fast_runs.by_expert = false
+        let visiting = work(mut s, mut g, fast)?
+        let running = work(mut s, mut g, fast_runs)?
+        let small = pool(mut s, c, used, up_kind, down_kind)?
+        assert parted(fast, small)
+        assert moe(mut s, visiting, m, mut small, cfg, up_bytes, down_bytes, sc, sh, out, tokens)? == r
+        let visited = s.download(out.offset(), tokens * d)?
+        assert moe(mut s, running, m, mut small, cfg, up_bytes, down_bytes, sc, sh, out, tokens)? == r
+        seen.int8 = worst(visited, s.download(out.offset(), tokens * d)?)
+        assert worst(visited, whole) > 0.0
+    }
+    tiered(mut s, w, m, c, cfg, root, b, up, bank, sc, sh, out, r, whole, model.bytes().len())?
     // A pool smaller than one token's experts is refused.
     assert (try pool(mut s, c, used - 1, up_kind, down_kind)).is_err()
     // Negative control: the wrong scale is a different answer.
@@ -230,7 +368,7 @@ priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, u
 /// and then a whole `moe` call as the engine makes it.
 priv fn timed(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.ExpertPool, cfg: Config, up: [u8], down: [u8],
     sc: eng_gpu.DevicePtr<f32>, sh: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>) -> Vec<u64>
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    needs { load.Memory, tier.Disk, std.tasks.Tasks, eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let runs: u64 = 200
     let spent: Vec<u64> = [0, 0, 0, 0, 0, 0]
     let _ = moe(mut s, w, m, mut pool, cfg, up, down, sc, sh, out, 1)?
@@ -266,38 +404,78 @@ priv fn timed(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.ExpertP
     spent
 }
 
-/// The hidden and latent launches of one token with the kernels' timing probes: average
-/// nanoseconds for modes 1 (unit decode), 2 (bytes read, no decode), 3 (decode, no new weight
-/// bytes), 4 (nothing) and 5 (inputs not read), hidden first.
-priv fn probed(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool) -> Vec<u64> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let n = w.shape
-    let (up_stride, down_stride) = pool.strides()
-    let runs: u64 = 200
-    let out: Vec<u64> = []
-    for hidden in [true, false] {
-        for mode in 1u64..6u64 {
-            s.sync()?
-            let start = std.perf.now_ns()
-            for _ in 0..runs {
-                if hidden {
-                    s.dispatch(w.hidden, [pool.up.data.arg(), w.z.arg(), w.slots.arg(), w.h.arg(), value(n.latent), value(n.ff), value(n.used), value(1),
-                        value(1), value(pool.up.kind), value(up_stride), value(mode)], n.used * n.ff * 32)?
-                } else {
-                    s.dispatch(w.latent, [pool.down.data.arg(), w.h.arg(), w.slots.arg(), w.weights.arg(), w.sum.arg(), value(n.latent), value(n.ff),
-                        value(n.used), value(1), value(pool.down.kind), value(down_stride), value(mode)], n.latent * 128)?
-                }
-            }
-            s.sync()?
-            out.push((std.perf.now_ns() - start) / runs)
-        }
+/// `n` bytes of made-up weights of a packed kind: noise, with each 256-weight block's 16-bit
+/// scale set to 1/8 so that every value is finite.
+priv fn noise(kind: u64, n: u64, seed: u64) -> Vec<u8> {
+    let block: u64 = match kind { 16 => 66, 17 => 74, 18 => 98, 21 => 110, _ => 82 }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let x = seed
+    for i in 0..n {
+        x = (x * 1103515245 + 12345) % 2147483648
+        out.push(if i % block == 0 { 0u8 } else if i % block == 1 { 0x30u8 } else { ((x / 65536) % 256).to_u8() })
     }
     out
+}
+
+/// The latent sum of one token over two experts, by the hidden and latent launches alone.
+priv fn summed(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, z: [f32], slots: [u32]) -> Vec<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.upload(w.z.offset(), z)?
+    s.upload_u32(w.slots.offset(), slots)?
+    s.upload(w.weights.offset(), [0.75f32, 0.25])?
+    hidden(mut s, w, pool, 0, 1)?
+    latent(mut s, w, pool, 0, 1)?
+    s.download(w.sum.offset(), w.shape.latent)?
+}
+
+/// Every pair of bank formats the real file has (down, up): the input-reuse kernel against the
+/// driver's row sum on made-up experts at the real widths.
+priv fn formats() needs { eng_gpu.Driver, std.Unsafe, std.sys.Env, std.sys.Stdio } fails { eng_gpu.Error } {
+    if !enabled() { return }
+    let pairs: [(u64, u64)] = [(18, 18), (16, 17), (17, 22), (18, 22), (18, 21), (22, 18), (17, 18), (22, 21), (22, 22), (17, 21), (16, 21), (21, 21)]
+    let s = eng_gpu.new_session(192 * 1024 * 1024)?
+    let result = try each_format(mut s, pairs)
+    s.close()?
+    let widest = result?
+    std.sys.Stdio.eprintln("GPU nanomoe formats: ${pairs.len()} (down, up) pairs of bank formats at 768 and 4096 wide all ran on the input-reuse kernel; largest difference from the driver's row sum $widest of the largest value; a changed expert moved every pair")
+}
+
+priv fn each_format(mut s: eng_gpu.Session, pairs: [(u64, u64)]) -> f32 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = Shape { d: 64, experts: 4, used: 2, latent: 768, ff: 4096, shared_ff: 64, tokens: 1 }
+    let z: Vec<f32> = Vec.with_capacity(c.latent)
+    for i in 0..c.latent { z.push(((i * 37) % 101).to_f32() / 50.0 - 1.0) }
+    let widest: f32 = 0.0
+    for (down_kind, up_kind) in pairs {
+        let new = Work.new(mut s, c)?
+        let old = Work.new(mut s, Shape { d: 64, experts: 4, used: 2, latent: 768, ff: 4096, shared_ff: 64, tokens: 1, units: false })?
+        let p = pool(mut s, c, 2, up_kind, down_kind)?
+        assert reuses(c, p) && !reuses(old.shape, p)
+        let up_bytes = c.ff * eng_gpu.row_bytes(up_kind, c.latent)?
+        let down_bytes = c.latent * eng_gpu.row_bytes(down_kind, c.ff)?
+        for e in 0u64..2u64 { p.load(mut s, e, e, noise(up_kind, up_bytes, 11 + e), noise(down_kind, down_bytes, 23 + e))? }
+        let both = [0u32, 1]
+        let a = summed(mut s, new, p, z, both)?
+        let b = summed(mut s, old, p, z, both)?
+        let top: f32 = 0.0
+        for v in b { top = std.f32.max(top, v.abs()) }
+        assert top > 0.0 && top.is_finite()
+        let gap = worst(a, b) / top
+        assert gap <= 1.0e-4
+        widest = std.f32.max(widest, gap)
+        // A missing expert is left out, whatever the last launch wrote for it.
+        let lone = [0u32, eng_gpu.MISS]
+        let c1 = summed(mut s, new, p, z, lone)?
+        assert worst(c1, summed(mut s, old, p, z, lone)?) / top <= 1.0e-4 && worst(c1, b) / top > 1.0e-2
+        // Control: another expert in slot 1 moves the result far past that bar.
+        p.load(mut s, 1, 2, noise(up_kind, up_bytes, 31), noise(down_kind, down_bytes, 43))?
+        assert worst(summed(mut s, new, p, z, both)?, b) / top > 1.0e-2
+    }
+    widest
 }
 
 priv struct Case { root: str, first: u64, last: u64, used: u64, most: u64, pools: Vec<u64>, arena: u64, bench: bool = false }
 
 priv fn blocks(mut s: eng_gpu.Session, model: weights.Model, k: Case) -> Seen
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    needs { load.Memory, tier.Disk, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
     let seen = Seen { cpu: 0.0, taps: 0.0, routed: 0, fetched: 0, evicted: 0, times: [] }
     for b in k.first..k.last + 1 {
         block(mut s, model, k.root, b, k.used, k.most, k.pools, k.bench, mut seen) catch {
@@ -308,7 +486,7 @@ priv fn blocks(mut s: eng_gpu.Session, model: weights.Model, k: Case) -> Seen
     seen
 }
 
-priv fn oracle(k: Case) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+priv fn oracle(k: Case) needs { load.Memory, tier.Disk, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
     let root = k.root.clone()
     let model = weights.open("$root/tiny.gguf")?
@@ -321,21 +499,19 @@ priv fn oracle(k: Case) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.
     let seen = result?
     if k.bench {
         let t = seen.times.clone()
-        for (name, at) in [("driver dot", 0u64), ("unit decode", 6u64)] {
+        for (name, at) in [("driver dot", 0u64), ("input kept in registers", 6u64)] {
             std.sys.Stdio.eprintln("bench nanomoe real widths, $name, one token of one block, experts resident, us: route launches ${t[at] / 1000}, ids readback ${t[at + 1] / 1000}, hidden ${t[at + 2] / 1000}, latent ${t[at + 3] / 1000}, output ${t[at + 4] / 1000}; whole moe call ${t[at + 5] / 1000}")
         }
         std.sys.Stdio.eprintln("bench nanomoe: the two decodes differ by at most ${seen.cpu} on token 0")
-        std.sys.Stdio.eprintln("bench nanomoe real widths, int8 rows, one token of one block, experts resident, us: route launches ${t[22] / 1000}, ids readback ${t[23] / 1000}, hidden ${t[24] / 1000}, latent ${t[25] / 1000}, output ${t[26] / 1000}; whole moe call ${t[27] / 1000}; output differs from exact by at most ${seen.taps} where the largest exact value is ${seen.routed} millionths")
-        for (name, at) in [("hidden (IQ3_XXS, 40960 rows of 768)", 12u64), ("latent (IQ2_S, 768 rows of 10 x 4096)", 17u64)] {
-            std.sys.Stdio.eprintln("probe nanomoe $name, us, 200 launches back to back: unit decode ${t[at] / 1000}, bytes read but not decoded ${t[at + 1] / 1000}, decoded from one cached block ${t[at + 2] / 1000}, empty threads ${t[at + 3] / 1000}, inputs not read ${t[at + 4] / 1000}")
-        }
+        std.sys.Stdio.eprintln("bench nanomoe real widths, int8 rows, one token of one block, experts resident, us: route launches ${t[12] / 1000}, ids readback ${t[13] / 1000}, hidden ${t[14] / 1000}, latent ${t[15] / 1000}, output ${t[16] / 1000}; whole moe call ${t[17] / 1000}; output differs from exact by at most ${seen.taps} where the largest exact value is ${seen.routed} millionths")
         return
     }
-    std.sys.Stdio.eprintln("GPU nanomoe on $root, blocks ${k.first}..${k.last}, batch and steps: largest difference ${seen.cpu} from the CPU package, ${seen.taps} from the oracle; expert ids identical; with pools of ${k.pools} slots ${seen.fetched} of ${seen.routed} routed experts were fetched and ${seen.evicted} pushed out, floats identical to the reference pool; guards intact; $used arena bytes")
+    std.sys.Stdio.eprintln("GPU nanomoe on $root, blocks ${k.first}..${k.last}, batch and steps: largest difference ${seen.cpu} from the CPU package, ${seen.taps} from the oracle; expert ids identical; with pools of ${k.pools} slots ${seen.fetched} of ${seen.routed} routed experts were fetched and ${seen.evicted} pushed out, against ${seen.runs} fetched when cut into runs of tokens, ${seen.visits} calls cut by expert, floats identical to the reference pool both ways; int8 rows cut both ways differ by ${seen.int8} (-1 is not run); guards intact; $used arena bytes")
+    if k.used == 10 { assert seen.visits == 2 * k.pools.len() && seen.fetched < seen.runs && seen.int8 >= 0.0 && seen.int8 <= TOL }
     assert seen.cpu <= TOL && seen.taps <= TOL
 }
 
-priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+priv fn oracles() needs { load.Memory, tier.Disk, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
     if !enabled() { return }
     let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
@@ -348,18 +524,18 @@ priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, s
 /// 4096 hidden units over a 768-wide latent, 10 used. A pool for all 512 would be about 1.1 GB,
 /// so the reference here is 48 slots and the comparison is between pool sizes. Only with
 /// `HEMO_GPU_GEOM=1`.
-priv fn geometry() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+priv fn geometry() needs { load.Memory, tier.Disk, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
     if (std.sys.Env.var("HEMO_GPU_GEOM") ?? "") != "1" {
         std.sys.Stdio.eprintln("GPU real-width MoE skipped (HEMO_GPU_GEOM is not 1)")
         return
     }
     let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
-    oracle(Case { root: std.sys.Env.var("NANO_GEOM_REF") ?? "$local/ref-nano/geom", first: 1, last: 1, used: 10, most: 48, pools: [16, 10], arena: 224 * 1024 * 1024 })?
+    oracle(Case { root: std.sys.Env.var("NANO_GEOM_REF") ?? "$local/ref-nano/geom", first: 1, last: 1, used: 10, most: 48, pools: [16, 10], arena: 448 * 1024 * 1024 })?
 }
 
 /// Only with `HEMO_GPU_BENCH=1` and `NANO_GEOM_REF`.
-priv fn bench() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+priv fn bench() needs { load.Memory, tier.Disk, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
     if (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") != "1" { return }
     let .Some(root) = std.sys.Env.var("NANO_GEOM_REF") else { return }
@@ -367,15 +543,21 @@ priv fn bench() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std
 }
 
 test "bench: the expert layer's launches at the real widths" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { bench()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { bench()? }
 }
 
 test "GPU shortcut MoE matches the CPU package and the Strata oracle to 1e-4 with resident and host experts" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { oracles()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { oracles()? }
 }
 
 test "GPU shortcut MoE at Nano's real widths: 512 experts through pools of 48, 16 and 10 slots" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { geometry()? }
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } { geometry()? }
+}
+
+test "a Q3_K expert bank stays on the exact product, the other types keep their int8 rows" {
+    // Also when the driver has int8 rows for a dense Q3_K matrix.
+    assert !fast_bank(11, true) && !fast_bank(11, false)
+    assert fast_bank(18, true) && fast_bank(23, true) && !fast_bank(18, false)
 }
 
 test "tokens run together while their experts fit the pool" {
@@ -389,8 +571,75 @@ test "tokens run together while their experts fit the pool" {
     assert round(8, ids, 2, 0, mut need) == 4 && need.len() == 5
     // Sizes without a session: the scratch and a pool at Nano's widths with F32 banks.
     let c = Shape { d: 3072, experts: 512, used: 10, latent: 768, ff: 4096, shared_ff: 4096, tokens: 1 }
-    assert work_bytes(c) == 4 * (512 + 2 * 768 + 4096 + 10 * 4096) + 3 * 48 + 32
+    assert work_bytes(c) == 4 * (512 + 2 * 768 + 4096 + 10 * 4096) + 3 * 48 + 4 * 10 * 768 + 4 * 2 * 3072
     assert pool_bytes(c, 2, 0, 0)? == 2 * 2 * 4096 * 768 * 4 + 4 * 512
     // A pool that cannot hold one token's experts makes no progress; `moe` refuses it first.
     assert round(1, ids, 2, 0, mut need) == 0 && need.is_empty()
+}
+
+test "GPU expert products on the input-reuse kernel match the row sum for every bank format pair" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { formats()? }
+}
+
+test "a call's experts are visited once each, those in the pool first" {
+    let resident = Vec.filled(8, false)
+    resident[2] = true
+    resident[5] = true
+    let (held, absent) = visits([7u32, 2, 7, 1, 5, 2, 0, 1], resident)
+    assert held == [2u32, 5] && absent == [7u32, 1, 0]
+    let (held, absent) = visits([], resident)
+    assert held.len() == 0 && absent.len() == 0
+}
+
+/// Runs every round of a call on the driver's own slot book, copying one expert at a time into
+/// the coldest slot. Returns the copies and the rounds.
+priv fn walked(mut book: eng_gpu.ExpertBook, ids: [u32], experts: u64, used: u64, slots: u64, split: bool) -> (u64, u64) fails { eng_gpu.Error } {
+    let resident: Vec<bool> = []
+    for e in 0..experts { resident.push(book.slot(e).is_some()) }
+    let t = turns(ids, resident, slots, split)
+    let (copies, rounds) = (0u64, 0u64)
+    let ran: Vec<bool> = Vec.filled(ids.len(), false)
+    while advance(mut t, ids, used, slots) {
+        rounds += 1
+        book.touch(t.need)
+        for id in t.need {
+            if book.slot(id.to_u64()).is_some() { continue }
+            book.place(book.coldest(), id.to_u64())?
+            copies += 1
+        }
+        // Nothing the round needs was pushed out by its own copies.
+        for id in t.need { assert book.slot(id.to_u64()).is_some() }
+        let (from, to) = if t.by_expert { (0u64, ids.len()) } else { (t.first * used, (t.first + t.count) * used) }
+        for i in from..to {
+            if t.by_expert && !t.need.contains(ids[i]) { continue }
+            assert !ran[i]
+            ran[i] = true
+        }
+    }
+    for done in ran { assert done }
+    (copies, rounds)
+}
+
+test "every route runs once, with its expert in the pool, however the call is cut" {
+    let (experts, used) = (40u64, 4u64)
+    let ids: Vec<u32> = []
+    // Four different experts a token, in an order that comes back to each of the 40.
+    let step = [1u64, 3, 7, 9]
+    for t in 0u64..30 { for k in 0u64..4 { ids.push((10 * k + t * step[k] % 10).to_u32()) } }
+    let (held, absent) = visits(ids, Vec.filled(experts, false))
+    let different = held.len() + absent.len()
+    for slots in [4u64, 7, 16, 31] {
+        assert different > slots
+        let (one, two) = (eng_gpu.ExpertBook.new(experts, slots)?, eng_gpu.ExpertBook.new(experts, slots)?)
+        let (copies, rounds) = walked(mut one, ids, experts, used, slots, true)?
+        assert copies == different && rounds == (different + slots - 1) / slots
+        // Again, on the pool the first call left: only what is not there is copied.
+        let (again, _) = walked(mut one, ids, experts, used, slots, true)?
+        assert again == different - slots
+        let (by_run, _) = walked(mut two, ids, experts, used, slots, false)?
+        assert by_run >= copies
+    }
+    // Room for every expert: one round either way.
+    let book = eng_gpu.ExpertBook.new(experts, experts)?
+    assert walked(mut book, ids, experts, used, experts, true)? == (different, 1)
 }

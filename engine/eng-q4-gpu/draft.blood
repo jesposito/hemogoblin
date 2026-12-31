@@ -87,9 +87,7 @@ pub fn DraftState.truncate(mut st: DraftState, len: u64) fails { eng_gpu.Error }
 priv fn Model.draft_prefix(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: DraftState, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = tokens.len()
     if n == 0 || n > g.capacity { fail fault("token count outside the model's capacity") }
-    let .Some(embd) = g.embd else { fail fault("model uploaded without its embedding") }
-    s.upload_u32(g.ids.offset(), tokens)?
-    s.lookup_rows(embd.kind, embd.data, g.ids.slice(0, n)?, d.emb, embd.rows, embd.k)?
+    g.embed_rows(mut s, tokens, d.emb, 1)?
     let rows = n * g.streams
     s.dispatch(d.pair, [d.emb.arg(), d.hidden.arg(), d.enorm.arg(), d.hnorm.arg(), d.pairs.arg(), value(g.embed), value(g.streams), value(n), real(q4moe_gpu.EPS)], rows * 128)?
     s.project_matrix(d.eh_proj, d.pairs, d.hidden, rows)?
@@ -106,6 +104,7 @@ pub fn Model.draft_catch_up(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: 
 /// Runs the draft block on `tokens`: each row of `d.hidden` becomes that token's draft
 /// residual, and `g.scores` gets one row of logits a token.
 pub fn Model.draft(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: DraftState, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    check_scores(g, tokens.len())?
     let n = tokens.len()
     let .Some(head) = g.head else { fail fault("model uploaded without its head") }
     g.draft_prefix(mut s, d, mut st, tokens)?
@@ -126,6 +125,7 @@ pub fn Model.draft_greedy(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: Dr
 
 /// The likeliest token after each of the `n` rows of logits in `g.scores`, chosen on the device.
 pub fn Model.picks(g: Model, mut s: eng_gpu.Session, n: u64) -> Vec<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    check_scores(g, n)?
     if n == 0 || n > g.capacity { fail fault("token count outside the model's capacity") }
     for t in 0..n {
         s.core(c"argmax", [g.scores.slice(t * g.vocab, g.vocab)?.arg(), .Value { bits: g.vocab }, g.ids.slice(t, 1)?.arg()], 128)?
@@ -137,7 +137,8 @@ pub fn Model.picks(g: Model, mut s: eng_gpu.Session, n: u64) -> Vec<u32> needs {
 /// returns the likeliest next token after each. The finished residuals stay in `g.x`.
 pub fn Model.greedy_all(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> Vec<u32>
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
-    g.start(mut s, tokens)?
+    check_scores(g, tokens.len())?
+    g.start_from(mut s, m, tokens)?
     for i in 0..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
     g.logits(mut s, tokens.len(), tokens.len())?
     g.picks(mut s, tokens.len())?

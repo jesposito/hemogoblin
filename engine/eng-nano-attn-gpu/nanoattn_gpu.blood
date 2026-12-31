@@ -69,12 +69,11 @@ pub fn Cache.truncate(mut c: Cache, len: u64) fails { eng_gpu.Error } {
     c.len = len
 }
 
-/// A host copy of the filled cells.
-pub struct Snapshot {
-    priv keys: Vec<u8>,
-    priv values: Vec<u8>,
-    priv index: Vec<u8>,
-    priv len: u64,
+/// Forgets every cell and queues zeroes over all of the cache, filled or not. The cache is empty
+/// even if this fails, but its bytes may then remain. The zeroes are there after `s.sync()`.
+pub fn Cache.wipe(mut c: Cache, mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    c.len = 0
+    for p in [c.keys, c.values, c.index] { s.wipe(p)? }
 }
 
 /// The stored codes of the filled cells, one cell after another: BF16 keys and values
@@ -122,27 +121,6 @@ pub fn Cache.flips(c: Cache, mut s: eng_gpu.Session, keys: [f32], values: [f32],
         if held.index[i] != nanoattn.e4m3(index[i]) { out.index += 1 }
     }
     out
-}
-
-pub fn Cache.snapshot(c: Cache, mut s: eng_gpu.Session) -> Snapshot needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    if c.len == 0 { return Snapshot { keys: [], values: [], index: [], len: 0 } }
-    let wide = c.keys.len() / c.cells
-    let narrow = c.index.len() / c.cells
-    Snapshot { keys: s.download_bytes(c.keys.offset(), c.len * wide)?, values: s.download_bytes(c.values.offset(), c.len * wide)?,
-        index: s.download_bytes(c.index.offset(), c.len * narrow)?, len: c.len }
-}
-
-/// Puts a snapshot of a cache with the same row sizes back.
-pub fn Cache.restore(mut c: Cache, mut s: eng_gpu.Session, from: Snapshot) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    if from.len > c.cells || from.keys.len() != from.len * (c.keys.len() / c.cells) || from.index.len() != from.len * (c.index.len() / c.cells) {
-        fail eng_gpu.Error { message: "snapshot does not fit the cache" }
-    }
-    if from.len > 0 {
-        s.upload_bytes(c.keys.offset(), from.keys)?
-        s.upload_bytes(c.values.offset(), from.values)?
-        s.upload_bytes(c.index.offset(), from.index)?
-    }
-    c.len = from.len
 }
 
 /// The kernels and the working buffers, made once per session and shape.
@@ -197,6 +175,13 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
         selected: s.alloc_u32(t * c.top_k)?,
         count: s.alloc_u32(t)?,
     }
+}
+
+/// Queues zeroes over every working buffer, `selected` and `count` included. They are there after
+/// `s.sync()`; if this fails, bytes may remain.
+pub fn Work.wipe(w: Work, mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    for p in [w.xn, w.q, w.raw, w.iq, w.head, w.scores, w.probs, w.attended] { s.wipe(p)? }
+    for p in [w.selected, w.count] { s.wipe(p)? }
 }
 
 /// `n` bytes as the arena hands them out: rounded up to 16.
@@ -255,7 +240,8 @@ priv fn fits(m: eng_gpu.Matrix, inputs: u64, outputs: u64) -> bool { m.k == inpu
 
 /// `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` (`embed` floats each) join `cache`
 /// and `out` gets one `attn_output` row a token. A row sees itself and every earlier cell.
-/// Six launches and one matrix product. `x` and `out` may not overlap.
+/// Six launches and two matrix products. `x` and `out` may not overlap, and `x` must be 16-byte
+/// aligned: then a token gets the same floats in any batch.
 pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = w.shape
@@ -276,8 +262,8 @@ pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: en
     s.dispatch(w.project, [m.q.data.arg(), m.k.data.arg(), m.v.data.arg(), m.index_k.data.arg(), m.index_q.data.arg(), m.index_proj.data.arg(), x.arg(), w.xn.arg(),
         w.q.arg(), cache.keys.arg(), cache.values.arg(), w.raw.arg(), w.iq.arg(), w.head.arg(), value(c.embed), value(c.heads), value(c.head_size), value(c.index_heads),
         value(c.index_size), value(tokens), value(base), value(pieces), real(head_scale), value(m.q.kind), value(m.k.kind), value(m.v.kind), value(m.index_k.kind),
-        value(m.index_q.kind), value(m.index_proj.kind), value(if c.ordered { 1 } else { 0 }), value(if c.fast && quick(m.q) { 1 } else { 0 })], tokens * (nq + 2 * c.head_size + c.index_size + niq + c.index_heads) * 128)?
-    if c.fast && quick(m.q) { dense(mut s, m.q, x, w.q, tokens)? }
+        value(m.index_q.kind), value(m.index_proj.kind), value(if c.ordered { 1 } else { 0 }), value(1)], tokens * (nq + 2 * c.head_size + c.index_size + niq + c.index_heads) * 128)?
+    if c.fast && quick(m.q) { dense(mut s, m.q, x, w.q, tokens)? } else { s.vector_rows(m.q, x, w.q, tokens)? }
     s.dispatch(w.key, [w.raw.arg(), m.index_k_norm.arg(), m.index_k_bias.arg(), cache.index.arg(), value(c.index_size), value(tokens), value(base), real(c.ln_eps)], tokens * 128)?
     // Scores are only needed once some token of the call sees more than top_k cells.
     if span > c.top_k {
@@ -287,7 +273,7 @@ pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: en
     s.dispatch(w.select, [w.scores.arg(), w.selected.arg(), w.count.arg(), value(tokens), value(base), value(span), value(c.top_k)], tokens * 128)?
     s.dispatch(w.attend, [w.q.arg(), cache.keys.arg(), cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(c.heads),
         value(c.head_size), value(tokens), value(c.top_k), real(1.0f32 / c.head_size.to_f32().sqrt())], tokens * c.heads * 128)?
-    if c.fast && quick(m.output) { dense(mut s, m.output, w.attended, out, tokens)? } else { s.project_matrix(m.output, w.attended, out, tokens)? }
+    if c.fast && quick(m.output) { dense(mut s, m.output, w.attended, out, tokens)? } else { s.vector_rows(m.output, w.attended, out, tokens)? }
     cache.len = span
 }
 

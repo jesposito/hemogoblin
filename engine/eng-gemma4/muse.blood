@@ -1,0 +1,60 @@
+/// Binds a Muse Glimmer GGUF, whose blocks go through the same pass.
+namespace gemma4
+
+priv fn load_muse(file: weights.Model, kernel: quant.Kernel) -> Model from { file }
+    fails { Error, weights.Error, quant.Error } {
+    let m = file.metadata()?
+    let .Some(eps) = m.layer_norm_rms_epsilon else { fail .Config }
+    let .Some(base) = m.rope_freq_base else { fail .Config }
+    let .Some(logit_scale) = gguf.get_f32(file.bytes(), "muse-glimmer.logit_scale") else { fail .Config }
+    let softcap = m.final_logit_softcapping ?? 0.0
+    let heads = m.head_count.to_u64()
+    let kv_heads = m.head_count_kv.to_u64()
+    let head = (m.key_length ?? 0).to_u64()
+    let wide = (m.feed_forward_length ?? 0).to_u64()
+    let window = (m.sliding_window ?? 0).to_u64()
+    let blocks = m.block_count.to_u64()
+    if !(eps > 0.0) || !eps.is_finite() || !(base > 0.0) || !base.is_finite() || !logit_scale.is_finite() || !(softcap >= 0.0) || !softcap.is_finite()
+        || head == 0 || head % 2 != 0 || m.value_length != m.key_length || (m.rope_dimension_count ?? head.to_u32()).to_u64() != head
+        || kv_heads == 0 || heads % kv_heads != 0 || wide == 0 || window == 0 || blocks == 0
+        || m.sliding_window_pattern.len() != blocks { fail .Config }
+    let e = m.embedding_length.to_u64()
+    let vocab = file.tensor("token_embd.weight")?.dims[1]
+    let b = Binder { kernel, bound: 0 }
+    let layers: Vec<Layer> = []
+    let values: Vec<quant.Matrix> = []
+    for i in 0..blocks {
+        let p = "blk.$i"
+        let windowed = m.sliding_window_pattern[i]
+        values.push(matrix(mut b, file, "$p.attn_v.weight", e, kv_heads * head)?)
+        values.push(matrix(mut b, file, "$p.attn_gate.weight", e, heads * head)?)
+        layers.push(Layer {
+            windowed, head, kv_heads, rope_base: if windowed { m.rope_freq_base_swa ?? base } else { 0.0 },
+            attn_norm: vector(mut b, file, "$p.attn_norm.weight", e)?,
+            q: matrix(mut b, file, "$p.attn_q.weight", e, heads * head)?,
+            k: matrix(mut b, file, "$p.attn_k.weight", e, kv_heads * head)?,
+            v: .Some(2 * i), gate: .Some(2 * i + 1),
+            output: matrix(mut b, file, "$p.attn_output.weight", heads * head, e)?,
+            q_norm: vector(mut b, file, "$p.attn_q_norm.weight", head)?,
+            k_norm: vector(mut b, file, "$p.attn_k_norm.weight", head)?,
+            attn_post: vector(mut b, file, "$p.post_attention_norm.weight", e)?,
+            ffn_norm: vector(mut b, file, "$p.ffn_norm.weight", e)?,
+            dense: Mlp {
+                gate: matrix(mut b, file, "$p.ffn_gate.weight", e, wide)?,
+                up: matrix(mut b, file, "$p.ffn_up.weight", e, wide)?,
+                down: matrix(mut b, file, "$p.ffn_down.weight", wide, e)?,
+            },
+            experts: .None,
+            ffn_post: vector(mut b, file, "$p.post_ffw_norm.weight", e)?,
+            scale: 1.0,
+        })
+    }
+    let output_norm = vector(mut b, file, "output_norm.weight", e)?
+    values.push(matrix(mut b, file, "output.weight", e, vocab)?)
+    if b.bound + 1 != file.tensors().len() { fail .Extra }
+    Model {
+        config: Config { embed: e, vocab, context: m.context_length.to_u64(), heads, eps, window, softcap, kind: .Muse, logit_scale },
+        embedding: matrix(mut b, file, "token_embd.weight", e, vocab)?,
+        head: .Some(2 * blocks), output_norm, factors: [], layers, values, experts: [],
+    }
+}

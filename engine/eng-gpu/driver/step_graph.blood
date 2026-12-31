@@ -1,0 +1,134 @@
+namespace eng_gpu
+
+// Check before any mutation. A return to the original epoch at the end
+// would not undo a launch recorded against another region's buffers.
+priv fn outside_capture(s: Session) fails { Error } {
+    if s.api.stream != 0 { fail Error { message: "operation unavailable during step capture" } }
+}
+
+/// A session issues a new key for each successful capture. Neither a new model
+/// at the same base nor another model in the same region inherits the key.
+@derive(Copy)
+pub struct StepKey {
+    priv session: u64,
+    priv epoch: u64,
+    priv serial: u64,
+    priv part: u64 = 0,
+}
+
+pub fn Session.has_step(s: Session, key: StepKey) -> bool {
+    key.session == s.id && key.epoch == s.epoch && key.serial == s.owner.step_serial &&
+        s.owner.step_graph.exec != 0 && s.owner.step_graph.epoch == s.epoch && key.part <= s.owner.step_tail.len()
+}
+
+/// Observed device allocation increase at graph upload. CUDA can reuse cached
+/// memory. This excludes the arena, which already includes inputs and scratch.
+pub fn Session.step_bytes(s: Session) -> u64 {
+    let total = s.owner.step_graph.bytes
+    for graph in s.owner.step_tail { total += graph.bytes }
+    total
+}
+
+priv fn graph_free(api: Api) -> u64 needs { Driver, std.Unsafe } fails { Error } {
+    let free: u64 = 0
+    let total: u64 = 0
+    check_status("graph free memory", Driver.memory(api.memory, mut free, mut total))?
+    free
+}
+
+@inline
+priv fn build_step(mut s: Session, body: (mut Session) -> Result<(), Error> from { body }) -> Replay
+    needs { Driver, std.Unsafe } fails { Error } {
+    let graph = Replay { epoch: s.epoch, launch: required(s.lib, c"cuGraphLaunch")?,
+        destroy: required(s.lib, c"cuGraphExecDestroy")? }
+    let upload = required(s.lib, c"cuGraphUpload")?
+    let before = graph_free(s.api)?
+    let saved = s.api.stream
+    let launches = s.counts.launches
+    let recording = begin_recording(s.lib)? ?? return graph
+    s.api.stream = recording.stream
+    let result = body(mut s)
+    s.api.stream = saved
+    s.counts.launches = launches
+    graph.exec = finish_recording(recording, move result, graph.destroy)?
+    if graph.exec == 0 { return graph }
+    errdefer { let _ = Driver.release(graph.destroy, graph.exec) }
+    check_status("cuGraphUpload", Driver.replay(upload, graph.exec, saved))?
+    check_status("graph upload sync", Driver.sync(s.api.sync))?
+    let after = graph_free(s.api)?
+    graph.bytes = if before > after { before - after } else { 0 }
+    graph
+}
+
+priv fn replace_step(mut s: Session, graph: Replay) needs { Driver, std.Unsafe } fails { Error } {
+    let previous = s.owner.step_graph
+    s.owner.step_graph = graph
+    s.owner.step_serial += 1
+    let errors = ""
+    free_replay(previous, s.api.free, mut errors)
+    for part in s.owner.step_tail { free_replay(part, s.api.free, mut errors) }
+    s.owner.step_tail.clear()
+    if errors != "" { fail Error { message: errors } }
+}
+
+/// The body may only enqueue kernels against warmed, resident buffers.
+/// Recording executes no kernels. A clean refusal leaves the old key live
+/// and returns None. Errors from the body, driver and cleanup propagate.
+@inline
+pub fn Session.capture_step(mut s: Session, body: (mut Session) -> Result<(), Error> from { body }) -> Option<StepKey>
+    needs { Driver, std.Unsafe } fails { Error } {
+    if s.api.stream != 0 { fail Error { message: "nested capture" } }
+    enter(s)?
+    let result = try {
+        let graph = build_step(mut s, body)?
+        if graph.exec != 0 { replace_step(mut s, graph)? }
+        graph.exec != 0
+    }
+    if !leave(s, move result)? { return .None }
+    .Some(StepKey { session: s.id, epoch: s.epoch, serial: s.owner.step_serial })
+}
+
+/// Record another fixed stretch of this step. The caller runs any variable
+/// work between stretches. All parts share one lifetime and region.
+@inline
+pub fn Session.append_step(mut s: Session, key: StepKey, body: (mut Session) -> Result<(), Error> from { body }) -> Option<StepKey>
+    needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    if !s.has_step(key) { fail Error { message: "cannot extend a stale step" } }
+    enter(s)?
+    let result = try {
+        let graph = build_step(mut s, body)?
+        if graph.exec != 0 { s.owner.step_tail.push(graph) }
+        graph.exec != 0
+    }
+    if !leave(s, move result)? { return .None }
+    .Some(StepKey { session: s.id, epoch: s.epoch, serial: s.owner.step_serial, part: s.owner.step_tail.len() })
+}
+
+/// A launch error may have changed model state. Propagate it to the caller.
+pub fn Session.launch_step(mut s: Session, key: StepKey) needs { Driver, std.Unsafe } fails { Error } {
+    if !s.has_step(key) || s.api.stream != 0 { fail Error { message: "stale or inactive step graph" } }
+    enter(s)?
+    let graph = if key.part == 0 { s.owner.step_graph } else { s.owner.step_tail[key.part - 1] }
+    leave(s, try check_status("cuGraphLaunch", Driver.replay(graph.launch, graph.exec, s.api.stream)))?
+    s.counts.launches += 1
+}
+
+/// Releasing any part releases the whole step.
+pub fn Session.release_step(mut s: Session, key: StepKey) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    if !s.has_step(key) { return }
+    enter(s)?
+    let result = try replace_step(mut s, Replay {})
+    leave(s, move result)?
+}
+
+// Drop and eviction have already synchronized. Another model may be active.
+priv fn discard_evicted_step(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    let graph = s.owner.step_graph
+    if graph.exec == 0 { return }
+    for slot in s.pool.slots { if slot.epoch == graph.epoch { return } }
+    enter_wipe(s)?
+    let result = try replace_step(mut s, Replay {})
+    leave(s, move result)?
+}

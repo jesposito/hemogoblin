@@ -1,0 +1,47 @@
+namespace engine
+
+test "fused QKV scales rotated queries while separate projections scale scores" {
+    provide { std.sys.SystemFs } {
+        let fused = open(rooted("engine/testdata/phi3_short.gguf")?)?
+        defer { fused.close() ?? () }
+        let (c, v) = settings(fused)?
+        assert v.query_scale == 1.0f32 / c.head_width()?.to_f32().sqrt()
+        let plain = open(rooted("engine/testdata/llama_freqs.gguf")?)?
+        defer { plain.close() ?? () }
+        let (_, p) = settings(plain)?
+        assert p.query_scale == 0.0
+    }
+}
+
+// llama.cpp 050ee92d0, CPU with use_extra_bufts=false, flash attention off, F32 KV.
+// Qcur and Vcur immediately after adding the bias on a single five-token prefill.
+// SHA-256 of the raw little-endian callback dumps Qcur-0.2.f32 and Vcur-0.2.f32,
+// the second occurrence of each name, before reshaping or rotating the heads.
+test "IQ4_NL and Q5_0 projections match Qwen2.5 Q2_K prefill bits" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let path = rooted("models/Qwen2.5-0.5B-Instruct-Q2_K.gguf")?
+        if !std.sys.Fs.exists(path)? { std.test.skip("missing Qwen2.5 Q2_K fixture"); return }
+        let file = open(path)?
+        defer { file.close() ?? () }
+        let m = mapped_with(file, .Ggml)?
+        let d = m.config.embed
+        let ids: [u64; 5] = [785, 6722, 315, 9625, 374]
+        let norm = file.values("blk.0.attn_norm.weight")?
+        let x = Vec.filled(d, 0.0f32)
+        let h = Vec.filled(d * ids.len(), 0.0f32)
+        for i in 0..ids.len() {
+            m.embd.row(ids[i], mut x)?
+            forward.rms_norm(x, norm, m.config.norm_eps, mut h.slice_mut(i * d, (i + 1) * d))
+        }
+        for (part, width, expected) in [
+            (forward.Part.Q, 896u64, "7ebb8fa6c966c38540a558797e9fb09a649bf413406aed995de578df897b2703"),
+            (forward.Part.V, 128u64, "c624f506e8e4298e03d4007816508334025b04b8309d94c85b1972a0d07d4c21"),
+        ] {
+            let out = Vec.filled(width * ids.len(), 0.0f32)
+            forward.product(m, 0, part, h, d, mut out, 2)
+            let bits: Vec<u8> = []
+            for v in out { bits.push_u32_le(v.to_bits()) }
+            assert std.enc.hex_32(std.crypto.sha256(bits)) == expected
+        }
+    }
+}

@@ -12,6 +12,7 @@ pub fn State.reserve_verify(mut st: State, mut s: eng_gpu.Session, rows: u64) fa
 /// else is fed: until then the sequence holds every one of these tokens.
 pub fn Model.verify_greedy(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> Vec<u32>
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    check_scores(g, tokens.len())?
     if st.pending != 0 || !st.device { fail fault("verification needs device attention and no verification pending") }
     st.recurrent.begin_verify(0, tokens.len())?
     if g.ple is .Some(_) { st.ple.begin_verify(mut s, tokens.len())? }

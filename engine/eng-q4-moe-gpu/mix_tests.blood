@@ -1,0 +1,176 @@
+namespace q4moe_gpu
+
+// Largest difference between two buffers over the largest expected value.
+priv fn apart(got: [f32], want: [f32]) -> f32 {
+    let gap = 0.0f32
+    let most = 0.0f32
+    for i in 0..want.len() {
+        if !got[i].is_finite() { return std.f32.INFINITY }
+        gap = std.num.max(gap, (got[i] - want[i]).abs())
+        most = std.num.max(most, want[i].abs())
+    }
+    gap / most
+}
+
+priv fn mixes(mut s: eng_gpu.Session, w: Work, fast: Work, timing: bool) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = w.shape
+    let wide = c.streams * c.d
+    let seed: u64 = 41
+    let x = floats(mut s, random_floats(c.tokens * wide, mut seed))?
+    let norm = floats(mut s, random_floats(wide, mut seed))?
+    let out = s.alloc_f32(c.tokens * c.d)?
+    let logits = s.alloc_f32(c.tokens * c.streams)?
+    for kind in [8u64, 12u64] {
+        let m = Mixer { norm, down: bank(mut s, kind, c.rank + c.streams, wide, mut seed)?, up: bank(mut s, kind, wide, c.rank, mut seed)? }
+        for n in [1u64, 7u64, 8u64, 13u64, 128u64, 512u64] {
+            fused(mut s, w, m, x, out, logits, c.streams, n)?
+            let want = s.download(out.offset(), n * c.d)?
+            let gates = s.download(logits.offset(), n * c.streams)?
+            s.upload(out.offset(), Vec.filled(n * c.d, -112.0f32))?
+            s.upload(logits.offset(), Vec.filled(n * c.streams, -112.0f32))?
+            mix(mut s, w, m, x, out, logits, n)?
+            let a = apart(s.download(out.offset(), n * c.d)?, want)
+            let b = apart(s.download(logits.offset(), n * c.streams)?, gates)
+            std.sys.Stdio.eprintln("mix kind $kind, $n tokens: channels differ by $a, injection logits by $b of the largest")
+            assert a <= 1.0e-4 && b <= 1.0e-4
+            mix(mut s, fast, m, x, out, logits, n)?
+            let far = std.num.max(apart(s.download(out.offset(), n * c.d)?, want), apart(s.download(logits.offset(), n * c.streams)?, gates))
+            std.sys.Stdio.eprintln("mix kind $kind, $n tokens: fast differs from exact by $far of the largest")
+            if n >= 64 {
+                let down = s.uses_mmq(m.down, fast.u, n)
+                let up = s.uses_mmq(m.up, fast.lows, n)
+                std.sys.Stdio.eprintln("mix kind $kind, $n tokens: tiled int8 product for down $down, for up $up")
+                assert down && up
+            }
+            assert far <= 5.0e-2 && (n >= BATCH || far <= 1.0e-4)
+            if !timing { continue }
+            let reps: u64 = if n < 16 { 60 } else { 6 }
+            for way in 0..3 {
+                s.sync()?
+                let start = std.perf.now_ns()
+                for _ in 0..reps {
+                    if way == 0 { fused(mut s, w, m, x, out, logits, c.streams, n)? } else { mix(mut s, if way == 1 { w } else { fast }, m, x, out, logits, n)? }
+                }
+                s.sync()?
+                report(match way { 0 => "mix kind $kind fused", 1 => "mix kind $kind five launches", _ => "mix kind $kind fast" }, n, reps, std.perf.now_ns() - start)
+            }
+        }
+    }
+}
+
+// One launch, or one group of launches, of a grouped expert call, by its place in `names`.
+priv fn step_once(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, part: u64,
+    all: Option<eng_gpu.Routes>, per: Option<eng_gpu.Routes>, scratch: eng_gpu.DevicePtr<u32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let n = c.tokens
+    let slots = n * c.used
+    match part {
+        0 => routed(mut s, w, m, x, n, true)?,
+        1 => picked(mut s, w, n)?,
+        2 => { let _ = s.route_tiles(w.ids.slice(0, slots)?, c.experts, c.used, scratch)? },
+        3 => s.batched_rows(m.gate, x, w.a, 0, c.ff, slots, 0, 0, all, .Four)?,
+        4 => s.batched_rows(m.up, x, w.b, 0, c.ff, slots, 0, 0, all, .Four)?,
+        5 => s.batched_rows(m.down, w.a, w.y, 0, c.d, slots, 0, 0, per)?,
+        6 => {
+            s.batched_rows(m.shared_gate, x, w.shared_a, 0, c.shared_ff, n, 0, 0, .None, .Four)?
+            s.batched_rows(m.shared_up, x, w.shared_b, 0, c.shared_ff, n, 0, 0, .None, .Four)?
+            s.batched_rows(m.shared_down, w.shared_a, w.shared_y, 0, c.d, n)?
+        },
+        7 => s.dispatch(w.group_sum, [w.y.arg(), w.shared_y.arg(), w.weights.arg(), w.shared_gate.arg(), out.arg(), value(c.d), value(c.used), value(n)], n * c.d)?,
+        8 => expert_rows(mut s, w, m.gate, x, w.a, slots, all, .Four, c.used, scratch, c.experts)?,
+        9 => expert_rows(mut s, w, m.up, x, w.b, slots, all, .Four, c.used, scratch, c.experts)?,
+        10 => expert_rows(mut s, w, m.down, w.a, w.y, slots, per, .Warp, 1, scratch, c.experts)?,
+        11 => {
+            shared_rows(mut s, true, m.shared_gate, x, w.shared_a, n, .Four)?
+            shared_rows(mut s, true, m.shared_up, x, w.shared_b, n, .Four)?
+            dense_rows(mut s, true, m.shared_down, w.shared_a, w.shared_y, n)?
+        },
+        _ => moe(mut s, w, m, x, out, n)?,
+    }
+}
+
+// Where a grouped expert call spends its time, a launch at a time.
+priv fn steps(mut s: eng_gpu.Session, w: Work) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = w.shape
+    let n = c.tokens
+    let slots = n * c.used
+    let seed: u64 = 77
+    let x = floats(mut s, random_floats(n * c.d, mut seed))?
+    let out = s.alloc_f32(n * c.d)?
+    let down = bank(mut s, 12, c.experts * c.d, c.ff, mut seed)?
+    let m = Moe {
+        router: dense(mut s, c.experts, c.d, 12)?, shared_router: dense(mut s, 1, c.d, 33)?, down,
+        gate: bank(mut s, 21, c.experts * c.ff, c.d, mut seed)?, up: bank(mut s, 23, c.experts * c.ff, c.d, mut seed)?,
+        shared_gate: bank(mut s, 8, c.shared_ff, c.d, mut seed)?, shared_up: bank(mut s, 8, c.shared_ff, c.d, mut seed)?,
+        shared_down: bank(mut s, 8, c.d, c.shared_ff, mut seed)?,
+    }
+    let .Some(scratch) = w.tiles else { fail eng_gpu.Error { message: "the shape has no route tiles" } }
+    moe(mut s, w, m, x, out, n)?
+    let names = ["router", "top experts", "route tiles", "gate rows IQ3_S", "up rows IQ4_XS", "down rows Q4_K", "shared rows", "weighted sum",
+        "striped gate rows IQ3_S", "striped up rows IQ4_XS", "striped down rows Q4_K", "fast shared rows", "whole call"]
+    let took: Vec<Vec<f64>> = []
+    for _ in names { took.push([]) }
+    // Nine interleaved rounds of four launches a sample; the median is the one to read.
+    for _ in 0u64..9u64 {
+        for part in 0..names.len() {
+            // The in-place softmax leaves other routes behind, so make them again for each step.
+            moe(mut s, w, m, x, out, n)?
+            let route = s.route_tiles(w.ids.slice(0, slots)?, c.experts, c.used, scratch)?
+            let per = Option.Some(route.per_route())
+            let all = Option.Some(move route)
+            s.sync()?
+            let start = std.perf.now_ns()
+            for _ in 0..4 { step_once(mut s, w, m, x, out, part, all, per, scratch)? }
+            s.sync()?
+            took[part].push((std.perf.now_ns() - start).to_f64() / 4.0e6)
+        }
+    }
+    for part in 0..names.len() {
+        let t = took[part].clone()
+        for i in 1..t.len() {
+            let k = i
+            while k > 0 && t[k] < t[k - 1] {
+                let v = t[k]
+                t[k] = t[k - 1]
+                t[k - 1] = v
+                k -= 1
+            }
+        }
+        std.sys.Stdio.eprintln("expert step ${names[part]}: median ${t[4]} ms for $n tokens, least ${t[0]}, most ${t[8]}")
+    }
+    // The striped rows must equal the driver's bit for bit, on the same inputs.
+    for part in 0..3 {
+        moe(mut s, w, m, x, out, n)?
+        let (b, from, to, count, fan) = match part { 0 => (m.gate, x, w.b, slots * c.ff, c.used), 1 => (m.up, x, w.a, slots * c.ff, c.used), _ => (m.down, w.a, w.y, slots * c.d, 1u64) }
+        let order: eng_gpu.DotOrder = if part == 2 { .Warp } else { .Four }
+        let route = s.route_tiles(w.ids.slice(0, slots)?, c.experts, c.used, scratch)?
+        let one = if part == 2 { route.per_route() } else { move route }
+        let some = Option.Some(move one)
+        s.batched_rows(b, from, to, 0, b.rows / c.experts, slots, 0, 0, some, order)?
+        let want = s.download(to.offset(), count)?
+        s.upload(to.offset(), Vec.filled(count, -112.0f32))?
+        expert_rows(mut s, w, b, from, to, slots, some, order, fan, scratch, c.experts)?
+        let got = s.download(to.offset(), count)?
+        let wrong: u64 = 0
+        for i in 0..count { if got[i].to_bits() != want[i].to_bits() { wrong += 1 } }
+        std.sys.Stdio.eprintln("expert step striped ${names[3 + part]}: $wrong of $count values differ from the driver's")
+        assert wrong == 0
+    }
+}
+
+test "batched mixer agrees with the fused one, and expert time by step" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let timing = (std.sys.Env.var("Q4_MIX_PROFILE") ?? "") == "1"
+        if !timing && (std.sys.Env.var("Q4_GROUP_PARITY") ?? "") != "1" {
+            std.r#test.skip("requires a reserved GPU slot")
+            return
+        }
+        let s = eng_gpu.new_session(1280 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let shape = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 512 }
+        let w = Work.new(mut s, shape)?
+        mixes(mut s, w, Work.new(mut s, shape, true)?, timing)?
+        if timing { steps(mut s, w)? }
+        std.sys.Stdio.eprintln("mix profile arena ${s.used()}")
+    }
+}

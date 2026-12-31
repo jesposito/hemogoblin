@@ -1,0 +1,41 @@
+namespace eng_model
+
+test "GPU dense prompt polls between tiles and reads one vocabulary row" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("HEMO_GPU_ROOT") ?? ".."
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/models/SmolLM2-135M-Instruct-Q8_0.gguf"])?)
+        let done: Result<bool, eng_gpu.Error> = with_models(files.view_linear(), 2, false, 2048) { models =>
+            try {
+                let m = models[0]
+                let ids: Vec<u32> = Vec.filled(1123, 17u32)
+                for fast in [false, true] {
+                    let bytes = m.device_bytes(2048, fast)?
+                    let s = eng_gpu.new_session(bytes)?
+                    defer { let _ = try s.close() }
+                    let _ = s.reserve(0, bytes)?
+                    let d = m.upload(mut s, 2048, fast)?
+                    let before = s.stats()
+                    let polls: u64 = 0
+                    let stop = try d.eval_checked(m, mut s, ids, true) { => polls += 1; true }
+                    assert stop is .Err(eng_gpu.Error { message }) && message == "prompt cancelled"
+                    assert polls == 1 && d.prepare(ids)? == 0
+                    assert s.stats().heads == before.heads && s.stats().downloads == before.downloads
+                    polls = 0
+                    let scores = d.eval_checked(m, mut s, ids, true) { => polls += 1; false }?
+                    let after = s.stats()
+                    assert polls == 2 && scores.len() == m.vocab
+                    assert after.heads == before.heads + 1 && after.downloads == before.downloads + 1
+                    assert d.prepare(ids)? == ids.len() - 1
+                }
+                true
+            }
+        }?
+        assert done?
+    }
+}

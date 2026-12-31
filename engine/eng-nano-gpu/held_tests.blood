@@ -1,0 +1,241 @@
+/// A host tier that outlives its model: away and back with every expert still in memory.
+/// Needs `HEMO_GPU_TEST=1`.
+namespace nano_gpu
+
+// One voice turn on a fresh `State`: the logits' bits, and the tier's hits and reads in it.
+priv fn turn(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, ids: [u32]) -> (Vec<u32>, u64, u64)
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let (hits, reads) = st.tier_counts()
+    let bits = singly(mut s, g, m, mut st, ids)?
+    let (h, r) = st.tier_counts()
+    (move bits, h - hits, r - reads)
+}
+
+priv fn away(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], other: nano.Model, others: [weights.Tensor], ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let budget: u64 = 4 * 1048576
+    let g = upload(mut s, m, 3, 64)?
+    let first = State.new(mut s, g, m, 1)?
+    assert first.take_tier(mut s, 81)?.is_none()
+    let why = first.open_tier(mut s, m, path, tensors, budget)
+    if !why.is_empty() { fail fault("no tier: $why") }
+    first.tiers[0].peek = false
+    let (want, _, cold) = turn(mut s, g, m, mut first, ids)?
+    assert cold > 0
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..m.blocks.len() {
+        if m.blocks[i].ffn is .Experts { w, .. } { for e in 0..w.router.outputs() { ranked.push((i, e)) } }
+    }
+    first.fill(ranked)
+    while first.fill_step(mut s)? {}
+    let bytes = first.tier_bytes()
+    assert !first.asked().is_empty()
+    let .Some(held) = first.take_tier(mut s, 81)? else { fail fault("the tier was not handed out") }
+    assert held.bytes() == bytes && held.budget() == budget && first.tier_bytes() == 0
+    // Without its tier the old state still answers, from the mapping.
+    first.reset()?
+    let (plain, h, r) = turn(mut s, g, m, mut first, ids)?
+    assert plain == want && h == 0 && r == 0
+
+    // Another model's state refuses it, and it comes back whole.
+    let og = upload(mut s, other, 3, 64)?
+    let stranger = State.new(mut s, og, other, 1)?
+    let .Some(held) = stranger.give_tier(other, others, 81, move held) else { fail fault("another model took the tier") }
+    let _ = singly(mut s, og, other, mut stranger, ids)?
+
+    // So does the same model from a file that was changed meanwhile.
+    let changed = State.new(mut s, g, m, 1)?
+    let .Some(held) = changed.give_tier(m, tensors, 82, move held) else { fail fault("a tier of a changed file was taken") }
+
+    // Two more turns, each on a new state; every missing expert is found in memory.
+    let found: u64 = 0
+    for round in 0..2 {
+        let st = State.new(mut s, g, m, 1)?
+        if st.give_tier(m, tensors, 81, move held) is .Some(back) {
+            back.close(mut s)?
+            fail fault("the tier was refused on its return")
+        }
+        assert st.tier_bytes() == bytes && st.asked().is_empty()
+        assert !st.fill_step(mut s)?
+        let (bits, hits, reads) = turn(mut s, g, m, mut st, ids)?
+        assert bits == want
+        assert hits > 0 && reads == 0
+        // Only this turn's requests are counted, none twice.
+        let counted: u64 = 0
+        for (_, _, n) in st.asked() { counted += n }
+        assert counted == hits
+        found = hits
+        // A new ranking on a full tier is not an error, however often it comes.
+        st.fill(ranked)
+        while st.fill_step(mut s)? {}
+        // Taken in the middle of a filling, it does not go on filling elsewhere.
+        st.fill(ranked)
+        assert st.fill_step(mut s)?
+        let .Some(next) = st.take_tier(mut s, 81)? else { fail fault("the tier was not handed out again") }
+        held = move next
+    }
+    held.close(mut s)?
+    std.sys.Stdio.eprintln("GPU nano held tier: $cold experts read from the file in the first turn, none in the two after a switch, $found found in memory; the same logits each time")
+}
+
+test "GPU Nano: a host tier taken from one state serves the next, with the same logits and no reads" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"
+        let plain = std.sys.Env.var("NANO_REF") ?? "../models/ref-nano"
+        let ids: Vec<u32> = []
+        for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let second = weights.open("$plain/tiny.gguf")?
+        defer { second.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        let other = nano.bind(arch.describe(second.metadata()?, second.tensors())?, nano.File { bytes: second.bytes(), kernel: .Ordered })?
+        let arena = 4 * (required(m, 3) + state_bytes(m, 3, 64, 16)?) + 2 * (required(other, 3) + state_bytes(other, 3, 64, 16)?) + 4 * 1048576
+        let s = eng_gpu.new_session(arena)?
+        let done: Result<(), eng_gpu.Error> = try away(mut s, m, "$root/tiny.gguf", file.tensors(), other, second.tensors(), ids)
+        s.close()?
+        if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano held tier failed: ${e.message}") }
+        done?
+    }
+}
+
+priv fn ahead(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], other: nano.Model, ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let budget: u64 = 4 * 1048576
+    let og = upload(mut s, other, 3, 64)?
+    let busy = State.new(mut s, og, other, 1)?
+    let before = singly(mut s, og, other, mut busy, ids)?
+
+    // The other model has the card; this one is only a file.
+    assert open_held(mut s, m, path, tensors, 81, 0) is .Err(_)
+    let held = match open_held(mut s, m, path, tensors, 81, budget) { .Ok(h) => h, .Err(why) => fail fault("no tier: $why") }
+    assert !held.fill_step(mut s)?
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..m.blocks.len() {
+        if m.blocks[i].ffn is .Experts { w, .. } { for e in 0..w.router.outputs() { ranked.push((i, e)) } }
+    }
+    held.fill(ranked)
+    assert held.fill_step(mut s)?
+    // A request for the other model between two steps.
+    busy.reset()?
+    assert singly(mut s, og, other, mut busy, ids)? == before
+    let steps: u64 = 1
+    while held.fill_step(mut s)? { steps += 1 }
+    let (filled, _) = held.slots()
+    assert steps > 0 && filled == ranked.len() && held.bytes() <= budget
+    busy.reset()?
+    assert singly(mut s, og, other, mut busy, ids)? == before
+
+    // The same turn from the mapping, and with the tier that was filled ahead.
+    let g = upload(mut s, m, 3, 64)?
+    let plain = State.new(mut s, g, m, 1)?
+    let want = singly(mut s, g, m, mut plain, ids)?
+    let st = State.new(mut s, g, m, 1)?
+    held.track_asked(false)
+    held.fill(ranked)
+    if st.give_tier(m, tensors, 81, move held) is .Some(back) {
+        back.close(mut s)?
+        fail fault("the tier opened from the file was refused")
+    }
+    assert !st.fill_step(mut s)? && st.asked().is_empty()
+    let (bits, hits, reads) = turn(mut s, g, m, mut st, ids)?
+    assert bits == want
+    assert hits > 0 && reads == 0
+    // Told not to count before the hand-over, it still does not.
+    assert st.asked().is_empty()
+    st.close_tier(mut s)?
+
+    // Closed in the middle of a filling, it leaves nothing locked behind.
+    let half = match open_held(mut s, m, path, tensors, 81, budget) { .Ok(h) => h, .Err(why) => fail fault("no second tier: $why") }
+    half.fill(ranked)
+    assert half.fill_step(mut s)?
+    half.close(mut s)?
+    std.sys.Stdio.eprintln("GPU nano tier filled ahead: $filled experts in $steps steps while another model had the card, its logits unchanged; then $hits found in memory, none read, the same logits")
+}
+
+test "GPU Nano: a host tier is filled while another model has the card" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"
+        let plain = std.sys.Env.var("NANO_REF") ?? "../models/ref-nano"
+        let ids: Vec<u32> = []
+        for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let second = weights.open("$plain/tiny.gguf")?
+        defer { second.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        let other = nano.bind(arch.describe(second.metadata()?, second.tensors())?, nano.File { bytes: second.bytes(), kernel: .Ordered })?
+        let arena = 3 * (required(m, 3) + state_bytes(m, 3, 64, 16)?) + 2 * (required(other, 3) + state_bytes(other, 3, 64, 16)?) + 4 * 1048576
+        let s = eng_gpu.new_session(arena)?
+        let done: Result<(), eng_gpu.Error> = try ahead(mut s, m, "$root/tiny.gguf", file.tensors(), other, ids)
+        s.close()?
+        if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano tier filled ahead failed: ${e.message}") }
+        done?
+    }
+}
+
+priv fn grown(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let budget: u64 = 32 * 1048576
+    let g = upload(mut s, m, 3, 64)?
+    let st = State.new(mut s, g, m, 1)?
+    assert st.next_piece() == 0 && !st.grow_step(mut s)?
+    let why = st.open_tier(mut s, m, path, tensors, budget)
+    if !why.is_empty() { fail fault("no tier: $why") }
+    st.tiers[0].peek = false
+    let opened = st.tier_bytes()
+    let slots = st.tiers[0].slots()
+    assert st.tier_slots() == (0, slots)
+    let (want, _, cold) = turn(mut s, g, m, mut st, ids)?
+    assert cold > 0
+    let asked = st.asked()
+    let counts = st.tier_counts()
+    let (used, _) = st.tier_slots()
+    assert used > 0
+    let pieces: u64 = 0
+    loop {
+        let (before, next) = (st.tier_bytes(), st.next_piece())
+        if !st.grow_step(mut s)? { break }
+        assert next > 0 && st.tier_bytes() == before + next && st.tier_bytes() <= budget
+        pieces += 1
+    }
+    assert pieces > 1 && st.next_piece() == 0
+    assert st.tiers[0].slots() == slots + pieces * PIECE
+    assert st.tier_slots() == (used, slots + pieces * PIECE)
+    // Growing asks for nothing, and what was held is still there.
+    assert st.asked() == asked && st.tier_counts() == counts
+    st.reset()?
+    let (bits, hits, reads) = turn(mut s, g, m, mut st, ids)?
+    assert bits == want && hits > 0 && reads == 0
+    let now = st.tier_bytes()
+    st.close_tier(mut s)?
+    std.sys.Stdio.eprintln("GPU nano grown tier: $opened bytes, then $pieces pieces to $now of $budget; the same logits, $hits experts still found in memory")
+}
+
+test "GPU Nano: a host tier grows to its budget without a ranking" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"
+        let ids: Vec<u32> = []
+        for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        let s = eng_gpu.new_session(required(m, 3) + state_bytes(m, 3, 64, 16)? + 4 * 1048576)?
+        let done: Result<(), eng_gpu.Error> = try grown(mut s, m, "$root/tiny.gguf", file.tensors(), ids)
+        s.close()?
+        if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano grown tier failed: ${e.message}") }
+        done?
+    }
+}

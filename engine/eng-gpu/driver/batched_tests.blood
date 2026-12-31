@@ -132,3 +132,36 @@ test "batched serial order is identical to generic full-tile prefill" {
         std.sys.Stdio.eprintln("All serial full tiles and partial rows matched")
     }
 }
+
+test "dense F32 quarter tiles preserve strided reference bits and guards" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(12 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let seed = 7741u64
+        let x = s.alloc_f32(512 * 2048)?
+        let data = Vec.filled(x.len(), 0.0f32)
+        for i in 0..data.len() { data[i] = (gg_random(mut seed) % 32749).to_f32() / 16374.0 - 1.0 }
+        s.upload(x.offset(), data)?
+        let coeff = s.alloc_bytes(10 * 2048 * 4)?
+        s.upload(coeff.offset(), data[0..10*2048])?
+        let padded = s.alloc_f32(512 * 9)?
+        let y = s.alloc_f32(512 * 8 + 2)?
+        for k in [128u64, 512, 2048] {
+            let m = Matrix { data: coeff, rows: 10, k, kind: 0 }
+            for n in [3u64, 4, 7, 8, 9, 40, 512] {
+                let output = y.slice(1, n * 8)?
+                s.upload(y.offset(), Vec.filled(y.len(), -731.0f32))?
+                // A padded output forces the general quarter kernel.
+                s.batched_rows(m, x, padded, 1, 8, n, 0, 9, .None, .Four)?
+                s.batched_rows(m, x, output, 1, 8, n, 0, 0, .None, .Four)?
+                let expected = s.download_u32(padded.offset(), 9*n)?
+                let got = s.download_u32(y.offset(), 8*n + 2)?
+                assert got[0] == (-731.0f32).to_bits() && got[n*8 + 1] == got[0]
+                for i in 0..n {
+                    assert got[1 + i*8..1 + i*8 + 8] == expected[i*9..i*9 + 8]
+                }
+            }
+        }
+    }
+}

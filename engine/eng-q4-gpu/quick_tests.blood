@@ -1,0 +1,100 @@
+/// The loop's low-rank products at the real shapes, exact against fast: how far apart, and the
+/// time of a call. Runs with `HEMO_GPU_TEST=1`; needs about 200 MB on the card.
+namespace q4_gpu
+
+priv fn noise(mut s: eng_gpu.Session, n: u64, mut seed: u64, scale: f32) -> eng_gpu.DevicePtr<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        seed = (seed * 48271) % 2147483647
+        out.push(((seed % 2001).to_f32() / 1000.0 - 1.0) * scale)
+    }
+    q4moe_gpu.floats(mut s, out)?
+}
+
+/// |a - b| / |b| over the first `n` floats.
+priv fn relative(mut s: eng_gpu.Session, a: eng_gpu.DevicePtr<f32>, b: eng_gpu.DevicePtr<f32>, n: u64) -> f64
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let x = s.download(a.offset(), n)?
+    let y = s.download(b.offset(), n)?
+    let off: f64 = 0.0
+    let all: f64 = 0.0
+    for i in 0..n {
+        let d = (x[i] - y[i]).to_f64()
+        off += d * d
+        all += y[i].to_f64() * y[i].to_f64()
+    }
+    (off / all).sqrt()
+}
+
+priv fn products(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let k = quick_load(mut s)?
+    let seed: u64 = 91
+    let spare = s.alloc_f32(512 * 8192)?
+    for shape in [[128u64, 16384], [128, 8192], [8192, 128]] {
+        let rows = shape[0]
+        let width = shape[1]
+        let data = s.alloc_bytes(rows * width * 4)?
+        let from = noise(mut s, rows * width, mut seed, 0.05)?
+        s.upload(data.offset(), s.download(from.offset(), rows * width)?)?
+        let m = eng_gpu.Matrix { data, kind: 0, rows, k: width }
+        let x = noise(mut s, 512 * width, mut seed, 2.0)?
+        let want = s.alloc_f32(512 * rows)?
+        let got = s.alloc_f32(512 * rows)?
+        for n in [1u64, 8, 20, 64, 100, 128, 250, 512] {
+            let times: Vec<f64> = []
+            for name in ["exact", "fast"] {
+                let best: f64 = 1.0e30
+                for trial in 0..4 {
+                    s.sync()?
+                    let began = std.perf.now_ns()
+                    for _ in 0..20 {
+                        if name == "fast" { quick_product(k, mut s, m, x, got, n, spare)? } else { s.project_matrix(m, x, want, n)? }
+                    }
+                    s.sync()?
+                    // The first pays for anything lazy.
+                    if trial > 0 { best = std.num.min(best, (std.perf.now_ns() - began).to_f64() / 20000.0) }
+                }
+                times.push(best)
+                std.sys.Stdio.eprintln("loop product $rows x $width, $n tokens, $name: $best us")
+            }
+            // A tenth for the clock's own spread.
+            std.sys.Stdio.eprintln("loop product $rows x $width, $n tokens: ${if times[1] <= times[0] * 1.1 { "no slower" } else { "SLOWER" }} than exact")
+            let apart = relative(mut s, got, want, n * rows)?
+            std.sys.Stdio.eprintln("loop product $rows x $width, $n tokens: relative difference from exact $apart")
+            assert apart < (if n == 1 { 1.0e-5 } else { 2.0e-3 })
+        }
+    }
+    // One token's norm folded into the first product, against the two launches it replaces.
+    let module = s.load_module(q4_ptx())?
+    let norm = s.lookup(module, c"loop_norm")?
+    let wide: u64 = 8192
+    let data = s.alloc_bytes(128 * wide * 4)?
+    let from = noise(mut s, 128 * wide, mut seed, 0.05)?
+    s.upload(data.offset(), s.download(from.offset(), 128 * wide)?)?
+    let x = noise(mut s, wide, mut seed, 3.0)?
+    let by = noise(mut s, wide, mut seed, 1.0)?
+    let normed = s.alloc_f32(wide)?
+    let scales = s.alloc_f32(4)?
+    let want = s.alloc_f32(128)?
+    let got = s.alloc_f32(128)?
+    s.dispatch(norm, [x.arg(), by.arg(), normed.arg(), value(2048), value(4), value(1), value(4), value(0), real(1.0e-6)], 4 * 128)?
+    s.project_matrix(eng_gpu.Matrix { data, kind: 0, rows: 128, k: wide }, normed, want, 1)?
+    s.dispatch(k.scale, [x.arg(), scales.arg(), value(2048), real(1.0e-6)], 4 * 128)?
+    s.dispatch(k.down, [data.arg(), x.arg(), by.arg(), scales.arg(), got.arg(), value(wide), value(2048), value(1)], 128 * 128)?
+    let apart = relative(mut s, got, want, 128)?
+    std.sys.Stdio.eprintln("loop product with the norm inside: relative difference from exact $apart")
+    assert apart < 1.0e-5
+}
+
+test "the loop's fast products against exact at the real shapes" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.r#test.skip("requires a reserved GPU slot")
+            return
+        }
+        let s = eng_gpu.new_session(512 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        products(mut s)?
+    }
+}

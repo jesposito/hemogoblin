@@ -18,6 +18,7 @@ pub shareable extern service Driver {
     @indirect priv fn download_words(fp: u64, @ptr mut dst: [u32], src: u64, bytes: u64) -> i32;
     @indirect priv fn download_bytes(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64) -> i32;
     @indirect priv fn count(fp: u64, mut devices: i32) -> i32;
+    @indirect priv fn set_attribute(fp: u64, kernel: u64, attr: i32, value: i32) -> i32;
     @indirect priv fn attribute(fp: u64, mut value: i32, attr: i32, device: i32) -> i32;
     @indirect priv fn device(fp: u64, mut dev: i32, ordinal: i32) -> i32;
     @indirect priv fn create(fp: u64, mut ctx: u64, flags: u32, dev: i32) -> i32;
@@ -28,8 +29,14 @@ pub shareable extern service Driver {
     @indirect priv fn transfer(fp: u64, dst: u64, src: u64, bytes: u64) -> i32;
     priv fn first(@ptr bytes: [u8], n: u64, @ptr needle: [u8], count: u64) -> u64 = "memmem";
     priv fn advise(@ptr bytes: [u8], n: u64, advice: i32) -> i32 = "madvise";
+    priv fn advise_address(address: u64, n: u64, advice: i32) -> i32 = "madvise";
     priv fn stage(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
+    @indirect priv fn zero_async(fp: u64, dst: u64, value: u8, bytes: u64, stream: u64) -> i32;
     @indirect priv fn async_copy(fp: u64, dst: u64, src: u64, bytes: u64, stream: u64) -> i32;
+    @indirect priv fn capture_begin(fp: u64, stream: u64, mode: u32) -> i32;
+    @indirect priv fn capture_end(fp: u64, stream: u64, mut graph: u64) -> i32;
+    @indirect priv fn instantiate(fp: u64, mut run: u64, graph: u64, flags: u64) -> i32;
+    @indirect priv fn replay(fp: u64, run: u64, stream: u64) -> i32;
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
     priv fn copy_prompt(dst: u64, @ptr src: [u32], bytes: u64) -> u64 = "memcpy";
     priv fn copy_logits(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy";
@@ -78,9 +85,10 @@ pub fn device_count() -> i32 needs { std.Unsafe, Driver } fails { Error } {
 
 /// Resolve every destructor before acquiring any CUDA resource.
 priv struct Api {
+    stream: u64 = 0,
     init: u64,
     count: u64,
-    attribute: u64,
+    attribute: u64, set_attribute: u64 = 0,
     device: u64,
     memory: u64, uuid: u64,
     create: u64,
@@ -114,6 +122,7 @@ priv fn resolve(lib: u64) -> Api needs { Driver } fails { Error } {
         count: required(lib, c"cuDeviceGetCount")?,
         memory: required(lib, c"cuMemGetInfo_v2")?,
         uuid: required(lib, c"cuDeviceGetUuid_v2")?,
+        set_attribute: Driver.symbol(lib, c"cuFuncSetAttribute"),
         attribute: required(lib, c"cuDeviceGetAttribute")?,
         device: required(lib, c"cuDeviceGet")?,
         create: required(lib, c"cuCtxCreate_v2")?,

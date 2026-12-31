@@ -14,6 +14,9 @@ Package {
         Dep { name: "eng_tokens", caps: [] }
         Dep { name: "eng_api", caps: [] }
         Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "stage", allow_ffi: true }
+        Dep { name: "tier", allow_ffi: true }
+        Dep { name: "load", allow_ffi: true }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]

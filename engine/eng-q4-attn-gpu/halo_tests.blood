@@ -66,6 +66,10 @@ priv fn halo_checks(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe }
     let attended = halo(mut s, [0.0, 0.0])?
     let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
         word(1), word(1), word(2), word(1), word(1), real(1.0), word(0), word(2), word(1)]
+    args.push(word(0))
+    args.push(word(0))
+    args.push(mask.arg())
+    args.push(word(0))
     s.launch(wide, c"attend", args, 128)?
     let _ = compare(s.download(attended.offset(), 2)?, [2.0, 3.0])
     let _ = compare(s.download(probs.offset(), 2)?, [0.5, 0.5])
@@ -81,7 +85,7 @@ priv fn halo_checks(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe }
     let pair_raw = halo(mut s, [3.0, 4.0, 4.0, 3.0])?
     let pair_out = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
     let one_out = halo(mut s, [0.0, 0.0])?
-    s.launch(wide, c"norm_rope", [pair_raw.arg(), norm.arg(), pair_out.arg(), word(1), word(2), word(2), word(2), word(5), word(2), real(0.0), real(1.0)], 2 * 128)?
+    s.launch(wide, c"norm_rope", [pair_raw.arg(), norm.arg(), pair_out.arg(), word(1), word(2), word(2), word(2), word(5), word(2), real(0.0), real(1.0), word(0), word(0)], 2 * 128)?
     normalize(mut s, s.lookup(module, c"normalize_rope")?, pair_raw.slice(2, 2)?, norm, one_out, 1, 2, 2, 2, 6, 0.0, 1.0)?
     let _ = compare(s.download(pair_out.offset() + 8, 2)?, s.download(one_out.offset(), 2)?)
 
@@ -92,8 +96,22 @@ priv fn halo_checks(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe }
     let attended = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
     let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
         word(1), word(1), word(2), word(0), word(2), real(1.0), word(1), word(2), word(1)]
+    args.push(word(0))
+    args.push(word(0))
+    args.push(mask.arg())
+    args.push(word(0))
     s.launch(wide, c"attend", args, 2 * 128)?
     let _ = compare(s.download(attended.offset(), 4)?, [1.0, 2.0, 2.0, 3.0])
+
+    // Two rotated keys appended at positions 1 and 2. Transposed
+    // storage must leave each channel's previous position intact.
+    let transposed = halo(mut s, [7.0, 0.0, 0.0, 8.0, 0.0, 0.0])?
+    for pitch in [0u64, 3u64] {
+        let dst = if pitch == 0 { pair_out } else { transposed }
+        s.launch(wide, c"norm_rope", [pair_raw.arg(), norm.arg(), dst.arg(), word(1), word(2), word(2), word(2), word(1), word(2), real(0.0), real(1.0), word(pitch), word(0)], 2 * 128)?
+    }
+    let flat = s.download(pair_out.offset(), 4)?
+    assert s.download(transposed.offset(), 6)? == [7.0, flat[0], flat[2], 8.0, flat[1], flat[3]]
 
     // A masked position's value must not reach the sum, whatever it holds.
     let values = halo(mut s, [std.f32.NAN, std.f32.NAN, 6.0, 8.0])?
@@ -104,6 +122,10 @@ priv fn halo_checks(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe }
     let attended = halo(mut s, [0.0, 0.0])?
     let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
         word(1), word(1), word(2), word(1), word(1), real(1.0), word(0), word(2), word(1)]
+    args.push(word(0))
+    args.push(word(0))
+    args.push(mask.arg())
+    args.push(word(0))
     s.launch(wide, c"attend", args, 128)?
     let _ = compare(s.download(attended.offset(), 2)?, [3.0, 4.0])
 

@@ -1,0 +1,55 @@
+namespace q4_attn_gpu
+
+priv fn check_pack(mut s: eng_gpu.Session)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = attention.Config { embed: 2048, heads: 16, kv_heads: 2, head_size: 256,
+        rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let ic = attention.Indexer { heads: 4, head_size: 128, top_k: 2048 }
+    let cache = Cache.new(mut s, c, .Some(ic), 512, 1, 1, 64, true, 512)?
+    cache.grouped = .Some(load_grouped(mut s)?)
+    let rng = std.rand.seeded(29)
+    let data: Vec<f32> = []
+    for _ in 0..512*2048 { data.push(rng.range_i32(-1000003,1000003).to_f32()/1000003.0) }
+    let x = floats(mut s, data)?
+    let k = bf16(mut s, 128, 47)?
+    let q = bf16(mut s, 512, 49)?
+    for n in [64u64, 512u64] {
+        let to: Vec<Target> = [
+            Target { index: true, m: k, y: halo(mut s, Vec.filled(n*128, std.f32.NAN))? },
+            Target { index: true, m: q, y: halo(mut s, Vec.filled(n*512, std.f32.NAN))? },
+        ]
+        projected(mut s, cache, x, to, n)?
+        let refs: Vec<Vec<f32>> = []
+        for t in to {
+            refs.push(s.download(t.y.offset(), t.y.len())?)
+            s.upload_u32(t.y.offset(), Vec.filled(t.y.len(), 0x7fc00000u32))?
+        }
+        let start = s.stats().launches
+        projected(mut s, cache, x, to, n, true)?
+        assert s.stats().launches - start == (if n == 512 { 3u64 } else { 2u64 })
+        for i in 0..to.len() {
+            let y = to[i].y
+            let got = s.download_u32(y.offset()-4, y.len()+2)?
+            assert got[0] == 0x7fc00000 && got[y.len()+1] == 0x7fc00000
+            let error = 0.0f64
+            let total = 0.0f64
+            for j in 0..y.len() {
+                let ref = refs[i][j]
+                if n == 64 { assert got[j+1] == ref.to_bits() }
+                let d = (std.f32.from_bits(got[j+1]) - ref).to_f64()
+                error += d*d
+                total += ref.to_f64()*ref.to_f64()
+            }
+            assert (error/total).sqrt() < 0.004
+        }
+    }
+}
+
+test "wide selection packs one input for both index matrices in fast mode" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        check_pack(mut s)?
+    }
+}

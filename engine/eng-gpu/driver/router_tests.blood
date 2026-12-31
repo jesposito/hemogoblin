@@ -1,0 +1,52 @@
+namespace eng_gpu
+
+priv fn check_router(mut s: Session, rows: u64, k: u64)
+    needs { std.Unsafe, Driver, std.sys.Stdio, std.test.Asserts } fails { Error } {
+    let m = plain_fixture(mut s, rows, k, 0, 971)?
+    let x = s.alloc_f32(k)?
+    let all = fenced(mut s, rows)?
+    let y = all.slice(4, rows)?
+    s.upload(x.offset(), gg_inputs(k))?
+    let calls = s.stats().launches
+    let short = Matrix { kind: 0, rows, k, data: m.data.slice(0, m.data.len()-1)? }
+    assert (try s.fast_router(short, x, y)).is_err()
+    assert (try s.fast_router(m, x, y.slice(0, rows-1)?)).is_err()
+    assert (try s.fast_router(m, x, x)).is_err()
+    assert !s.fast_router(Matrix { kind: 1, rows, k, data: m.data }, x, y)?
+    assert !s.fast_router(Matrix { kind: 0, rows, k: k-1, data: m.data }, x, y)?
+    assert calls == s.stats().launches
+    s.project_matrix(m, x, y, 1)?
+    let want = s.download(y.offset(), rows)?
+    s.upload(y.offset(), Vec.filled(rows, 0.0f32))?
+    assert s.fast_router(m, x, y)?
+    assert same_bits(want, s.download(y.offset(), rows)?)
+    assert fence_holds(mut s, all)?
+    if k != 2816 { return }
+    let old: Vec<u64> = []
+    let new_times: Vec<u64> = []
+    for _ in 0..11 {
+        s.sync()?
+        let t = std.perf.now_ns()
+        for _ in 0..30 { s.project_matrix(m, x, y, 1)? }
+        s.sync()?
+        let mid = std.perf.now_ns()
+        for _ in 0..30 { assert s.fast_router(m, x, y)? }
+        s.sync()?
+        old.push(mid - t)
+        new_times.push(std.perf.now_ns() - mid)
+    }
+    old.sort()
+    new_times.sort()
+    std.sys.Stdio.eprintln("router 30 layers ns vector_rows ${old[5]} plain_f32 ${new_times[5]}")
+}
+
+test "one token router matches vector rows bit for bit" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(8 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        for (rows, k) in [(7u64, 32u64), (8, 256), (41, 544), (128, 2816)] {
+            check_router(mut s, rows, k)?
+        }
+    }
+}

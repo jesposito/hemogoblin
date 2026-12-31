@@ -1,0 +1,62 @@
+namespace eng_gpu
+
+// One shared gate/up input and one hidden row per selection. All rows
+// must contain whole 32-value groups. The two packs reuse the same buffer.
+priv fn single_shape(d: u64, ff: u64, banks: u64, used: u64, slots: u64) -> bool {
+    slots == used && used > 0 && used <= 256 && banks > 0 && banks <= 256 &&
+        d > 0 && d <= 8192 && d % 256 == 0 && ff > 0 && ff <= 8192 && ff % 32 == 0
+}
+
+// The stock one-column kernel uses four rows per block if the reduction
+// fits in one iteration across four warps. Otherwise, use one.
+priv fn expert_grid(kind: u64, rows: u64, k: u64) -> u64 {
+    let threshold: u64 = if kind == 8 { 1024 } else { 2048 }
+    if k <= threshold { rows / 4 } else { rows }
+}
+
+@derive(Copy)
+priv struct ExpertMv {
+    pack: u64, gate_up: u64, gelu: u64, q51: u64, q8: u64,
+}
+
+priv fn expert_mv_kernels(mut s: Session) -> Option<ExpertMv> needs { Driver, std.Unsafe } fails { Error } {
+    if s.expert_mv.is_some() { return s.expert_mv }
+    let major: i32 = 0
+    check_status("cuDeviceGetAttribute", Driver.attribute(s.api.attribute, mut major, 75, s.adapter))?
+    if !supported(.Fast, major) { return .None }
+    let m = s.load_module(expert_mv_ptx())?
+    s.expert_mv = .Some(ExpertMv {
+        pack: s.lookup(m, c"expert_pack")?.handle,
+        gate_up: s.lookup(m, c"expert_gate_up")?.handle,
+        gelu: s.lookup(m, c"expert_geglu_pack")?.handle,
+        q51: s.lookup(m, c"expert_down_7")?.handle,
+        q8: s.lookup(m, c"expert_down_8")?.handle,
+    })
+    s.expert_mv
+}
+
+priv fn single_experts(mut s: Session, gate_up: Matrix, down: Matrix, x: DevicePtr<f32>, ids: DevicePtr<u32>,
+        banks: u64, a: DevicePtr<f32>, y: DevicePtr<f32>, scratch: DevicePtr<f32>)
+        -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let .Some(r) = expert_mv_kernels(mut s)? else { return false }
+    let base = s.base
+    let q = base + scratch.start
+    let d = gate_up.k
+    let ff = down.k
+    let n = ids.len()
+    let select = base + ids.start
+    let api = s.api
+    enter(s)?
+    let result = try {
+        gg_launch(api, r.pack, [base + x.start, q, d], d / 256, 1, 256, 1)?
+        gg_launch(api, r.gate_up, [base + gate_up.data.start, q, base + a.start, select, banks, 2 * ff, d],
+            expert_grid(12, 2 * ff, d), n, 32, 4)?
+        gg_launch(api, r.gelu, [base + a.start, q, select, banks, ff], (ff + 127) / 128, n, 128, 1)?
+        let kernel = if down.kind == 7 { r.q51 } else { r.q8 }
+        gg_launch(api, kernel, [base + down.data.start, q, base + y.start, select, banks, d, ff],
+            expert_grid(down.kind, d, ff), n, 32, 4)?
+    }
+    leave(s, move result)?
+    s.counts.launches += 4
+    true
+}

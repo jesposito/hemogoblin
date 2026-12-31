@@ -1,0 +1,101 @@
+namespace q4_attn_gpu
+
+priv fn compare_pv(mut s: eng_gpu.Session, half: bool)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let module = s.load_module(attn_ptx())?
+    let old = s.lookup(module,c"attend")?
+    let fast = s.load_module(fast_attn_ptx())?
+    let dot = s.lookup(fast,c"group_dot")?
+    let softmax = s.lookup(fast,c"group_softmax")?
+    let values = s.lookup(fast,c"group_values")?
+    let partial = s.lookup(fast,c"partial_values")?
+    let merge = s.lookup(fast,c"merge_values")?
+    let rng = std.rand.seeded(7924)
+    let capacity = 65536u64
+    let pack = if half { 2u64 } else { 1u64 }
+    let k = s.alloc_f32(capacity*512/pack)?
+    let v = s.alloc_f32(capacity*512/pack)?
+    let p = s.alloc_f32(capacity*16)?
+    let out = halo(mut s,Vec.filled(4096,std.f32.NAN))?
+    let buf: Vec<u8> = Vec.with_capacity(4194304)
+    for _ in 0..1048573 {
+        let f = rng.range_i32(-32111,32111).to_f32()/17431.0f32
+        if half { buf.push_u16_le(f.to_f16().to_bits()) }
+        else { buf.push_u32_le(f.to_bits()) }
+    }
+    for dst in [k,v] {
+        let off: u64 = 0
+        while off < dst.len()*4 {
+            let size = std.num.min(dst.len()*4-off,buf.len())
+            s.upload_bytes(dst.offset()+off,buf.view_of()[0..size])?
+            off += size
+        }
+    }
+    let row: Vec<f32> = []
+    for _ in 0..12288 { row.push(rng.range_i32(-12345,12345).to_f32()/6543.0f32) }
+    let q = floats(mut s,row.view_of()[0..4096])?
+    let gate = floats(mut s,row.view_of()[4096..12288])?
+    let flag = word(if half { 1 } else { 0 })
+    for seen in [1u64, 31u64, 127u64, 512u64, 2048u64, 2051u64, 2052u64, 3001u64, 6002u64, 30003u64, 65536u64] {
+        let kept = if seen <= 2051 { 0u64 } else { 512u64 }
+        let stride = seen/4
+        let width = if kept == 0 { seen } else { 4*kept+seen%4 }
+        let cols = (width+15)/16
+        let flags = Vec.filled(stride+1,0u32)
+        let list: Vec<u32> = []
+        for i in 0..kept {
+            let j = i*stride/512 + (i*319+7)%(stride/512)
+            assert flags[j] == 0
+            flags[j] = 1
+            list.push(j.to_u32())
+        }
+        if kept == 0 { list.push(0) }
+        let f = halo_words(mut s,flags)?
+        let l = halo_words(mut s,list)?
+        let original: Vec<eng_gpu.Arg> = [q.arg(), k.arg(), v.arg(), f.arg(), gate.arg(), p.arg(), out.arg(), word(16), word(2),
+            word(256), word(seen-1), word(1), real(0.0625f32), word(if kept == 0 { 1 } else { 0 }),word(stride),word(4),word(capacity),flag,l.arg(),word(kept)]
+s.dispatch(old,original,16*128)?
+        let exact = s.download(out.offset(),4096)?
+        let partials = p.slice(16*width,32*4096)?
+        s.dispatch(dot,[q.arg(),k.arg(),p.arg(),l.arg(),word(seen-1),word(1),word(width),word(capacity),word(kept),flag],2*cols*32)?
+        s.dispatch(softmax,[p.arg(),word(seen-1),word(width),word(kept)],256)?
+        let current: Vec<f32> = []
+        for parts in [1u64,32u64] {
+            let base: Vec<eng_gpu.Arg> = [p.arg(),v.arg(),l.arg(),gate.arg(),out.arg(),word(seen-1),word(width),word(kept),flag]
+            let a: Vec<eng_gpu.Arg> = [p.arg(),v.arg(),l.arg(),partials.arg(),word(seen-1),word(width),word(kept),flag,word(parts)]
+            let b: Vec<eng_gpu.Arg> = [partials.arg(),gate.arg(),out.arg(),word(parts)]
+            s.upload_u32(out.offset(),Vec.filled(4096,0x7fc00000u32))?
+            s.upload_u32(partials.offset(),Vec.filled(partials.len(),0x7fc00000u32))?
+            if parts == 1 { s.dispatch(values,base,32*32)? }
+            else {
+                s.dispatch(partial,a,parts*32*32)?
+                s.dispatch(merge,b,4096)?
+            }
+            let got = s.download(out.offset(),4096)?
+            if parts == 1 { current = got.clone() }
+            let peak = 0.0f32
+            let base_err = 0.0f32
+            let sq = 0.0f64
+            for i in 0..4096 {
+                let delta = (exact[i]-got[i]).abs()
+                assert delta.is_finite()
+                peak = std.f32.max(peak,delta)
+                base_err = std.f32.max(base_err,(got[i]-current[i]).abs())
+                sq += delta.to_f64()*delta.to_f64()
+            }
+            let rms = (sq/4096.0).sqrt()
+            std.sys.Stdio.eprintln("pv half=$half seen=$seen parts=$parts exact_peak=$peak rms=$rms fast_peak=$base_err")
+            assert base_err <= 1.0e-5 && peak <= 0.001
+        }
+    }
+}
+
+test "partial value sums for one token" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(420*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        compare_pv(mut s,false)?
+        compare_pv(mut s,true)?
+    }
+}

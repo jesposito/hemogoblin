@@ -3,7 +3,7 @@ NVCC ?= nvcc
 PTXAS ?= ptxas
 WEIGHT ?= ../eng-gpu/kernels
 
-.PHONY: ptx
+.PHONY: ptx one router
 ptx:
 	@set -eu; tmp=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -16,3 +16,25 @@ ptx:
 	  echo '""") }'; } > "$$tmp/q4moe_ptx.blood"; \
 	cp "$$tmp/q4moe_ptx.blood" q4moe_ptx.wip; \
 	mv q4moe_ptx.wip q4moe_ptx.blood
+
+# LLAMA is a llama.cpp checkout at the revision named in kernels/one.cu.
+one:
+	@set -eu; tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(NVCC) --ptx -arch=compute_80 -std=c++17 -I$(LLAMA)/ggml/include -I$(LLAMA)/ggml/src -I$(LLAMA)/ggml/src/ggml-cuda \
+	  kernels/one.cu -o "$$tmp/one.ptx"; \
+	$(PTXAS) -v -arch=sm_86 "$$tmp/one.ptx" -o "$$tmp/one.cubin"; \
+	{ sed -n 1,4p one_ptx.blood; sed -e 's/[$$]/$$$$/g' "$$tmp/one.ptx"; echo; echo '""") }'; } > one_ptx.wip; \
+	mv one_ptx.wip one_ptx.blood
+
+router:
+	@set -eu; tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(NVCC) --ptx -arch=compute_80 kernels/router.cu -o "$$tmp/router.ptx"; \
+	$(PTXAS) -v -arch=sm_86 "$$tmp/router.ptx" -o "$$tmp/router.cubin"; \
+	{ echo '/// Embedded PTX from kernels/router.cu. Refresh with make router.'; \
+	  echo 'namespace q4moe_gpu'; \
+	  echo 'priv fn router_ptx() -> std.ffi.CStr { std.ffi.cstr_static("""'; \
+	  sed -e 's/[$$]/$$$$/g' "$$tmp/router.ptx"; \
+	  echo '""") }'; } > router_ptx.wip; \
+	mv router_ptx.wip router_ptx.blood

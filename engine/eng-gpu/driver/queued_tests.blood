@@ -1,0 +1,50 @@
+namespace eng_gpu
+
+test "gpu queued expert copies preserve launch order and reject premature reuse" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, Driver, std.Unsafe } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let p = expert_pool(mut s,4,1,32,32,0,0)?
+        let r = s.open_tier(65536)?
+        let other = s.open_tier(32768)?
+        let src = r.address()
+        let a = Vec.filled(8192,0u8)
+        let b = Vec.filled(8192,0u8)
+        // Every float of the first pair is 1, every float of the next is 2.
+        for i in 0..2048 {
+            a[4*i+2] = 128
+            a[4*i+3] = 63
+            b[4*i+3] = 64
+        }
+        s.write_host(r,src,a)?
+        s.write_host(r,src+8192,b)?
+        let x = s.alloc_f32(32)?
+        let y = s.alloc_f32(128)?
+        s.upload(x.offset(),Vec.filled(32,1.0f32))?
+        let initial = s.stats()
+        for i in 0..2 {
+            let ptr = src+8192*i
+            p.load_host_async(mut s,0,i,r,ptr,ptr+4096)?
+            s.project_matrix(p.up,x,y.slice(64*i,32)?,1)?
+            s.project_matrix(p.down,x,y.slice(64*i+32,32)?,1)?
+        }
+        assert s.stats().syncs == initial.syncs && s.stats().uploads == initial.uploads+4
+        assert (try p.load_host_async(mut s,0,3,r,src,src+32)).is_err()
+        assert p.held(0) == .Some(1)
+        assert (try s.write_host(r,src,a)).is_err()
+        s.write_host(other,other.address(),a)?
+        s.sync()?
+        s.write_host(r,src,b)?
+        let actual = s.download(y.offset(),128)?
+        for i in 0..64 {
+            assert actual[i] == 32.0
+            assert actual[64+i] == 64.0
+        }
+        p.load_host_async(mut s,0,2,r,src,src+4096)?
+        s.close_tier(r)?
+        assert s.download_bytes(p.up.data.offset(),4096)? == b[0..4096]
+        p.load_host_async(mut s,0,3,other,other.address(),other.address()+4096)?
+        // Session.close also has to drain the final upload.
+    }
+}

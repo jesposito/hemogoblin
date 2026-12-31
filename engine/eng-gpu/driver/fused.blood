@@ -1,0 +1,82 @@
+namespace eng_gpu
+
+// The tiles read columns in steps of 256.
+priv fn fused_width(ff: u64) -> u64 { (ff + 255) / 256 * 256 }
+
+priv fn fused_shape(d: u64, ff: u64, banks: u64, used: u64, slots: u64) -> bool {
+    ff <= 8192 && ff % 64 == 0 && routed_shape(d, fused_width(ff), banks, used, slots)
+}
+
+/// Bytes that must be readable behind a down matrix `ff` wide. Any finite
+/// weights will do there, zeros included: their inputs are zero.
+pub fn fused_padding(kind: u64, ff: u64) -> u64 fails { Error } {
+    let rest = ff % 256
+    if rest == 0 { 0 } else { row_bytes(kind, 256 - rest)? }
+}
+
+/// Required f32 elements of scratch for fused_experts.
+pub fn fused_expert_scratch(d: u64, ff: u64, banks: u64, used: u64, slots: u64) -> u64 fails { Error } {
+    if single_shape(d, ff, banks, used, slots) { return std.num.max(d, slots * ff) / 32 * 9 }
+    if !fused_shape(d, ff, banks, used, slots) { fail Error { message: "invalid fused expert shape" } }
+    fast_expert_scratch(d, fused_width(ff), banks, used, slots)?
+}
+
+/// Whether fused_experts takes these matrices on a fast-capable device.
+/// Batches require fused_padding bytes after the last down row. One token
+/// uses Q4_K gate/up and reads only the stored Q5_1 or Q8_0 down blocks.
+pub fn Session.supports_fused_experts(s: Session, gate_up: Matrix, down: Matrix, banks: u64, used: u64, slots: u64) -> bool {
+    let d = gate_up.k
+    let ff = down.k
+    if single_shape(d, ff, banks, used, slots) {
+        return gate_up.kind == 12 && (down.kind == 7 || down.kind == 8) &&
+            routed_weight(s, gate_up, banks, 2 * ff, d) && routed_weight(s, down, banks, d, ff)
+    }
+    if !fused_shape(d, ff, banks, used, slots) || !(down.kind == 7 || down.kind == 8) ||
+        !(affine_group(gate_up.kind) || gate_up.kind == 21 || gate_up.kind == 23) { return false }
+    let .Ok(row) = try row_bytes(down.kind, ff) else { return false }
+    let .Ok(padding) = try fused_padding(down.kind, ff) else { return false }
+    routed_weight(s, gate_up, banks, 2 * ff, d) && routed_weight(s, down, banks, d, ff) &&
+        down.data.len() >= down.rows * row + padding
+}
+
+/// Opt-in GELU bank product for a matrix holding each expert's gate rows and
+/// then its up rows. Slot i reads x[i / used], writes 2 * ff values to a[i]
+/// (hidden, then up) and y[i] (down). Missing or invalid ids leave both rows
+/// untouched. A false result queues no work. All scratch is caller owned.
+pub fn Session.fused_experts(mut s: Session, gate_up: Matrix, down: Matrix, x: DevicePtr<f32>, ids: DevicePtr<u32>,
+        banks: u64, used: u64, a: DevicePtr<f32>, y: DevicePtr<f32>, scratch: DevicePtr<f32>)
+        -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let n = ids.len()
+    if !s.supports_fused_experts(gate_up, down, banks, used, n) { return false }
+    let d = gate_up.k
+    let ff = down.k
+    let size = fused_expert_scratch(d, ff, banks, used, n)?
+    let input = n / used * d * 4
+    if !s.owns(ids) || !fits(s, x, input) || (x.start | a.start | scratch.start) % 16 != 0 {
+        fail Error { message: "invalid fused expert buffers or alignment" }
+    }
+    separate([ExpertRange { start: x.start, bytes: input }, ExpertRange { start: ids.start, bytes: n * 4 },
+        ExpertRange { start: gate_up.data.start, bytes: gate_up.data.len() },
+        ExpertRange { start: down.data.start, bytes: down.data.len() }],
+        [routed_output(s, a, n * 2 * ff)?, routed_output(s, y, n * d)?, routed_output(s, scratch, size)?])?
+    if n == used { return single_experts(mut s, gate_up, down, x, ids, banks, a, y, scratch)? }
+    let .Some(r) = routed_kernels(mut s)? else { return false }
+    let base = s.base
+    let meta = base + scratch.start
+    let q = meta + routed_meta(n, banks)
+    let sums: u64 = if affine_group(gate_up.kind) { 1 } else { 0 }
+    let down_sums: u64 = if down.kind == 7 { 1 } else { 0 }
+    let api = s.api
+    enter(s)?
+    let result = try {
+        gg_launch(api, r.sort, [base + ids.start, meta, n, banks, used], 1, 1, 256, 1)?
+        gg_launch(api, r.pack, [base + x.start, meta, q, d, d, n, 0, sums], n, (d + 511) / 512, 128, 1)?
+        routed_mm(api, routed_tile(r, gate_up.kind), base, gate_up, q, base + a.start, meta, n, banks)?
+        gg_launch(api, r.geglu, [base + a.start, base + ids.start, banks, ff, n], (n * ff + 127) / 128, 1, 128, 1)?
+        gg_launch(api, r.pack, [base + a.start, meta, q, ff, 2 * ff, n, 1, down_sums], n, (ff + 511) / 512, 128, 1)?
+        routed_mm(api, routed_tile(r, down.kind), base, down, q, base + y.start, meta, n, banks)?
+    }
+    leave(s, move result)?
+    s.counts.launches += 6
+    true
+}

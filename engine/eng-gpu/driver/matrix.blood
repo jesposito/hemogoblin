@@ -54,3 +54,26 @@ pub fn Session.lookup_rows<T>(mut s: Session, kind: u64, w: DevicePtr<T>, ids: D
     leave(s, try enqueue(s.api, s.projections.lookup, args, n * k))?
     s.counts.launches += 1
 }
+
+/// Compute every row with the single-vector reduction, independent of
+/// batch size. A session allocation is aligned. Slice at four-float
+/// boundaries to preserve the same input alignment for a separate call.
+pub fn Session.vector_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, batch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_dims(m.rows, m.k, batch)?
+    let weights = row_bytes(m.kind, m.k)? * m.rows
+    let inputs = m.k * batch * 4
+    let outputs = m.rows * batch * 4
+    if !fits(s,m.data,weights) || !fits(s,x,inputs) || !fits(s,y,outputs) ||
+        overlaps(m.data.start,weights,y.start,outputs) || overlaps(x.start,inputs,y.start,outputs) {
+        fail Error { message: "foreign, short or overlapping vector buffers" }
+    }
+    check_range(s.bytes, m.data.start, weights, if m.kind == 0 { 4 } else { 2 })?
+    check_range(s.bytes, x.start, inputs, 16)?
+    check_range(s.bytes, y.start, outputs, 4)?
+    let b = s.base
+    let args: Vec<u64> = [b + m.data.start, b + x.start, b + y.start, m.rows, m.k, batch, m.kind]
+    enter(s)?
+    leave(s, try enqueue(s.api, s.projections.single, args, m.rows * batch * 32))?
+    s.counts.launches += 1
+}

@@ -9,19 +9,49 @@ Every licence text named below is in the tree, next to the files it covers.
 ### llama.cpp and ggml
 
 Source: <https://github.com/ggml-org/llama.cpp>. MIT licence, Copyright (c) 2023-2026 The ggml
-authors. Two commits were used: `4066b9d406ec1dd4f82809cd735f515adca607ce` and
-`050ee92d04c2e1f639025786dea701c70e7d4204`.
+authors. The three source commits are `4066b9d406ec1dd4f82809cd735f515adca607ce`,
+`050ee92d04c2e1f639025786dea701c70e7d4204` and `6db905fd7330a1684474c418282effaf8f418a6a` (b13707).
 
 | Our files | Upstream | Commit | Kind | Licence text |
 | --- | --- | --- | --- | --- |
 | `eng-quant/iq.blood`, `eng-quant/grids.blood` (made by `eng-quant/grids.py`) | `ggml/src/ggml-common.h`: the IQ2, IQ3 and IQ4 codebooks | 4066b9d | tables copied | `eng-quant/LICENSE-ggml` |
+| `eng-quant/ggml.blood` | `ggml/src/ggml-cpu/llamafile/sgemm.cpp`, Mozilla Foundation (MIT) | 050ee92, 4066b9d | follows the IQ4_NL, F32 and BF16 batch accumulation orders | `eng-quant/LICENSE-llamafile` |
 | `eng-quant/ggml.blood` | `ggml/src/ggml-cpu`: the order of sums and the activation rounding of the CPU products | 4066b9d | follows the algorithm | `eng-quant/LICENSE-ggml` |
 | `eng-forward/ggml.blood` | `ggml/src/ggml-cpu/vec.h`, `ops.cpp`: `exp`, SiLU, softmax and dot order | 4066b9d | follows the algorithm | `eng-forward/LICENSE-ggml` |
+| `eng-gemma4/kernels/attend.cu` and its generated PTX | `ggml/src/ggml-cuda/fattn-common.cuh`: the uniform stream-k reduction | 4066b9d | follows the algorithm | `eng-gpu/kernels/LICENSE-ggml` |
+| `eng-gemma4/kernels/attend.cu` and its generated PTX | `ggml/src/ggml-cuda/fattn.cu` and `fattn-mma-f16.cuh` | 6db905f | adapts the query head grouping schedule | MIT, `eng-gpu/kernels/LICENSE-ggml` |
+| `eng-q4-recurrent-gpu/kernels/chunk.cu` and its generated PTX | `ggml/src/ggml-cuda/gated-delta-net-mma.cu` and `mma.cuh` | 4066b9d | adapts the 16-token state update, eight-warp projection split and Q/K prefetch | `eng-q4-recurrent-gpu/kernels/LICENSE-ggml` |
 | `eng-q4-recurrent/recurrent.blood` (`ggml_silu` and the dot beside it) | `ggml/src/ggml-cpu/vec.h` lines 1280-1326 | 4066b9d | follows the algorithm | `eng-q4-recurrent/LICENSE-ggml` |
 | `eng-gpu/kernels/grids.cuh` (made by `eng-gpu/kernels/grids.py`), `eng-gpu/kernels/weight.cuh` | the same codebooks, through `eng-quant` | 4066b9d | tables copied | `eng-gpu/kernels/LICENSE-ggml` |
+| `eng-gpu/kernels/block.cu` and `eng-gpu/driver/block_ptx.blood` | `ggml/src/ggml-cuda/norm.cu` and `common.cuh` | 050ee92 | follows the fast RMS normalization and block reduction | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
 | `eng-gpu/kernels/fast.cu` and the PTX built from it in `eng-gpu/driver/fast_ptx.blood` | `ggml/src/ggml-cuda/quantize.cu`, `mmq.cuh`, `mma.cuh`, `vecdotq.cuh` | 050ee92 | follows the algorithm | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
+| `eng-gpu/kernels/upstream.cu`, `upstream.py`, `eng-gpu/driver/upstream.blood`, `eng-gpu/driver/fast_rows.blood` and `eng-gpu/driver/upstream_ptx.blood` | `ggml/src/ggml-cuda/mmq.cuh`, `mmvq.cu`, `quantize.cu` and included headers | 050ee92 | imports the matrix, paired SwiGLU, activation and stream-k fixup kernels, adapts the launch policy | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
 | `eng-grammar/gbnf.blood`, `session.blood`, `schema.blood` | `src/llama-grammar.cpp`, `common/json-schema-to-grammar.cpp` | 050ee92 | ported | `eng-grammar/LICENSE-ggml`, `eng-grammar/NOTICE` |
 | `eng-grammar/gbnf_tests.blood`, `match_golden_tests.blood`, `schema_match_tests.blood`, `schema_golden_tests.blood` | `tests/test-grammar-parser.cpp`, `tests/test-grammar-integration.cpp`, `tests/test-json-schema-to-grammar.cpp` | 050ee92 | test cases ported | `eng-grammar/LICENSE-ggml`, `eng-grammar/NOTICE` |
+
+```text
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
 
 ### exllamav3
 
@@ -30,17 +60,31 @@ Source: <https://github.com/turboderp-org/exllamav3>, commit `a7c9ade`. MIT lice
 
 | Our files | Upstream | Kind | Licence text |
 | --- | --- | --- | --- |
+| `eng-q4-ple-gpu/kernels/bf16.cu` and `eng-q4-ple-gpu/bf16_ptx.blood` | `exllamav3/exllamav3_ext/hgemm_f16acc.cu` | adapted the 64 by 64 tile for BF16 through `hgemm.cuh` | `eng-q4-ple-gpu/kernels/LICENSE-exllamav3`, `eng-gpu/NOTICE` |
 | `eng-gpu/kernels/hgemm.cuh` and the PTX built from it in `eng-gpu/driver/fast_ptx.blood` | `exllamav3/exllamav3_ext/hgemm_f16acc.cu` | adapted | `eng-gpu/kernels/LICENSE-exllamav3`, `eng-gpu/NOTICE` |
 
 ### Arm Optimized Routines
 
 Source: <https://github.com/ARM-software/optimized-routines>, commit
 `bf55a9a4002b30ff1b74ecfd13133704c72cda58`. Copyright (c) 1999-2022, Arm Limited (the file
-headers say 2018-2026). Dual licensed, MIT OR Apache-2.0 WITH LLVM-exception; used here under MIT.
+headers say 2017-2026). Dual licensed, MIT OR Apache-2.0 WITH LLVM-exception; used here under MIT.
 
 | Our files | Upstream | Kind | Licence text |
 | --- | --- | --- | --- |
 | `eng-forward/sincosf.blood` | `math/scalar/sincosf.h`, `sincosf_data.c`, `ha/sinf.c`, `ha/cosf.c` | ported | `eng-forward/LICENSE.arm-optimized-routines` |
+| `eng-forward/expf.blood` | `math/scalar/ha/expf.c`, `math/scalar/ha/exp2f_data.c` | ported | `eng-forward/LICENSE.arm-optimized-routines` |
+| `eng-forward/logf.blood` | `math/scalar/ha/logf.c`, `math/scalar/ha/logf_data.c` | ported | `eng-forward/LICENSE.arm-optimized-routines` |
+
+### FreeBSD msun
+
+Source: <https://github.com/freebsd/freebsd-src>, commit
+`0dd5a5603e7a33d976f8e6015620bbc79839c609`, except where a row says otherwise. Copyright (C) 1993 by Sun Microsystems, Inc. Free to
+use, copy, modify and distribute as long as the notice is kept; the file carries it.
+
+| Our files | Upstream | Kind | Licence text |
+| --- | --- | --- | --- |
+| `eng-forward/log1pf.blood` | `lib/msun/src/s_log1pf.c` | ported, changed for tiny inputs | in the file |
+| `eng-forward/tanhf.blood` | `lib/msun/src/s_tanhf.c` and `s_expm1f.c` at `59b19ff14a36bb975819fff8c7bd8648a9b29537` | ported without the overflow cases | in the file |
 
 ggml's `exp` in `vec.h`, which `eng-forward/ggml.blood` and `eng-q4-recurrent/recurrent.blood`
 follow, is itself adapted from Arm Optimized Routines.

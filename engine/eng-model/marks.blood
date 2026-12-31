@@ -1,0 +1,166 @@
+/// Recurrent checkpoints share the active sequence's append-only attention
+/// history. The server serializes all changes to this list with the card.
+namespace eng_model
+
+@derive(Copy, Eq)
+pub enum Boundary { System, Interval, Reply }
+
+pub const INTERVAL: u64 = 4096
+
+/// Positions are counts of evaluated IDs. A mark at the very end of an
+/// identical request cannot produce fresh logits without another token.
+pub fn next_boundary(pos: u64, end: u64, system: u64) -> (u64, Boundary) requires pos < end {
+    let periodic = (pos / INTERVAL + 1) * INTERVAL
+    if system > pos && system < end && system <= periodic { return (system, .System) }
+    if periodic < end { return (periodic, .Interval) }
+    (end, .Reply)
+}
+
+/// A later tool result may replace the entire assistant header. Take the
+/// checkpoint before it, even if the first token of both headers is equal.
+pub fn Text.reply_start(text: Text, ids: [u32]) -> u64 {
+    if !text.qwen { return ids.len() }
+    for tail in ["<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>", "<|im_start|>assistant\n"] {
+        let tag = text.words.encode(tail, eng_tokens.EncodeOptions { parse_special: true })
+        if tag.is_empty() || tag.len() >= ids.len() { continue }
+        let start = ids.len() - tag.len()
+        if slots.common_prefix(ids[start..ids.len()], tag) == tag.len() { return start }
+    }
+    ids.len()
+}
+
+/// The tokens that open a user message.
+pub fn Text.user_marker(text: Text) -> Vec<u32> {
+    text.words.encode(if text.qwen { "<|im_start|>user" } else { "[INST]" }, eng_tokens.EncodeOptions { parse_special: true })
+}
+
+/// Find the user boundary in the rendered token stream, including tool
+/// definitions in the system prefix. Only exact token matches are used.
+pub fn Text.system_end(text: Text, ids: [u32]) -> u64 {
+    let tag = text.user_marker()
+    if tag.is_empty() || tag.len() >= ids.len() { return 0 }
+    for i in 0..ids.len() - tag.len() + 1 {
+        if ids[i] == tag[0] && slots.common_prefix(ids[i..i + tag.len()], tag) == tag.len() { return i }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct Point<T> {
+    owner: u64,
+    at: u64,
+    kind: Boundary,
+    data: T,
+}
+
+pub struct Marks<T> {
+    priv points: Vec<Point<T>> = [],
+    pub used: u64 = 0,
+}
+
+pub fn Marks.new<T>() -> Marks<T> { Marks {} }
+
+pub fn Marks.bytes_for<T: Image>(marks: Marks<T>, owner: u64) -> u64 {
+    let size: u64 = 0
+    for point in marks.points { if point.owner == owner { size += point.data.bytes() } }
+    size
+}
+
+priv fn Marks.discard<T: Image>(mut marks: Marks<T>, i: u64) {
+    let p = marks.points.remove(i) catch { std.NotFound { .. } => return }
+    marks.used -= p.data.bytes()
+    p.data.wipe()
+}
+
+/// Wipe abandoned branches, including checkpoints from an old sequence
+/// if the prefix is empty.
+pub fn Marks.cut<T: Image>(mut marks: Marks<T>, owner: u64, keep: u64) {
+    let i = marks.points.len()
+    while i != 0 {
+        i -= 1
+        if marks.points[i].owner == owner && marks.points[i].at > keep { marks.discard(i) }
+    }
+}
+
+pub fn Marks.trim<T: Image>(mut marks: Marks<T>, room: u64) {
+    while marks.used > room {
+        let victim: u64 = 0
+        for i in 0..marks.points.len() {
+            if marks.points[i].kind == .Interval { victim = i; break }
+        }
+        marks.discard(victim)
+    }
+}
+
+pub fn Marks.nearest<T>(marks: Marks<T>, owner: u64, limit: u64) -> u64 {
+    let at: u64 = 0
+    for p in marks.points {
+        if p.owner == owner && p.at <= limit { at = std.num.max(at, p.at) }
+    }
+    at
+}
+
+/// Retain one system boundary and the four latest reply boundaries.
+/// A boundary shared with the periodic grid also serves as an interval.
+pub fn Marks.push<T: Image>(mut marks: Marks<T>, owner: u64, at: u64, kind: Boundary, move data: T) {
+    let count: u64 = 0
+    let i = marks.points.len()
+    while i != 0 {
+        i -= 1
+        if marks.points[i].owner != owner { continue }
+        if marks.points[i].at >= at { marks.discard(i); continue }
+        if kind == .Reply && marks.points[i].kind == .Reply {
+            count += 1
+            if count >= 4 {
+                if marks.points[i].at % INTERVAL == 0 { marks.points[i].kind = .Interval }
+                else { marks.discard(i) }
+            }
+        }
+    }
+    marks.used += data.bytes()
+    marks.points.push(Point { owner, at, kind, data: move data })
+}
+
+@derive(Copy)
+pub struct Prefix {
+    pub held: u64,
+    pub prompt: u64,
+    pub common: u64,
+    pub nearest: u64,
+}
+
+pub fn prefix(ids: [u32], prompt: [u32], nearest: u64) -> Prefix {
+    Prefix { held: ids.len(), prompt: prompt.len(), common: slots.common_prefix(ids, prompt), nearest }
+}
+
+/// All logged positions count tokens. first_diff is one-based, or zero
+/// if one sequence ends before any token differs. Never log token values.
+pub fn Prefix.report(p: Prefix, owner: u64, gpu: bool, kept: u64) needs { std.sys.Stdio } {
+    let diff = if p.common < p.held && p.common < p.prompt { p.common + 1 } else { 0u64 }
+    let reason: u64 = if kept != 0 { 0 } else if p.held == 0 { 1 }
+        else if p.common == 0 { 2 } else if p.common == p.prompt { 4 } else { 3 }
+    let card: u64 = if gpu { 1 } else { 0 }
+    std.sys.Stdio.eprintln("prefix model_index=$owner gpu=$card held=${p.held} prompt=${p.prompt} common=${p.common} first_diff=$diff checkpoint=${p.nearest} reused=$kept zero_reason=$reason")
+}
+
+test "system, grid and last four replies survive until a cut or budget eviction" {
+    let marks = Marks.new<Example>()
+    let (a, first) = next_boundary(0, 12000, 127)
+    let (b, second) = next_boundary(a, 12000, 127)
+    let (c, third) = next_boundary(b, 8192, 127)
+    assert a == 127 && first == .System && b == 4096 && second == .Interval && c == 8192 && third == .Reply
+    marks.push(0, a, first, Example { data: [1] })
+    marks.push(1, 1, .Reply, Example { data: [2] })
+    marks.push(0, b, second, Example { data: [3] })
+    for i in 0..6 { marks.push(0, c + i, .Reply, Example { data: [4] }) }
+    assert marks.nearest(0, 8191) == 4096 && marks.nearest(0, 8193) == 8192
+    assert marks.nearest(0, 8194) == 8194 && marks.bytes_for(0) == 28
+    marks.trim(marks.used - 4)
+    assert marks.nearest(0, 8191) == 127 && marks.nearest(0, 8194) == 8194
+    marks.cut(0, 200)
+    assert marks.nearest(0, 9000) == 127 && marks.used == 8
+    marks.trim(4)
+    assert marks.nearest(0, 9000) == 0 && marks.nearest(1, 20) == 1
+    marks.trim(0)
+    assert marks.used == 0
+}

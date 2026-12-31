@@ -1,0 +1,263 @@
+/// Store only miss counts. The current tier reports cumulative counters,
+/// so replace its contribution on each reply and fold it in once at close.
+namespace server
+
+pub struct Ranking {
+    path: str = "",
+    identity: u64 = 0,
+    track: bool = true,
+    // Operator-supplied ranks are independent of saved chat statistics.
+    pub fixed: Vec<(u64, u64)> = [],
+    pub slots: Vec<(u64, u64)> = [],
+    pub known: u64 = 0,
+    pub warning: str = "",
+    base: Vec<stage.Count> = [],
+    latest: Vec<stage.Count> = [],
+    pub dirty: bool = false,
+    pub filling: bool = false,
+    pub steps: u64 = 0,
+}
+
+pub fn Ranking.has_lists(r: Ranking) -> bool { !r.fixed.is_empty() || !r.slots.is_empty() }
+
+priv fn combine(a: [stage.Count], b: [stage.Count]) -> Vec<stage.Count> {
+    let index: Map<u64, u64> = Map.new()
+    let result: Vec<stage.Count> = []
+    for part in 0..2 {
+        let rows = if part == 0 { a } else { b }
+        for row in rows {
+            if row.block > 4294967295 || row.expert > 4294967295 || row.count == 0 { continue }
+            let key = row.block * 4294967296 + row.expert
+            if index.lookup(key) is .Some(i) {
+                let before = result[i].count
+                result[i].count = before + std.num.min(row.count, std.u64.MAX - before)
+            } else {
+                index.insert(key, result.len())
+                result.push(row)
+            }
+        }
+    }
+    result.sort_by(|x: stage.Count, y: stage.Count| if x.count != y.count { std.Ord.cmp(y.count, x.count) } else if x.block != y.block { std.Ord.cmp(x.block, y.block) } else { std.Ord.cmp(x.expert, y.expert) })
+    result
+}
+
+priv fn seed(path: str, expected: Option<u64> = .None) -> Vec<stage.Count> needs { std.sys.Fs } fails { Bad } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        if info.kind != .File || info.len > 4194304 { fail Bad { message: "invalid routing file" } }
+        let data = std.sys.Fs.read_text(path)?
+        if expected is .Some(identity) {
+            let lines = data.lines()
+            if lines.is_empty() || lines[0].len() + 1 >= data.len() { fail Bad { message: "missing routing header" } }
+            let fields = lines[0].split(" ")
+            if fields.len() != 4 || fields[0] != "hemo-misses" || fields[1] != "1" { fail Bad { message: "unknown routing format" } }
+            if fields[2] != "$identity" { fail Bad { message: "different model file" } }
+            let payload = data[lines[0].len() + 1..data.len()]
+            let checksum = std.hash.wyhash(std.bytes.of_str(payload), identity)
+            if fields[3] != "$checksum" { fail Bad { message: "invalid routing checksum" } }
+            stage.read_counts(payload)?
+        } else { stage.read_counts(data)? }
+    } catch {
+        std.sys.IoError { .. } => fail Bad { message: "cannot read routing file" },
+        std.Malformed { .. } => fail Bad { message: "routing file is not UTF-8" },
+        stage.Error { message } => fail Bad { message },
+        _ => ?,
+    }
+}
+
+pub fn rankings(settings: str, names: [str], modes: [Modes], seeds: [str], enabled: bool = true, slot_seeds: [str] = []) -> Vec<Ranking> needs { std.sys.Fs } fails { Bad } {
+    let result: Vec<Ranking> = []
+    for i in 0..names.len() {
+        let key = names[i].replace("%", "%25").replace("/", "%2F")
+        let path = if settings.is_empty() || !modes[i].host { "" } else { "$settings.$key.routing" }
+        result.push(Ranking { path, identity: modes[i].identity, track: enabled })
+    }
+    for card in [false, true] {
+        let used = Vec.filled(names.len(), false)
+        let args = if card { slot_seeds } else { seeds }
+        for pair in args {
+            let parts = pair.split("=")
+            if parts.len() != 2 || parts[1].is_empty() { fail Bad { message: "routing lists expect MODEL=FILE" } }
+            let i: u64 = 0
+            while i < names.len() && names[i] != parts[0] { i += 1 }
+            if i == names.len() || !modes[i].host || used[i] { fail Bad { message: "unknown, unsupported or repeated routing model" } }
+            used[i] = true
+            let rows = seed(parts[1])?
+            if card { result[i].slots = rows.map { row => (row.block, row.expert) } }
+            else if enabled { result[i].base = move rows }
+            else {
+                result[i].fixed = rows.map { row => (row.block, row.expert) }
+                result[i].known = result[i].fixed.len()
+            }
+        }
+    }
+    if !enabled { return result }
+    for i in 0..names.len() {
+        if result[i].path.is_empty() { continue }
+        let exists: bool = std.sys.Fs.exists(result[i].path) ?? false
+        if exists {
+            let saved: Result<Vec<stage.Count>, Bad> = try seed(result[i].path, .Some(result[i].identity))
+            match move saved {
+                .Ok(rows) => result[i].base = move rows,
+                .Err(Bad { message }) => result[i].warning = move message,
+            }
+        }
+        result[i].known = result[i].base.len()
+    }
+    result
+}
+
+pub fn Ranking.reset_counts(mut r: Ranking) {
+    for i in 0..r.base.len() { r.base[i] = stage.Count { block: 0, expert: 0, count: 0 } }
+    for i in 0..r.latest.len() { r.latest[i] = stage.Count { block: 0, expert: 0, count: 0 } }
+    r.base.clear()
+    r.latest.clear()
+    r.known = r.fixed.len()
+    r.steps = 0
+    r.dirty = false
+    r.filling = false
+}
+
+pub fn Ranking.erase(mut r: Ranking) -> bool needs { std.sys.Fs } {
+    r.reset_counts()
+    if r.path.is_empty() { return true }
+    std.sys.Fs.remove(r.path) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return true,
+        std.sys.IoError { .. } => return false,
+    }
+    true
+}
+
+pub fn Ranking.update(mut r: Ranking, counters: [(u64, u64, u64)]) {
+    if !r.track || counters.is_empty() { return }
+    r.latest.clear()
+    for (block, expert, count) in counters {
+        r.latest.push(stage.Count { block, expert, count })
+    }
+    r.dirty = true
+}
+
+pub fn Ranking.detach(mut r: Ranking) {
+    if !r.latest.is_empty() {
+        r.base = combine(r.base, r.latest)
+        r.latest.clear()
+    }
+    r.filling = false
+}
+
+priv fn publish(path: str, identity: u64, rows: [stage.Count]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload = stage.write_counts(rows)
+    let checksum = std.hash.wyhash(std.bytes.of_str(payload), identity)
+    let staged = std.sys.AtomicFile.create(path, 384u32)?
+    let result: Result<(), std.sys.IoError> = try staged.write_all(std.bytes.of_str("hemo-misses 1 $identity $checksum\n$payload"))
+    if result is .Err(e) { staged.abort(); fail e }
+    staged.commit()?
+}
+
+pub fn Ranking.save(mut r: Ranking) -> Vec<(u64, u64)> needs { std.sys.Fs, std.sys.Stdio } {
+    if !r.track { return [] }
+    let rows = combine(r.base, r.latest)
+    r.dirty = false
+    r.known = rows.len()
+    if !r.path.is_empty() {
+        publish(r.path, r.identity, rows) catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("server: cannot save routing counts ($kind)"),
+        }
+    }
+    rows.map { row => (row.block, row.expert) }
+}
+
+test "routing counts survive reload without double counting, even across tier replacement" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.Fs.write("seed", b"hemo-routing 1\n1 4 3\n2 3 6\n")?
+        let modes = [Modes { host: true }, Modes {}]
+        let names = ["a/b", "other"]
+        let books = rankings("prefs", names, modes, ["a/b=seed"])?
+        assert (try rankings("prefs", names, modes, ["other=seed"])).is_err()
+        assert (try rankings("prefs", names, modes, ["a/b=seed", "a/b=seed"])).is_err()
+        books[0].update([(1, 4, 1)])
+        let first = books[0].save()
+        assert first[0] == (2u64, 3u64)
+        books[0].update([(1, 4, 4)])
+        let second = books[0].save()
+        assert second[0] == (1u64, 4u64)
+        assert std.sys.Fs.read_text("prefs.a%2Fb.routing")?.ends_with("hemo-routing 1\n1 4 7\n2 3 6\n")
+        books[0].detach()
+        books[0].update([(2, 3, 5)])
+        let _ = books[0].save()
+        let again = rankings("prefs", names, modes, ["a/b=seed"])?
+        assert again[0].base[0].count == 11 && again[0].base[1].count == 7
+        assert !again[0].dirty && !again[0].filling && again[1].base.is_empty()
+    }
+}
+
+test "saved routing counts are private and ignore replacement or damage" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "routes-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let prefs = dir.join("settings")?
+        let path = "$prefs.voice.routing"
+        let modes = [Modes { host: true, identity: 81 }]
+        let books = rankings(prefs, ["voice"], modes, [])?
+        books[0].update([(4, 3, 11)])
+        let _ = books[0].save()
+        assert (std.sys.Fs.stat(path)?.mode & 511u16) == 384u16
+        let old = std.sys.Fs.open(path, .Read)?
+        defer { std.sys.Fs.close_quiet(move old) }
+        books[0].update([(4, 3, 12)])
+        let _ = books[0].save()
+        assert std.sys.Fs.read_text("/proc/self/fd/${old.borrow().raw_fd()}")?.ends_with("4 3 11\n")
+        let data = std.sys.Fs.read_text(path)?
+        assert data.ends_with("4 3 12\n")
+        let other = rankings(prefs, ["voice"], [Modes { host: true, identity: 82 }], [])?
+        assert other[0].base.is_empty() && other[0].warning == "different model file"
+        std.sys.Fs.write(path, std.bytes.of_str(data.replace("4 3 12", "4 3 99")))?
+        let damaged = rankings(prefs, ["voice"], modes, [])?
+        assert damaged[0].base.is_empty() && damaged[0].warning == "invalid routing checksum"
+    }
+}
+
+test "forgetting all rankings removes the file and the old cumulative counts" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let modes = [Modes { host: true }]
+        let old = rankings("prefs", ["voice"], modes, [])?
+        old[0].update([(1, 5, 30)])
+        let _ = old[0].save()
+        let books = rankings("prefs", ["voice"], modes, [])?
+        books[0].update([(3, 7, 800)])
+        books[0].filling = true
+        assert books[0].erase()
+        assert !books[0].dirty && !books[0].filling && books[0].known == 0
+        assert !std.sys.Fs.exists("prefs.voice.routing")?
+        books[0].update([(8, 7, 2)])
+        let _ = books[0].save()
+        let again = rankings("prefs", ["voice"], modes, [])?
+        assert again[0].known == 1 && again[0].base[0].block == 8
+        let off = rankings("prefs", ["voice"], modes, [], false)?
+        assert off[0].known == 0 && off[0].erase() && off[0].erase()
+        assert !std.sys.Fs.exists("prefs.voice.routing")?
+    }
+}
+
+test "fixed card and host routing keep file order without loading or saving learned counts" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.Fs.write("card", b"hemo-routing 1\n2 4 1\n2 1 900\n")?
+        std.sys.Fs.write("host", b"hemo-routing 1\n3 8 2\n4 9 3\n")?
+        std.sys.Fs.write("prefs.voice.routing", b"old, invalid counts")?
+        let names = ["voice"]
+        let modes = [Modes { host: true }]
+        let books = rankings("prefs", names, modes, ["voice=host"], false, ["voice=card"])?
+        assert books[0].base.is_empty() && books[0].warning.is_empty()
+        assert books[0].slots == [(2u64, 4u64), (2, 1)] && books[0].fixed == [(3u64, 8u64), (4, 9)]
+        books[0].update([(3, 8, 1000)])
+        assert !books[0].dirty && books[0].latest.is_empty() && books[0].save().is_empty()
+        assert std.sys.Fs.read_text("prefs.voice.routing")? == "old, invalid counts"
+        assert books[0].erase()
+        assert books[0].known == 2 && books[0].slots.len() == 2 && books[0].fixed.len() == 2
+        assert !std.sys.Fs.exists("prefs.voice.routing")?
+        assert (try rankings("", names, modes, [], false, ["voice=card", "voice=card"])).is_err()
+        assert (try rankings("", names, modes, ["missing=host"], false)).is_err()
+        let only = rankings("", names, modes, [], false, ["voice=card"])?
+        assert only[0].has_lists() && only[0].slots.len() == 2 && only[0].fixed.is_empty()
+    }
+}

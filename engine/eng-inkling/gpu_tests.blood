@@ -1,0 +1,178 @@
+namespace inkling
+
+/// Largest difference over the largest expected value.
+priv fn gap(got: [f32], want: [f32]) -> f32 {
+    if got.len() != want.len() { return std.f32.INFINITY }
+    let peak: f32 = 0.0
+    let top: f32 = 0.0
+    for i in 0..got.len() {
+        let d = (got[i] - want[i]).abs()
+        if !(d <= peak) { peak = d }
+        top = std.f32.max(top, want[i].abs())
+    }
+    if peak == 0.0 { 0.0 } else { peak / top }
+}
+
+/// The largest gap over the stages the card kept, naming the worst and the first one over `limit`.
+/// Infinite unless the processor has every one of them.
+priv fn stage_gap(what: str, card: Trace, host: Trace, limit: f32) -> f32 needs { std.sys.Stdio } {
+    let worst: f32 = 0.0
+    let name = ""
+    let compared: u64 = 0
+    let told = false
+    for a in card.stages {
+        for b in host.stages {
+            if a.name != b.name { continue }
+            compared += 1
+            let d = gap(a.rows, b.rows)
+            if !(d <= limit) && !told {
+                told = true
+                std.sys.Stdio.eprintln("  $what: first stage over $limit is ${a.name}, $d")
+            }
+            if !(d <= worst) { worst = d; name = a.name.clone() }
+        }
+    }
+    std.sys.Stdio.eprintln("  $what: $compared of ${card.stages.len()} stages, worst $worst at $name")
+    if compared == 0 || compared != card.stages.len() { std.f32.INFINITY } else { worst }
+}
+
+/// The largest gap over the first layer's stages, where no earlier error is carried along.
+priv fn first_layer(got: Trace, want: Trace) -> f32 {
+    let worst: f32 = 0.0
+    for a in got.stages {
+        for b in want.stages { if a.name == b.name && a.name.ends_with("-0") { worst = std.f32.max(worst, gap(a.rows, b.rows)) } }
+    }
+    worst
+}
+
+/// How far rounding alone moves the processor's first layer, and all its stages, for the prompt in
+/// two calls: with llama.cpp's order of sums, and with the embedding norm's gains one rounding step
+/// up or down. Each pass of a loop reads the last one's rounding, so the files differ.
+priv fn drift(file: weights.Model, ids: [u32]) -> (f32, f32) needs { std.tasks.Tasks } fails { Error, weights.Error, quant.Error } {
+    let exact = load(file)?
+    let first: f32 = 0.0
+    let worst: f32 = 0.0
+    for by in [1.0f32, 1.0000001, 0.9999999] {
+        let other = load(file, if by == 1.0 { .Ggml } else { .Fused })?
+        for i in 0..other.embedding_norm.len() { other.embedding_norm[i] *= by }
+        let sa = State.new(exact)
+        let sb = State.new(other)
+        for (from, to) in [(0u64, 15u64), (15, 16)] {
+            let a = Trace { on: true, stages: [] }
+            let b = Trace { on: true, stages: [] }
+            pass(exact, mut sa, ids[from..to], 2, mut a)?
+            pass(other, mut sb, ids[from..to], 2, mut b)?
+            first = std.f32.max(first, first_layer(b, a))
+            for i in 0..a.stages.len() { worst = std.f32.max(worst, gap(b.stages[i].rows, a.stages[i].rows)) }
+        }
+    }
+    (first, worst)
+}
+
+/// A prompt of 15 tokens and one more with every stage, then 98 tokens in calls of 7, then the
+/// refusals. The files' window is 5 tokens and their bias reaches 8.
+priv fn on_card(path: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts }
+    fails { Error, weights.Error, quant.Error, eng_gpu.Error, std.sys.IoError } {
+    let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    // The card has another order of sums and its own exp and tanh, so it gets twice the room.
+    let (near, far) = drift(file, ids)?
+    let near_limit = 2.0 * near
+    let limit = 2.0 * far
+    let need = m.gpu_bytes(128, 40)?
+    let s = eng_gpu.new_session(need + 65536)?
+    defer { assert (try s.close()) is .Ok(_) }
+    s.begin_upload(file.bytes())?
+    let g = m.upload(mut s, 128, 40)?
+    s.finish_upload(file.bytes())?
+    assert s.used() <= need && need - s.used() <= 4096 && g.loan_start < g.loan_end
+    let host = State.new(m)
+    let worst: f32 = 0.0
+    let first: f32 = 0.0
+    for (from, to) in [(0u64, 15u64), (15, 16)] {
+        let a = Trace { on: true, stages: [] }
+        let b = Trace { on: true, stages: [] }
+        let x = pass(m, mut host, ids.view_of()[from..to], 2, mut b)?
+        gpu_pass(mut g, mut s, ids.view_of()[from..to], mut a)?
+        worst = std.f32.max(worst, stage_gap("$path $from..$to", a, b, limit))
+        first = std.f32.max(first, first_layer(a, b))
+        let rows = logits(m, x, 2)
+        let v = m.config.vocab
+        for t in 0..to - from { worst = std.f32.max(worst, gap(gpu_score(g, mut s, t)?, rows[t * v..(t + 1) * v])) }
+    }
+    host.wipe()
+    g.wipe(mut s)?
+    assert g.len() == 0
+    for v in s.download(g.slots[0].k.offset(), g.slots[0].k.len())? { assert v == 0.0 }
+    let agree: u64 = 0
+    for t in 0..14u64 {
+        let part: Vec<u32> = []
+        for i in 0..7u64 { part.push(ids[(t * 7 + i * i) % 16]) }
+        let want = m.eval(mut host, part, 2)?
+        let got = g.eval(mut s, part)?
+        worst = std.f32.max(worst, gap(got, want))
+        if forward.greedy(got) == forward.greedy(want) { agree += 1 }
+    }
+    // One call longer than two slices, after a reset that has to clear the convolutions.
+    host.wipe()
+    g.reset()
+    let long: Vec<u32> = []
+    for i in 0u32..40u32 { long.push(i * 37 % 256) }
+    worst = std.f32.max(worst, gap(g.eval(mut s, long)?, m.eval(mut host, long, 2)?))
+    let refused: Option<Vec<f32>> = try g.eval(mut s, [])
+    assert refused.is_none()
+    refused = try g.eval(mut s, Vec.filled(41, 1u32))
+    assert refused.is_none()
+    refused = try g.eval(mut s, [m.config.vocab.to_u32()])
+    assert refused.is_none()
+    assert g.len() == 40
+    std.sys.Stdio.eprintln("  $path: worst $worst of $limit, first layer $first of $near_limit, $agree of 14 greedy tokens agree")
+    worst <= limit && first <= near_limit && agree == 14
+}
+
+test "the card has the processor's stages and logits, with and without the loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let root = std.sys.Env.var("INKLING_REF") ?? "models/ref-inkling"
+        let bad: u64 = 0
+        for name in ["plain", "loop", "loop_floor"] { if !on_card("$root/$name.gguf")? { bad += 1 } }
+        assert bad == 0
+    }
+}
+
+test "every visit of a looped layer has its own keys and values on the card" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("INKLING_REF") ?? "models/ref-inkling"
+        if !std.sys.Fs.exists("$root/loop.gguf")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/loop.gguf")?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let c = m.config
+        assert visits(m) == m.layers.len() + 2 * (c.end - c.start)
+        // From 64 to 128 tokens only the caches and one slice's scores grow.
+        let grown = 64 * 4 * (2 * visits(m) * c.kv_heads * c.head + 8 * c.heads)
+        assert m.gpu_bytes(128, 8)? - m.gpu_bytes(64, 8)? == grown
+        assert (try m.gpu_bytes(4, 5)) is .Err(.Context)
+        assert (try m.gpu_bytes(c.context + 1, 1)) is .Err(.Context)
+    }
+}
+
+test "rounding alone moves the processor's stages little, and more with a loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ids: Vec<u32> = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+        let root = std.sys.Env.var("INKLING_REF") ?? "models/ref-inkling"
+        if !std.sys.Fs.exists("$root/plain.gguf")? { std.test.skip("reference files are absent"); return }
+        let straight: f32 = 0.0
+        for name in ["plain", "loop", "loop_floor"] {
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let (first, worst) = drift(file, ids)?
+            std.sys.Stdio.eprintln("  $name: first layer $first, all $worst")
+            // The card's limits come from these, so they must stay far below a wrong result.
+            assert first > 0.0 && first < 0.000005 && worst < 0.0001
+            if name == "plain" { straight = worst } else { assert worst > straight }
+        }
+    }
+}

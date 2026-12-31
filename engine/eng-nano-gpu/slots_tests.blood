@@ -1,0 +1,85 @@
+/// Needs `HEMO_GPU_TEST=1`.
+namespace nano_gpu
+
+priv const FEW: u64 = 6
+
+priv fn filled(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, 3, 64)?
+    let plain = State.new(mut s, g, m, FEW)?
+    let want = singly(mut s, g, m, mut plain, ids)?
+
+    let ranked: Vec<(u64, u64)> = []
+    for i in 0..m.blocks.len() {
+        // The last expert is the most used one here. One name comes twice, one does not exist.
+        if m.blocks[i].ffn is .Experts { w, .. } {
+            let n = w.router.outputs()
+            for e in 0..n { ranked.push((i, n - 1 - e)) }
+            ranked.push((i, n - 1))
+            ranked.push((i, n))
+        }
+    }
+    let st = State.new(mut s, g, m, FEW)?
+    assert st.fill_slots(mut s, path, ranked)? == "no host tier is open"
+    let why = st.open_tier(mut s, m, path, tensors, 4 * 1048576)
+    if !why.is_empty() { fail fault("no tier: $why") }
+    // A conversation first: what it brought to the card and to the tier must stay.
+    let _ = g.eval(mut s, m, mut st, ids[0..1])?
+    let before: Vec<Vec<Option<u64>>> = []
+    for p in st.pools {
+        let row: Vec<Option<u64>> = []
+        for i in 0..p.slots { row.push(p.held(i)) }
+        before.push(move row)
+    }
+    let tiers = (st.tier_slots(), st.tier_counts(), st.asked())
+    let why = st.fill_slots(mut s, path, ranked)?
+    if !why.is_empty() { fail fault("no filling: $why") }
+    let steps: u64 = 0
+    while st.fill_step(mut s)? { steps += 1 }
+    assert steps > 0 && st.slot_fillers.len() == 0
+    assert (st.tier_slots(), st.tier_counts(), st.asked()) == tiers
+    for k in 0..st.pools.len() {
+        assert st.pools[k].evicted() == 0
+        let next = st.pools[k].experts()
+        for i in 0..st.pools[k].slots {
+            let at = st.pools[k].slots - 1 - i
+            let .Some(now) = st.pools[k].held(at) else { fail fault("a slot is still empty") }
+            if before[k][at] is .Some(old) { assert now == old } else {
+                assert now < next
+                next = now
+            }
+        }
+    }
+    st.reset()?
+    assert singly(mut s, g, m, mut st, ids)? == want
+    // Left in the middle, it ends with the tier.
+    let last = State.new(mut s, g, m, FEW)?
+    let why = last.open_tier(mut s, m, path, tensors, 4 * 1048576)
+    if !why.is_empty() { fail fault("no tier: $why") }
+    assert last.fill_slots(mut s, path, ranked)?.is_empty() && last.fill_step(mut s)?
+    last.close_tier(mut s)?
+    assert last.slot_fillers.len() == 0 && !last.fill_step(mut s)?
+    assert singly(mut s, g, m, mut last, ids)? == want
+    st.close_tier(mut s)?
+    std.sys.Stdio.eprintln("GPU nano filled slots: $steps steps, nothing pushed out, the same logits")
+}
+
+test "GPU Nano: empty card slots are filled in order of use and nothing is pushed out" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"
+        let ids: Vec<u32> = []
+        for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        let s = eng_gpu.new_session(3 * (required(m, 3) + state_bytes(m, 3, 64, 16)?) + 4 * 1048576)?
+        let done: Result<(), eng_gpu.Error> = try filled(mut s, m, "$root/tiny.gguf", file.tensors(), ids)
+        s.close()?
+        if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano filled slots failed: ${e.message}") }
+        done?
+    }
+}

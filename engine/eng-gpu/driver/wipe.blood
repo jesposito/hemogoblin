@@ -1,0 +1,78 @@
+namespace eng_gpu
+
+priv const READBACK_BYTES: u64 = 4194304
+
+priv fn queue_zero(mut s: Session, ptr: u64, bytes: u64) needs { Driver, std.Unsafe } fails { Error } {
+    if bytes == 0 { return }
+    if s.zero_fn == 0 { s.zero_fn = required(s.lib, c"cuMemsetD8Async")? }
+    check_status("cuMemsetD8Async", Driver.zero_async(s.zero_fn, ptr, 0, bytes, s.api.stream))?
+}
+
+/// Queue a zero fill relative to the active model. Wait once with sync
+/// after the last fill and before releasing the region.
+pub fn Session.wipe_bytes(mut s: Session, offset: u64, len: u64) needs { Driver, std.Unsafe } fails { Error } {
+    let dst = address(s, offset, len, 1)?
+    if loan_index(s.pool, s.epoch) is .Some(i) {
+        let loan = s.pool.loans[i]
+        if loan.wiping && overlaps(offset, len, loan.offset, loan.bytes) {
+            fail Error { message: "wipe overlaps lent range" }
+        }
+    }
+    enter_wipe(s)?
+    let result = try queue_zero(mut s, dst, len)
+    leave(s, move result)?
+}
+
+/// Queue the whole typed range, including every byte of its last element.
+pub fn Session.wipe<T>(mut s: Session, p: DevicePtr<T>) needs { Driver, std.Unsafe } fails { Error } {
+    if !s.owns(p) { fail Error { message: "inactive or stale wipe range" } }
+    s.wipe_bytes(p.start, p.count * p.stride)?
+}
+
+priv fn wipe_host(ptr: u64, bytes: u64, zeros: [u8]) needs { Driver } {
+    let at = 0u64
+    while at < bytes {
+        let n = std.num.min(bytes - at, zeros.len())
+        let _ = Driver.stage(ptr + at, zeros, n)
+        at += n
+    }
+}
+
+/// Join external readers before calling. Wait for all streams, clear shared
+/// transfer storage and wait for the device fills. Tiers hold model weights.
+pub fn Session.wipe_transfers(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    s.sync()?
+    let zeros = Vec.filled(65536, 0u8)
+    for r in s.owner.rings { wipe_host(r.pin, r.slot * r.streams.len() + 4095, zeros) }
+    for r in s.owner.direct { wipe_host(r.pin, r.slot * r.streams.len() + 4095, zeros) }
+    if s.owner.pinned != 0 { wipe_host(s.owner.pinned, READBACK_BYTES, zeros) }
+    let groups = s.owner.b
+    let scatter = s.owner.c
+    let replay = s.owner.replay
+    enter_wipe(s)?
+    let result = try {
+        if groups != 0 { queue_zero(mut s, groups, std.num.max(s.mv_bytes, MV_LIMIT / 32 * 40))? }
+        if scatter != 0 { queue_zero(mut s, scatter, MISS_BYTES + PAIR_HEADER)? }
+        if replay.cursor != 0 { queue_zero(mut s, replay.cursor, replay.bytes)? }
+    }
+    leave(s, move result)?
+    s.sync()?
+}
+
+/// All sequence-dependent storage in the region. The rotation table,
+/// packed weights and shared session buffers are excluded.
+pub fn ResidentModel.state_bytes(m: ResidentModel) -> u64 {
+    m.model.scratch.angles - m.model.scratch.x + m.model.fast.bytes
+}
+
+/// Mark the sequence empty before issuing any fills. On failure discard
+/// the session. A reset alone does not erase any bytes.
+pub fn ResidentModel.forget(mut m: ResidentModel, mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    if m.session_id != s.id || m.epoch != s.epoch { fail Error { message: "inactive or evicted model" } }
+    m.pos = 0
+    let work = m.model.scratch
+    s.wipe_bytes(work.x - s.base, work.angles - work.x)?
+    if m.model.fast.bytes != 0 { s.wipe_bytes(m.model.fast.groups - s.base, m.model.fast.bytes)? }
+    s.wipe_transfers()?
+}

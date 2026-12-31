@@ -1,0 +1,9 @@
+/// `tier`: experts kept in one caller-owned region of host memory, least recently used out
+/// first, filled from the model file by direct reads.
+Package {
+    name: "tier"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Fs, .Env, .Stdio]
+    ffi: Ffi { symbols: ["open", "pread", "preadv2", "syscall", "close", "aligned_alloc", "free", "memcmp", "posix_fadvise", "fdatasync"] }
+}

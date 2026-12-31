@@ -18,6 +18,10 @@ let logits = m.eval(mut st, [next], 4)?
 
 Calls append a nonempty batch and return the final row of logits. The worker count defaults to one and is bounded at eight, with a four-worker limit in the recurrent branch. Use `q35.load(file, .Ggml)?` for GGML-compatible activation quantization and recurrent arithmetic. The default `.Fused` keeps activations in floating point. Use `st.len()` for the position, `st.reset()?` to start over, and `st.clone()` to take an independent CPU snapshot.
 
+GPU decoding defaults to floating-point activations. Pass a final `true` to `q35.upload` or `q35.upload_bound` to use int8 activations for supported recurrent, attention, feed-forward and vocabulary projections. Other products keep floating-point activations. The choice applies to the whole cache and can change token selection. Read `g.fast` to check the requested mode.
+
+Fast mode can replay a single token after one eager step has loaded the kernels. This requires a batch capacity of at least two IDs and dense F32 attention with 256 channels per head, four or six query heads per KV head and at least 512 visible positions including the new token. The graph reads the current token and position from the existing ID buffer. The host advances all attention lengths together after reading the logits. Batches, shorter prefixes, unsupported shapes, declined captures and replaced graphs use eager execution. A driver error propagates to the caller.
+
 GPU inference takes an existing `eng_gpu.Session`. Choose a context limit for the KV cache and a maximum batch for activation buffers. Use `q35.gpu_bytes(file, context, batch)?` before upload to reserve an upper bound for the packed target, state, scratch and alignment. This header-only calculation excludes CUDA context and module overhead. Upload copies the target's packed projections once. Use the same session for the lifetime of the decoder.
 
 ```blood
@@ -51,6 +55,32 @@ nvidia-smi --query-gpu=memory.free --format=csv,noheader
 HEMO_GPU_TEST=1 blood test . --engine native --release --timeout 180 --show-output
 ```
 
+### Two llama.cpp versions
+
+The two modes follow different llama.cpp builds, which do not agree with each other in every bit.
+
+| | `.Fused` (default) and the GPU | `.Ggml` |
+|---|---|---|
+| Follows | `050ee92`, within a tolerance | `4066b9d`, bit for bit where tested |
+| Query and key norm in recurrent blocks | `x / max(sqrt(sum), eps)` | `x / sqrt(sum + eps)`, as an RMS norm and a scale |
+| Same logits however a prompt is split | yes, where tested | no, and neither has llama.cpp |
+
+The norm is a difference in the formula, so it grows when a query or key is small. `4066b9d` also
+computes softplus as `log1pf(expf(x))` where `050ee92` has `logf(1 + expf(x))`, and adds Q4_K and
+Q6_K products in another order from 8 tokens a call. Compare `.Ggml` with `4066b9d` only.
+
+`stage_tests.blood` checks every stage, the stored state and all logits of the packed fixture
+against `packed/`, written by `dump-file` in the reference directory. It covers 16 tokens in one
+call and 16 calls of one. That dump asks for every row. A chat asks for the last one, and llama.cpp
+then drops the others before the last block's feed-forward, which changes its sum order; a second
+test covers that with prompts of 5 to 36 tokens on `packed-wide.gguf`.
+
+Matrices may be F32, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ3_S or IQ4_XS. Small files of each packed
+type have the bits of `4066b9d`, a token a call and with the prompt in one call.
+The real Qwen3.6 27B (Q4_K_M) has the same bits as `4066b9d` in all 16 rows compared: 8 after a
+20-token prompt fed one token a call, and 8 after the same prompt in one call. The numbers below are
+all against `050ee92`.
+
 ## Real Qwen3.6 27B
 
 Run the mapped model only when nothing else uses the card. The reference scripts and logs are not in the repository. The Q4_K_M file with native MTP binds 866 of 866 tensors. This run used the 64 target layers. The reference is CPU-only llama.cpp `050ee92` with mmap, eight threads, F32 KV, flash attention disabled and no weight repacking.
@@ -74,3 +104,7 @@ On the RTX 3090, the second window attempt completed in 70.13 seconds including 
 All 32 greedy IDs matched Blood .Fused and both llama.cpp runs. The maximum absolute logit error against .Fused was 2.44e-5 across the shared continuation. Reset and replay gave identical prompt logits. Five of 64 block residuals exceeded 1e-4 absolute error, with the largest at block 63 (1.984e-4). The worst relative RMS error was 1.047e-6 at block 61. The GPU probe was prebuilt before the eight-lane recurrent kernel change.
 
 The later server upload path was checked separately on the synthetic fixtures. In the gated release run, the F32 model's largest absolute logit difference from llama.cpp was 1.67e-6, with all 16 greedy choices and 12 generated IDs matching. The packed Q4_K/Q6_K model used `upload_bound` and matched the Blood CPU logits within 3.58e-7 in prefill and single steps.
+
+## Clearing GPU state
+
+`Gpu.state_bytes()` counts live attention and recurrent payload bytes. `Gpu.wipe(mut s)?` resets the position, discards pending output, clears the entire cache and activation buffers, and synchronizes through the driver's transfer wipe. Stop readers first. If any operation fails, close the session. Weights stay resident after a successful wipe.

@@ -111,6 +111,29 @@ test "reset clears KV and pooled state independently by slot and sequence" {
     }
 }
 
+test "bytes counts live rows, same compares bits, and a wiped cache starts afresh" {
+    provide { std.tasks.PoolTasks } {
+        let a = Cache.new(scalar_config(), 2, 1)?
+        let data = scalar_data()
+        let w = scalar_weights(4, data)
+        let out: Vec<f32> = [0.0, 0.0, 0.0]
+        assert a.bytes() == 0
+        a.eval(1, 0, w, [1.0, 2.0, 3.0], mut out)?
+        let b = a.clone()
+        assert a.bytes() > 0 && a.bytes() % 3 == 0 && a.same(b)
+        b.states[1].v[0] = std.f32.from_bits(b.states[1].v[0].to_bits() ^ 1)
+        assert !a.same(b)
+        let whole = a.bytes()
+        a.truncate(1, 0, 2)?
+        assert a.bytes() == whole / 3 * 2
+        a.wipe()
+        assert a.bytes() == 0 && a.len(1, 0)? == 0 && a.same(Cache.new(scalar_config(), 2, 1)?)
+        let first: Vec<f32> = [0.0]
+        a.eval(1, 0, w, [7.0], mut first)?
+        assert close(first, [3.5], 1.0e-6)
+    }
+}
+
 priv fn numpy_weights(q: [f32], k: [f32], v: [f32], output: [f32], q_norm: [f32], k_norm: [f32],
     iq: [f32], ik: [f32], iq_norm: [f32], ik_norm: [f32]) -> Weights<forward.Dense>
     from { q, k, v, output, q_norm, k_norm, iq, ik, iq_norm, ik_norm } {

@@ -79,6 +79,7 @@ static __device__ const U iq3_grid[512] = {
     0x0f090307, 0x0f090501, 0x0f090b01, 0x0f0b0505, 0x0f0b0905, 0x0f0d0105, 0x0f0d0703, 0x0f0f0101,
 };
 static __device__ const signed char iq4_levels[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+static __device__ const signed char fp4_levels[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
 // IQ2_XXS, IQ2_XS, IQ3_XXS and IQ2_S. Every grid selects eight
 // magnitudes, or two groups of four for IQ3_XXS.
@@ -141,6 +142,13 @@ __device__ __forceinline__ float weight(const void *w, U i, U kind) {
         U start = kind == 20 ? 2 : 8 + 16 * group;
         U code = (p[start + j % 16] >> (4 * (j / 16))) & 15;
         return scale * float(iq4_levels[code]);
+    }
+    if (kind == 40) { // NVFP4: a one-byte float scales each 16 of the 64 values
+        p += 36 * (i / 64);
+        U v = p[i % 64 / 16], s = v & 127, code = (p[4 + i % 64 / 16 * 8 + i % 8] >> (4 * (i % 16 / 8))) & 15;
+        // The scale holds half the weight, because the levels are doubled to be whole numbers.
+        float scale = v == 127 ? 0.0f : s < 8 ? float(s) / 1024.0f : __uint_as_float((s + 952) << 20);
+        return scale * float(fp4_levels[code]);
     }
     if (kind == 21) { // IQ3_S, a nine-bit grid index per four values
         p += (i / 256) * 110;
@@ -218,7 +226,7 @@ template<U kind>
 __host__ __device__ constexpr U warp_bytes() {
     return kind == 8 ? 272 : kind == 12 ? 144 : kind == 14 ? 210 :
            kind == 17 ? 74 : kind == 18 ? 98 : kind == 21 ? 110 :
-           kind == 22 ? 82 : kind == 23 ? 136 : kind == 30 ? 512 : 0;
+           kind == 22 ? 82 : kind == 23 ? 136 : kind == 30 ? 512 : kind == 40 ? 144 : 0;
 }
 
 template<U kind>
@@ -252,6 +260,7 @@ __device__ __forceinline__ float dot(const void *w, U at, const float *x, U k, U
             WARP_CASE(22);
             WARP_CASE(23);
             WARP_CASE(30);
+            WARP_CASE(40);
         }
         #undef WARP_CASE
     }

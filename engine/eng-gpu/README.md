@@ -1,10 +1,60 @@
 # NVIDIA compute from Blood 0.0.28
 
-The [resident backend](driver/device.blood) runs the LLaMA-family forward pass
+The [resident backend](driver/device.blood) runs LLaMA, dense Qwen2.5, dense Qwen3,
+Gemma 3 text and Phi-3 GGUF files
 on a selected CUDA adapter (visible index 0 by default). It accepts the same `forward.Config`, tensor names and
 `forward.Weights` source as [the CPU reference](../eng-forward/forward.blood).
 The executable remains CPU-only until the caller explicitly enters a GPU API.
 No CUDA toolkit or Python is needed at runtime.
+
+### Split rotary attention
+
+Pass the same `forward.Config` to planning and upload. For `qwen2`, set
+`rope_split` and `attn_bias`. The driver adds the full query, key and value
+bias vectors before rotation. For `qwen3`, set `rope_split` and `qk_norm`.
+Supply `head_size` when the key width differs from `embed / heads`. The
+query projection and attention result each use `heads × head_size`
+channels. Each query and key head has its own RMS calculation, with a
+gain vector shared across heads of that type.
+
+For packed Gemma 3 files set `rope_split` and `qk_norm`. The driver reads
+the local window and rotation settings from the header and applies
+embedding scaling, post norms and GELU gating. For Phi-3 set `rope_split`
+without biases or Q/K norms. The packed loader splits the fused QKV and
+gate/up tensors at row boundaries. The reserved context selects the short
+or long rotation factors for the lifetime of the cache.
+
+The [split kernel](kernels/split.cuh) puts each rotary pair next to each
+other in Q and K before the existing rotation. Cached keys use this
+internal order. Values keep their original channel order. The driver
+accepts even head widths up to 256 and F32 biases or gains. Use individual
+resident calls for these models. Multi-model grouped decode does not
+support split pairs. The `qwen3moe` and hybrid architectures need their
+own decoders.
+
+For a fast prompt with 128-wide split heads, Q/K gains and no biases,
+the driver can normalize and rotate each head in one warp. This keeps
+the same reduction order as the separate kernels. Single-token calls,
+replay with a cursor and unaligned buffers keep the separate path.
+
+### One-token expert products
+
+For a single token, `Session.fast_router` runs one warp per F32 router
+row when the width is a multiple of 32. It keeps the same dot product
+order as `vector_rows`. The caller falls back if it returns false.
+
+`Session.fast_norm_products` normalizes and packs one input for two to
+four projections. It accepts all Q8_0 matrices at widths divisible by 32,
+or Q4_K matrices with at most one Q6_K at widths divisible by 256.
+
+For a single token, `Session.fused_experts` takes a Q4_K gate/up bank
+and a Q5_1 or Q8_0 down bank. It packs the input once, reads the selected
+experts by ID and packs the GELU product for the down projection.
+The down width must be a multiple of 32. No extra down bytes are read.
+Use `fused_expert_scratch` to size the temporary buffer in floats.
+The 2,816-wide model with eight selections and 704 hidden units needs
+1,584 floats. Check `supports_fused_experts` before dispatch. The
+multi-token path still needs the padding returned by `fused_padding`.
 
 ## RTX 3090 results
 
@@ -134,11 +184,13 @@ their KV slots before attention reads them. A pinned host buffer stages the
 prompt and final readback. Each call makes the CUDA context current on the
 calling thread, then pops it. Keep one owner and serialise calls.
 
-[Forward evaluation](driver/forward.blood) submits all prompt positions
-together per layer and downloads only the last logits. Query row `i` can
+[Forward evaluation](driver/forward.blood) processes up to 512 prompt positions
+at a time and downloads only the last logits. Query row `i` can
 attend to the existing prefix and rows 0 through `i`. The default score buffer
-reserves `heads × capacity²` floats, which limits long contexts.
-The implementation covers the bias-free CPU architecture.
+reserves `heads × capacity × chunk_rows` floats. The driver reduces the
+chunk size to keep that product within 134,217,728 elements. For 32 heads
+at 32,768 tokens it processes 128 rows at a time.
+For Qwen2.5 the three projection biases are applied before rotation.
 
 GGUF loading copies the tensor data including padding once. Each matrix
 keeps its own GGML type. Embedding and projection kernels decode F32, F16,
@@ -152,11 +204,54 @@ For other batches with more than one token, the shared `batched_rows`
 kernel decodes a row once per group of up to eight input vectors.
 
 For single tokens [the kernels](kernels/block.cu) use one warp per
-projection row with the CPU dot reduction order. Attention maps each query head to its KV group
+projection row. The [vector kernels](kernels/vector.cuh) load four floats
+at a time and combine partial sums within a warp. Exact mode keeps F32
+activations and accumulation. The order of operations can differ between
+batch sizes and from the CPU. For a fixed row reduction across batch sizes,
+see [vector_rows](SESSION.md). Attention maps each query head to its KV group
 and normalises only the visible prefix. SwiGLU fuses SiLU and multiplication.
 The driver loads [embedded PTX](driver/block_ptx.blood) once. To regenerate
 it offline after changing the CUDA source, run `make -C eng-gpu ptx` with
 CUDA 12.6. The core PTX targets `sm_50` and the optional fast module targets `sm_80`. Both require PTX 8.5 support.
+
+### Reading a prompt whole or one token at a time
+
+The CPU reference preserves the same bits across these two ways of
+reading a prompt. GPU `.Exact` can produce different low bits. In a
+Q8_0 projection with 12,352 rows and 2,048 columns, the same input
+produced different bits in 10,519 rows when run alone and in a batch
+of 512. Against a double-precision sum, the largest absolute errors
+were 5.63e-8 and 7.35e-8 respectively. Both were below 8e-8 on this
+seeded input. This measurement gives no general bound on model logits.
+
+The [projection dispatcher](driver/forward.blood) uses a vector
+reduction for one token and a warp reduction for partial tiles in a
+batch. Complete 128-row by 64-token tiles can instead accumulate
+columns from left to right. A test that used that order on the first
+12,288 rows at every batch size and a warp on the remaining 64 agreed
+bit for bit across sizes 1 through 512. Its RMS error rose from 1.90e-8
+to 9.61e-8 and single-token time rose from 34 to 1,299 microseconds.
+The driver keeps the original dispatch.
+
+Other projections can change order too. These are dispatch differences
+identified from tensor shapes and source. Only the case above was
+measured in that probe. Dimensions are output rows × input columns.
+
+| Qwen4 projection | Shape | Where the order can change |
+| --- | --- | --- |
+| Recurrent output, Q8_0 | 2,048 × 4,096 | Single-vector, warp and full-tile paths. The recurrent layer explicitly requests warp reduction for some shorter prompts. |
+| Mixer down and up, Q8_0 | 260 × 8,192 and 8,192 × 256 | A single vector uses grouped sums. At eight tokens the mixer requests warp reduction. |
+| Per-layer embedding key and value, BF16 | 8,192 × 2,048 and 2,048 × 2,048 | Single-vector, warp and full-tile paths. |
+| Loop projections, F32 | 128 × 16,384, 128 × 8,192 and 8,192 × 128 | Complete tiles use serial accumulation. |
+| Output head, Q6_K | 248,320 × 2,048 | Applies when scoring multiple positions together. Last-position scoring always sends one vector. |
+
+For generic projections, 16-byte aligned input at widths divisible by
+256 can select a grouped single-vector sum for the 13 formats in
+[`vector_dot`](kernels/vector.cuh). Q4_K also needs a four-byte aligned
+weight pointer. Other single vectors use the ordinary warp sum. The
+full-tile path requires a width divisible by 32. Indexed attention
+selects the same quarter-row or warp order for its small and large
+exact projections.
 
 ## Selecting fast mode
 
@@ -181,6 +276,41 @@ matrices. Larger batches use signed int8 tensor-core instructions. The
 smaller matrix-vector path uses packed byte dot products. For other formats
 with a suitable inner dimension, batched projections round operands to
 F16 and accumulate into F32. Irregular widths fall back to F32.
+See [prompt kernels by width and tensor type](widths.md) for the tile
+sizes and the measurements on SmolLM2 135M.
+
+Fast RMS normalization sums squares in F32 with a pair of warp reductions.
+Widths below 3,584 use 512 threads, wider rows use 1,024. The reduction
+order for a given width stays fixed across prompt batches and single steps.
+Exact mode retains the F64 sum of rounded squares. `Session.fast_rms` accepts
+contiguous F32 rows, one F32 gain vector and an output that may alias the input exactly.
+
+In a 512-token synthetic prompt followed by 256 forced tokens, the following
+fast-mode results include full logit readback. Match counts compare each
+greedy pick to exact mode on the same history. A lower logit error need
+not mean more matching picks.
+
+| Model (Q4_K_M) | Tokens/s before → after | Matches before → after | Relative L2 before → after |
+|---|---:|---:|---:|
+| Qwen3 4B | 199.7 → 220.0 | 245 → 243 | 0.0259 → 0.0233 |
+| Qwen3.5 9B | 94.6 → 100.8 | 250 → 247 | 0.0171 → 0.0175 |
+
+On Qwen3 4B, six earlier misses became matches and eight matches became
+misses. The largest gap between the best exact logit and the exact logit
+of the fast pick rose from 0.047 to 0.233. On Qwen3.5 9B, one miss became
+a match and four matches became misses. The largest gap stayed at 0.130.
+
+In both modes, single-token F16 and F32 matrices with a multiple of 32
+input channels use [one warp per output](kernels/plain.cuh). Each lane
+can load 16 terms ahead while retaining the original F32 accumulation
+order. Gate and up projections of the same type share their input and
+apply SwiGLU before writing the result.
+
+At 512 tokens, fast F32 projections can convert the weight matrix once
+for all token tiles. The converted weights occupy unused activation
+space until the projection finishes. If the matrix does not fit, each
+tile converts its own panel. Both use the same F16 rounding and the
+same arena size.
 
 For head widths 64 and 128 the cache holds F16 keys and values. Attention
 uses an online softmax and retains no quadratic score matrix. Prompts longer
@@ -188,7 +318,25 @@ than 512 positions advance in causal chunks within one call, with a single
 logit readback. The cache still grows linearly with capacity and attention
 work still grows quadratically with sequence length. A memory plan alone
 does not establish accuracy or throughput beyond a model's training context.
-Other head widths use the original F32 attention and score buffer.
+
+For batches of at least 16 tokens with a multiple of four query heads per
+key/value head, [prompt attention](kernels/prompt_flash.cuh) shares each
+16-position tile of keys and values across four query heads. Each warp
+computes one head and masks positions after the query. Smaller batches
+and other head groupings keep the single-warp kernel.
+
+During single-token decoding, [split attention](kernels/sequence.cuh) assigns
+each block a range of cached positions. A second launch combines the partial
+weighted sums and denominators after rescaling them to a common maximum.
+The partial results use the idle feed-forward gate buffer. The driver keeps
+the single-block path when fewer than two ranges fit. Other head widths
+use the original F32 attention and score buffer.
+
+With four query heads per KV head, [grouped decoding](kernels/shared_kv.cuh)
+reads a key and value once for several queries. At width 64, four heads
+share each read from 1,024 visible positions. At width 128, two heads
+share each read from 65 positions. Graph replay chooses the path from the
+current cursor and reserves enough blocks for either path.
 
 
 [Switching and interleaved decoding](bench/SWITCH.md) covers resident
@@ -435,3 +583,89 @@ no matches.
 * [pkg/blas/cblas](https://github.com/anomalyco/blood/blob/v0.0.28/pkg/blas/cblas/package.blood)
   demonstrates narrow native bindings and grants for CPU BLAS. cuBLAS needs
   its own device buffers and context-aware calls.
+
+### Regenerating the fast quantized products
+
+Run `make upstream LLAMA_DIR=path/to/llama.cpp` with a local Git checkout
+containing the revision in `kernels/upstream.py`. The script checks the
+MIT license and builds the selected CUDA kernels into embedded PTX.
+Normal builds need only the embedded module. See [NOTICE](NOTICE) for
+the exact source files and revision.
+
+The C entry points in `kernels/upstream.cu` use ggml's Q8 activation
+packers, MMVQ and MMQ. The generator changes their declarations to inline
+device functions and keeps their bodies unchanged. It omits ggml's host
+tensor and pool code, the FP4 packers and the separate multi-token MoE
+launcher. The driver supplies dense or routed pointers directly. For small
+dense products the driver can split the input dimension across blocks.
+It uses the upstream stream-k reduction when fewer than two waves of
+tiles fill under 90 percent of the available multiprocessors and there
+is room for the partial sums beyond the last padded activation tile.
+The split requires at least 1,024 input values in full 256-value panels.
+At half a wave or more, it requires at least 4,096 input values. For
+64-column tiles at 512 or more tokens, that latter threshold rises to
+more than 5,120. Some [dense products](widths.md#wide-dense-tiles)
+use a measured 128-column schedule instead. A split can change the
+last bits of fast-mode sums. Exact mode keeps its original order.
+For a dense comparison, `s.fast_rows(m, x, y, n, .None, 1, 1, false)?`
+disables Stream-K and uses the original token chunks. See the
+[rounding measurements](widths.md#stream-k-rounding-in-fast-mode).
+
+The generic fast driver selects MMQ for Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS,
+IQ3_S, IQ2_S, IQ4_NL and IQ4_XS with at least 64 tokens, a width divisible by
+256, aligned inputs and space for the final activation tile. Q8_0, Q4_K and
+Q5_K handle partial 128-row tiles. The other types require whole tiles.
+On first use `Session.fast_rows` tries to reserve space for 512 packed
+inputs of width 19,968 and one 128 × 128 tile of partial sums per
+multiprocessor. On an RTX 3090 this takes 16,884,736 bytes. If memory
+is short, it retries at width 12,288 (12,461,056 bytes on that card),
+then with 5 MiB plus 32 KiB per multiprocessor, then 5 MiB alone.
+The generic model uses its existing activation buffer.
+
+With a wide kernel and enough packing space, these down projections
+can process 512 tokens in one product (output rows × input width).
+
+| Shape | Formats |
+| --- | --- |
+| 4,096 × 12,288 | Q4_K, Q6_K |
+| 5,120 × 17,408 | Q4_K, Q5_K, Q6_K, IQ4_XS |
+| 6,656 × 19,968 | Q4_K |
+
+Otherwise, inputs above 512 × 8,192 floats split along token boundaries
+for widths divisible by 256 up to 32,768. For example, 512 vectors of
+width 17,408 run in pieces of 240, 208 and 64. Call `s.uses_mmq(m, x, tokens)`
+to check dense dispatch for a valid input on a supported device. Single-token
+decode uses MMVQ for dense Q3_K and Q5_K and for supported Q6_K and IQ
+matrices. In `Session.fast_rows`, dense Q3_K calls of two through eight
+tokens use the exact product. Q3_K with routing IDs is unsupported. Generic batches of
+two through 63 keep the previous fast path. `Session.fast_rows` also
+uses MMVQ for Q6_K, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS on short batches
+and routed products. On Q4_K the eight-column MMVQ path applies to
+dense products with at least 4096 output rows and an even row count.
+Fallback kernels handle other widths, alignments and batch sizes.
+
+In the comparison on an RTX 3090, SmolLM2-1.7B Q4_K_M prefill at 512
+tokens measured 7,213 tokens/s with the previous fast kernels and
+15,556 with the upstream products. The llama.cpp CUDA reference measured
+15,531 in the same window. These are medians of three trials. The
+comparison build used upstream products for short calls too.
+
+For single-token Q4_K decode, one launch handles Q, K and V (including
+a Q6_K V). Another reads each activation group once for the gate and up
+rows and computes SwiGLU. Q4_K residual projections add directly to the
+residual. The rotary kernel can write the half-precision cache directly.
+
+On SmolLM2-1.7B Q4_K_M the median of five 31-step decode trials was
+312 tokens/s before these changes, 369 with the fused products and
+upstream MMVQ, and 407 with graph replay enabled. The CUDA reference
+measured 381 in the same run. All 64 greedy IDs matched the earlier fast
+path on that prompt. MMVQ changed the logits (peak difference 0.2845
+on the first decode step), while replay matched eager execution exactly.
+
+**The fast four-prompt greedy test still fails.** Both fast versions
+matched 117 of 128 IDs across the four common prefixes. On the 61-token
+prompt the first difference came at prediction 22, with ID 2779 against
+the CUDA reference's 4149. The reference gap was 0.0180645. The largest
+absolute logit error in the upstream comparison was 1.472, below the
+2.0 limit. The test still requires all 128 greedy IDs. Use exact mode
+for correctness checks.

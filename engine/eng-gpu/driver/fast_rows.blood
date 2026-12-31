@@ -1,8 +1,8 @@
 namespace eng_gpu
 
-/// One session-wide allocation holds 8192 Q8_1 groups of 32 activations.
-/// Each group uses eight packed ints, a float scale and a float sum.
-priv const MV_LIMIT: u64 = 262144
+/// Capacity of the smallest session allocation in activation elements.
+/// Each group of 32 uses eight packed ints, a float scale and a float sum.
+priv const MV_LIMIT: u64 = 512 * 8192
 
 priv fn routed_name(kind: u64) -> std.ffi.CStr fails { Error } {
     match kind {
@@ -23,15 +23,44 @@ priv fn routed_name(kind: u64) -> std.ffi.CStr fails { Error } {
     }
 }
 
-/// Shape and format support. The adapter must also be Ampere or newer.
+// Return the maximum tokens in the next launch. For newly supported
+// widths leave at least 64 inputs for the final MMQ tile. The earlier
+// single-launch range is unchanged, including long narrow products.
+priv fn fast_piece(k: u64, tokens: u64, kind: u64 = 0) -> u64 {
+    if k == 0 || k % 32 != 0 || tokens == 0 { return 0 }
+    let limit = MV_LIMIT / k
+    if tokens <= limit { return tokens }
+    // Two complete mixer pieces always fit, including the smallest allocation.
+    if kind == 8 && k == 8192 && tokens == 1024 { return 512 }
+    if tokens > 512 || k % 256 != 0 || limit < 128 { return 0 }
+    std.num.min(limit, tokens - 64)
+}
+
+/// Dense shape and format support. The adapter must also be Ampere or newer.
+/// Q3_K supports dense vectors and tiles. Call uses_mmq to check a particular allocation.
 pub fn supports_fast_rows(kind: u64, k: u64, tokens: u64) -> bool {
-    if tokens == 0 || k == 0 || k % 32 != 0 || k > MV_LIMIT / tokens { return false }
+    if fast_piece(k, tokens, kind) == 0 { return false }
+    if kind == 11 { return (tokens == 1 || tokens > 8) && k % 256 == 0 }
     (try routed_name(kind)) is .Ok(_) && (try row_bytes(kind, k)) is .Ok(_)
 }
 
-priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64,
-    ids: u64, banks: u64, fan: u64, stride: u64, name: std.ffi.CStr)
-    needs { Driver, std.Unsafe } fails { Error } {
+/// Report the kernel choice for a valid dense fast_rows call. Routing
+/// uses separate kernels. This query does not validate the output buffer.
+pub fn Session.uses_mmq(s: Session, m: Matrix, x: DevicePtr<f32>, tokens: u64) -> bool {
+    if tokens <= 8 || !supports_fast_rows(m.kind, m.k, tokens) || !s.owns(m.data) ||
+        !fits(s, x, tokens * m.k * 4) { return false }
+    let left = tokens
+    while left > 0 {
+        let n = fast_piece(m.k, left, m.kind)
+        if n <= 8 || !gg_space(s.base + x.start, m.k, n, MV_LIMIT / 32 * 40) ||
+            !gg_shape(m.kind, m.rows, m.k, n, false, s.base + m.data.start) { return false }
+        left -= n
+    }
+    true
+}
+
+priv fn prepare_fast_rows(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    if s.fast_module == 0 || s.owner.b == 0 { outside_capture(s)? }
     if s.fast_module == 0 {
         let major: i32 = 0
         check_status("cuDeviceGetAttribute", Driver.attribute(s.api.attribute, mut major, 75, s.adapter))?
@@ -41,15 +70,59 @@ priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64
         s.owner.modules.push(handle)
         s.fast_module = handle
     }
+    // Sessions own their arena in A. B is private to this in-order stream.
+    if s.owner.b == 0 {
+        // Prefer space for the full 21504-wide projection and one 128 x 128
+        // partial tile per SM. Retry at width 12288, then with 64-column
+        // partial tiles and finally with space for packing alone.
+        let sm: i32 = 0
+        check_status("CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT", Driver.attribute(s.api.attribute, mut sm, 16, s.adapter))?
+        let bytes = MV_LIMIT / 32 * 40
+        if sm > 0 { bytes += std.num.min(sm.to_u64(), 256) * 32768 }
+        let ordinary = bytes
+        let medium = if sm > 0 && sm <= 256 { gg_packed(12288, 512) + sm.to_u64() * 65536 } else { ordinary }
+        if sm > 0 && sm <= 256 {
+            bytes = gg_packed(21504, 512) + sm.to_u64() * 65536
+        }
+        let p: u64 = 0
+        let code = Driver.alloc(s.api.alloc, mut p, bytes)
+        if code == 2 && bytes != medium {
+            bytes = medium
+            code = Driver.alloc(s.api.alloc, mut p, bytes)
+        }
+        if code == 2 && bytes != ordinary {
+            bytes = ordinary
+            code = Driver.alloc(s.api.alloc, mut p, bytes)
+        }
+        if code == 2 {
+            bytes = MV_LIMIT / 32 * 40
+            p = allocate(s.api, bytes / 4)?
+        } else { check_status("cuMemAlloc fast rows", code)? }
+        s.owner.b = p
+        s.mv_bytes = bytes
+    }
+}
+
+priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64,
+    ids: u64, banks: u64, fan: u64, stride: u64, split: bool)
+    needs { Driver, std.Unsafe } fails { Error } {
+    prepare_fast_rows(mut s)?
+    let rows = m.rows / banks
+    let n = tokens * fan
+    if n <= 65535 && (ids != 0 || gg_space(x, m.k, tokens, s.mv_bytes)) &&
+        gg_shape(m.kind, rows, m.k, tokens, ids != 0, s.base + m.data.start) {
+        if s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api, mut s.owner, s.adapter)? }
+        let (parts, wide) = tile_policy(s.owner.gg, m.kind, rows, m.k, tokens, s.mv_bytes, split && ids == 0)
+        gg_rows(s.api, s.owner.gg, s.owner.b, s.base + m.data.start, x, y, m.kind, rows, m.k,
+            tokens, false, ids, banks, fan, stride, parts, wide)?
+        s.counts.launches += if parts > 0 { 3 } else { 2 }
+        return
+    }
     if s.mv_quant == 0 {
         s.mv_quant = function(s.api, s.fast_module, c"quantize_one")?
         s.mv_kernels = Vec.filled(24, 0u64)
     }
-    if s.mv_kernels[m.kind] == 0 { s.mv_kernels[m.kind] = function(s.api, s.fast_module, name)? }
-    // Sessions own their arena in A. B is private to this in-order stream.
-    if s.owner.b == 0 { s.owner.b = allocate(s.api, MV_LIMIT / 32 * 10)? }
-    let rows = m.rows / banks
-    let n = tokens * fan
+    if s.mv_kernels[m.kind] == 0 { s.mv_kernels[m.kind] = function(s.api, s.fast_module, routed_name(m.kind)?)? }
     enqueue(s.api, s.mv_quant, [x, s.owner.b, tokens * m.k], tokens * m.k)?
     s.counts.launches += 1
     enqueue(s.api, s.mv_kernels[m.kind], [s.base + m.data.start, s.owner.b, y, rows, m.k,
@@ -60,13 +133,14 @@ priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64
 /// Reduced precision. Quantize each of tokens input vectors once. For each
 /// output i, multiply input i/fan by the bank ids[i]. Missing or invalid
 /// bank IDs leave that output untouched. Omit ids for a dense product.
+/// Set split to false to keep one block per dense MMQ tile. Splitting
+/// the inner sum can change the last bits across batch sizes.
 pub fn Session.fast_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>,
-    tokens: u64, ids: Option<DevicePtr<u32>> = .None, banks: u64 = 1, fan: u64 = 1)
+    tokens: u64, ids: Option<DevicePtr<u32>> = .None, banks: u64 = 1, fan: u64 = 1, split: bool = true)
     needs { Driver, std.Unsafe } fails { Error } {
-    let name = routed_name(m.kind)?
+    if m.kind != 11 || ids.is_some() { let _ = routed_name(m.kind)? }
     if banks == 0 || banks > std.u32.MAX.to_u64() || fan == 0 || fan > banks || tokens == 0 ||
-        tokens > std.u32.MAX.to_u64() / fan || m.rows % banks != 0 || m.k == 0 || m.k % 32 != 0 ||
-        m.k > MV_LIMIT / tokens { fail Error { message: "invalid fast_rows shape" } }
+        tokens > std.u32.MAX.to_u64() / fan || m.rows % banks != 0 || fast_piece(m.k, tokens, m.kind) == 0 { fail Error { message: "invalid fast_rows shape" } }
     let n = tokens * fan
     let rows = m.rows / banks
     check_dims(rows, m.k, n)?
@@ -85,9 +159,65 @@ pub fn Session.fast_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: Device
         }
         index = s.base + p.start
     } else if banks != 1 || fan != 1 { fail Error { message: "missing fast_rows routing IDs" } }
+    // A single Q3_K vector uses MMVQ. Preserve the exact fallback for
+    // short batches and incomplete or unaligned prompt tiles.
+    if m.kind == 11 && tokens != 1 && !s.uses_mmq(m, x, tokens) { return s.project_matrix(m, x, y, tokens)? }
     let src = s.base + x.start
     let dst = s.base + y.start
     enter(s)?
-    let result = try enqueue_fast_rows(mut s, m, src, dst, tokens, index, banks, fan, rows * width, name)
+    let result = try {
+        let single = false
+        // Only bypass fast_piece if this entire MMQ product can run.
+        // The fallback matvec still needs 40 bytes per 32 input values.
+        let mixer = tokens == 1024 && m.kind == 8 && rows == 260 && m.k == 8192
+        if split && index == 0 && (mixer || (tokens == 512 && fast_piece(m.k, tokens) < tokens)) {
+            prepare_fast_rows(mut s)?
+            if s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api, mut s.owner, s.adapter)? }
+            let (parts, wide) = tile_policy(s.owner.gg, m.kind, rows, m.k, tokens, s.mv_bytes, true)
+            single = (if mixer { parts > 0 } else { wide != 0 }) && gg_space(src, m.k, tokens, s.mv_bytes) &&
+                gg_shape(m.kind, rows, m.k, tokens, false, s.base + m.data.start)
+        }
+        let at: u64 = 0
+        while at < tokens {
+            let piece = if single { tokens } else { fast_piece(m.k, tokens - at, m.kind) }
+            let selected = if index == 0 { 0u64 } else { index + at * fan * 4 }
+            enqueue_fast_rows(mut s, m, src + at * m.k * 4, dst + at * fan * rows * 4, piece,
+                selected, banks, fan, rows * width, split)?
+            at += piece
+        }
+    }
     leave(s, move result)?
+}
+
+/// Try one dense SwiGLU vector. False leaves the output untouched so
+/// mixed formats and unsupported widths can use independent projections.
+pub fn Session.fast_swiglu(mut s: Session, gate: Matrix, up: Matrix,
+    x: DevicePtr<f32>, y: DevicePtr<f32>) -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let k = gate.k
+    let rows = gate.rows
+    let kind = gate.kind
+    if k != up.k || rows != up.rows || kind != up.kind || k < 4096 || k % 256 != 0 ||
+        k > MV_LIMIT || (kind != 12 && kind != 13 && kind != 20 && kind != 23) { return false }
+    check_dims(rows,k,1)?
+    let bytes = row_bytes(kind,k)? * rows
+    if !fits(s,gate.data,bytes) || !fits(s,up.data,bytes) || !fits(s,x,4*k) ||
+        !fits(s,y,4*rows) || overlaps(gate.data.start,bytes,y.start,4*rows) ||
+        overlaps(up.data.start,bytes,y.start,4*rows) || overlaps(x.start,4*k,y.start,4*rows) {
+        fail Error { message: "invalid SwiGLU buffers" }
+    }
+    let alignment: u64 = if kind == 20 { 2 } else { 4 }
+    check_range(s.bytes,gate.data.start,bytes,alignment)?
+    check_range(s.bytes,up.data.start,bytes,alignment)?
+    enter(s)?
+    let result = try {
+        prepare_fast_rows(mut s)?
+        if s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api, mut s.owner, s.adapter)? }
+        gg_launch(s.api,s.owner.gg.pack_mv,[s.base+x.start,s.owner.b,k,1],k/256,1,256,1)?
+        s.counts.launches += 1
+        gg_launch(s.api,s.owner.gg.pair[kind],[s.base+gate.data.start,s.base+up.data.start,
+            s.owner.b,s.base+y.start,rows,k],rows,1,32,4)?
+        s.counts.launches += 1
+    }
+    leave(s,move result)?
+    true
 }

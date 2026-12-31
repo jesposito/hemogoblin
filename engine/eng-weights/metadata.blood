@@ -119,11 +119,14 @@ pub fn Model.metadata(model: Model) -> Metadata fails { Error } {
     let .Some(arch) = gguf.get_str(b, "general.architecture") else {
         fail .MetadataKey { key: "general.architecture" }
     }
-    let heads = required(b, keys, "$arch.attention.head_count")?
     let scaling = text_value(b, keys, "$arch.rope.scaling.type")?
     let factor = real(b, keys, "$arch.rope.scaling.factor")?
     if factor.is_none() { factor = real(b, keys, "$arch.rope.scale_linear")? }
     let layers = required(b, keys, "$arch.block_count")?
+    // Some files repeat the head count for each layer. Callers take one number, so it must not vary.
+    let each: Vec<u32> = []
+    let heads = dimension(b, keys, "$arch.attention.head_count", layers, mut each)? ?? fail .MetadataKey { key: "$arch.attention.head_count" }
+    for n in each { if n != heads { fail .MetadataKey { key: "$arch.attention.head_count" } } }
     let kv: Vec<u32> = []
     let dense: Vec<u32> = []
     let experts: Vec<u32> = []

@@ -1,7 +1,7 @@
 /// The whole model on an emptied card, through the same calls on any model. Runs only with
 /// `Q4_GPU_FULL=1`. `Q4_FIRST` (and `Q4_SECOND` for a split model), `Q4_LOOP`, `Q4_IDS` (prompt),
 /// `Q4_STEPS`, `Q4_GPU_ARENA_MIB`; optional `Q4_PREFILL` (prompt lengths to time, e.g. 512,4096), `Q4_DUMPS` + `Q4_CPU_REF` + `Q4_DUMP_IDS` for block
-/// parity (see `prep_tests`), `Q4_WANT_1` / `Q4_WANT_3` for the CPU package's greedy ids.
+/// parity (see `prep_tests`), `Q4_OVERFLOW` (experts kept on the card in each block outside the loop core), `Q4_WANT_1` / `Q4_WANT_3` for the CPU package's greedy ids.
 namespace q4_gpu
 
 priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
@@ -11,6 +11,14 @@ priv fn list(text: str) -> Vec<u32> fails { std.Malformed, std.Overflow } {
     if text == "" { return out }
     for w in text.split(",") { out.push(std.num.parse_u64(w.trim())?.to_u32()) }
     out
+}
+
+/// What `Q4_OVERFLOW` asks for, with the loop core of `host` kept whole.
+priv fn overflow(host: Option<q4.Loop>) -> Overflow needs { std.sys.Env } fails { std.Malformed, std.Overflow } {
+    if env("Q4_OVERFLOW") == "" { return Overflow {} }
+    let slots = std.num.parse_u64(env("Q4_OVERFLOW"))?
+    if host is .Some(h) { return Overflow { slots, core_start: h.start, core_end: h.end } }
+    Overflow { slots }
 }
 
 priv fn seconds(since: u64) -> f64 { (std.perf.now_ns() - since).to_f64() / 1.0e9 }
@@ -52,6 +60,33 @@ priv fn feed(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut
     g.greedy(mut s, m, mut st, tokens, 2)?
 }
 
+/// Records which experts the last `n` tokens of a text and `gen` greedy steps after it use.
+priv fn traced(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, first: [u8], n: u64, gen: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(env("Q4_ROUTE_TEXT"))?
+    let words = eng_tokens.Tokenizer.from_gguf(first) catch { _ => fail fault("the file has no usable tokenizer") }
+    let all = words.encode(text)
+    let ids = all[all.len() - std.num.min(all.len(), n)..]
+    st.reset()?
+    st.routes = routing.Recorder.new()
+    let next: u32 = 0
+    let at: u64 = 0
+    while at < ids.len() {
+        let count = std.num.min(g.capacity, ids.len() - at)
+        next = feed(mut s, g, m, l, mut st, ids[at..at + count])?
+        at += count
+    }
+    let said: Vec<u32> = []
+    for _ in 0..gen {
+        said.push(next)
+        next = feed(mut s, g, m, l, mut st, [next])?
+    }
+    std.sys.write_text(env("Q4_ROUTE_OUT"), st.routes.trace())?
+    std.sys.Stdio.eprintln("window routes: ${ids.len()} prompt tokens at ${g.capacity} a call, $gen steps, ${st.routes.len()} calls recorded")
+    std.sys.Stdio.eprintln("window routes, generated: ${words.decode(said).replace("\n", " | ")}")
+    st.routes = routing.Recorder.off()
+}
+
 priv fn show(ids: [u32]) -> str {
     let out = ""
     for id in ids { out = "$out $id" }
@@ -60,6 +95,8 @@ priv fn show(ids: [u32]) -> str {
 
 /// Greedy decoding after `prompt`, timed, then the same steps fed `want` (the CPU package's
 /// ids) to count how often the card agrees on the next one.
+priv const LONG_DECODE: u64 = 128
+
 priv fn decode(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, prompt: [u32], steps: u64, want: [u32], label: str)
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
     st.reset()?
@@ -75,6 +112,10 @@ priv fn decode(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, m
     let took = seconds(began)
     std.sys.Stdio.eprintln("window $label: prefill ${prompt.len()} tokens in $prefill s (${prompt.len().to_f64() / prefill} tokens/s); decode ${(steps - 1).to_f64() / took} tokens/s")
     std.sys.Stdio.eprintln("window $label greedy ids:${show(ids)}")
+    // Runs of 31 tokens differ by 10 percent; this is the speed to quote.
+    began = std.perf.now_ns()
+    for _ in 0..LONG_DECODE { next = feed(mut s, g, m, l, mut st, [next])? }
+    std.sys.Stdio.eprintln("window $label: decode over $LONG_DECODE more tokens ${LONG_DECODE.to_f64() / seconds(began)} tokens/s")
     if want.len() == 0 { return }
     st.reset()?
     let same: u64 = 0
@@ -87,44 +128,166 @@ priv fn decode(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, m
 }
 
 /// A prompt of `n` made-up tokens in calls of `g.capacity`, timed to the last one's next id.
-priv fn prefill(mut s: eng_gpu.Session, g: Model, m: q4.Model, mut st: State, n: u64)
+priv fn prefill(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, n: u64, label: str, shift: u64 = 0)
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
     let tokens: Vec<u32> = []
-    for i in 0..n { tokens.push(((i * 7919 + 1000) % 200000).to_u32()) }
+    for i in 0..n { tokens.push(((i * 7919 + 1000 + shift) % 200000).to_u32()) }
     st.reset()?
     let began = std.perf.now_ns()
     let at: u64 = 0
     let next: u32 = 0
     while at < n {
         let count = std.num.min(g.capacity, n - at)
-        next = feed(mut s, g, m, .None, mut st, tokens[at..at + count])?
+        next = feed(mut s, g, m, l, mut st, tokens[at..at + count])?
         at += count
     }
     let took = seconds(began)
-    std.sys.Stdio.eprintln("window prefill: $n tokens in $took s (${n.to_f64() / took} tokens/s), ${g.capacity} a call; next id $next")
+    std.sys.Stdio.eprintln("window $label prefill: $n tokens in $took s (${n.to_f64() / took} tokens/s), ${g.capacity} a call; next id $next")
 }
 
-priv fn run(mut s: eng_gpu.Session, m: q4.Model, host: Option<q4.Loop>, first: [u8], prompt: [u32], steps: u64)
+/// The window keeps its plain state while it checks the repeated core.
+priv fn window_work(m: q4.Model, host: Option<q4.Loop>, rows: u64, history: u64, short: u64)
+    -> u64 fails { eng_gpu.Error } {
+    let bytes = prefill_bytes(m, rows, runs(m), history)?
+    if host is .Some(l) {
+        bytes += loop_work_bytes(m, l, rows) + state_bytes(m, rows, loop_runs(m, l), short)?
+        bytes += q4_ple_gpu.state_bytes(m.embed)?
+    }
+    bytes
+}
+
+priv fn window_rows(m: q4.Model, host: Option<q4.Loop>, available: u64, history: u64, short: u64, minimum: u64)
+    -> u64 fails { eng_gpu.Error } {
+    for n in [PREFILL_ROWS, 256u64, 128u64, 64u64, minimum] {
+        if n >= minimum && window_work(m, host, n, history, short)? <= available { return n }
+    }
+    fail fault("prompt work buffers do not fit the GPU arena")
+}
+
+/// The first and the last call of a prompt of `most` tokens, then 32 one-token calls after it,
+/// split by step. A sync follows every step, so the parts add up to more than an untimed call.
+priv fn stepped(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Loop, mut st: State, prompt: [u32], most: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    st.reset()?
+    let calls = most / g.capacity
+    for c in 0..calls {
+        let tokens: Vec<u32> = []
+        for i in c * g.capacity..(c + 1) * g.capacity { tokens.push(((i * 7919 + 1000) % 200000).to_u32()) }
+        if c == 0 || c + 1 == calls {
+            let t = laps()
+            let _ = timed_looped(g, mut s, m, l, mut st, tokens, mut t)?
+            print_laps(t, g, l, "loop${l.passes}, call ${c + 1} of $calls")
+        } else {
+            g.looped(mut s, m, l, mut st, tokens, 2)?
+            let _ = g.pick(mut s, tokens.len())?
+        }
+    }
+    st.reset()?
+    g.looped(mut s, m, l, mut st, prompt, 2)?
+    let next = g.pick(mut s, prompt.len())?
+    let t = laps()
+    for i in 0..36 {
+        // The first four pay for anything lazy.
+        if i == 4 { t = laps() }
+        next = timed_looped(g, mut s, m, l, mut st, [next], mut t)?
+    }
+    print_laps(t, g, l, "loop${l.passes}, 32 one-token calls")
+    // Short follow-ups: 8 calls whole, then 8 split by step, after 2 that pay for anything lazy.
+    for n in [21u64, 64, 250] {
+        let tokens: Vec<u32> = []
+        for i in 0..n { tokens.push(((i * 7919 + 1000) % 200000).to_u32()) }
+        let began = std.perf.now_ns()
+        for i in 0..10 {
+            if i == 2 { began = std.perf.now_ns() }
+            g.looped(mut s, m, l, mut st, tokens, 2)?
+            let _ = g.pick(mut s, n)?
+        }
+        std.sys.Stdio.eprintln("window whole: $n tokens a call, ${seconds(began) / 8.0 * 1000.0} ms")
+        let t = laps()
+        for _ in 0..8 { let _ = timed_looped(g, mut s, m, l, mut st, tokens, mut t)? }
+        print_laps(t, g, l, "loop${l.passes}, 8 calls of $n tokens")
+    }
+}
+
+priv fn run(mut s: eng_gpu.Session, m: q4.Model, host: Option<q4.Loop>, first: [u8], prompt: [u32], steps: u64, available: u64)
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let at = std.perf.now_ns()
     let long = list(env("Q4_PREFILL"))?
     let most: u64 = 0
     for n in long { most = std.num.max(most, n.to_u64()) }
-    let g = upload(mut s, m, first, if most > 0 { 128 } else { std.num.max(prompt.len(), 8) })?
-    let history = std.num.max(prompt.len() + steps + 8, most)
+    let short = prompt.len() + steps + LONG_DECODE + 8
+    let history = std.num.max(short, most)
+    let minimum = std.num.max(prompt.len(), 8)
+    // Profiled in fast mode, the prompt may be long: half-precision keys and values, no plain state.
+    let split = env("Q4_STEPS_PROFILE") == "1"
+    let deep = env("Q4_FAST") == "1" && (split || env("Q4_WRITE_AT") != "")
+    let rows = if deep { PREFILL_ROWS } else if most > 0 { window_rows(m, host, available, history, history, minimum)? } else { minimum }
+    let g = upload(mut s, m, first, rows, [], deep, if deep { 1 } else { 0 }, overflow(host)?, if env("Q4_FAST") == "1" { .Fast } else { .Exact })?
+    if env("Q4_FAST") == "1" {
+        let .Some(h) = host else { fail fault("the fast run needs the loop add-on") }
+        let l = upload_loop(mut s, g, m, h)?
+        let one = State.new(mut s, g, m, l.runs(g.layers), history + 104, if deep { .F16 } else { .F32 })?
+        if deep && !split {
+            written_at(mut s, mut g, m, .Some(move l), mut one, list(env("Q4_WRITE_AT"))?)?
+            std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
+            return
+        }
+        if deep {
+            stepped(mut s, g, m, l, mut one, prompt, most)?
+            std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
+            return
+        }
+        judged(mut s, mut g, m, .Some(move l), mut one, long, first)?
+        std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
+        return
+    }
+    if env("Q4_OVERFLOW") != "" {
+        // The pools belong to a state, and there is room for one: the looped run only.
+        let .Some(h) = host else { fail fault("the overflow run needs the loop add-on") }
+        let l = upload_loop(mut s, g, m, h)?
+        let one = State.new(mut s, g, m, l.runs(g.layers), history)?
+        let began = std.perf.now_ns()
+        let why = if env("Q4_LOCK") == "0" { "switched off" } else { one.lock_experts(mut s, m) }
+        std.sys.Stdio.eprintln("window overflow: ${env("Q4_OVERFLOW")} experts a block on the card outside ${l.start} to ${l.end}, ${s.used()} arena bytes; ${if why.is_empty() { "${one.lock_bytes()} bytes of the others locked in ${seconds(began)} s" } else { "the others from the file's memory: $why" }}")
+        let plan = Option.Some(move l)
+        for run in ["first", "second"] {
+            for n in long {
+                let before = one.copied()
+                prefill(mut s, g, m, plan, mut one, n.to_u64(), "loop overflow, $run run")?
+                std.sys.Stdio.eprintln("window overflow: $n tokens copied ${one.copied() - before} experts")
+            }
+        }
+        let before = one.copied()
+        decode(mut s, g, m, plan, mut one, prompt, steps, list(env("Q4_WANT_3"))?, "loop overflow")?
+        std.sys.Stdio.eprintln("window overflow: decoding copied ${one.copied() - before} experts")
+        one.unlock_experts(mut s)?
+        std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
+        return
+    }
     let st = State.new(mut s, g, m, g.slots(), history)?
     s.sync()?
     std.sys.Stdio.eprintln("window upload: ${s.used()} arena bytes in ${seconds(at)} s")
     if env("Q4_CPU_REF") != "" { blocks(mut s, g, m, mut st, list(env("Q4_DUMP_IDS"))?, env("Q4_DUMPS"), env("Q4_CPU_REF"))? }
     decode(mut s, g, m, .None, mut st, prompt, steps, list(env("Q4_WANT_1"))?, "plain")?
-    for n in long { prefill(mut s, g, m, mut st, n.to_u64())? }
+    // Twice: the first run may also read the n-gram rows of these ids from the file.
+    for run in ["first", "second"] {
+        for n in long { prefill(mut s, g, m, .None, mut st, n.to_u64(), "plain (no loop), $run run")? }
+    }
+    // Other tokens every time, so their n-gram rows are most likely not in memory yet.
+    let shift = 1 + std.perf.now_ns() / 1000 % 199000
+    for n in long { prefill(mut s, g, m, .None, mut st, n.to_u64(), "plain (no loop), new tokens", shift)? }
     if host is .Some(h) {
         let l = upload_loop(mut s, g, m, h)?
-        let looped = State.new(mut s, g, m, l.runs(g.layers), prompt.len() + steps + 8)?
+        let looped = State.new(mut s, g, m, l.runs(g.layers), history)?
         let passes = l.passes
-        decode(mut s, g, m, .Some(l), mut looped, prompt, steps, list(env("Q4_WANT_3"))?, "loop$passes")?
+        let plan = Option.Some(move l)
+        for n in long { prefill(mut s, g, m, plan, mut looped, n.to_u64(), "loop$passes")? }
+        if env("Q4_STEPS_PROFILE") == "1" && plan is .Some(l) { stepped(mut s, g, m, l, mut looped, prompt, most)? }
+        if env("Q4_ROUTE_OUT") != "" && history > 512 { traced(mut s, g, m, plan, mut looped, first, history - 256, 256)? }
+        decode(mut s, g, m, plan, mut looped, prompt, steps, list(env("Q4_WANT_3"))?, "loop$passes")?
     }
+    std.sys.Stdio.eprintln("window experts copied to the card: plain ${st.copied()}")
     std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
 }
 
@@ -148,7 +311,7 @@ priv fn window() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.F
     let m = q4.bind(a, f)?
     let arena = std.num.parse_u64(env("Q4_GPU_ARENA_MIB"))? * 1024 * 1024
     let spare = std.num.parse_u64(env("Q4_GPU_SPARE_MIB"))? * 1024 * 1024
-    let wanted = required(one.tensors(), addon.tensors(), m.layers, spare)
+    let wanted = required(one.tensors(), addon.tensors(), m.layers, spare, false, overflow(host)?)
     std.sys.Stdio.eprintln("window sizing: $wanted bytes needed by the headers, $arena in the arena")
     if wanted > arena { fail eng_gpu.Error { message: "the model does not fit the arena; not started" } }
     if env("Q4_GPU_SIZE_ONLY") == "1" { return }
@@ -158,7 +321,7 @@ priv fn window() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.F
     if made is .Err(e) { std.sys.Stdio.eprintln("window failed before upload: ${e.message}") }
     let s = made?
     let result: Result<(), eng_gpu.Error> = try {
-        run(mut s, m, host, one.bytes(), prompt, steps) catch {
+        run(mut s, m, host, one.bytes(), prompt, steps, arena - (wanted - spare)) catch {
             eng_gpu.Error { message } => fail eng_gpu.Error { message },
             _ => fail eng_gpu.Error { message: "a reference file is missing or malformed" },
         }
@@ -170,4 +333,41 @@ priv fn window() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.F
 
 test "GPU Qwen4Exp, whole model: block parity, greedy ids and tokens a second" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { window()? }
+}
+
+test "prompt capacity fits both plain and repeated state before upload" {
+    provide { std.sys.Host, std.Unsafe } {
+        let root = std.sys.Env.var("QWEN4_REF") ?? "models/ref-qwen4"
+        if !(std.sys.Fs.exists("$root/tiny.gguf") ?? false) || !(std.sys.Fs.exists("$root/loop.gguf") ?? false) {
+            std.test.skip("set QWEN4_REF to the fabricated Qwen4Exp fixture")
+            return
+        }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let addon = weights.open("$root/loop.gguf")?
+        defer { addon.close() ?? () }
+        let f = q4.Files { first: file.bytes(), addon: addon.bytes() }
+        let a = arch.describe(file.metadata()?, file.tensors())?
+        let host = q4.bind_loop(arch.loop_plan(a, addon, .Some(3))?, f)?
+        let m = q4.bind(a, f)?
+        // The n-gram projections are in prefill_bytes, so required must leave them out.
+        let .Some(p) = m.ple else { fail fault("the fixture has no n-gram embedding") }
+        let listed: u64 = 0
+        for t in file.tensors() { if !t.name.starts_with("blk.${m.layers}.") { listed += t.byte_len + 256 } }
+        assert listed - required(file.tensors(), [], m.layers, 0) >= p.key.bytes().len() + p.value.bytes().len()
+        let all = prefill_bytes(m, 512, runs(m), 512)?
+        let lean = prefill_bytes(m, 512, runs(m), 512, 1)?
+        assert all - lean == 511 * m.vocab * 4
+        assert (try prefill_bytes(m, 512, runs(m), 512, 513)).is_err()
+        let plan = Option.Some(move host)
+        let big = window_work(m, plan, 512, 512, 48)?
+        let medium = window_work(m, plan, 256, 512, 48)?
+        assert big > medium && medium > window_work(m, .None, 256, 512, 48)?
+        assert window_rows(m, plan, big, 512, 48, 8)? == 512
+        assert window_rows(m, plan, big - 1, 512, 48, 8)? == 256
+        assert window_rows(m, plan, medium, 512, 48, 8)? == 256
+        assert window_rows(m, plan, medium - 1, 512, 48, 8)? == 128
+        assert (try window_rows(m, plan, medium, 512, 48, 257)).is_err()
+        assert (try window_rows(m, plan, 0, 512, 48, 8)).is_err()
+    }
 }

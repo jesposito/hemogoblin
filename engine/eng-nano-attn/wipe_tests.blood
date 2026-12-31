@@ -1,0 +1,27 @@
+namespace nanoattn
+
+test "wiping BF16 rows and FP8 keys clears the discarded tail and every slot" {
+    let c = Config { embed: 2, heads: 1, head_size: 2, index_heads: 1, index_size: 1, top_k: 2, ln_eps: 1.0e-6 }
+    let s = State { len: 2, k: [1, 2, 3, 4], v: [5, 6, 7, 8], index: [9, 10], selected: [1, 2] }
+    let cache = Cache.new(c, 2, 2)?
+    for i in 0..4 { cache.states[i] = duplicate(s) }
+    assert cache.bytes() == 72
+    // Inspect storage while it is still readable, before truncation.
+    scrub_tail(mut s, c, 1)
+    assert s.k == [1u16, 2, 0, 0] && s.v == [5u16, 6, 0, 0]
+    assert s.index == [9u8, 0] && s.selected == [0u32, 0]
+    scrub_tail(mut s, c, 0)
+    assert s.k == [0u16, 0, 0, 0] && s.v == [0u16, 0, 0, 0]
+    assert s.index == [0u8, 0]
+    cache.truncate(1, 1, 1)?
+    assert cache.bytes() == 63 && cache.states[3].k == [1u16, 2]
+    assert cache.states[3].selected.is_empty()
+    cache.wipe()
+    assert cache.bytes() == 0
+    for slot in cache.states {
+        assert slot.len == 0 && slot.k.is_empty() && slot.v.is_empty()
+        assert slot.index.is_empty() && slot.selected.is_empty()
+    }
+    cache.wipe()
+    assert cache.bytes() == 0
+}

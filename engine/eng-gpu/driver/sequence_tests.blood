@@ -1,0 +1,80 @@
+namespace eng_gpu
+
+test "split attention bounds partials by available gate space" {
+    let c = forward.Config { layers: 1, heads: 32, kv_heads: 8, embed: 2560,
+        ff: 9728, vocab: 256, head_size: 128, rope_base: 10000.0, norm_eps: 1.0e-5 }
+    for n in [1u64, 63, 64, 65, 128, 256, 512, 2048, 8192, 32768] {
+        let parts = split_limit(c, n)
+        assert parts == std.num.min(128u64, (n + 63) / 64)
+        assert parts * 130 * c.heads <= c.ff * chunk_size(n, true, c.heads)
+    }
+    c.ff = 1
+    assert split_limit(c, 32768) == 0
+}
+
+test "split attention grids cover both sides of each replay threshold" {
+    let c = forward.Config { layers: 1, heads: 32, kv_heads: 8, embed: 2048,
+        ff: 4096, vocab: 64, head_size: 64, rope_base: 10000.0, norm_eps: 1.0e-5 }
+    assert step_blocks(c,128,1023,false) == 32 * 16
+    assert step_blocks(c,128,1024,false) == 8 * 16
+    assert step_blocks(c,16,1,true) == 32 * 16
+    assert step_blocks(c,128,1,true) == 8 * 128
+    c.head_size = 128
+    assert step_blocks(c,128,64,false) == 32
+    assert step_blocks(c,128,65,false) == 16 * 2
+    assert step_blocks(c,128,129,false) == 16 * 3
+    assert step_blocks(c,128,1,true) == 16 * 128
+    for d in [64u32,128] {
+        c.head_size = d
+        for limit in [2u64,5,16,17,33,65,128] {
+            for seen in [1u64,64,65,129,512,1023,1024,1025,4096,32768] {
+                assert step_blocks(c,limit,seen,false) <= step_blocks(c,limit,1,true)
+            }
+        }
+        c.heads = 24
+        assert step_blocks(c,128,4096,false) == 24 * 64
+        assert step_blocks(c,128,1,true) == 24 * 128
+        c.heads = 32
+    }
+}
+
+test "GPU split attention agrees with unsplit and replays on a changing prefix" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, Driver, std.Unsafe, std.tasks.PoolTasks } {
+        if !enabled() { return }
+        for (head, heads, banks, capacity) in [(64u64,4u64,1u64,32768u64),(128,4,1,32768),
+                (64,6,2,2049),(128,6,2,2049),(64,4,1,512)] {
+            let c = forward.Config { layers: 1, heads, kv_heads: banks, embed: heads*head,
+                ff: 512, vocab: 64, rope_base: 10000.0, norm_eps: 1.0e-5 }
+            let w = random_model(c, false)
+            let model = forward.load(w, c)?
+            let d = upload(model, capacity, .F32, .Index { index: 0 }, .Fast)?
+            defer { assert (try d.close()) is .Ok(_) }
+            assert d.replay_enabled() && d.model.fast.part != 0
+            let split = d.model.fast.part
+            let ids: Vec<u32> = []
+            for i in 0..capacity { ids.push(((i*13+7)%63).to_u32()) }
+            for n in [1u64,2,7,8,63,64,65,127,128,129,511,512,513,1023,1024,1025,2047,2048,2049,8192,32768] {
+                if n > capacity { break }
+                let start = d.len()
+                if n-1 > start { let _ = d.eval(ids.view_of()[start..n-1])? }
+                let id = ids[n-1]
+                let replay = d.eval([id])?
+                d.truncate(n-1)?
+                d.replay(false)?
+                let eager = d.eval([id])?
+                assert eager == replay
+                d.truncate(n-1)?
+                d.model.fast.part = 0
+                let old = d.eval([id])?
+                let gap = difference(old, eager)
+                std.sys.Stdio.eprintln("split width $head heads $heads banks $banks prefix $n vs unsplit $gap")
+                assert gap < 0.0001
+                d.truncate(n-1)?
+                d.model.fast.part = split
+                d.replay(true)?
+                assert d.eval([id])? == replay
+            }
+        }
+    }
+}
+
