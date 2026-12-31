@@ -1,0 +1,80 @@
+namespace safetensors
+
+priv fn digest(values: [f32]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(values.len() * 4)
+    for v in values { bytes.push_u32_le(v.to_bits()) }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+priv fn compare(values: [f32], path: str, tolerance: f32)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let reference = std.sys.Fs.read(path)?
+    assert reference.len() == values.len() * 4
+    let maximum: f32 = 0.0
+    for i in 0..values.len() {
+        let bits = std.bytes.load_u32_le(reference, i * 4)
+        if tolerance == 0.0 { assert values[i].to_bits() == bits }
+        let error = (values[i] - std.f32.from_bits(bits)).abs()
+        assert error <= tolerance
+        if error > maximum { maximum = error }
+    }
+    std.sys.Stdio.eprintln("$path ${values.len()} values, max absolute error $maximum")
+}
+
+/// SHA-256 covers every f32 bit of the NumPy reference, including signed zeros.
+priv fn check_tensor(model: Model, name: str, gguf_name: str, expected: str, q8_limit: f32)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, Error } {
+    let t = model.tensor(name)?
+    assert t.dtype == .BF16
+    let values = model.values(name)?
+    assert values.len() == t.dims[0] * t.dims[1]
+    let last = model.rows(name, t.dims[1] - 1, 1)?
+    assert last.len() == t.dims[0]
+    for i in 0..last.len() { assert last[i] == values[values.len() - last.len() + i] }
+    assert digest(values) == expected
+    if std.sys.Env.var("SAFETENSORS_DUMPS") is .Some(dir) {
+        compare(values, "$dir/$gguf_name.numpy", 0.0)?
+        compare(values, "$dir/$gguf_name.F32", 0.00000003)?
+        compare(values, "$dir/$gguf_name.Q8_0", q8_limit)?
+    }
+}
+
+test "SmolLM2 BF16 matches NumPy and mapped GGUF tensors" {
+    provide { std.sys.Host } {
+        let path = "../models/SmolLM2-135M-Instruct/model.safetensors"
+        if std.sys.Env.var("SAFETENSORS_DUMPS").is_none() && !std.sys.Fs.exists(path)? {
+            std.test.skip("Skipping public comparisons because $path is absent")
+            return
+        }
+        let model = open(path)?
+        defer { model.close() ?? () }
+        assert model.tensors().len() == 272
+        let embedding = model.tensor("model.embed_tokens.weight")?
+        assert embedding.n_dims == 2
+        assert embedding.dims == [576, 49152, 1, 1]
+        let row = model.rows(embedding.name, 123, 1)?
+        assert digest(row) == "e093eb9f9f645abe25d51f0818e4802070debe0e94d9598f45d7097f07614864"
+        let meta = model.metadata()?
+        assert meta.architecture == "llama"
+        assert meta.block_count == 30
+        assert meta.head_count == 9
+        assert meta.head_count_kv == 3
+        assert meta.embedding_length == 576
+        assert meta.feed_forward_length == .Some(1536)
+        assert meta.context_length == 8192
+        assert meta.rope_freq_base == .Some(100000.0)
+        assert meta.layer_norm_rms_epsilon == .Some(0.00001)
+        assert meta.rope_scaling_factor.is_none()
+        assert meta.vocab_size == .Some(49152)
+        check_tensor(model, "model.layers.0.input_layernorm.weight", "blk.0.attn_norm.weight",
+            "2469079d969a361823be8145fa36e15e4c1b933b5261d669357b3deead825cba", 0.0)?
+        check_tensor(model, "model.layers.0.mlp.down_proj.weight", "blk.0.ffn_down.weight",
+            "1f089eb23b492b5e858014d518c1ba1cdbb420baf264b255232e0706d0bf3dad", 0.01111)?
+        check_tensor(model, "model.layers.7.self_attn.v_proj.weight", "blk.7.attn_v.weight",
+            "fe927e13f93ab242ff815b8876ad49b75ce7bb1bf90f4a6ca6ac9f4a59b2768a", 0.00370)?
+        check_tensor(model, "model.layers.29.mlp.gate_proj.weight", "blk.29.ffn_gate.weight",
+            "59e0395f56a00d35d6a45606bd8f7237d481188e2913153d20b58c6aba8c592e", 0.00644)?
+        check_tensor(model, "model.norm.weight", "output_norm.weight",
+            "3b87f8e27335e67fc08f159cabfd2d18f205d6c5b225a6f978153552bf01d559", 0.0)?
+    }
+}

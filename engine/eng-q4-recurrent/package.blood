@@ -1,0 +1,9 @@
+/// CPU gated delta attention for Qwen4Exp and Qwen35.
+Package {
+    name: "recurrent"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "forward", source: .Path { path: "../eng-forward" }, caps: [] }]
+    test_deps: [Dep { name: "quant", caps: [.Fs] }, Dep { name: "weights", source: .Path { path: "../eng-weights" }, caps: [.Fs] }]
+}

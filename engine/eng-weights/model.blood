@@ -1,0 +1,85 @@
+namespace weights
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidFile { status: gguf.Status },
+    InvalidTensor,
+    UnknownTensor { name: str },
+    UnsupportedType { kind: u32 },
+    RowRange,
+    MetadataKey { key: str },
+}
+
+/// Owns the read-only mapping. Keep the file unchanged until close.
+pub linear struct Model {
+    priv mapping: std.ReadMap,
+    priv table: Vec<Tensor>,
+}
+
+/// Dimensions are in GGML order, with dims[0] contiguous and unused axes set to one.
+/// offset is the absolute file position. byte_len excludes alignment padding.
+pub struct Tensor {
+    pub name: str,
+    pub elem_type: u32,
+    pub n_dims: u32,
+    pub dims: [u64; 4],
+    pub offset: u64,
+    pub byte_len: u64,
+}
+
+pub fn open(path: str) -> Model needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let mapping = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    errdefer { mapping.close() ?? () }
+    let table = read_table(mapping.view_of())?
+    Model { mapping: move mapping, table: move table }
+}
+
+priv fn read_table(b: [u8]) -> Vec<Tensor> fails { Error } {
+    let info = gguf.inspect_strict(b, b.len())
+    if info.status != .Ok { fail .InvalidFile { status: info.status } }
+    let iter = gguf.TensorIter.new(info)
+    let table: Vec<Tensor> = Vec.with_capacity(info.tensor_count)
+    while iter.remaining() > 0 {
+        let .Some(t) = iter.next(b) else { fail .InvalidTensor }
+        let .Some(name) = t.name.to_str(b) else { fail .InvalidTensor }
+        let .Some(span) = gguf.tensor_data_span(info, t) else { fail .InvalidTensor }
+        table.push(Tensor {
+            name: move name, elem_type: t.elem_type, n_dims: t.n_dims,
+            dims: t.dims, offset: span.offset, byte_len: span.len,
+        })
+    }
+    table
+}
+
+pub fn Model.close(move model: Model) fails { std.os.Errno } {
+    match model { Model { mapping, .. } => mapping.close()? }
+}
+
+/// Borrow the GGUF bytes for other readers, including the tokenizer.
+pub fn Model.bytes(model: Model) -> [u8] { model.mapping.view_of() }
+
+pub fn Model.tensors(model: Model) -> [Tensor] { model.table.view_of() }
+
+pub fn Model.tensor(model: Model, name: str) -> view Tensor from { model } fails { Error } {
+    for i in 0..model.table.len() {
+        if model.table[i].name == name { return model.table[i] }
+    }
+    fail .UnknownTensor { name: name.clone() }
+}
+
+/// Returns an owned, flat vector. The mapping can be closed after decoding.
+pub fn Model.values(model: Model, name: str) -> Vec<f32> fails { Error } {
+    let t = model.tensor(name)?
+    decode(model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type)?
+}
+
+/// Decode only the requested rows, for example one token embedding.
+/// first is zero-based across the flattened higher dimensions.
+pub fn Model.rows(model: Model, name: str, first: u64, count: u64) -> Vec<f32> fails { Error } {
+    let t = model.tensor(name)?
+    let total = t.dims[1] * t.dims[2] * t.dims[3]
+    if first > total || count > total - first { fail .RowRange }
+    let stride = t.byte_len / total
+    let at = t.offset + first * stride
+    decode(model.bytes()[at..at + count * stride], t.elem_type)?
+}

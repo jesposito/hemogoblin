@@ -1,0 +1,55 @@
+namespace eng_gpu
+
+/// Cumulative operations on the Session API. A sync is a context wait,
+/// blocking upload or blocking download. Expert times exclude validation,
+/// slot bookkeeping, context changes and allocation of the staging ring.
+@derive(Copy)
+pub struct Stats {
+    pub fetches: u64 = 0,
+    pub bytes: u64 = 0,
+    pub host_ns: u64 = 0,
+    pub device_ns: u64 = 0,
+    pub launches: u64 = 0,
+    pub syncs: u64 = 0,
+    pub uploads: u64 = 0,
+    pub downloads: u64 = 0,
+}
+
+pub fn Session.stats(s: Session) -> Stats { s.counts }
+pub fn Session.profile(mut s: Session, enabled: bool) { s.profiling = enabled }
+
+priv fn count_upload(mut s: Session) {
+    s.counts.syncs += 1
+    s.counts.uploads += 1
+}
+
+priv fn count_download(mut s: Session) {
+    s.counts.syncs += 1
+    s.counts.downloads += 1
+}
+
+/// The profiling path serialises two operations which the regular loader
+/// may overlap. Reading the host slice here includes any first-touch faults.
+/// A synchronous copy from pinned memory completes before the slot is reused.
+priv fn fetch_piece(mut s: Session, offset: u64, data: [u8]) needs { Driver, std.Unsafe } fails { Error } {
+    if !s.profiling || s.batch.base != 0 { s.upload_bytes(offset, data)?; return }
+    let dst = address(s, offset, data.len(), 1)?
+    enter(s)?
+    let result = try {
+        if !prepare_ring(mut s) { fail Error { message: "expert profile requires pinned staging" } }
+        let pin = s.owner.rings[0].pin
+        let pos: u64 = 0
+        while pos < data.len() {
+            let n = std.num.min(SLOT_BYTES, data.len() - pos)
+            let start = std.perf.now_ns()
+            let _ = Driver.stage(pin, data[pos..pos + n], n)
+            let copied = std.perf.now_ns()
+            check_status("profile expert upload", Driver.transfer(s.api.upload, dst + pos, pin, n))?
+            s.counts.device_ns += std.perf.now_ns() - copied
+            s.counts.host_ns += copied - start
+            count_upload(mut s)
+            pos += n
+        }
+    }
+    leave(s, move result)?
+}

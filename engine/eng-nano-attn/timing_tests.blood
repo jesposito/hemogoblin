@@ -1,0 +1,69 @@
+/// CPU timing at Nano's real attention shapes with made-up weights. Not a parity test: it
+/// checks only that results are finite and do not depend on the thread count. Off unless
+/// `NANO_TIMING` is set, because it holds about 200 MB and takes minutes on a busy machine.
+namespace nanoattn
+
+priv fn noise(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((s >> 40).to_f32() / 16777216.0f32 - 0.5f32) * scale)
+    }
+    out
+}
+
+/// A cache slot that already holds `cells` made-up cells, so a long context costs no prefill.
+priv fn filled(c: Config, cells: u64, seed: u64) -> State {
+    let k: Vec<u16> = Vec.with_capacity(cells * c.head_size)
+    let v: Vec<u16> = Vec.with_capacity(cells * c.head_size)
+    let index: Vec<u8> = Vec.with_capacity(cells * c.index_size)
+    for x in noise(cells * c.head_size, seed, 2.0) { k.push(bf16(x)) }
+    for x in noise(cells * c.head_size, seed + 1, 2.0) { v.push(bf16(x)) }
+    for x in noise(cells * c.index_size, seed + 2, 4.0) { index.push(e4m3(x)) }
+    State { len: cells, k, v, index, selected: [] }
+}
+
+priv fn timing() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } fails { Error } {
+    if std.sys.Env.var("NANO_TIMING").is_none() {
+        std.test.skip("Skipping real-shape attention timing, set NANO_TIMING=1 to run it")
+        return
+    }
+    let e: u64 = 3072
+    let c = Config { embed: e, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 2048, ln_eps: 1.0e-6 }
+    let t: Vec<Vec<f32>> = [
+        noise(4096 * e, 1, 0.03), noise(256 * e, 2, 0.03), noise(256 * e, 3, 0.03), noise(e * 4096, 4, 0.03),
+        noise(512 * e, 5, 0.03), noise(128 * e, 6, 0.03), noise(4 * e, 7, 0.03),
+        noise(e, 8, 2.0), noise(e, 9, 0.1), noise(128, 10, 2.0), noise(128, 11, 0.1),
+    ]
+    let w = Weights {
+        q: forward.Dense { w: t[0], inputs: e }, k: forward.Dense { w: t[1], inputs: e }, v: forward.Dense { w: t[2], inputs: e },
+        output: forward.Dense { w: t[3], inputs: 4096 }, index_q: forward.Dense { w: t[4], inputs: e },
+        index_k: forward.Dense { w: t[5], inputs: e }, index_proj: forward.Dense { w: t[6], inputs: e },
+        index_q_norm: t[7], index_q_bias: t[8], index_k_norm: t[9], index_k_bias: t[10],
+    }
+    let tokens: u64 = 4
+    let x = noise(tokens * e, 12, 2.0)
+    let one: Vec<f32> = Vec.filled(tokens * e, 0.0f32)
+    let many: Vec<f32> = Vec.filled(tokens * e, 0.0f32)
+    let cache = Cache.new(c, 1, 2)?
+    for cells in [0u64, 2044, 8192, 65536] {
+        cache.states[0] = filled(c, cells, 100 + cells)
+        cache.states[1] = duplicate(cache.states[0])
+        let a = std.perf.now_ns()
+        cache.eval(0, 0, w, x, mut one, 1)?
+        let b = std.perf.now_ns()
+        cache.eval(0, 1, w, x, mut many, 8)?
+        let d = std.perf.now_ns()
+        for i in 0..one.len() { assert one[i].is_finite() }
+        assert one == many
+        assert cache.selected(0, 0)?.len() == std.num.min(cells + tokens, c.top_k)
+        let single = (b - a).to_f64() / tokens.to_f64() / 1.0e6
+        let eight = (d - b).to_f64() / tokens.to_f64() / 1.0e6
+        std.sys.Stdio.eprintln("nanoattn timing F32 weights, $cells cells before: $single ms/token on 1 thread, $eight ms/token on 8")
+    }
+}
+
+test "real-shape attention timing on CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { timing()? }
+}

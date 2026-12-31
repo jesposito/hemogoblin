@@ -1,0 +1,9 @@
+/// `forward`: the transformer forward pass on CPU for decoder-only LLaMA-family models (RMSNorm,
+/// grouped-query attention with RoPE, SwiGLU, tied or untied output head) with a KV cache, plus
+/// token samplers. Weights come in through `forward.Weights`.
+Package {
+    name: "forward"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Fs]
+}

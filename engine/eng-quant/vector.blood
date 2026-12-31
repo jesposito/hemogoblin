@@ -1,0 +1,226 @@
+// Kernel: vector widens GGML codes and multiplies eight lanes at a time, with either four FMA chains or a column-ordered sum.
+// Reference: scalar.blood#scalar
+// Test: mapped SmolLM2 matvecs agree with decoded f32 dots
+namespace quant
+
+/// Load eight adjacent weights from a floating point row.
+@inline(always)
+priv fn floats(b: [u8], at: u64, kind: u32) -> simd<f32, 8> {
+    if kind == 30 {
+        let bits = std.simd.i32x8.widen_i16(std.simd.i16x8.load(b, at * 2)) << 16i32
+        let bytes: [u8; 32] = [0; 32]
+        bits.store(mut bytes, 0)
+        return std.simd.f32x8.load(bytes, 0)
+    }
+    if kind == 1 { std.simd.f16x8.load(b, at * 2).to_f32() }
+    else { std.simd.f32x8.load(b, at * 4) }
+}
+
+/// A parallel reduction changes cancellation-sensitive outputs. Keep the same
+/// rounding points as a left-to-right f32 dot, including between blocks.
+@inline(always)
+priv fn accumulate(mut sum: f32, products: simd<f32, 8>) {
+    sum += products.lane(0)
+    sum += products.lane(1)
+    sum += products.lane(2)
+    sum += products.lane(3)
+    sum += products.lane(4)
+    sum += products.lane(5)
+    sum += products.lane(6)
+    sum += products.lane(7)
+}
+
+priv struct Sums {
+    a: simd<f32, 8> = std.simd.f32x8.splat(0.0),
+    b: simd<f32, 8> = std.simd.f32x8.splat(0.0),
+    c: simd<f32, 8> = std.simd.f32x8.splat(0.0),
+    d: simd<f32, 8> = std.simd.f32x8.splat(0.0),
+    ordered: f32 = 0.0,
+    fused: bool,
+}
+
+/// Widen the low and high halves separately. All multiplication by x is
+/// after scaling the codes into the same f32 weights as weights.values.
+@inline(always)
+priv fn add16(mut sums: Sums, upper: bool, codes: simd<i16, 16>, scale: f32, minimum: f32, x: [f32]) {
+    let lanes = codes.to_array()
+    let lo = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(lanes, 0)).to_f32()
+    let hi = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(lanes, 8)).to_f32()
+    let d = std.simd.f32x8.splat(scale)
+    let m = std.simd.f32x8.splat(minimum)
+    let w0 = d * lo - m
+    let w1 = d * hi - m
+    let x0 = std.simd.f32x8.load_slice(x, 0)
+    let x1 = std.simd.f32x8.load_slice(x, 8)
+    if !sums.fused {
+        accumulate(mut sums.ordered, w0 * x0)
+        accumulate(mut sums.ordered, w1 * x1)
+    } else if upper {
+        sums.c = w0.fma(x0, sums.c)
+        sums.d = w1.fma(x1, sums.d)
+    } else {
+        sums.a = w0.fma(x0, sums.a)
+        sums.b = w1.fma(x1, sums.b)
+    }
+}
+
+@inline(always)
+priv fn fifth_bits(low: u8, high: u8) -> simd<u8, 16> {
+    std.simd.u8x16.select(bit_flags(low, high), std.simd.u8x16.splat(16), std.simd.u8x16.splat(0))
+}
+
+@inline(always)
+priv fn centered(v: simd<u8, 16>, zero: i16) -> simd<i16, 16> {
+    std.simd.i16x16.widen_u8(v).wrapping_sub(std.simd.i16x16.splat(zero))
+}
+
+@inline(always)
+priv fn k45(b: [u8], g: u64, j: u64) -> simd<i16, 16> {
+    let pair = std.simd.u8x16.load(b, b.len() - 128 + g / 2 * 32 + j)
+    let code = if g % 2 == 0 { pair & 15u8 } else { pair >> 4u8 }
+    if b.len() == 176 {
+        let high = std.simd.u8x16.load(b, 16 + j)
+        code = code | (((high >> g.to_u8()) & 1u8) << 4u8)
+    }
+    std.simd.i16x16.widen_u8(code)
+}
+
+@inline(always)
+priv fn k6(b: [u8], g: u64, j: u64) -> simd<i16, 16> {
+    let low = std.simd.u8x16.load(b, g / 4 * 64 + g % 2 * 32 + j)
+    let high = std.simd.u8x16.load(b, 128 + g / 4 * 32 + j)
+    let lo = (low >> (g / 2 % 2 * 4).to_u8()) & 15u8
+    let hi = (high >> (g % 4 * 2).to_u8()) & 3u8
+    centered(lo | (hi << 4u8), 32)
+}
+
+@inline(always)
+priv fn vector(row: [u8], kind: u32, x: [f32], fused: bool) -> f32 {
+    let sums = Sums { fused }
+    let at: u64 = 0
+    match kind {
+        0 | 1 | 30 => {
+            while fused && at + 32 <= x.len() {
+                sums.a = floats(row, at, kind).fma(std.simd.f32x8.load_slice(x, at), sums.a)
+                sums.b = floats(row, at + 8, kind).fma(std.simd.f32x8.load_slice(x, at + 8), sums.b)
+                sums.c = floats(row, at + 16, kind).fma(std.simd.f32x8.load_slice(x, at + 16), sums.c)
+                sums.d = floats(row, at + 24, kind).fma(std.simd.f32x8.load_slice(x, at + 24), sums.d)
+                at += 32
+            }
+            while at + 8 <= x.len() {
+                let lanes = floats(row, at, kind)
+                let xs = std.simd.f32x8.load_slice(x, at)
+                if fused { sums.a = lanes.fma(xs, sums.a) }
+                else { accumulate(mut sums.ordered, lanes * xs) }
+                at += 8
+            }
+        },
+        16 | 17 | 18 | 22 => {
+            let stride = row.len() / (x.len()/256)
+            for i in 0..x.len()/256 {
+                let b = row[i*stride..(i+1)*stride]
+                let d = half(b, 0)*low_factor(kind)
+                for g in 0..16 {
+                    let buf: [u8; 16] = [0; 16]
+                    low_bytes(b, kind, g).store(mut buf, 0)
+                    let codes = std.simd.i16x16.widen_i8(std.simd.i8x16.load(buf, 0))
+                    let scale = d*low_multiplier(b, kind, g).to_f32()
+                    add16(mut sums, g%2 != 0, codes, scale, 0.0, x[at..at+16])
+                    at += 16
+                }
+            }
+        },
+        20 | 23 => {
+            let size: u64 = if kind == 20 { 18 } else { 136 }
+            let groups: u64 = if kind == 20 { 1 } else { 8 }
+            let levels = std.simd.u8x16.from_array(IQ4_LEVELS)
+            for i in 0..row.len() / size {
+                let b = row[i * size..(i + 1) * size]
+                for g in 0..groups {
+                    let d = if kind == 20 { half(b, 0) } else { iq4_scale(b, g) }
+                    let pairs = std.simd.u8x16.load(b, size - (groups - g) * 16)
+                    let lo = centered(levels.swizzle(pairs & 15u8), 128)
+                    let hi = centered(levels.swizzle(pairs >> 4u8), 128)
+                    add16(mut sums, false, lo, d, 0.0, x[at..at + 16])
+                    add16(mut sums, true, hi, d, 0.0, x[at + 16..at + 32])
+                    at += 32
+                }
+            }
+        },
+        21 => for i in 0..x.len() / 256 {
+            let b = row[i * 110..(i + 1) * 110]
+            for g in 0..8 {
+                let d = iq3_scale(b, g)
+                add16(mut sums, false, iq3_codes(b, g * 2), d, 0.0, x[at..at + 16])
+                add16(mut sums, true, iq3_codes(b, g * 2 + 1), d, 0.0, x[at + 16..at + 32])
+                at += 32
+            }
+        },
+        8 => for i in 0..x.len() / 32 {
+            let d = half(row, i * 34)
+            let a = std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, i * 34 + 2))
+            let b = std.simd.i16x16.widen_i8(std.simd.i8x16.load(row, i * 34 + 18))
+            add16(mut sums, false, a, d, 0.0, x[at..at + 16])
+            add16(mut sums, true, b, d, 0.0, x[at + 16..at + 32])
+            at += 32
+        },
+        2 | 3 | 6 | 7 => {
+            let five = kind >= 6
+            let affine = kind == 3 || kind == 7
+            let start: u64 = if affine { 4 } else { 2 }
+            let bytes: u64 = start + if five { 20 } else { 16 }
+            let zero: i16 = if affine { 0 } else if five { 16 } else { 8 }
+            for i in 0..x.len() / 32 {
+                let d = half(row, i * bytes)
+                let m: f32 = if affine { -half(row, i * bytes + 2) } else { 0.0 }
+                let codes = std.simd.u8x16.load(row, (i + 1) * bytes - 16)
+                let lo = codes & 15u8
+                let hi = codes >> 4u8
+                if five {
+                    let bits = i * bytes + start
+                    lo = lo | fifth_bits(row[bits], row[bits + 1])
+                    hi = hi | fifth_bits(row[bits + 2], row[bits + 3])
+                }
+                add16(mut sums, false, centered(lo, zero), d, m, x[at..at + 16])
+                add16(mut sums, true, centered(hi, zero), d, m, x[at + 16..at + 32])
+                at += 32
+            }
+        },
+        10 | 11 | 34 | 35 | 41 | 42 => {
+            packed_vector(row,kind,x,mut sums)
+            at = x.len()
+        },
+        12 | 13 => {
+            let bytes: u64 = if kind == 13 { 176 } else { 144 }
+            for i in 0..x.len() / 256 {
+                let block = row[i * bytes..(i + 1) * bytes]
+                for g in 0..8 {
+                    let (d, m) = coefficients(block, g)
+                    add16(mut sums, false, k45(block, g, 0), d, m, x[at..at + 16])
+                    add16(mut sums, true, k45(block, g, 16), d, m, x[at + 16..at + 32])
+                    at += 32
+                }
+            }
+        },
+        _ => for i in 0..x.len() / 256 {
+            let block = row[i * 210..(i + 1) * 210]
+            let scale = half(block, 208)
+            for g in 0..8 {
+                let d0 = scale * block[192 + g * 2].to_i8().to_f32()
+                let d1 = scale * block[193 + g * 2].to_i8().to_f32()
+                add16(mut sums, false, k6(block, g, 0), d0, 0.0, x[at..at + 16])
+                add16(mut sums, true, k6(block, g, 16), d1, 0.0, x[at + 16..at + 32])
+                at += 32
+            }
+        },
+    }
+    let sum = if fused { ((sums.a + sums.b) + (sums.c + sums.d)).reduce_add() } else { sums.ordered }
+    while at < x.len() {
+        let w = if kind == 1 { half(row, at * 2) }
+            else if kind == 30 { bf16(row, at * 2) }
+            else { std.f32.from_bits(std.bytes.load_u32_le(row, at * 4)) }
+        sum += w * x[at]
+        at += 1
+    }
+    sum
+}

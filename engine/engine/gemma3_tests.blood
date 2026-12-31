@@ -1,0 +1,41 @@
+namespace engine
+
+test "Gemma 3 F32 alternates local and full context through both loaders" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        compare_heads("gemma3")?
+    }
+}
+
+test "Gemma 3 F16 matches llama.cpp on the public zoo conversion" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.SystemEnv } {
+        compare_f16("gemma3")?
+    }
+}
+
+test "post norms select GEGLU and input scaling, metadata selects the window and cap" {
+    provide { std.sys.SystemFs } {
+        let file = open(rooted("engine/testdata/gemma3.gguf")?)?
+        defer { file.close() ?? () }
+        let (c, v) = settings(file)?
+        assert c.layers == 6 && c.qk_norm && c.rope_base == 1000000.0
+        assert v.post_attn_norm && v.post_ffn_norm && v.gelu && v.embedding_scale == 4.0
+        assert v.sliding_window == 3 && v.window_period == 6 && v.window_rope_base == 500.0
+        assert v.logit_softcap == 1.5
+        let tensors = file.tensors().to_vec()
+        for i in 0..tensors.len() {
+            if tensors[i].name == "blk.1.post_ffw_norm.weight" { tensors[i].name = "output.weight" }
+        }
+        let meta = file.metadata()?
+        assert (try features(tensors, meta)) is .Err(.Feature { name: "blk.1.post_ffw_norm.weight" })
+        meta.sliding_window_period = .Some(3)
+        meta.rope_freq_base_swa = .None
+        meta.block_count = 62
+        let alt = block_variant(meta, 8, true)?
+        assert alt.window_period == 3 && alt.window_rope_base == 10000.0 && alt.query_scale == 0.5
+        meta.key_length_swa = .Some(4)
+        assert (try block_variant(meta, 8, true)) is .Err(.Feature { name: "attention.key_length_swa" })
+        meta.key_length_swa = .None
+        meta.final_logit_softcapping = .Some(-1.0)
+        assert (try block_variant(meta, 8, true)) is .Err(.Feature { name: "final_logit_softcapping" })
+    }
+}

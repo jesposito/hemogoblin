@@ -1,0 +1,305 @@
+namespace server
+
+test "a chat body decodes with its sampling fields, and the ones left out take the defaults" {
+    let r = decode(std.bytes.of_str("{\"model\":\"m\",\"messages\":[{\"role\":\"system\",\"content\":\"Be brief.\"},{\"role\":\"user\",\"content\":\"Hi\"}],\"stream\":true,\"max_tokens\":7,\"temperature\":0.5,\"top_k\":3,\"seed\":9,\"stop\":\"END\"}"), true)?
+    assert r.model == "m" && r.stream && r.max_tokens == .Some(7) && r.seed == .Some(9)
+    assert r.messages.len() == 2 && r.messages[0].role == "system" && r.messages[1].content == "Hi"
+    let s = sampling(r)
+    assert s.temperature == 0.5 && s.top_k == 3 && s.top_p == 0.95 && s.min_p == 0.05
+    assert r.stop == ["END"]
+}
+
+test "a completion body takes a prompt and a list of stop texts" {
+    let r = decode(std.bytes.of_str("{\"prompt\":\"Once\",\"stop\":[\"a\",\"b\"],\"max_tokens\":9}"), false)?
+    assert r.prompt == "Once" && !r.stream && r.max_tokens == .Some(9) && r.stop == ["a", "b"] && r.messages.len() == 0
+}
+
+priv fn refused(body: str, chat: bool) -> str {
+    try {
+        let _ = decode(std.bytes.of_str(body), chat)?
+        ""
+    } catch { Bad { message } => message }
+}
+
+test "bodies that cannot be served are refused with a reason" {
+    assert refused("not json", true).contains("messages")
+    assert refused("{\"messages\":[]}", true) == "messages is empty"
+    assert refused("{}", false).contains("prompt")
+    assert refused("{\"prompt\":\"x\",\"top_p\":0}", false).contains("out of range")
+    assert refused("{\"prompt\":\"x\",\"temperature\":-1}", false).contains("out of range")
+}
+
+test "sending stops before a stop text, and holds back a tail that could become one" {
+    assert settled("Hello world", []) == (11, false)
+    assert settled("Hello STOP more", ["STOP"]) == (6, true)
+    assert settled("Hello ST", ["STOP"]) == (6, false)
+    assert settled("Hello STO", ["STOP", "\n\n"]) == (6, false)
+    assert settled("a STOP b END", ["END", "STOP"]) == (2, true)
+    assert settled("STOP", ["STOP"]) == (0, true)
+    assert settled("Hello S", ["STOP", ""]) == (6, false)
+    assert settled("plain", ["STOP"]) == (5, false)
+    assert settled("Hello É", ["Été"]) == (6, false)
+    assert settled("猫", ["犬"]) == (3, false)
+}
+
+test "replies and stream chunks take the OpenAI shapes" {
+    let chat = Reply { chat: true, id: "chatcmpl-1", model: "m", created: 5, asked: decode(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}]}"), true)? }
+    let usage = eng_api.Usage { prompt_tokens: 2, completion_tokens: 3, total_tokens: 5, prompt_tokens_details: eng_api.Cached { cached_tokens: 1 } }
+    let opening = chat.chunk(true, "Hi", .None, .None)
+    assert opening.starts_with("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":5,\"model\":\"m\"") && opening.contains("\"role\":\"assistant\",\"content\":\"Hi\"") && opening.ends_with("\n\n")
+    assert !chat.chunk(false, "Hi", .None, .None).contains("role")
+    assert chat.chunk(false, "", .Some(.Stop), .Some(usage)).contains("\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":1}}")
+    let whole = chat.whole("Hi \"you\"", .Length, usage)
+    assert whole.contains("\"object\":\"chat.completion\",\"created\":5,\"model\":\"m\"") && whole.contains("\"content\":\"Hi \\\"you\\\"\"") && whole.contains("\"finish_reason\":\"length\"")
+    let text = Reply { chat: false, id: "cmpl-1", model: "m", created: 5, asked: decode(std.bytes.of_str("{\"prompt\":\"x\"}"), false)? }
+    assert text.whole("Hi", .Stop, usage).contains("\"object\":\"text_completion\"") && text.chunk(false, "Hi", .None, .None).contains("\"text\":\"Hi\"")
+    assert std.json.encode(refusal("no", "invalid_request_error")) == "{\"error\":{\"message\":\"no\",\"type\":\"invalid_request_error\"}}"
+    assert slots.common_prefix([1, 2, 3], [1, 2, 4, 5]) == 2 && slots.common_prefix([], [1]) == 0 && slots.common_prefix([7, 8], [7, 8]) == 2
+    assert stem("/a/b/Some-Model.gguf") == "Some-Model" && stem("plain") == "plain"
+}
+
+priv const MODEL: str = "models/SmolLM2-135M-Instruct-Q8_0.gguf"
+
+/// `path` from the workspace root, wherever the tests were started from.
+priv fn rooted(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("workspace.blood")? { path.clone() } else { "../$path" }
+}
+
+priv fn post(base: str, path: str, body: str) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    http.Client.execute(http.ClientRequest.post("$base$path").with_bytes_body(std.bytes.of_str(body)).with_timeout(http.ClientTimeout { total_ms: 120_000 }))?
+}
+
+/// The text a chat stream's `data:` events carry, in order.
+priv fn streamed(sse: str) -> str fails { std.json.Bad } {
+    let out = ""
+    for line in sse.lines() {
+        if !line.starts_with("data: {") { continue }
+        let delta = std.json.Cursor.new(std.bytes.of_str(line[6..line.len()])).field("choices")?.index(0)?.field("delta")?
+        out.push(delta.str_or("content", "")?)
+    }
+    out
+}
+
+priv fn exercise(base: str) needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let health = http.Client.execute(http.ClientRequest.get("$base/health"))?
+    assert health.status == 200 && health.text()? == "ok"
+    let models = http.Client.execute(http.ClientRequest.get("$base/v1/models"))?
+    assert std.json.Cursor.new(models.bytes()).field("data")?.index(0)?.field("id")?.as_str()? == "SmolLM2-135M-Instruct-Q8_0"
+
+    let ask = "\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France?\"}],\"temperature\":0,\"max_tokens\":8"
+    let whole = post(base, "/v1/chat/completions", "{$ask}")?
+    assert whole.status == 200
+    let doc = std.json.Cursor.new(whole.bytes())
+    let said = doc.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()?
+    assert said.starts_with("The capital of France is Paris")
+    assert doc.field("choices")?.index(0)?.field("finish_reason")?.as_str()? == "length"
+    // 37 prompt tokens is what llama.cpp makes of this chat (engine/testdata/ref_chat.txt).
+    assert doc.field("usage")?.field("prompt_tokens")?.as_u64()? == 37 && doc.field("usage")?.field("completion_tokens")?.as_u64()? == 8
+    assert doc.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 0
+
+    let stream = post(base, "/v1/chat/completions", "{$ask,\"stream\":true}")?
+    assert stream.status == 200 && (stream.header("content-type") ?? "").starts_with("text/event-stream")
+    let sse = stream.text()?
+    assert streamed(sse)? == said && sse.ends_with("data: [DONE]\n\n") && sse.contains("\"finish_reason\":\"length\"")
+    // The same chat again: all but its last token is still in the cache, and the reply is the same.
+    assert sse.contains("\"cached_tokens\":36")
+    // A second turn that quotes the first reply reuses the prompt and the reply that followed it.
+    let turn = post(base, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France?\"},{\"role\":\"assistant\",\"content\":\"The capital of France is Paris.\"},{\"role\":\"user\",\"content\":\"And Spain?\"}],\"temperature\":0,\"max_tokens\":4}")?
+    assert std.json.Cursor.new(turn.bytes()).field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? >= 43
+
+    let text = post(base, "/v1/completions", "{\"prompt\":\"The capital of France is\",\"temperature\":0,\"max_tokens\":12,\"stop\":[\" city\"]}")?
+    let choice = std.json.Cursor.new(text.bytes()).field("choices")?.index(0)?
+    assert choice.field("text")?.as_str()? == " Paris. Paris is the largest" && choice.field("finish_reason")?.as_str()? == "stop"
+
+    let long = post(base, "/v1/chat/completions", "{\"messages\":[{\"role\":\"user\",\"content\":\"${std.text.repeat("word ", 70)}\"}]}")?
+    assert long.status == 400 && long.text()?.contains("the context holds 64")
+    assert post(base, "/v1/completions", "{}")?.status == 400
+    assert http.Client.execute(http.ClientRequest.get("$base/v1/nothing"))?.status == 404
+}
+
+/// Starts a real server on a free port and runs `exercise` against it.
+priv fn round_trip(gpu: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+    fails { std.sys.IoError, eng_model.Error } {
+    let files = Vec.new_linear<eng_model.Files>()
+    defer { files.drain_with { move f => f.close() } }
+    files.push_linear(eng_model.open([rooted(MODEL)?])?)
+    let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+        let done: Option<()> = try run_http(models, [stem(MODEL)], 64, gpu)
+        done.is_some()
+    }?
+    assert ok
+}
+
+priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+    fails { std.sys.IoError, Bad } {
+    let ctx = Context.new(models, names, limit, if gpu { .Gpu } else { .Cpu })?
+    let (srv, handle) = bind(0) catch {
+        e => {
+            ctx.close()
+            fail e
+        },
+    }
+    let base = "http://127.0.0.1:${handle.port()}"
+    let fault = std.sync.Mutex.new<str>("never ran")
+    let ended = provide { http.Ticker.None, tls.Disabled } {
+        scope {
+            let asking = fork {
+                let found: str = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+                    try { if models.len() == 1 { exercise(base)? } else { swarm(base, handle.port(), models, names, ctx)? }; "" } catch { std.json.Bad { .. } => "unexpected JSON", e => "$e" }
+                }
+                fault.with { mut f => f = found.clone() }
+                handle.shutdown()
+            }
+            let why: Result<(), Bad> = try serve(ctx, models, Policy {}, move srv, handle)
+            asking.join_ok()
+            why
+        }
+    }
+    let error = std.sync.Mutex.into_inner(move fault)
+    if !error.is_empty() { std.sys.Stdio.eprintln(error) }
+    assert error.is_empty()
+    handle.release()
+    ctx.close()
+    ended?
+}
+
+test "the server answers health, models, chat (whole and streamed), completions, and refuses what it cannot serve" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+        if no_models() { return }
+        round_trip(false)?
+    }
+}
+
+test "the same answers come back when generation runs on the graphics card (HEMO_GPU_TEST=1)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" {
+            std.sys.Stdio.eprintln("skipped: HEMO_GPU_TEST is not 1")
+            return
+        }
+        round_trip(true)?
+    }
+}
+
+priv const CHAT: str = "/v1/chat/completions"
+priv const TEXT: str = "/v1/completions"
+
+priv fn direct(m: eng_model.Model, ids: [u32], steps: u64) -> str needs { std.tasks.Tasks } fails { eng_model.Error } {
+    let s = m.new_state()?
+    let logits = m.eval(mut s, ids)?
+    let tokens: Vec<u32> = []
+    for k in 0..steps {
+        let token = forward.greedy(logits)
+        if m.text.stop.contains(token) { break }
+        tokens.push(token)
+        if k + 1 < steps { logits = m.eval(mut s, [token])? }
+    }
+    m.text.words.decode(tokens)
+}
+
+/// Open a real streaming request and drop the connection at the first event.
+priv fn disconnect(port: u16, name: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let body = "{\"model\":\"$name\",\"prompt\":\"Once\",\"max_tokens\":96,\"temperature\":0,\"stream\":true}"
+    std.sys.Net.send(fd, "POST $TEXT HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    let buf = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(buf.view_of()).contains("data: ") {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 2048)?
+        assert n > 0 && buf.len() < 8192
+    }
+}
+
+priv fn client(base: str, port: u16, name: str, m: eng_model.Model, ctx: Context, i: u64) needs { http.Client, std.tasks.Tasks, std.sys.Net }
+    fails { eng_model.Error, http.ClientError, std.json.Bad, std.sys.IoError } {
+    let chat = "\"model\":\"$name\",\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"temperature\":0,\"max_tokens\":4"
+    let event = post(base, CHAT, "{$chat,\"stream\":true}")?
+    let sse = event.text()?
+    assert event.status == 200 && sse.ends_with("data: [DONE]\n\n") && sse.contains("\"cached_tokens\":0")
+    assert event.header("X-Engine-Device") == .Some("cpu")
+    assert sse.contains("\"timings\":{\"device\":\"cpu\",\"resident_hit\":false")
+    assert stages(sse)?.contains("acquire_us=0 prompt_us=") && stages("data: [DONE]")?.is_empty()
+    let prompt = m.text.chat([eng_tokens.Message { role: "user", content: "Hi" }])?
+    let expected = direct(m, prompt, 4)?
+    assert !expected.is_empty() && streamed(sse)? == expected
+    assert ctx.counts(i).0 == prompt.len()
+    let whole = post(base, CHAT, "{$chat}")?
+    let doc = std.json.Cursor.new(whole.bytes())
+    assert doc.field("model")?.as_str()? == name
+    let t = doc.field("usage")?.field("timings")?
+    assert t.field("device")?.as_str()? == "cpu" && t.field("prompt_us")?.as_u64()? > 0
+    assert doc.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()? == expected
+    assert doc.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == prompt.len() - 1
+    assert ctx.counts(i).0 == prompt.len() + 1
+
+    let args = "\"model\":\"$name\",\"temperature\":0,\"max_tokens\":1"
+    let old = post(base, TEXT, "{$args,\"prompt\":\"hello there\"}")?
+    assert old.status == 200
+    let options = eng_tokens.EncodeOptions { add_special: true, parse_special: true }
+    let prefix = m.text.words.encode("hello there", options)
+    let longer = m.text.words.encode("hello there now", options)
+    assert slots.common_prefix(prefix, longer) == prefix.len() && longer.len() > prefix.len()
+    let before = ctx.counts(i).0
+    let more = post(base, TEXT, "{$args,\"prompt\":\"hello there now\"}")?
+    let reply = std.json.Cursor.new(more.bytes())
+    let once = reply.field("usage")?.field("timings")?
+    assert once.field("first_decode_us")?.as_u64()? == 0
+    assert reply.field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == prefix.len()
+    assert ctx.counts(i).0 - before == longer.len() - prefix.len()
+    assert reply.field("choices")?.index(0)?.field("text")?.as_str()? == direct(m, longer, 1)?
+
+    let over = post(base, TEXT, "{$args,\"prompt\":\"${std.text.repeat("word ", 140)}\"}")?
+    assert over.status == 400 && over.text()?.contains("context holds")
+    let prior = ctx.counts(i).1
+    disconnect(port, name)?
+    // A normal request queued behind the disconnected client must still finish.
+    let after = post(base, TEXT, "{$args,\"prompt\":\"hello there now\"}")?
+    assert after.status == 200 && ctx.counts(i).1 - prior < 95
+    let health = http.Client.execute(http.ClientRequest.get("$base/health/models"))?
+    let stats = std.json.Cursor.new(health.bytes()).index(i)?
+    assert stats.field("cancelled")?.as_u64()? == 1 && stats.field("last_device")?.as_str()? == "cpu"
+    assert std.json.Cursor.new(after.bytes()).field("choices")?.index(0)?.field("text")?.as_str()? == direct(m, longer, 1)?
+}
+
+priv fn swarm(base: str, port: u16, models: [eng_model.Model], names: [str], ctx: Context)
+    needs { http.Client, std.tasks.Tasks, std.sys.Net } fails { http.ClientError } {
+    let absent = post(base, TEXT, r#"{"model":"unknown","prompt":"hi"}"#)?
+    assert absent.status == 404
+    let listed = http.Client.execute(http.ClientRequest.get("$base/v1/models"))?
+    assert listed.status == 200
+    std.tasks.parallel_for(models.len()) { i =>
+        let done: Option<()> = try client(base, port, names[i], models[i], ctx, i)
+        assert done.is_some()
+    }
+}
+
+test "three concurrent HTTP streams equal solo greedy, count prefill, handle overflow and cancel on each model" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        for path in ["models/ref-qwen4/tiny.gguf", "models/ref-qwen35/tiny.gguf", MODEL] {
+            files.push_linear(eng_model.open([rooted(path)?])?)
+        }
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, ["four", "dense", "smol"], 128, false)
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "Nano voice and two-pass Qwen4 coder keep independent histories and serve concurrent streams" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?, rooted("models/ref-qwen4/loop.gguf")?], 2)?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, ["voice", "coder"], 128, false)
+            done.is_some()
+        }?
+        assert ok
+    }
+}

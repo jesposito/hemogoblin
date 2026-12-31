@@ -1,0 +1,158 @@
+/// Describe and validate the model without decoding any tensor.
+namespace q35
+
+@derive(Show)
+pub enum Error {
+    Config,
+    Missing { name: str },
+    Shape { name: str },
+    Extra { name: str },
+    InvalidToken { id: u32 },
+    Context,
+    Recurrent { cause: recurrent.Error },
+    Attention { cause: attention.Error },
+}
+
+pub struct Config {
+    pub embed: u64,
+    pub ffn: u64,
+    pub layers: u64,
+    pub vocab: u64,
+    pub context: u64,
+    pub eps: f32,
+    pub delta: recurrent.Config,
+    pub full: attention.Config,
+}
+
+pub struct Header {
+    pub config: Config,
+    pub layout: arch.Arch,
+    pub recurrent_layers: u64,
+    pub full_layers: u64,
+    pub bound: u64,
+    /// Packed weight bytes only, before alignment, scratch and state.
+    pub target_bytes: u64,
+    pub draft_bytes: u64,
+}
+
+priv fn config(a: arch.Arch) -> Config fails { Error } {
+    let .Qwen35 { delta, ffn } = a.family else { fail .Config }
+    let m = a.metadata
+    let .Some(eps) = m.layer_norm_rms_epsilon else { fail .Config }
+    if a.main_layers == 0 || a.layers.len() > a.main_layers.to_u64() + 1 ||
+        delta.kernel != 4 || !eps.is_finite() || eps <= 0.0 || m.context_length == 0 ||
+        m.rope_dimension_sections.len() != 4 || m.rope_scaling_type.is_some() ||
+        m.rope_scaling_factor.is_some() || a.tied_head || a.vocab == 0 ||
+        a.vocab > std.u32.MAX.to_u64() || m.hyper_connection_count.is_some() ||
+        m.expert_count.is_some() || m.sliding_window.is_some() { fail .Config }
+    let l = a.layers[0]
+    let pairs: u64 = 0
+    for count in m.rope_dimension_sections { pairs += count.to_u64() }
+    if pairs * 2 != l.rope_dim.to_u64() || !l.rope_base.is_finite() || l.rope_base <= 0.0 { fail .Config }
+    for layer in a.layers {
+        if layer.key_dim != l.key_dim || layer.value_dim != l.key_dim || layer.kv_heads != l.kv_heads ||
+            layer.rope_dim != l.rope_dim || layer.rope_base != l.rope_base || layer.ple ||
+            (layer.attention != .Recurrent && layer.attention != .Full) { fail .Config }
+    }
+    let embed = m.embedding_length.to_u64()
+    Config {
+        embed, ffn: ffn.to_u64(), layers: a.main_layers.to_u64(),
+        vocab: a.vocab, context: m.context_length.to_u64(), eps,
+        delta: recurrent.Config {
+            family: .Qwen35, embed, head_size: delta.head_size.to_u64(),
+            key_heads: delta.key_heads.to_u64(), value_heads: delta.value_heads.to_u64(), norm_eps: eps,
+        },
+        full: attention.Config {
+            embed, heads: m.head_count.to_u64(), kv_heads: l.kv_heads.to_u64(),
+            head_size: l.key_dim.to_u64(), rope_dim: l.rope_dim.to_u64(), rope_base: l.rope_base, norm_eps: eps,
+        },
+    }
+}
+
+priv struct Check {
+    seen: Set<str>,
+    size: u64,
+    bytes: u64,
+}
+
+// GGUF order, with zero rows denoting a rank-one vector.
+priv fn need(mut check: Check, a: arch.Arch, name: str, cols: u64, rows: u64 = 0, dense: bool = false)
+    fails { Error } {
+    let .Some(t) = a.names.lookup(name) else { fail .Missing { name: name.clone() } }
+    let .Some(format) = gguf.block_layout(t.elem_type) else { fail .Shape { name: name.clone() } }
+    let count = std.num.max(rows, 1u64)
+    if t.source != .First || t.dims[0] != cols || cols == 0 || cols % format.elements != 0 ||
+        (if rows == 0 { t.n_dims != 1 } else { t.n_dims != 2 || t.dims[1] != rows }) ||
+        (if dense || rows == 0 { t.elem_type != 0 } else { t.elem_type != 0 && t.elem_type != 12 && t.elem_type != 14 }) ||
+        t.offset > check.size || t.byte_len > check.size - t.offset ||
+        t.byte_len % count != 0 || t.byte_len / count != cols / format.elements * format.bytes {
+        fail .Shape { name: name.clone() }
+    }
+    if t.byte_len > check.size - check.bytes { fail .Shape { name: name.clone() } }
+    check.bytes += t.byte_len
+    let _ = check.seen.insert(name.clone())
+}
+
+priv fn validate(move a: arch.Arch, size: u64) -> Header fails { Error } {
+    let c = config(a)?
+    let check = Check { seen: Set.new(), size, bytes: 0 }
+    let e = c.embed
+    let heads = c.delta.value_heads
+    let inner = heads * c.delta.head_size
+    let channels = inner + 2 * c.delta.key_heads * c.delta.head_size
+    let d = c.full.head_size
+    let width = c.full.heads * d
+    if width > std.u64.MAX / 2 { fail .Config }
+    let kv = c.full.kv_heads * d
+    let rec: u64 = 0
+    let target_bytes: u64 = 0
+    need(mut check, a, "token_embd.weight", e, c.vocab)?
+    need(mut check, a, "output_norm.weight", e)?
+    need(mut check, a, "output.weight", e, c.vocab)?
+    for i in 0..a.layers.len() {
+        let p = "blk.$i"
+        need(mut check, a, "$p.attn_norm.weight", e)?
+        need(mut check, a, "$p.post_attention_norm.weight", e)?
+        need(mut check, a, "$p.ffn_gate.weight", e, c.ffn)?
+        need(mut check, a, "$p.ffn_up.weight", e, c.ffn)?
+        need(mut check, a, "$p.ffn_down.weight", c.ffn, e)?
+        if a.layers[i].attention == .Recurrent {
+            rec += 1
+            need(mut check, a, "$p.attn_qkv.weight", e, channels)?
+            need(mut check, a, "$p.attn_gate.weight", e, inner)?
+            need(mut check, a, "$p.ssm_conv1d.weight", 4, channels, true)?
+            need(mut check, a, "$p.ssm_beta.weight", e, heads)?
+            need(mut check, a, "$p.ssm_alpha.weight", e, heads)?
+            need(mut check, a, "$p.ssm_dt.bias", heads)?
+            need(mut check, a, "$p.ssm_a", heads)?
+            need(mut check, a, "$p.ssm_norm.weight", c.delta.head_size)?
+            need(mut check, a, "$p.ssm_out.weight", inner, e)?
+        } else {
+            need(mut check, a, "$p.attn_q.weight", e, 2 * width)?
+            need(mut check, a, "$p.attn_k.weight", e, kv)?
+            need(mut check, a, "$p.attn_v.weight", e, kv)?
+            need(mut check, a, "$p.attn_q_norm.weight", d)?
+            need(mut check, a, "$p.attn_k_norm.weight", d)?
+            need(mut check, a, "$p.attn_output.weight", width, e)?
+        }
+        if i + 1 == c.layers { target_bytes = check.bytes }
+        if a.layers[i].nextn {
+            need(mut check, a, "$p.nextn.eh_proj.weight", 2 * e, e)?
+            need(mut check, a, "$p.nextn.enorm.weight", e)?
+            need(mut check, a, "$p.nextn.hnorm.weight", e)?
+            need(mut check, a, "$p.nextn.shared_head_norm.weight", e)?
+        }
+    }
+    for name in a.names.keys_view() {
+        if !check.seen.contains(name) { fail .Extra { name: name.clone() } }
+    }
+    Header {
+        config: c, layout: move a, recurrent_layers: rec, full_layers: c.layers - rec, bound: check.seen.len(),
+        target_bytes, draft_bytes: check.bytes - target_bytes,
+    }
+}
+
+/// Header only, including the optional draft. All names must be accounted for.
+pub fn describe(file: weights.Model) -> Header fails { Error, arch.Error, weights.Error } {
+    validate(arch.describe(file.metadata()?, file.tensors())?, file.bytes().len())?
+}

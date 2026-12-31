@@ -1,0 +1,15 @@
+/// `q4moe_gpu`: the Qwen4Exp hyper-connection mixer, output head and mixture-of-experts
+/// feed-forward on an `eng_gpu.Session`. The CPU reference is `q4moe`.
+Package {
+    name: "q4moe_gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "eng_gpu", allow_ffi: true }]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    test_deps: [
+        Dep { name: "q4moe" }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "weights", caps: [.Fs] }
+    ]
+}

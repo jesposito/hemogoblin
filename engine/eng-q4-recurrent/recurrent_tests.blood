@@ -1,0 +1,173 @@
+namespace recurrent
+
+priv fn dense(w: [f32], inputs: u64) -> forward.Dense { forward.Dense { w, inputs } }
+
+priv fn close(actual: [f32], expected: [f32], tolerance: f32 = 0.000001) {
+    assert actual.len() == expected.len()
+    for i in 0..actual.len() { assert (actual[i] - expected[i]).abs() <= tolerance }
+}
+
+priv fn small(family: Family) -> Config {
+    Config { family, embed: 2, head_size: 2, key_heads: 1, value_heads: 1, norm_eps: 6.0 }
+}
+
+test "fused rows and separate matrices project Q K V Z then beta and alpha" {
+    provide { std.tasks.PoolTasks } {
+        let c = small(.Qwen4Exp)
+        let w: Vec<f32> = [1.0, 1.0, 0.0, -1.0, 2.0, 1.0, 1.0, -2.0,
+            -1.0, 0.0, -1.0, -2.0, 3.0, 2.0, 4.0, -1.0]
+        let b: Vec<f32> = [2.0, -1.0, -2.0, 3.0]
+        let rows = Vec.filled(8, 0.0f32)
+        let ba = Vec.filled(2, 0.0f32)
+        project(.Fused { qkvz: dense(w.view_of(), 2), beta_alpha: dense(b.view_of(), 2) }, c, [2.0, -1.0], mut rows, mut ba, 1)
+        close(rows, [1.0, 1.0, 3.0, 4.0, -2.0, 0.0, 4.0, 9.0])
+        close(ba, [5.0, -7.0])
+        let split = Projections.Separate {
+            qkv: dense(w.view_of()[0..12], 2), z: dense(w.view_of()[12..16], 2),
+            beta: dense(b.view_of()[0..2], 2), alpha: dense(b.view_of()[2..4], 2),
+        }
+        project(split, c, [-2.0, 1.0], mut rows, mut ba, 1)
+        close(rows, [-1.0, -1.0, -3.0, -4.0, 2.0, 0.0, -4.0, -9.0])
+        close(ba, [-5.0, 7.0])
+    }
+}
+
+test "each convolution channel uses four chronological taps and saves raw samples" {
+    let history: Vec<f32> = [1.0, -2.0, 2.0, 1.0, 3.0, -1.0]
+    let out = Vec.filled(2, 0.0f32)
+    // 1 - 2 + 6 - 4 = 1 and -4 + 1 - 2 + 3 = -2.
+    convolve([4.0, 3.0], [1.0, -1.0, 2.0, -1.0, 2.0, 1.0, 2.0, 1.0], mut history, mut out)
+    close(out, [0.73105858, -0.23840584])
+    close(history, [2.0, 1.0, 3.0, -1.0, 4.0, 3.0])
+}
+
+test "additive epsilon and a lower bound on length differ even for a small head" {
+    let q: Vec<f32> = [3.0, -4.0]
+    normalize(.Qwen4Exp, 11.0, mut q)
+    close(q, [0.5, -0.66666667])
+    let k: Vec<f32> = [0.03, -0.04]
+    normalize(.Qwen35, 0.1, mut k)
+    close(k, [0.3, -0.4])
+    normalize(.Qwen35, 0.1, mut k)
+    close(k, [0.6, -0.8])
+    for family in [Family.Qwen4Exp, Family.Qwen35] {
+        let zero = Vec.filled(2, 0.0f32)
+        normalize(family, 0.000001, mut zero)
+        close(zero, [0.0, 0.0])
+    }
+}
+
+test "beta is logistic and decay uses the stored coefficient and biased softplus" {
+    close([sigmoid(0.0), sigmoid(1.09861229)], [0.5, 0.75])
+    // log(1 + exp(0)) = log(2) and log(1 + exp(log(3))) = log(4).
+    close([decay(2.0, -2.0, -2.0), decay(1.09861229, 0.0, -1.0)], [0.25, 0.25])
+    close([decay(1000.0, 0.0, -0.001), decay(-1000.0, 0.0, -1.0)], [0.36787944, 1.0])
+}
+
+test "decay precedes prediction and the query reads the corrected matrix" {
+    let matrix: Vec<f32> = [2.0, 4.0, 6.0, 8.0]
+    let out = Vec.filled(2, 0.0f32)
+    // Half-decayed rows predict [1, 3]. Residual times beta is [2, -1].
+    delta([1.0, -1.0], [1.0, 0.0], [5.0, 1.0], 0.5, 0.5, mut matrix, mut out)
+    close(matrix, [3.0, 2.0, 2.0, 4.0])
+    close(out, [0.70710678, -1.41421356])
+}
+
+test "weighted head RMS precedes the family output gate" {
+    // RMS divisor sqrt((4+16)/2 + 6) = 4. The weighted result is [1, 1].
+    let out = Vec.filled(2, 0.0f32)
+    gate(small(.Qwen4Exp), [2.0, -4.0], [2.0, -1.0], [0.0, 1.09861229], mut out)
+    close(out, [0.5, 0.75])
+    gate(small(.Qwen35), [2.0, -4.0], [2.0, -1.0], [0.0, 1.09861229], mut out)
+    close(out, [0.0, 0.82395922])
+}
+
+test "first token from zero history reaches both ssm_out rows" {
+    provide { std.tasks.PoolTasks } {
+        let c = Config { family: .Qwen35, embed: 2, head_size: 1, key_heads: 1, value_heads: 1, norm_eps: 0.25 }
+        let cache = Cache.new(c, 1, 1)?
+        let w = Weights {
+            inputs: .Separate {
+                qkv: dense([1.0, 0.0, 1.0, 0.0, 1.0, 0.0], 2), z: dense([1.0, 0.0], 2),
+                beta: dense([0.0, 0.0], 2), alpha: dense([0.0, 0.0], 2),
+            },
+            kernel: Kernel { conv: [2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0, 2.0, 2.0, 2.0, 1.0],
+                a: [-1.0], dt: [0.0], norm: [2.0] },
+            out: dense([3.0, -2.0], 1),
+        }
+        let out = Vec.filled(2, 0.0f32)
+        // Q = K = 1, V = SiLU(Z) = 3 log(3)/4, o = V/2.
+        // Gated result V² / sqrt(V²/4 + 1/4) = 1.04791939.
+        cache.eval(0, 0, w, [1.09861229, 0.0], mut out)?
+        close(out, [3.14375817, -2.09583878])
+        close(cache.states[0].matrix, [0.41197961])
+    }
+}
+
+test "value heads alternate key groups while Z stays outside the convolution" {
+    // With scalar heads, Q normalizes to [1,-1], K to [1,1].
+    // All four heads write SiLU(1)/2 into their state, then only Q changes the sign.
+    let c = Config { family: .Qwen35, embed: 1, head_size: 1, key_heads: 2, value_heads: 4, norm_eps: 0.01 }
+    let cache = Cache.new(c, 1, 1)?
+    let taps = Vec.filled(32, 1.0f32)
+    let zeros = Vec.filled(4, 0.0f32)
+    let kernel = Kernel { conv: taps.view_of(), dt: zeros.view_of(), a: zeros.view_of(), norm: [1.0] }
+    let out = Vec.filled(4, 0.0f32)
+    cache.step(0, 0, kernel, [1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], mut out)?
+    close(cache.states[0].matrix, [0.36552929, 0.36552929, 0.36552929, 0.36552929])
+    assert out[0] > 0.0
+    assert out[1] == -out[0]
+    assert out[2] == out[0]
+    assert out[3] == 0.0
+    assert cache.states[0].history.len() == 24
+}
+
+// Each row has two signed four-bit values stored with a zero point of eight.
+@derive(Copy)
+priv struct PackedPairs { rows: [u8] }
+
+impl forward.Mat for PackedPairs {
+    fn inputs(_w: PackedPairs) -> u64 { 2 }
+    fn outputs(w: PackedPairs) -> u64 { w.rows.len() }
+    fn rows(w: PackedPairs, x: [f32], first: u64, mut out: [f32]) {
+        for j in 0..out.len() {
+            let codes = w.rows[first + j]
+            let lo = (codes & 15).to_f32() - 8.0f32
+            let hi = (codes >> 4).to_f32() - 8.0f32
+            out[j] = lo * x[0] + hi * x[1]
+        }
+    }
+}
+
+test "packed rows and dense rows give identical projections and recurrent state" {
+    provide { std.tasks.PoolTasks } {
+        let cache = Cache.new(small(.Qwen4Exp), 2, 1)?
+        let taps = Vec.filled(24, 1.0f32)
+        let kernel = Kernel { conv: taps.view_of(), dt: [0.5], a: [-0.5], norm: [1.0, -1.0] }
+        let packed = Weights {
+            inputs: .Fused {
+                qkvz: PackedPairs { rows: [0x99, 0x78, 0x9a, 0x69, 0x87, 0x67, 0xab, 0x7c] },
+                beta_alpha: PackedPairs { rows: [0x7a, 0xb6] },
+            },
+            kernel, out: PackedPairs { rows: [0x7b, 0x96] },
+        }
+        let plain = Weights {
+            inputs: .Fused {
+                qkvz: dense([1.0, 1.0, 0.0, -1.0, 2.0, 1.0, 1.0, -2.0,
+                    -1.0, 0.0, -1.0, -2.0, 3.0, 2.0, 4.0, -1.0], 2),
+                beta_alpha: dense([2.0, -1.0, -2.0, 3.0], 2),
+            },
+            kernel, out: dense([3.0, -1.0, -2.0, 1.0], 2),
+        }
+        let x: Vec<f32> = [2.0, -1.0, 1.0, 0.5, -0.25, 0.125]
+        let a = Vec.filled(x.len(), 0.0f32)
+        let b = Vec.filled(x.len(), 0.0f32)
+        cache.eval(0, 0, packed, x, mut a)?
+        cache.eval(1, 0, plain, x, mut b)?
+        assert a[0].abs() > 0.0
+        assert a == b
+        assert cache.states[0].matrix == cache.states[1].matrix
+        assert cache.states[0].history == cache.states[1].history
+    }
+}

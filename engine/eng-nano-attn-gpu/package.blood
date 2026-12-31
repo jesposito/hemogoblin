@@ -1,0 +1,15 @@
+/// `nanoattn_gpu`: Nano's sparse multi-query attention on an `eng_gpu.Session`, with the key,
+/// value and indexer caches resident. The CPU reference is `nanoattn`.
+Package {
+    name: "nanoattn_gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "eng_gpu", allow_ffi: true }, Dep { name: "nanoattn" }]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    test_deps: [
+        Dep { name: "forward" }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "weights", caps: [.Fs] }
+    ]
+}

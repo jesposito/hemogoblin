@@ -1,0 +1,409 @@
+/// GPU against the CPU package and the Strata oracle's taps: `models/ref-nano` (all F32),
+/// `models/ref-nano-quant` (the real file's encodings) and the 2048-cell selector boundary
+/// fixture. Every buffer the kernels write sits between guards. Runs only with
+/// `HEMO_GPU_TEST=1`; `NANO_REF`, `NANO_QUANT_REF` and `NANO_BOUNDARY` override the folders.
+namespace nanoattn_gpu
+
+priv const TOL: f32 = 1.0e-4
+
+priv fn enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") == "1" { return true }
+    std.sys.Stdio.eprintln("GPU comparison skipped (HEMO_GPU_TEST is not 1)")
+    false
+}
+
+priv fn read(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+priv fn worst(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    most
+}
+
+/// The oracle's `selected` row for token `t`, without its `-1` padding.
+priv fn chosen(tap: [f32], t: u64, width: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..width {
+        let v = tap[t * width + i]
+        if v >= 0.0 { out.push(v.to_u32()) }
+    }
+    out
+}
+
+priv const PAD: u64 = 16
+
+/// The buffers made so far, each with a guard either side: one NaN for floats, a NaN bit
+/// pattern for words and `PAD` bytes of 0xa5 for bytes.
+priv struct Guards { floats: Vec<eng_gpu.DevicePtr<f32>>, words: Vec<eng_gpu.DevicePtr<u32>>, bytes: Vec<eng_gpu.DevicePtr<u8>> }
+
+priv fn guarded(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_f32(n + 2)?
+    s.upload(storage.offset(), Vec.filled(n + 2, std.f32.NAN))?
+    g.floats.push(storage)
+    storage.slice(1, n)?
+}
+
+priv fn guarded_words(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_u32(n + 2)?
+    s.upload_u32(storage.offset(), Vec.filled(n + 2, 0x7fc00000u32))?
+    g.words.push(storage)
+    storage.slice(1, n)?
+}
+
+priv fn guarded_bytes(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<u8> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_bytes(n + 2 * PAD)?
+    s.upload_bytes(storage.offset(), Vec.filled(n + 2 * PAD, 0xa5u8))?
+    g.bytes.push(storage)
+    storage.slice(PAD, n)?
+}
+
+/// Every guard still holds what it was given.
+priv fn intact(mut s: eng_gpu.Session, g: Guards) -> bool needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    for p in g.floats {
+        if !s.download(p.offset(), 1)?[0].is_nan() || !s.download(p.offset() + (p.len() - 1) * 4, 1)?[0].is_nan() { return false }
+    }
+    for p in g.words {
+        if s.download_u32(p.offset(), 1)?[0] != 0x7fc00000 || s.download_u32(p.offset() + (p.len() - 1) * 4, 1)?[0] != 0x7fc00000 { return false }
+    }
+    for p in g.bytes {
+        let pad: Vec<u8> = Vec.filled(PAD, 0xa5u8)
+        if s.download_bytes(p.offset(), PAD)? != pad || s.download_bytes(p.offset() + p.len() - PAD, PAD)? != pad { return false }
+    }
+    true
+}
+
+/// `Work.new` with every working buffer between guards.
+priv fn work(mut s: eng_gpu.Session, mut g: Guards, c: Shape) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(nanoattn_ptx())?
+    let t = c.tokens
+    Work {
+        shape: c.clone(),
+        xnorm: s.lookup(module, c"nattn_xnorm")?,
+        project: s.lookup(module, c"nattn_project")?,
+        key: s.lookup(module, c"nattn_key")?,
+        score: s.lookup(module, c"nattn_score")?,
+        select: s.lookup(module, c"nattn_select")?,
+        attend: s.lookup(module, c"nattn_attend")?,
+        xn: guarded(mut s, mut g, t * c.embed)?,
+        q: guarded(mut s, mut g, t * c.heads * c.head_size)?,
+        raw: guarded(mut s, mut g, t * c.index_size)?,
+        iq: guarded(mut s, mut g, t * c.index_heads * c.index_size)?,
+        head: guarded(mut s, mut g, t * c.index_heads)?,
+        scores: guarded(mut s, mut g, t * c.cells)?,
+        probs: guarded(mut s, mut g, t * c.heads * c.top_k)?,
+        attended: guarded(mut s, mut g, t * c.heads * c.head_size)?,
+        selected: guarded_words(mut s, mut g, t * c.top_k)?,
+        count: guarded_words(mut s, mut g, t)?,
+    }
+}
+
+priv fn cache(mut s: eng_gpu.Session, mut g: Guards, c: Shape, cells: u64) -> Cache needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    Cache { keys: guarded_bytes(mut s, mut g, cells * c.head_size * 2)?, values: guarded_bytes(mut s, mut g, cells * c.head_size * 2)?,
+        index: guarded_bytes(mut s, mut g, cells * c.index_size)?, cells, len: 0 }
+}
+
+priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let p = s.alloc_f32(values.len())?
+    s.upload(p.offset(), values)?
+    p
+}
+
+/// A tensor of the mapped file as a resident matrix.
+priv fn resident(mut s: eng_gpu.Session, model: weights.Model, name: str) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
+    let t = model.tensor(name)?
+    eng_gpu.matrix(mut s, model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type.to_u64(), t.dims[1], t.dims[0])?
+}
+
+priv const NAMES: [str; 7] = ["attn_q", "attn_k", "attn_v", "attn_output", "indexer.attn_q_b", "indexer.attn_k", "indexer.proj"]
+priv const NORMS: [str; 4] = ["indexer.q_norm.weight", "indexer.q_norm.bias", "indexer.k_norm.weight", "indexer.k_norm.bias"]
+
+priv fn weights_of(mats: [eng_gpu.Matrix], norms: [eng_gpu.DevicePtr<f32>]) -> Weights {
+    Weights { q: mats[0], k: mats[1], v: mats[2], output: mats[3], index_q: mats[4], index_k: mats[5], index_proj: mats[6],
+        index_q_norm: norms[0], index_q_bias: norms[1], index_k_norm: norms[2], index_k_bias: norms[3] }
+}
+
+/// The largest gaps one fixture showed.
+@derive(Copy)
+priv struct Gap { cpu: f32, taps: f32, flips: u64, index: u64 }
+
+/// Sparse block `b` of a fixture file at `top_k` `top`: prefill, steps, snapshot and restore
+/// against the CPU package and the oracle's `u_mix` and `selected` taps.
+priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, top: u64, mut gap: Gap)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, nanoattn.Error, std.sys.IoError } {
+    let x = read("$root/taps/blk.$b.x_mix.f32")?
+    let want = read("$root/taps/blk.$b.u_mix.f32")?
+    let picks = read("$root/taps/blk.$b.selected.f32")?
+    let q = model.tensor("blk.$b.attn_q.weight")?
+    let embed = q.dims[0]
+    let head_size = model.tensor("blk.$b.attn_k.weight")?.dims[1]
+    let tokens = x.len() / embed
+    let c = Shape { embed, heads: q.dims[1] / head_size, head_size, index_heads: model.tensor("blk.$b.indexer.proj.weight")?.dims[1],
+        index_size: model.tensor("blk.$b.indexer.attn_k.weight")?.dims[1], top_k: top, ln_eps: 1.0e-6, tokens, cells: tokens, ordered: true }
+
+    // The CPU package on the same mapped weights.
+    let host = nanoattn.Weights {
+        q: quant.matrix(model, "blk.$b.attn_q.weight")?, k: quant.matrix(model, "blk.$b.attn_k.weight")?.with_kernel(.Ordered),
+        v: quant.matrix(model, "blk.$b.attn_v.weight")?.with_kernel(.Ordered),
+        output: quant.matrix(model, "blk.$b.attn_output.weight")?, index_q: quant.matrix(model, "blk.$b.indexer.attn_q_b.weight")?,
+        index_k: quant.matrix(model, "blk.$b.indexer.attn_k.weight")?, index_proj: quant.matrix(model, "blk.$b.indexer.proj.weight")?,
+        index_q_norm: model.values("blk.$b.indexer.q_norm.weight")?, index_q_bias: model.values("blk.$b.indexer.q_norm.bias")?,
+        index_k_norm: model.values("blk.$b.indexer.k_norm.weight")?, index_k_bias: model.values("blk.$b.indexer.k_norm.bias")?,
+    }
+    let reference = nanoattn.Cache.new(nanoattn.Config { embed, heads: c.heads, head_size, index_heads: c.index_heads, index_size: c.index_size, top_k: top, ln_eps: c.ln_eps }, 1, 1)?
+    let cpu: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    reference.eval(0, 0, host, x, mut cpu, 1)?
+
+    let mats: Vec<eng_gpu.Matrix> = []
+    for name in NAMES { mats.push(resident(mut s, model, "blk.$b.$name.weight")?) }
+    let norms: Vec<eng_gpu.DevicePtr<f32>> = []
+    for name in NORMS { norms.push(floats(mut s, model.values("blk.$b.$name")?)?) }
+    let m = weights_of(mats, norms)
+    // The plain constructors stay inside their stated sizes.
+    let before = s.used()
+    let _ = Work.new(mut s, c)?
+    let mid = s.used()
+    let _ = Cache.new(mut s, c, tokens)?
+    assert mid - before <= work_bytes(c) + 16 && s.used() - mid <= cache_bytes(c, tokens) + 16
+    let g = Guards { floats: [], words: [], bytes: [] }
+    let w = work(mut s, mut g, c)?
+    let input = floats(mut s, x)?
+    let out = guarded(mut s, mut g, tokens * embed)?
+
+    // Prefill: every token in one call.
+    let whole = cache(mut s, mut g, c, tokens)?
+    eval(mut s, w, m, mut whole, input, out, tokens)?
+    let prefill = s.download(out.offset(), tokens * embed)?
+    gap.cpu = std.f32.max(gap.cpu, worst(prefill, cpu))
+    gap.taps = std.f32.max(gap.taps, worst(prefill, want))
+    for t in 0..tokens { assert selected(mut s, w, t)? == chosen(picks, t, top) }
+    // The stored key and value codes against the oracle's projections, rounded as it rounds.
+    let off = whole.flips(mut s, read("$root/taps/blk.$b.k_v.f32")?, read("$root/taps/blk.$b.v_v.f32")?, read("$root/taps/blk.$b.ik_v.f32")?)?
+    gap.flips += off.keys + off.values
+    gap.index += off.index
+    assert (try whole.flips(mut s, [], [], [])).is_err()
+
+    // One token at a time, with a snapshot after seven.
+    let stepped = cache(mut s, mut g, c, tokens)?
+    let kept = Snapshot { keys: [], values: [], index: [], len: 0 }
+    for t in 0..tokens {
+        if t == 7 { kept = stepped.snapshot(mut s)? }
+        eval(mut s, w, m, mut stepped, input.slice(t * embed, embed)?, out, 1)?
+        assert selected(mut s, w, 0)? == chosen(picks, t, top)
+        assert s.download(out.offset(), embed)? == prefill[t * embed..(t + 1) * embed]
+    }
+    // Restored into another cache, the rest of the run is the same; so it is after a truncate.
+    let other = cache(mut s, mut g, c, tokens)?
+    other.restore(mut s, kept)?
+    assert other.len() == 7
+    eval(mut s, w, m, mut other, input.slice(7 * embed, (tokens - 7) * embed)?, out, tokens - 7)?
+    assert s.download(out.offset(), (tokens - 7) * embed)? == prefill[7 * embed..tokens * embed]
+    stepped.truncate(7)?
+    eval(mut s, w, m, mut stepped, input.slice(7 * embed, (tokens - 7) * embed)?, out, tokens - 7)?
+    assert s.download(out.offset(), (tokens - 7) * embed)? == prefill[7 * embed..tokens * embed]
+    assert (try eval(mut s, w, m, mut stepped, input, out, 1)).is_err()
+    // After a reset the cache is a new prompt.
+    stepped.reset()
+    eval(mut s, w, m, mut stepped, input, out, tokens)?
+    assert stepped.len() == tokens && s.download(out.offset(), tokens * embed)? == prefill
+
+    // Negative control, when some token sees more cells than top_k: one cell fewer is a
+    // different answer.
+    if tokens > top {
+        let narrow = work(mut s, mut g, Shape { embed, heads: c.heads, head_size, index_heads: c.index_heads, index_size: c.index_size, top_k: top - 1, ln_eps: c.ln_eps, tokens, cells: tokens, ordered: true })?
+        let less = cache(mut s, mut g, c, tokens)?
+        eval(mut s, narrow, m, mut less, input, out, tokens)?
+        assert worst(s.download(out.offset(), tokens * embed)?, want) > TOL
+    }
+    assert intact(mut s, g)?
+}
+
+/// The real selector width on synthetic weights: 2060 tokens at `top_k` 2048, the last 24
+/// compared with the oracle. Returns the largest `u_mix` gap.
+priv fn boundary(mut s: eng_gpu.Session, dir: str) -> f32 needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error, std.sys.IoError } {
+    let embed: u64 = 64
+    let top: u64 = 2048
+    let kept: u64 = 24
+    let chunk: u64 = 64
+    let x = read("$dir/x_mix.f32")?
+    let want = read("$dir/u_mix.last$kept.f32")?
+    let picks = read("$dir/selected.last$kept.f32")?
+    let n = x.len() / embed
+    let c = Shape { embed, heads: 4, head_size: 32, index_heads: 2, index_size: 16, top_k: top, ln_eps: 1.0e-6, tokens: chunk, cells: n, ordered: true }
+    let inputs: [u64; 7] = [embed, embed, embed, 128, embed, embed, embed]
+    let mats: Vec<eng_gpu.Matrix> = []
+    for i in 0..NAMES.len() {
+        let bytes = std.sys.Fs.read("$dir/blk.2.${NAMES[i]}.weight.f32")?
+        mats.push(eng_gpu.matrix(mut s, bytes, 0, bytes.len() / 4 / inputs[i], inputs[i])?)
+    }
+    let norms: Vec<eng_gpu.DevicePtr<f32>> = []
+    for name in NORMS { norms.push(floats(mut s, read("$dir/blk.2.$name.f32")?)?) }
+    let m = weights_of(mats, norms)
+    let g = Guards { floats: [], words: [], bytes: [] }
+    let w = work(mut s, mut g, c)?
+    let input = floats(mut s, x)?
+    let out = guarded(mut s, mut g, chunk * embed)?
+    let cells = cache(mut s, mut g, c, n)?
+    let most: f32 = 0.0
+    let checked: u64 = 0
+    let at: u64 = 0
+    while at < n {
+        let count = std.num.min(chunk, n - at)
+        eval(mut s, w, m, mut cells, input.slice(at * embed, count * embed)?, out, count)?
+        let got = s.download(out.offset(), count * embed)?
+        for i in 0..count {
+            let t = at + i
+            if t + kept < n { continue }
+            let row = t + kept - n
+            most = std.f32.max(most, worst(got[i * embed..(i + 1) * embed], want[row * embed..(row + 1) * embed]))
+            assert selected(mut s, w, i)? == chosen(picks, row, top)
+            checked += 1
+        }
+        at += count
+    }
+    assert checked == kept && intact(mut s, g)?
+    most
+}
+
+priv fn fixture(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, top: u64) -> Gap
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let gap = Gap { cpu: 0.0, taps: 0.0, flips: 0, index: 0 }
+    block(mut s, model, root, b, top, mut gap) catch {
+        eng_gpu.Error { message } => fail eng_gpu.Error { message },
+        _ => fail eng_gpu.Error { message: "an oracle file or tensor is missing" },
+    }
+    gap
+}
+
+priv fn oracle(root: str, b: u64, top: u64, arena: u64) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let s = eng_gpu.new_session(arena)?
+    let result: Result<Gap, eng_gpu.Error> = try fixture(mut s, model, root, b, top)
+    let used = s.used()
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU nanoattn on $root failed: ${e.message}") }
+    let gap = result?
+    std.sys.Stdio.eprintln("GPU nanoattn on $root, block $b at top_k $top, prefill, steps, restore and truncate: largest difference ${gap.cpu} from the CPU package, ${gap.taps} from the oracle; selected identical; ${gap.flips} stored key and value codes and ${gap.index} indexer codes off the oracle's; guards intact; $used arena bytes")
+    assert gap.cpu <= TOL && gap.taps <= TOL
+}
+
+priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if !enabled() { return }
+    let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    oracle(std.sys.Env.var("NANO_REF") ?? "$local/ref-nano", 2, 4, 8 * 1024 * 1024)?
+    oracle(std.sys.Env.var("NANO_QUANT_REF") ?? "$local/ref-nano-quant", 2, 4, 8 * 1024 * 1024)?
+}
+
+/// The real widths on synthetic weights (`models/ref-nano/geom`): block 1 has 16 query heads of
+/// 256 and a 4 x 128 indexer at `top_k` 2048, over 12 tokens, so every cell is attended. Only
+/// with `HEMO_GPU_GEOM=1`.
+priv fn geometry() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if (std.sys.Env.var("HEMO_GPU_GEOM") ?? "") != "1" {
+        std.sys.Stdio.eprintln("GPU real-width attention skipped (HEMO_GPU_GEOM is not 1)")
+        return
+    }
+    let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    oracle(std.sys.Env.var("NANO_GEOM_REF") ?? "$local/ref-nano/geom", 1, 2048, 96 * 1024 * 1024)?
+}
+
+/// `boundary` with one kind of failure, so the session can be closed before it is reported.
+priv fn bounded(mut s: eng_gpu.Session, dir: str) -> f32 needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
+    boundary(mut s, dir) catch {
+        eng_gpu.Error { message } => fail eng_gpu.Error { message },
+        _ => fail eng_gpu.Error { message: "a boundary fixture file is missing" },
+    }
+}
+
+priv fn boundaries() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { eng_gpu.Error } {
+    if !enabled() { return }
+    let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    let dir = std.sys.Env.var("NANO_BOUNDARY") ?? "$local/ref-build-eng-nano-sparse/boundary/fixture"
+    let s = eng_gpu.new_session(24 * 1024 * 1024)?
+    let result: Result<f32, eng_gpu.Error> = try bounded(mut s, dir)
+    let used = s.used()
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU nanoattn boundary failed: ${e.message}") }
+    let most = result?
+    std.sys.Stdio.eprintln("GPU nanoattn boundary: u_mix largest difference $most over the last 24 of 2060 tokens at top_k 2048, 64 tokens a call; selected identical; guards intact; $used arena bytes")
+    assert most <= TOL
+}
+
+test "GPU sparse attention matches the CPU package and the Strata oracle to 1e-4, prefill, steps and restore" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { oracles()? }
+}
+
+test "GPU sparse attention at Nano's real widths matches the CPU package and the oracle" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { geometry()? }
+}
+
+/// Microseconds a token for one block at the real widths, one token a call, with and without
+/// the ordered key and value sums.
+priv fn timed(mut s: eng_gpu.Session, model: weights.Model, root: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error } {
+    let x = read("$root/taps/blk.1.x_mix.f32") catch { _ => fail eng_gpu.Error { message: "no x_mix tap" } }
+    let mats: Vec<eng_gpu.Matrix> = []
+    for name in NAMES {
+        let mat = resident(mut s, model, "blk.1.$name.weight") catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "no attention tensor" },
+        }
+        mats.push(mat)
+    }
+    let norms: Vec<eng_gpu.DevicePtr<f32>> = []
+    for name in NORMS {
+        let values = model.values("blk.1.$name") catch { _ => fail eng_gpu.Error { message: "no norm tensor" } }
+        norms.push(floats(mut s, values)?)
+    }
+    let m = weights_of(mats, norms)
+    let steps: u64 = 400
+    let input = floats(mut s, x[0..3072])?
+    let out = s.alloc_f32(3072)?
+    for ordered in [true, false, true, false] {
+        let c = Shape { embed: 3072, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 2048, ln_eps: 1.0e-6, tokens: 1, cells: steps, ordered }
+        let w = Work.new(mut s, c)?
+        let cells = Cache.new(mut s, c, steps)?
+        for _ in 0..20 { eval(mut s, w, m, mut cells, input, out, 1)? }
+        s.sync()?
+        let start = std.perf.now_ns()
+        for _ in 20..steps { eval(mut s, w, m, mut cells, input, out, 1)? }
+        s.sync()?
+        std.sys.Stdio.eprintln("bench nanoattn real widths, ordered $ordered: ${(std.perf.now_ns() - start) / (steps - 20) / 1000} us a token for one block, cache growing to $steps cells")
+    }
+}
+
+/// Only with `HEMO_GPU_BENCH=1` and `NANO_GEOM_REF`.
+priv fn bench() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") != "1" { return }
+    let .Some(root) = std.sys.Env.var("NANO_GEOM_REF") else { return }
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let s = eng_gpu.new_session(128 * 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try timed(mut s, model, root)
+    s.close()?
+    result?
+}
+
+test "bench: ordered and regrouped key and value sums at the real widths" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { bench()? }
+}
+
+test "arena sizes at Nano's real shape" {
+    let c = Shape { embed: 3072, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 2048, ln_eps: 1.0e-6, tokens: 1, cells: 65536 }
+    assert cache_bytes(c, 16000) == 16000 * 1152
+    assert work_bytes(c) == 4 * (3072 + 2 * 4096 + 128 + 512 + 4 + 65536 + 16 * 2048 + 2048 + 1) + 12
+}
+
+test "GPU selector boundary: 2048 of more than 2048 cells chosen as the oracle chooses" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { boundaries()? }
+}

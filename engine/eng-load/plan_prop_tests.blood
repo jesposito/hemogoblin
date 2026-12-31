@@ -1,0 +1,27 @@
+namespace load
+
+/// Every wanted byte is delivered exactly once, in order, and every read is an aligned slot.
+test "plan covers each span exactly with aligned reads" (seed: u64, mut t: std.Tape) {
+    let slot = (t.pick(8) + 1) * BLOCK
+    let spans: Vec<Span> = []
+    let at: u64 = 0
+    let dst: u64 = 0
+    for _ in 0..t.pick(6) {
+        at += t.pick(3 * BLOCK)
+        let len = t.pick(5 * BLOCK)
+        spans.push(Span { file_offset: at, len, dst_offset: dst })
+        at += len
+        dst += len
+    }
+    let reads = plan(spans, slot)?
+    let next: u64 = 0
+    for r in reads {
+        assert r.file_offset % BLOCK == 0 && r.len % BLOCK == 0 && r.len <= slot
+        for p in r.pieces {
+            assert p.src_offset + p.len <= r.len
+            assert p.dst_offset == next
+            next += p.len
+        }
+    }
+    assert next == dst
+}

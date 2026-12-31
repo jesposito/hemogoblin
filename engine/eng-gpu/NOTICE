@@ -1,0 +1,19 @@
+The IQ2, IQ3 and IQ4 codebooks in kernels/grids.cuh and kernels/weight.cuh
+come from eng-quant/grids.blood and eng-quant/iq.blood,
+derived from ggml/src/ggml-common.h at llama.cpp revision 4066b9d.
+
+The group scaling and rounding in kernels/fast.cu follow the Q8_1 MMQ
+algorithm in ggml/src/ggml-cuda/quantize.cu. The type selection and
+integer MMA instruction layouts follow ggml/src/ggml-cuda/mmq.cuh and
+ggml/src/ggml-cuda/mma.cuh. The single-row integer correction follows
+ggml/src/ggml-cuda/vecdotq.cuh in llama.cpp at revision 050ee92d04c2.
+The same notices apply to the embedded PTX generated from these sources.
+
+Copyright (c) 2023-2026 The ggml authors
+MIT license, reproduced in kernels/LICENSE-ggml.
+The F16 MMA, tile pipelining and 32-term accumulation in kernels/hgemm.cuh
+and the corresponding embedded driver/fast_ptx.blood are adapted from
+exllamav3/exllamav3_ext/hgemm_f16acc.cu at exllamav3 revision a7c9ade.
+
+Copyright (c) 2025 Turboderp
+MIT license, reproduced in kernels/LICENSE-exllamav3.

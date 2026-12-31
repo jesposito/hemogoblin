@@ -1,0 +1,162 @@
+/// Nano's latent shortcut mixture of experts, one token a call. The router and the experts read
+/// the pre-mixer input `x_sc`; the experts work in a narrow latent space, two projections each.
+/// One shared feed-forward reads the post-mixer input `x_sh`. `Scratch` only saves allocations.
+namespace nanomoe
+
+/// The most threads one product or one batch of tokens is split across.
+pub const MAX_WORKERS: u64 = 4
+
+/// One block's feed-forward. The expert tensors keep GGUF's layout with the expert dimension
+/// folded into the rows: expert `e` is rows `[e * ff, (e + 1) * ff)` of `up` and rows
+/// `[e * latent, (e + 1) * latent)` of `down`.
+@derive(Copy)
+pub struct Moe<M> {
+    /// `ffn_gate_inp`, one row an expert.
+    pub router: M,
+    /// `exp_probs_b.bias`: added to a probability to rank it, never to weight it.
+    pub bias: [f32],
+    /// `ffn_latent_down`: the block width to the latent width.
+    pub latent_down: M,
+    pub latent_up: M,
+    /// `ffn_routed_norm`, applied to the combined expert output before `latent_up`.
+    pub routed_norm: [f32],
+    pub up: M,
+    pub down: M,
+    pub shared_up: M,
+    pub shared_down: M,
+}
+
+@derive(Copy)
+pub struct Config {
+    /// `expert_used_count`.
+    pub used: u64,
+    /// `expert_weights_scale`: what the chosen experts' weights sum to.
+    pub scale: f32,
+    /// `attention.layer_norm_rms_epsilon`.
+    pub eps: f32,
+}
+
+/// Buffers for one token, sized on first use and reused after that.
+pub struct Scratch {
+    priv probs: Vec<f32>,
+    priv z: Vec<f32>,
+    priv h: Vec<f32>,
+    priv o: Vec<f32>,
+    priv sum: Vec<f32>,
+    priv y: Vec<f32>,
+    /// The experts the last `moe` call ran, best ranked first.
+    pub order: Vec<u32>,
+    /// Their routing weights.
+    pub weights: Vec<f32>,
+}
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { probs: [], z: [], h: [], o: [], sum: [], y: [], order: [], weights: [] }
+}
+
+priv fn fit(mut v: Vec<f32>, n: u64) {
+    if v.len() != n { v = Vec.filled(n, 0.0f32) }
+}
+
+/// `forward.apply` on at most `MAX_WORKERS` threads.
+priv fn apply<M: forward.Mat>(m: M, x: [f32], first: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    forward.apply(m, x, first, mut out, std.num.min(workers, MAX_WORKERS))
+}
+
+/// Nano's feed-forward activation: `max(16 * tanh(x / 16), 0)` squared.
+pub fn activation(x: f32) -> f32 {
+    let c = std.f32.max(16.0f32 * (x / 16.0f32).tanh(), 0.0f32)
+    c * c
+}
+
+/// Turns router logits into sigmoid probabilities in place and picks `order.len()` experts by
+/// probability plus bias, best first, equal ranks to the lower id. Each weight is the expert's
+/// unbiased probability times `scale` over the sum of the chosen ones.
+pub fn route(mut probs: [f32], bias: [f32], scale: f32, mut order: [u32], mut weights: [f32])
+    requires order.len() == weights.len() && order.len() <= probs.len() && bias.len() == probs.len() {
+    for i in 0..probs.len() { probs[i] = 1.0f32 / (1.0f32 + (-probs[i]).exp()) }
+    let k = order.len()
+    let have: u64 = 0
+    for i in 0..probs.len() {
+        let at = have
+        while at > 0 && probs[i] + bias[i] > probs[order[at - 1].to_u64()] + bias[order[at - 1].to_u64()] { at -= 1 }
+        if at == k { continue }
+        if have < k { have += 1 }
+        let j = have - 1
+        while j > at {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[at] = i.to_u32()
+    }
+    let sum: f32 = 0.0
+    for i in 0..k { sum += probs[order[i].to_u64()] }
+    let gain = scale / (sum + 1.0e-20f32)
+    for i in 0..k { weights[i] = probs[order[i].to_u64()] * gain }
+}
+
+/// The feed-forward for one token: `out` gets the routed branch plus the shared branch.
+/// `s.order` and `s.weights` keep the route taken.
+pub fn moe<M: forward.Mat>(m: Moe<M>, c: Config, x_sc: [f32], x_sh: [f32], mut s: Scratch, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires x_sh.len() == x_sc.len() && out.len() == x_sc.len() && m.router.inputs() == x_sc.len()
+        && m.router.outputs() > 0 && c.used > 0 && c.used <= m.router.outputs() && m.bias.len() == m.router.outputs()
+        && m.latent_down.inputs() == x_sc.len() && m.latent_up.outputs() == x_sc.len()
+        && m.latent_up.inputs() == m.latent_down.outputs() && m.routed_norm.len() == m.latent_down.outputs()
+        && m.up.inputs() == m.latent_down.outputs() && m.up.outputs() == m.down.inputs() * m.router.outputs()
+        && m.down.outputs() == m.latent_down.outputs() * m.router.outputs()
+        && m.shared_up.inputs() == x_sc.len() && m.shared_down.inputs() == m.shared_up.outputs()
+        && m.shared_down.outputs() == x_sc.len() {
+    let d = x_sc.len()
+    let latent = m.latent_down.outputs()
+    let ff = m.down.inputs()
+    fit(mut s.probs, m.router.outputs())
+    fit(mut s.weights, c.used)
+    if s.order.len() != c.used { s.order = Vec.filled(c.used, 0u32) }
+    apply(m.router, x_sc, 0, mut s.probs, workers)
+    route(mut s.probs, m.bias, c.scale, mut s.order, mut s.weights)
+
+    fit(mut s.z, latent)
+    fit(mut s.h, ff)
+    fit(mut s.o, latent)
+    fit(mut s.sum, latent)
+    apply(m.latent_down, x_sc, 0, mut s.z, workers)
+    for j in 0..latent { s.sum[j] = 0.0 }
+    for i in 0..c.used {
+        let e = s.order[i].to_u64()
+        apply(m.up, s.z, e * ff, mut s.h, workers)
+        for j in 0..ff { s.h[j] = activation(s.h[j]) }
+        apply(m.down, s.h, e * latent, mut s.o, workers)
+        for j in 0..latent { s.sum[j] += s.o[j] * s.weights[i] }
+    }
+    forward.rms_norm(s.sum, m.routed_norm, c.eps, mut s.o)
+    apply(m.latent_up, s.o, 0, mut out, workers)
+
+    fit(mut s.h, m.shared_up.outputs())
+    fit(mut s.y, d)
+    apply(m.shared_up, x_sh, 0, mut s.h, workers)
+    for j in 0..s.h.len() { s.h[j] = activation(s.h[j]) }
+    apply(m.shared_down, s.h, 0, mut s.y, workers)
+    for j in 0..d { out[j] += s.y[j] }
+}
+
+/// `moe` for several tokens, one after another in each slice, split across at most `workers`
+/// threads. Every float equals the one-token form's. The routes are not kept.
+// ponytail: runs the one-token form per token, so a quantised row is decoded once per token.
+pub fn moe_all<M: forward.Mat>(m: Moe<M>, c: Config, x_sc: [f32], x_sh: [f32], mut s: Scratch, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires m.router.inputs() > 0 && x_sc.len() % m.router.inputs() == 0 && x_sh.len() == x_sc.len() && out.len() == x_sc.len() {
+    let d = m.router.inputs()
+    let tokens = x_sc.len() / d
+    let split = std.num.max(std.num.min(std.num.min(workers, MAX_WORKERS), tokens), 1)
+    let per = (tokens + split - 1) / split
+    if per == tokens {
+        for t in 0..tokens { moe(m, c, x_sc[t * d..(t + 1) * d], x_sh[t * d..(t + 1) * d], mut s, mut out[t * d..(t + 1) * d], workers) }
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut out, per * d, |i: u64, mut ch: [f32]| -> () {
+        let own = Scratch.new()
+        for k in 0..ch.len() / d {
+            let t = i * per + k
+            moe(m, c, x_sc[t * d..(t + 1) * d], x_sh[t * d..(t + 1) * d], mut own, mut ch[k * d..(k + 1) * d], 1)
+        }
+    })
+}

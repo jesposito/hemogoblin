@@ -1,0 +1,178 @@
+namespace recurrent
+
+// Exactly representable inputs shared with reference.py.
+priv fn values(seed: u64, count: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(count)
+    for i in 0..count { out.push((((3 * i * i + seed * (i + 1)) % 127).to_f32() - 63.0f32) / 64.0f32) }
+    out
+}
+
+priv fn verify_numpy(family: Family, expected: [f32], state: [f32]) needs { std.tasks.Tasks } fails { Error } {
+    let h: u64 = if family == .Qwen4Exp { 4 } else { 6 }
+    let c = Config { family, embed: 4, head_size: 3, key_heads: 2, value_heads: h, norm_eps: 0.000001 }
+    let x = values(17, 28)
+    let inner = 3 * h
+    let channels = 12 + inner
+    let split = channels * c.embed
+    let p = values(23, split + inner * c.embed)
+    let ba = values(31, 2 * h * c.embed)
+    let taps = values(11, channels * 4)
+    let dt = values(7, h)
+    let a = values(29, h)
+    for i in 0..h { a[i] = -a[i].abs() }
+    let norm = values(19, c.head_size)
+    let out = values(43, c.embed * inner)
+    let inputs = match family {
+        .Qwen4Exp => Projections.Fused { qkvz: dense(p.view_of(), 4), beta_alpha: dense(ba.view_of(), 4) },
+        .Qwen35 => Projections.Separate {
+            qkv: dense(p.view_of()[0..split], 4), z: dense(p.view_of()[split..p.len()], 4),
+            beta: dense(ba.view_of()[0..h * c.embed], 4), alpha: dense(ba.view_of()[h * c.embed..ba.len()], 4),
+        },
+    }
+    let w = Weights {
+        inputs: move inputs,
+        kernel: Kernel { conv: taps.view_of(), dt: dt.view_of(), a: a.view_of(), norm: norm.view_of() },
+        out: dense(out.view_of(), inner),
+    }
+    let cache = Cache.new(c, 2, 2)?
+    let batch = Vec.filled(x.len(), 0.0f32)
+    cache.eval(0, 0, w, x, mut batch, 4)?
+    close(batch, expected, 0.00001)
+    close(cache.states[0].matrix, state, 0.00001)
+
+    // Feed the same weights through another slot and another sequence.
+    // Interleave the two so a shared state or shared history changes the result.
+    let singles = Vec.filled(x.len(), 0.0f32)
+    let chunks = Vec.filled(x.len(), 0.0f32)
+    let start: u64 = 0
+    for end in [8u64, 12u64, 28u64] {
+        cache.eval(1, 0, w, x.view_of()[start..end], mut chunks.slice_mut(start, end))?
+        for t in start / 4..end / 4 {
+            let i = t * 4
+            cache.eval(0, 1, w, x.view_of()[i..i + 4], mut singles.slice_mut(i, i + 4))?
+        }
+        start = end
+    }
+    assert batch == singles
+    assert batch == chunks
+    for index in 1..3 {
+        assert cache.states[index].matrix == cache.states[0].matrix
+        assert cache.states[index].history == cache.states[0].history
+    }
+    cache.reset(1, 0)?
+    assert cache.states[1].history.is_empty()
+    assert cache.states[1].matrix.is_empty()
+    assert cache.states[0].matrix == cache.states[2].matrix
+    cache.eval(1, 0, w, x, mut chunks)?
+    assert batch == chunks
+    cache.reset_sequence(0)?
+    for index in 0..2 {
+        assert cache.states[index].history.is_empty()
+        assert cache.states[index].matrix.is_empty()
+    }
+    close(cache.states[2].matrix, state, 0.00001)
+    cache.eval(0, 0, w, x, mut chunks)?
+    assert batch == chunks
+    assert cache.states[0].history == cache.states[2].history
+}
+
+test "invalid dimensions are rejected before allocation" {
+    let c = small(.Qwen4Exp)
+    assert (try Cache.new(c, 0, 1)).is_err()
+    assert (try Cache.new(c, 1, 0)).is_err()
+    assert (try Cache.new(c, std.u64.MAX, 2)).is_err()
+    c.key_heads = 2
+    assert (try Cache.new(c, 1, 1)).is_err()
+    c.key_heads = 1
+    c.head_size = std.u64.MAX
+    assert (try Cache.new(c, 1, 1)).is_err()
+    c.head_size = 1
+    c.norm_eps = 0.0
+    assert (try Cache.new(c, 1, 1)).is_err()
+}
+
+test "bad slices and out of range IDs leave the cache intact" {
+    provide { std.tasks.PoolTasks } {
+        let cache = Cache.new(small(.Qwen4Exp), 1, 1)?
+        let taps = Vec.filled(24, 1.0f32)
+        let p = Vec.filled(16, 1.0f32)
+        let kernel = Kernel { conv: taps.view_of(), dt: [0.0], a: [-1.0], norm: [1.0, 1.0] }
+        let w = Weights {
+            inputs: .Fused { qkvz: dense(p.view_of(), 2), beta_alpha: dense([1.0, 2.0, 3.0, 4.0], 2) },
+            kernel, out: dense([1.0, 0.0, 0.0, 1.0], 2),
+        }
+        let out = Vec.filled(2, 0.0f32)
+        cache.eval(0, 0, w, [1.0, 2.0], mut out)?
+        let matrix = cache.states[0].matrix.clone()
+        let history = cache.states[0].history.clone()
+        let empty: Vec<f32> = []
+        cache.eval(0, 0, w, [], mut empty)?
+        assert (try cache.eval(0, 0, w, [1.0], mut out)).is_err()
+        assert (try cache.eval(0, 0, w, [1.0, 2.0], mut empty)).is_err()
+        assert (try cache.step(0, 0, kernel, [], [0.0, 0.0], mut out)).is_err()
+        assert (try cache.reset(1, 0)).is_err()
+        assert (try cache.reset_sequence(1)).is_err()
+        assert (try cache.eval(0, 1, w, [1.0, 2.0], mut out)).is_err()
+        assert cache.states[0].matrix == matrix
+        assert cache.states[0].history == history
+    }
+}
+
+test "128-wide Qwen4Exp heads give identical serial and parallel projections" {
+    provide { std.tasks.PoolTasks } {
+        // A reduced input width still makes the fused matrix large enough to split.
+        let c = Config { family: .Qwen4Exp, embed: 80, head_size: 128, key_heads: 16, value_heads: 32, norm_eps: 0.000001 }
+        let cache = Cache.new(c, 72, 1)?
+        let p = values(23, 80 * 12288)
+        let ba = values(31, 80 * 64)
+        let taps = values(11, 8192 * 4)
+        let norm = values(19, 128)
+        let a = Vec.filled(32, -0.75f32)
+        let dt = values(7, 32)
+        let out = values(43, 80 * 4096)
+        let w = Weights {
+            inputs: .Fused { qkvz: dense(p.view_of(), 80), beta_alpha: dense(ba.view_of(), 80) },
+            kernel: Kernel { conv: taps.view_of(), dt: dt.view_of(), a: a.view_of(), norm: norm.view_of() },
+            out: dense(out.view_of(), 4096),
+        }
+        let x = values(17, 160)
+        let batch = Vec.filled(160, 0.0f32)
+        let singles = Vec.filled(160, 0.0f32)
+        cache.eval(12, 0, w, x, mut batch, 4)?
+        cache.eval(40, 0, w, x.view_of()[0..80], mut singles.slice_mut(0, 80), 1)?
+        cache.eval(40, 0, w, x.view_of()[80..160], mut singles.slice_mut(80, 160), 1)?
+        assert batch[0].abs() > 0.0
+        assert batch == singles
+        assert cache.states[12].history.len() == 24576
+        assert cache.states[12].matrix.len() == 524288
+        assert cache.states[12].matrix == cache.states[40].matrix
+        assert cache.states[12].history == cache.states[40].history
+        assert cache.states[56].matrix.is_empty()
+    }
+}
+
+test "malformed weights fail before writing the first token" {
+    provide { std.tasks.PoolTasks } {
+        let cache = Cache.new(small(.Qwen4Exp), 1, 1)?
+        let taps = Vec.filled(24, 1.0f32)
+        let p = Vec.filled(16, 1.0f32)
+        let kernel = Kernel { conv: taps.view_of(), dt: [0.0], a: [-1.0], norm: [1.0, 1.0] }
+        let w = Weights {
+            inputs: .Fused { qkvz: dense(p.view_of(), 2), beta_alpha: dense([1.0, 2.0, 3.0, 4.0], 2) },
+            kernel, out: dense([1.0, 0.0], 2),
+        }
+        let out = Vec.filled(2, 42.0f32)
+        assert (try cache.eval(0, 0, w, [1.0, 2.0], mut out)).is_err()
+        w.out = dense([1.0, 0.0, 0.0, 1.0], 2)
+        w.kernel.norm = [1.0]
+        assert (try cache.eval(0, 0, w, [1.0, 2.0], mut out)).is_err()
+        w.kernel = kernel
+        w.inputs = .Fused { qkvz: dense(p.view_of(), 2), beta_alpha: dense([1.0, 2.0], 2) }
+        assert (try cache.eval(0, 0, w, [1.0, 2.0], mut out)).is_err()
+        w.inputs = .Separate { qkv: dense(p.view_of(), 2), z: dense([1.0, 1.0, 1.0, 1.0], 2), beta: dense([1.0, 2.0], 2), alpha: dense([3.0, 4.0], 2) }
+        assert (try cache.eval(0, 0, w, [1.0, 2.0], mut out)).is_err()
+        assert cache.states[0].matrix.is_empty()
+        assert cache.states[0].history.is_empty()
+        close(out, [42.0, 42.0])
+    }
+}

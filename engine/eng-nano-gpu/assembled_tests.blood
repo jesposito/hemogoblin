@@ -1,0 +1,167 @@
+/// The assembled model at real widths against the Strata host oracle, where an absolute bar on
+/// every tap cannot hold: sparse attention stores keys and values as BF16 and indexer keys as
+/// FP8, and an input that differs in its last bit can put a stored code one step away. So taps
+/// before the first store keep the absolute bar, and after it the test counts the stored codes
+/// that differ, wants the attended cells, the expert ids and the greedy ids identical, and holds
+/// taps and logits to a relative bar. A model with one wrong gain must fail the same bars.
+/// Runs with `HEMO_GPU_TEST=1` and `NANO_GPU_GEOM=1`.
+namespace nano_gpu
+
+/// Stored codes allowed to differ from the oracle's, of all codes of a sequence.
+priv const FLIPS: u64 = 16
+/// Largest difference allowed after the first store, as a share of the tap's largest value.
+priv const AFTER: f32 = 3.0e-4
+
+@derive(Copy)
+priv struct Report {
+    /// Largest absolute difference of a tap before the first store.
+    before: f32,
+    /// Largest difference of a tap after it, as a share of that tap's largest value.
+    after: f32,
+    flips: u64,
+    /// Whether every attended cell and expert id is the oracle's.
+    ids: bool,
+    /// Whether the best next id is the oracle's at every position.
+    greedy: bool,
+    /// Largest logit difference as a share of the largest logit.
+    logits: f32,
+}
+
+priv fn Report.passes(r: Report) -> bool {
+    r.before <= TOL && r.after <= AFTER && r.flips <= FLIPS && r.ids && r.greedy && r.logits <= AFTER
+}
+
+/// The largest difference between `got` and `want`, and the largest `want`.
+priv fn gap(got: [f32], want: [f32]) -> (f32, f32) {
+    assert got.len() == want.len()
+    let most: f32 = 0.0
+    let scale: f32 = 0.0
+    for i in 0..got.len() {
+        assert got[i].is_finite()
+        most = std.f32.max(most, (got[i] - want[i]).abs())
+        scale = std.f32.max(scale, want[i].abs())
+    }
+    (most, scale)
+}
+
+priv fn note(mut s: eng_gpu.Session, root: str, name: str, p: eng_gpu.DevicePtr<f32>, n: u64, stored: bool, mut r: Report)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error, std.sys.IoError } {
+    let (most, scale) = gap(s.download(p.offset(), n)?, floats_at("$root/taps/$name.f32")?)
+    if stored {
+        r.after = std.f32.max(r.after, most / std.f32.max(scale, 1.0e-6))
+    } else {
+        r.before = std.f32.max(r.before, most)
+    }
+}
+
+priv fn best(row: [f32]) -> u64 {
+    let at: u64 = 0
+    for i in 0..row.len() { if row[i] > row[at] { at = i } }
+    at
+}
+
+priv fn measure(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) -> Report
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error, std.sys.IoError } {
+    let n = ids.len()
+    let g = upload(mut s, m, n, 64)?
+    let st = State.new(mut s, g, m, 16)?
+    let d = g.embed
+    let r = Report { before: 0.0, after: 0.0, flips: 0, ids: true, greedy: true, logits: 0.0 }
+    let stored = false
+    g.start(mut s, m, ids)?
+    for i in 0..g.layers {
+        let p = "blk.$i"
+        // The shortcut input is read before this block's mixer writes.
+        let was = stored
+        note(mut s, root, "$p.streams_pre", g.x, n * 3 * d, stored, mut r)?
+        g.mix(mut s, m, mut st, i, n)?
+        note(mut s, root, "$p.mixed", g.mixed, n * d, stored, mut r)?
+        note(mut s, root, "$p.x_mix", g.input, n * d, stored, mut r)?
+        if m.blocks[i].mixer is .Sparse { slot, .. } {
+            stored = true
+            let f = st.cells(slot).flips(mut s, floats_at("$root/taps/$p.k_v.f32")?, floats_at("$root/taps/$p.v_v.f32")?, floats_at("$root/taps/$p.ik_v.f32")?)?
+            r.flips += f.keys + f.values + f.index
+            let picks = floats_at("$root/taps/$p.selected.f32")?
+            let top = picks.len() / n
+            for t in 0..n {
+                let got = g.selected(mut s, t)?
+                for j in 0..top {
+                    let want = picks[t * top + j]
+                    if want < 0.0 {
+                        if got.len() != j { r.ids = false }
+                        break
+                    }
+                    if j >= got.len() || got[j] != want.to_u32() { r.ids = false }
+                }
+            }
+        }
+        note(mut s, root, "$p.u_mix", g.out, n * d, stored, mut r)?
+        note(mut s, root, "$p.streams_mid", g.x, n * 3 * d, stored, mut r)?
+        g.feed(mut s, m, mut st, i, n)?
+        match g.blocks[i].ffn {
+            .None => (),
+            .Dense { up, .. } => {
+                note(mut s, root, "$p.x_ffn", g.input, n * d, stored, mut r)?
+                note(mut s, root, "$p.h_dn", g.hidden, n * up.rows, stored, mut r)?
+                note(mut s, root, "$p.u_ffn", g.out, n * d, stored, mut r)?
+            },
+            .Experts { .. } => {
+                note(mut s, root, "$p.x_sc", g.shortcut, n * d, was, mut r)?
+                note(mut s, root, "$p.x_sh", g.input, n * d, stored, mut r)?
+                let want = floats_at("$root/taps/$p.expert_ids.f32")?
+                if want.len() != st.experts.len() { r.ids = false }
+                for j in 0..std.num.min(want.len(), st.experts.len()) { if st.experts[j] != want[j].to_u32() { r.ids = false } }
+            },
+        }
+        note(mut s, root, "$p.streams_cur", g.x, n * 3 * d, stored, mut r)?
+    }
+    g.logits(mut s, n, n)?
+    note(mut s, root, "hidden", g.input, n * d, stored, mut r)?
+    let got = s.download(g.scores.offset(), n * g.vocab)?
+    let want = floats_at("$root/taps/logits.f32")?
+    let (most, scale) = gap(got, want)
+    r.logits = most / std.f32.max(scale, 1.0e-6)
+    for t in 0..n {
+        if best(got[t * g.vocab..(t + 1) * g.vocab]) != best(want[t * g.vocab..(t + 1) * g.vocab]) { r.greedy = false }
+    }
+    r
+}
+
+/// One run of the fixture in its own session; `wrong` scales the first head read weight by 2 %.
+priv fn assembled(root: str, wrong: bool) -> Report needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
+    let ids: Vec<u32> = []
+    for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+    let file = weights.open("$root/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+    if wrong { m.head[0] = m.head[0] * 1.02 }
+    let s = eng_gpu.new_session(required(m, ids.len()) + state_bytes(m, ids.len(), 64, 16)? + 1024 * 1024)?
+    let result: Result<Report, eng_gpu.Error> = try {
+        measure(mut s, m, root, ids) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a tap file is missing" },
+        }
+    }
+    s.close()?
+    let r = result?
+    let kind = if wrong { "one wrong gain" } else { "as bound" }
+    std.sys.Stdio.eprintln("GPU nano assembled on $root, $kind: before the first store ${r.before} absolute; after it ${r.after} of the tap's largest value; ${r.flips} stored codes differ; cells and expert ids identical ${r.ids}; greedy ids identical ${r.greedy}; logits ${r.logits} of the largest logit")
+    r
+}
+
+priv fn real_width() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || (std.sys.Env.var("NANO_GPU_GEOM") ?? "") != "1" {
+        std.test.skip("HEMO_GPU_TEST and NANO_GPU_GEOM are not both 1")
+        return
+    }
+    let base = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    let root = "${std.sys.Env.var("NANO_REF") ?? "$base/ref-nano"}/geom"
+    assert assembled(root, false)?.passes()
+    assert !assembled(root, true)?.passes()
+}
+
+test "GPU Nano assembled at real widths: exact before the first store, counted code flips and identical ids after, and one wrong gain fails" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { real_width()? }
+}

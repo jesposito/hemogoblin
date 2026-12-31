@@ -1,0 +1,151 @@
+/// Parity with llama.cpp 4066b9d plus qwen4exp-loop.patch on the fabricated `tiny.gguf`, from the
+/// taps eng-weights dumped under `models/ref-qwen4`. Each piece starts from the tap just before
+/// it and is compared with the tap just after. Set `Q4MOE_REF` to that folder to require the
+/// test; without it a missing folder skips.
+namespace q4moe
+
+priv fn bytes(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("$dir/$name")?
+}
+
+priv fn floats(dir: str, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = bytes(dir, "$name.f32")?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+/// The largest difference seen, so the test can print how close it got.
+priv fn worst(a: [f32], b: [f32], mut most: f32) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+}
+
+priv const TOL: f32 = 1.0e-4
+
+/// Checks every token of one run. `phys[s]` is the block whose weights cache slot `s` uses;
+/// `inputs[s]` names the tap holding the residual that slot's attention mixer read, where the
+/// dump has one. `last` names the tap with the residual the head read and `whole` holds
+/// the run's own logits for these tokens.
+priv fn run(model: weights.Model, dir: str, phys: [u64], inputs: [str], last: str, whole: [f32]) -> f32
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, weights.Error } {
+    let d: u64 = 64
+    let wide: u64 = 256
+    let used: u64 = 2
+    let most: f32 = 0.0
+    let s = Scratch.new()
+    let mixed: Vec<f32> = Vec.filled(d, 0.0f32)
+    let logits: Vec<f32> = Vec.filled(4, 0.0f32)
+    for slot in 0..phys.len() {
+        let b = phys[slot]
+        let attn_norm = model.values("blk.$b.hc_attn_norm.weight")?
+        let attn_down = model.values("blk.$b.hc_attn_down_inject.weight")?
+        let attn_up = model.values("blk.$b.hc_attn_up.weight")?
+        let attn = Mixer { norm: attn_norm, down: forward.Dense { w: attn_down, inputs: wide }, up: forward.Dense { w: attn_up, inputs: 16 } }
+        let ffn_norm = model.values("blk.$b.hc_ffn_norm.weight")?
+        let ffn_down = model.values("blk.$b.hc_ffn_down_inject.weight")?
+        let ffn_up = model.values("blk.$b.hc_ffn_up.weight")?
+        let ffn = Mixer { norm: ffn_norm, down: forward.Dense { w: ffn_down, inputs: wide }, up: forward.Dense { w: ffn_up, inputs: 16 } }
+        let router = model.values("blk.$b.ffn_gate_inp.weight")?
+        let gate = model.values("blk.$b.ffn_gate_exps.weight")?
+        let up = model.values("blk.$b.ffn_up_exps.weight")?
+        let down = model.values("blk.$b.ffn_down_exps.weight")?
+        let shared_router = model.values("blk.$b.ffn_gate_inp_shexp.weight")?
+        let shared_gate = model.values("blk.$b.ffn_gate_shexp.weight")?
+        let shared_up = model.values("blk.$b.ffn_up_shexp.weight")?
+        let shared_down = model.values("blk.$b.ffn_down_shexp.weight")?
+        let experts = Moe {
+            router: forward.Dense { w: router, inputs: d }, gate: forward.Dense { w: gate, inputs: d }, up: forward.Dense { w: up, inputs: d }, down: forward.Dense { w: down, inputs: 32 },
+            shared_router, shared_gate: forward.Dense { w: shared_gate, inputs: d }, shared_up: forward.Dense { w: shared_up, inputs: d }, shared_down: forward.Dense { w: shared_down, inputs: 32 },
+        }
+        // Block 3 is the indexed-attention block; the others are recurrent.
+        let branch = floats(dir, if b == 3 { "attn_output-$slot" } else { "linear_attn_out-$slot" })?
+        let attn_inject = floats(dir, "hc_inject-$slot")?
+        let combined = floats(dir, "hc_combine-$slot")?
+        let ffn_mix = floats(dir, "ffn_mix-$slot")?
+        let ffn_inject = floats(dir, "hc_inject-$slot.2")?
+        let ffn_out = floats(dir, "ffn_out-$slot")?
+        let after = floats(dir, "l_last-$slot")?
+        let share = floats(dir, "ffn_moe_weights_norm-$slot")?
+        let topk = bytes(dir, "ffn_moe_topk-$slot.i32")?
+        let tokens = ffn_mix.len() / d
+        if slot < inputs.len() {
+            let x = floats(dir, inputs[slot])?
+            let attn_mix = floats(dir, "attn_mix-$slot")?
+            for t in 0..tokens {
+                mix(attn, x.view_of()[t * wide..(t + 1) * wide], mut s, mut mixed, mut logits, 1)
+                worst(mixed, attn_mix.view_of()[t * d..(t + 1) * d], mut most)
+                worst(logits, attn_inject.view_of()[t * 4..(t + 1) * 4], mut most)
+                inject(mut x.slice_mut(t * wide, (t + 1) * wide), branch.view_of()[t * d..(t + 1) * d], attn_inject.view_of()[t * 4..(t + 1) * 4])
+            }
+            worst(x, combined, mut most)
+        }
+        for t in 0..tokens {
+            mix(ffn, combined.view_of()[t * wide..(t + 1) * wide], mut s, mut mixed, mut logits, 1)
+            worst(mixed, ffn_mix.view_of()[t * d..(t + 1) * d], mut most)
+            worst(logits, ffn_inject.view_of()[t * 4..(t + 1) * 4], mut most)
+            moe(experts, used, ffn_mix.view_of()[t * d..(t + 1) * d], mut s, mut mixed, 1)
+            worst(mixed, ffn_out.view_of()[t * d..(t + 1) * d], mut most)
+            // The same experts in the same order, not only the same set.
+            for i in 0..used { assert s.order[i] == std.bytes.load_u32_le(topk, (t * used + i) * 4) }
+            worst(s.weights, share.view_of()[t * used..(t + 1) * used], mut most)
+            inject(mut combined.slice_mut(t * wide, (t + 1) * wide), ffn_out.view_of()[t * d..(t + 1) * d], ffn_inject.view_of()[t * 4..(t + 1) * 4])
+        }
+        worst(combined, after, mut most)
+    }
+    let top_norm = model.values("output_hc_norm.weight")?
+    let top_down = model.values("output_hc_down.weight")?
+    let top_up = model.values("output_hc_up.weight")?
+    let top = Mixer { norm: top_norm, down: forward.Dense { w: top_down, inputs: wide }, up: forward.Dense { w: top_up, inputs: 16 } }
+    let output = model.values("output.weight")?
+    let x = floats(dir, last)?
+    let hidden = floats(dir, "result_norm")?
+    let want = floats(dir, "result_output")?
+    assert want.len() == whole.len()
+    let none: Vec<f32> = []
+    let out: Vec<f32> = Vec.filled(260, 0.0f32)
+    for t in 0..x.len() / wide {
+        mix(top, x.view_of()[t * wide..(t + 1) * wide], mut s, mut mixed, mut none, 1)
+        worst(mixed, hidden.view_of()[t * d..(t + 1) * d], mut most)
+        head(top, forward.Dense { w: output, inputs: d }, x.view_of()[t * wide..(t + 1) * wide], mut s, mut out, 1)
+        worst(out, want.view_of()[t * 260..(t + 1) * 260], mut most)
+        worst(out, whole[t * 260..(t + 1) * 260], mut most)
+    }
+    most
+}
+
+/// One mode: the 16-token prefill, then the sixteen one-token calls.
+priv fn check(model: weights.Model, dir: str, phys: [u64], inputs: [str], last: str) -> f32
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, weights.Error } {
+    let prefill = run(model, "$dir/prefill", phys, inputs, last, floats("$dir/prefill", "logits")?)?
+    let logits = floats("$dir/step", "logits")?
+    let step: f32 = 0.0
+    for t in 0..logits.len() / 260 {
+        step = std.f32.max(step, run(model, "$dir/step/$t", phys, inputs, last, logits.view_of()[t * 260..(t + 1) * 260])?)
+    }
+    std.sys.Stdio.eprintln("$dir: largest difference $prefill in prefill, $step over the steps")
+    std.f32.max(prefill, step)
+}
+
+priv fn parity() needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, weights.Error } {
+    let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+    let dir = std.sys.Env.var("Q4MOE_REF") ?? local
+    if std.sys.Env.var("Q4MOE_REF").is_none() && !(std.sys.Fs.exists("$dir/tiny.gguf") ?? false) {
+        std.test.skip("Skipping llama.cpp parity because $dir is absent")
+        return
+    }
+    let model = weights.open("$dir/tiny.gguf")?
+    defer { model.close() ?? () }
+    // Plain: four blocks in order. Block 1 reads the residual after the PLE addition.
+    // Looped: slots 4.. rerun blocks 2 and 3 with their own routes. The loop transforms sit
+    // between a slot's input and the last residual tap, so only the first two slots chain. The
+    // core ends at the last block and LoopCD is off, so the head reads the last slot's output.
+    let most = check(model, "$dir/plain", [0, 1, 2, 3], ["hc_init", "ple_out-1", "l_last-1", "l_last-2"], "h_nextn")?
+    most = std.f32.max(most, check(model, "$dir/loop2", [0, 1, 2, 3, 2, 3], ["hc_init", "ple_out-1"], "l_last-5")?)
+    most = std.f32.max(most, check(model, "$dir/loop3", [0, 1, 2, 3, 2, 3, 2, 3], ["hc_init", "ple_out-1"], "l_last-7")?)
+    assert most <= TOL
+}
+
+test "mixer, experts and head match llama.cpp's taps on the tiny model to 1e-4, prefill and step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { parity()? }
+}

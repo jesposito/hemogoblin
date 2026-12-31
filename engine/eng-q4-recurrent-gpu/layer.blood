@@ -1,0 +1,136 @@
+/// Copy only one physical recurrent block out of the GGUF. Keep the projections
+/// packed so the standard eng_gpu projection kernels decode them on the card.
+namespace recurrent_gpu
+
+@derive(Copy)
+priv struct Dimensions {
+    inner: u64,
+    channels: u64,
+    projected: u64,
+    state: u64,
+}
+
+priv fn dimensions(c: recurrent.Config) -> Dimensions fails { eng_gpu.Error } {
+    let d = c.head_size
+    if d == 0 || d > 128 || c.embed == 0 || c.embed > 65536 || c.key_heads == 0 ||
+        c.value_heads == 0 || c.value_heads > 4096 || c.value_heads % c.key_heads != 0 ||
+        c.norm_eps <= 0.0 || !c.norm_eps.is_finite() {
+        fail eng_gpu.Error { message: "invalid recurrent dimensions" }
+    }
+    let inner = d * c.value_heads
+    let channels = 2 * d * c.key_heads + inner
+    let projected = channels + inner + 2 * c.value_heads
+    if projected * c.embed > std.u32.MAX.to_u64() {
+        fail eng_gpu.Error { message: "projection exceeds kernel indexing range" }
+    }
+    Dimensions { inner, channels, projected, state: (d + 9) * inner }
+}
+
+@derive(Copy)
+priv struct Tensor {
+    start: u64,
+    size: u64,
+    rows: u64,
+    kind: u64,
+}
+
+priv fn tensor(bytes: [u8], info: gguf.Info, name: str, cols: u64, rows: u64, dense: bool)
+    -> Tensor fails { eng_gpu.Error } {
+    let .Some(t) = gguf.find_tensor(bytes, info, name) else { fail eng_gpu.Error { message: "missing $name" } }
+    let .Some(span) = gguf.tensor_data_span(info, t) else { fail eng_gpu.Error { message: "bad span for $name" } }
+    let stride = eng_gpu.row_bytes(t.elem_type.to_u64(), cols)?
+    if (dense && t.elem_type != 0) || t.dims[0] != cols ||
+        (if rows == 0 { t.n_dims != 1 } else { t.n_dims != 2 || t.dims[1] != rows }) ||
+        span.offset > bytes.len() || span.len > bytes.len() - span.offset ||
+        span.len != stride * std.num.max(1u64, rows) {
+        fail eng_gpu.Error { message: "invalid recurrent tensor $name" }
+    }
+    Tensor { start: span.offset, size: span.len, rows, kind: t.elem_type.to_u64() }
+}
+
+priv struct Plan {
+    inputs: Vec<Tensor>,
+    params: Vec<Tensor>,
+    output: Tensor,
+}
+
+priv fn plan(bytes: [u8], c: recurrent.Config, layer: u64) -> Plan fails { eng_gpu.Error } {
+    let dims = dimensions(c)?
+    let info = gguf.inspect_strict(bytes, bytes.len())
+    if !info.is_ok() { fail eng_gpu.Error { message: "invalid GGUF" } }
+    let p = "blk.$layer"
+    let h = c.value_heads
+    let e = c.embed
+    let inputs: Vec<Tensor> = match c.family {
+        .Qwen4Exp => [
+            tensor(bytes, info, "$p.attn_qkv_gate.weight", e, dims.channels + dims.inner, false)?,
+            tensor(bytes, info, "$p.ssm_beta_alpha.weight", e, 2 * h, false)?,
+        ],
+        .Qwen35 => [
+            tensor(bytes, info, "$p.attn_qkv.weight", e, dims.channels, false)?,
+            tensor(bytes, info, "$p.attn_gate.weight", e, dims.inner, false)?,
+            tensor(bytes, info, "$p.ssm_beta.weight", e, h, false)?,
+            tensor(bytes, info, "$p.ssm_alpha.weight", e, h, false)?,
+        ],
+    }
+    let params: Vec<Tensor> = [
+        tensor(bytes, info, "$p.ssm_conv1d.weight", 4, dims.channels, true)?,
+        tensor(bytes, info, "$p.ssm_a", h, 0, true)?,
+        tensor(bytes, info, "$p.ssm_dt.bias", h, 0, true)?,
+        tensor(bytes, info, "$p.ssm_norm.weight", c.head_size, 0, true)?,
+    ]
+    Plan { inputs, params, output: tensor(bytes, info, "$p.ssm_out.weight", dims.inner, e, false)? }
+}
+
+@derive(Copy)
+priv struct Projection {
+    data: eng_gpu.DevicePtr<u8>,
+    kind: u64,
+    rows: u64,
+}
+
+/// A physical block shared between loop passes. All offsets refer to the
+/// session that uploaded the block and expire with that session.
+pub struct Layer {
+    priv config: recurrent.Config,
+    priv inputs: Vec<Projection>,
+    priv params: eng_gpu.DevicePtr<u8>,
+    priv output: Projection,
+}
+
+priv fn store(mut s: eng_gpu.Session, bytes: [u8], pieces: [Tensor]) -> Projection
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let size: u64 = 0
+    let rows: u64 = 0
+    for piece in pieces {
+        size += piece.size
+        rows += piece.rows
+    }
+    let target = s.alloc_bytes(size)?
+    let at = target.offset()
+    for piece in pieces {
+        s.upload_bytes(at, bytes[piece.start..piece.start + piece.size])?
+        at += piece.size
+    }
+    Projection { data: target, kind: pieces[0].kind, rows }
+}
+
+/// Upload once per physical layer, preserving the original weight encodings.
+/// Combine adjacent input matrices with the same encoding into one projection.
+pub fn upload_gguf(mut s: eng_gpu.Session, bytes: [u8], c: recurrent.Config, layer: u64) -> Layer
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let w = plan(bytes, c, layer)?
+    let inputs: Vec<Projection> = []
+    let start: u64 = 0
+    while start < w.inputs.len() {
+        let end = start + 1
+        while end < w.inputs.len() && w.inputs[start].kind == w.inputs[end].kind { end += 1 }
+        inputs.push(store(mut s, bytes, w.inputs.view_of()[start..end])?)
+        start = end
+    }
+    Layer {
+        config: c, inputs,
+        params: store(mut s, bytes, w.params)?.data,
+        output: store(mut s, bytes, [w.output])?,
+    }
+}

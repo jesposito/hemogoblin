@@ -1,0 +1,163 @@
+namespace arch
+
+/// Three-stream NoPE decoder. Each GDP head applies three updates per time step.
+/// Only normalized sigmoid routing with score-space selection bias is accepted.
+@derive(Copy, Eq, Show)
+pub struct Nano {
+    pub streams: u32,
+    pub kernel: u32,
+    pub heads: u32,
+    pub key_dim: u32,
+    pub value_dim: u32,
+    pub index_heads: u32,
+    pub index_dim: u32,
+    pub index_top_k: u32,
+    pub experts: u32,
+    pub top_k: u32,
+    pub shared: u32,
+    pub latent: u32,
+    pub scale: f32,
+}
+
+priv fn nano_config(m: weights.Metadata) -> Nano fails { Error } {
+    let heads = need(m.ssm_group_count)?
+    let inner = need(m.ssm_inner_size)?
+    let experts = need(m.expert_count)?
+    let top_k = need(m.expert_used_count)?
+    let n = m.block_count.to_u64()
+    if n == 0 || m.embedding_length == 0 || m.head_count == 0 || m.head_count_kv_by_layer.len() != n ||
+        m.feed_forward_length_by_layer.len() != n || m.expert_feed_forward_length_by_layer.len() != n ||
+        top_k > experts || inner % heads != 0 || m.ssm_time_step_rank != .Some(heads) { fail .InvalidSchedule }
+    if m.router_bias_space != .Some("score") || m.expert_gating_func != .Some(2) ||
+        m.expert_weights_norm != .Some(true) || m.expert_shared_count != .Some(1) ||
+        m.hyper_connection_count != .Some(3) { fail .Unsupported }
+    let .Some(scale) = m.expert_weights_scale else { fail .MissingSetting }
+    if !(scale > 0.0) || !((m.layer_norm_epsilon ?? 0.0) > 0.0) ||
+        !((m.layer_norm_rms_epsilon ?? 0.0) > 0.0) { fail .InvalidSchedule }
+    Nano {
+        streams: 3, kernel: need(m.ssm_conv_kernel)?, heads, key_dim: need(m.ssm_state_size)?,
+        value_dim: inner / heads, index_heads: need(m.indexer_head_count)?,
+        index_dim: need(m.indexer_key_length)?, index_top_k: need(m.indexer_top_k)?,
+        experts, top_k, shared: 1, latent: need(m.moe_latent_size)?, scale,
+    }
+}
+
+priv fn expect_tensor(names: Map<str, Location>, name: str, dims: [u64]) fails { Error } {
+    let t = at(names, name)?
+    if t.n_dims.to_u64() != dims.len() { fail .InvalidTensor }
+    for i in 0..dims.len() { if t.dims[i] != dims[i] { fail .InvalidTensor } }
+}
+
+priv fn streams(names: Map<str, Location>, prefix: str) fails { Error } {
+    expect_tensor(names, "${prefix}_read.weight", [3])?
+    expect_tensor(names, "${prefix}_write.weight", [3])?
+    expect_tensor(names, "${prefix}_mix.weight", [3, 3])?
+}
+
+priv fn nano_mixer(m: weights.Metadata, c: Nano, names: Map<str, Location>, i: u64, gdp: bool) fails { Error } {
+    let d = m.embedding_length.to_u64()
+    expect_tensor(names, "blk.$i.attn_norm.weight", [d])?
+    if gdp {
+        let heads = c.heads.to_u64()
+        let q = heads * c.key_dim.to_u64()
+        let v = heads * c.value_dim.to_u64()
+        if q > 0xffffffff || v > 0xffffffff { fail .InvalidSchedule }
+        expect_tensor(names, "blk.$i.attn_q.weight", [d, q])?
+        expect_tensor(names, "blk.$i.attn_k.weight", [d, 3*q])?
+        expect_tensor(names, "blk.$i.attn_v.weight", [d, 3*v])?
+        expect_tensor(names, "blk.$i.attn_gate.weight", [d, v])?
+        expect_tensor(names, "blk.$i.attn_output.weight", [v, d])?
+        expect_tensor(names, "blk.$i.ssm_conv1d.weight", [c.kernel.to_u64(), 4*q + 3*v])?
+        expect_tensor(names, "blk.$i.ssm_beta.weight", [d, 3*heads])?
+        expect_tensor(names, "blk.$i.ssm_alpha.weight", [d, heads])?
+        expect_tensor(names, "blk.$i.ssm_a.weight", [heads])?
+        expect_tensor(names, "blk.$i.ssm_dt.bias", [heads])?
+        expect_tensor(names, "blk.$i.ssm_norm.weight", [v])?
+    } else {
+        let k = need(m.key_length)?.to_u64()
+        let v = need(m.value_length)?.to_u64()
+        let h = c.index_heads.to_u64()
+        let x = c.index_dim.to_u64()
+        expect_tensor(names, "blk.$i.attn_q.weight", [d, m.head_count.to_u64()*k])?
+        expect_tensor(names, "blk.$i.attn_k.weight", [d, k])?
+        expect_tensor(names, "blk.$i.attn_v.weight", [d, v])?
+        expect_tensor(names, "blk.$i.attn_output.weight", [m.head_count.to_u64()*v, d])?
+        expect_tensor(names, "blk.$i.indexer.attn_q_b.weight", [d, h*x])?
+        expect_tensor(names, "blk.$i.indexer.attn_k.weight", [d, x])?
+        expect_tensor(names, "blk.$i.indexer.proj.weight", [d, h])?
+        for part in ["weight", "bias"] {
+            expect_tensor(names, "blk.$i.indexer.q_norm.$part", [d])?
+            expect_tensor(names, "blk.$i.indexer.k_norm.$part", [x])?
+        }
+    }
+}
+
+priv fn nano_ffn(names: Map<str, Location>, i: u64, d: u64, c: Nano, ffn: FeedForward, draft: bool) fails { Error } {
+    if ffn == .None {
+        if names.contains("blk.$i.ffn_norm.weight") { fail .InvalidTensor }
+        return
+    }
+    if !draft { streams(names, "blk.$i.hc_ffn")? }
+    expect_tensor(names, "blk.$i.ffn_norm.weight", [d])?
+    match ffn {
+        .Dense { width } => {
+            expect_tensor(names, "blk.$i.ffn_up.weight", [d, width.to_u64()])?
+            expect_tensor(names, "blk.$i.ffn_down.weight", [width.to_u64(), d])?
+        },
+        .Experts { width } => {
+            let e = c.experts.to_u64()
+            let l = c.latent.to_u64()
+            let w = width.to_u64()
+            if !draft { expect_tensor(names, "blk.$i.hc_moe_read.weight", [3])? }
+            expect_tensor(names, "blk.$i.ffn_pre_exp_norm.weight", [d])?
+            expect_tensor(names, "blk.$i.ffn_gate_inp.weight", [d, e])?
+            expect_tensor(names, "blk.$i.exp_probs_b.bias", [e])?
+            expect_tensor(names, "blk.$i.ffn_latent_down.weight", [d, l])?
+            expect_tensor(names, "blk.$i.ffn_latent_up.weight", [l, d])?
+            expect_tensor(names, "blk.$i.ffn_routed_norm.weight", [l])?
+            expect_tensor(names, "blk.$i.ffn_up_exps.weight", [l, w, e])?
+            expect_tensor(names, "blk.$i.ffn_down_exps.weight", [w, l, e])?
+            expect_tensor(names, "blk.$i.ffn_up_shexp.weight", [d, w])?
+            expect_tensor(names, "blk.$i.ffn_down_shexp.weight", [w, d])?
+        },
+        .None => (),
+    }
+}
+
+priv fn nano_schedule(m: weights.Metadata, c: Nano, main: u32, draft_only: bool, names: Map<str, Location>) -> Vec<Layer> fails { Error } {
+    let d = m.embedding_length.to_u64()
+    if !draft_only {
+        expect_tensor(names, "hc_head_read.weight", [3])?
+        expect_tensor(names, "output_norm.weight", [d])?
+    } else if names.contains("hc_head_read.weight") || names.contains("output_norm.weight") {
+        fail .InvalidTensor
+    }
+    let layers: Vec<Layer> = []
+    for i in 0..m.block_count.to_u64() {
+        let dense = m.feed_forward_length_by_layer[i]
+        let expert = m.expert_feed_forward_length_by_layer[i]
+        let kv = m.head_count_kv_by_layer[i]
+        let nextn = i >= main.to_u64()
+        if kv > 1 || (dense != 0 && expert != 0) || (nextn && (kv == 0 || expert == 0)) { fail .InvalidSchedule }
+        let ffn: FeedForward = if dense != 0 { .Dense { width: dense } }
+            else if expert != 0 { .Experts { width: expert } } else { .None }
+        let present = !draft_only || nextn
+        if present {
+            if nextn {
+                expect_tensor(names, "blk.$i.nextn.eh_proj.weight", [2*d, d])?
+                for norm in ["enorm", "hnorm", "shared_head_norm"] {
+                    expect_tensor(names, "blk.$i.nextn.$norm.weight", [d])?
+                }
+            } else { streams(names, "blk.$i.hc_attn")? }
+            nano_mixer(m, c, names, i, kv == 0)?
+            nano_ffn(names, i, d, c, ffn, nextn)?
+        } else if names.contains("blk.$i.attn_norm.weight") { fail .InvalidTensor }
+        layers.push(Layer {
+            attention: if kv == 0 { .Gdp } else { .Sparse }, ffn, present, nextn, ple: false, kv_heads: kv,
+            key_dim: if kv == 0 { c.key_dim } else { need(m.key_length)? },
+            value_dim: if kv == 0 { c.value_dim } else { need(m.value_length)? },
+            rope_dim: 0, rope_base: 0.0, separate_v: true,
+        })
+    }
+    layers
+}

@@ -1,0 +1,19 @@
+namespace eng_tokens
+
+test "Qwen3.5 real template matches the supplied llama.cpp prompt" {
+    provide { std.sys.Host } {
+        let .Some(dir) = model_file("ref-qwen35/real-ref") else {
+            std.test.skip("models/ref-qwen35/real-ref is absent")
+            return
+        }
+        let template = std.sys.Fs.read_text("$dir/template.jinja")?
+        let want = std.sys.Fs.read_text("$dir/prompt.txt")?
+        let messages = [Message { role: "user", content: "Explain why the sky looks blue." }]
+        let result = try render_chat(template, messages, ChatOptions { add_generation_prompt: true, enable_thinking: .Some(false) })
+        if result is .Err(error) {
+            match error { .Invalid(message) | .Unsupported(message) | .Exception(message) => std.sys.Stdio.eprintln(message) }
+        }
+        let got = result?
+        assert got == want
+    }
+}

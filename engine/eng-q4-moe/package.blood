@@ -1,0 +1,13 @@
+/// `q4moe`: the Qwen4Exp parts that keep nothing between tokens. The four-stream hyper-connection
+/// mixer with injection, the output head, and the mixture-of-experts feed-forward.
+Package {
+    name: "q4moe"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Fs, .Env, .Stdio]
+    test_deps: [
+        Dep { name: "weights", source: .Path { path: "../eng-weights" }, caps: [.Fs] }
+        Dep { name: "quant", source: .Path { path: "../eng-quant" }, caps: [.Fs] }
+    ]
+    deps: [Dep { name: "forward", source: .Path { path: "../eng-forward" }, caps: [] }]
+}

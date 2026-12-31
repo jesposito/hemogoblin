@@ -1,0 +1,241 @@
+/// The default CUDA stream orders dependent kernels. Only the final logits or greedy IDs
+/// cross back to the host, once per call.
+namespace eng_gpu
+
+@derive(Copy)
+priv struct Projections { prefill: u64, serial: u64, single: u64, many: u64, batched: u64, lookup: u64, unpack: u64, gather: u64 }
+
+priv fn load_projections(api: Api, module: u64) -> Projections needs { Driver, std.Unsafe } fails { Error } {
+    Projections {
+        prefill: function(api, module, c"prefill")?,
+        serial: function(api, module, c"serial_tiles")?,
+        single: function(api, module, c"project")?,
+        many: function(api, module, c"project_many")?,
+        batched: function(api, module, c"batched_rows")?,
+        unpack: function(api, module, c"unpack_rows")?,
+        lookup: function(api, module, c"lookup_rows")?,
+        gather: function(api, module, c"gather_rows")?,
+    }
+}
+
+priv fn affine_group(kind: u64) -> bool { kind == 12 || kind == 13 }
+
+/// A preceding projection on this same input can leave its Q8 groups
+/// resident. MMQ needs a half-precision sum only for the affine K types.
+priv fn project(api: Api, m: Resident, w: RawMatrix, x: u64, y: u64, rows: u64, k: u64, batch: u64, previous: u64 = 0)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if m.fast.quant != 0 && k % 32 == 0 {
+        let kernel = m.fast.mmq[w.kind]
+        if kernel != 0 {
+            let ready = m.fast.mmq[previous] != 0
+            if batch <= 8 {
+                if !ready { enqueue(api, m.fast.one, [x, m.fast.groups, k * batch], k * batch)? }
+                enqueue(api, m.fast.mv[w.kind], [w.ptr, m.fast.groups, y, rows, k, batch], rows * batch * 32)?
+                return
+            }
+            if !ready || affine_group(previous) != affine_group(w.kind) {
+                let affine: u64 = if affine_group(w.kind) { 1 } else { 0 }
+                enqueue(api, m.fast.quant, [x, m.fast.groups, k, batch, affine], batch * k / 4)?
+            }
+            let blocks = ((rows + 63) / 64) * ((batch + 63) / 64)
+            enqueue(api, kernel, [w.ptr, m.fast.groups, y, rows, k, batch], blocks * 128)?
+            return
+        }
+    }
+    if m.fast.dense != 0 && w.kind <= 1 && batch % 64 == 0 && rows % 128 == 0 &&
+        k % 32 == 0 && w.ptr % 16 == 0 && x % 16 == 0 && y % 8 == 0 {
+        enqueue(api, m.fast.dense, [w.ptr, x, y, rows, k, w.kind], rows * batch / 64)?
+        return
+    }
+    if m.fast.gemm != 0 && batch > 1 && k % 16 == 0 {
+        let warps = ((rows + 15) / 16) * ((batch + 7) / 8)
+        enqueue(api, m.fast.gemm, [w.ptr, x, y, rows, k, batch, w.kind], warps * 32)?
+        return
+    }
+    launch_projection(api, m.functions.projections, w, x, y, rows, k, batch)?
+}
+
+priv fn launch_projection(api: Api, p: Projections, w: RawMatrix, x: u64, y: u64, rows: u64, k: u64, batch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if rows % 128 == 0 && batch % 64 == 0 && k % 32 == 0 {
+        if (w.kind == 8 || w.kind == 12) && x % 16 == 0 {
+            enqueue(api, p.serial, [w.ptr, x, y, rows, k, batch, w.kind, k, rows], rows * batch / 64)?
+            return
+        }
+        enqueue(api, p.prefill, [w.ptr, x, y, rows, k, batch, w.kind], rows * batch / 64)?
+        return
+    }
+    if batch > 1 {
+        // One weight row serves up to eight vectors. The zero bank stride
+        // selects a dense product, including tails and unaligned widths.
+        let tiles = (batch + 7) / 8
+        enqueue(api, p.batched, [w.ptr, x, y, 0, rows, k, batch, w.kind, k, rows, 1, 1, tiles, 1, 0], rows * tiles * 32)?
+        return
+    }
+    enqueue(api, p.single, [w.ptr, x, y, rows, k, batch, w.kind], rows * 32)?
+}
+
+priv fn advance(api: Api, m: Resident, s: Scratch, pos: u64, batch: u64, token: u64, ids: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let c = m.config
+    let f: view Functions = m.functions
+    let e = c.embed
+    let head = e / c.heads
+    let kv = head * c.kv_heads
+    let eps = c.norm_eps.to_bits().to_u64()
+    let scale = (1.0f32 / head.to_f32().sqrt()).to_bits().to_u64()
+    let angles = s.angles + pos * head * 4
+    let seen = pos + batch
+    let emb = m.weights.embedding
+    enqueue(api, f.embedding, [emb.ptr, s.x, ids, token, e, batch, emb.kind], batch * e)?
+    for l in 0..c.layers {
+        let w = m.weights.blocks.get_view(l) ?? fail Error { message: "layer index" }
+        let flash = m.fast.flash != 0
+        let stride = kv * (if flash { 2 } else { 4 })
+        let keys = s.keys + l * m.capacity * stride
+        let values = s.values + l * m.capacity * stride
+        let key = if flash { s.temp_k } else { keys + pos * stride }
+        let value = if flash { s.temp_v } else { values + pos * stride }
+        enqueue(api, f.rms, [s.x, w.attn_norm.ptr, s.h, e, eps, w.attn_norm.kind], batch * 128)?
+        if batch == 1 && (m.fast.quant == 0 || (w.q.kind <= 1 && w.k.kind <= 1 && w.v.kind <= 1)) {
+            enqueue(api, f.qkv, [w.q.ptr, w.k.ptr, w.v.ptr, s.h, s.q, key, value, e, kv,
+                                w.q.kind, w.k.kind, w.v.kind], (e + 2 * kv) * 32)?
+        } else {
+            project(api, m, w.q, s.h, s.q, e, e, batch)?
+            project(api, m, w.k, s.h, key, kv, e, batch, w.q.kind)?
+            project(api, m, w.v, s.h, value, kv, e, batch, w.k.kind)?
+        }
+        enqueue(api, f.rotate, [s.q, key, angles, head, e, kv, batch], batch * (e + kv) / 2)?
+        if flash {
+            enqueue(api, m.fast.pack, [key, value, keys + pos * stride, values + pos * stride, batch * kv], batch * kv)?
+            if batch == 1 {
+                enqueue(api, m.fast.step, [s.q, keys, values, s.a, c.heads, c.kv_heads, seen, scale], c.heads * 128)?
+            } else {
+                let warps = c.heads * ((batch + 15) / 16)
+                enqueue(api, m.fast.flash, [s.q, keys, values, s.a, c.heads, c.kv_heads, seen, batch, scale], warps * 32)?
+            }
+        } else {
+            let args: Vec<u64> = [s.q, keys, s.scores, c.heads, head, c.kv_heads, seen, batch, scale]
+            if batch >= 32 && head % 32 == 0 {
+                enqueue(api, f.score_tile, args, c.heads * ((batch + 31) / 32) * ((seen + 31) / 32) * 128)?
+            } else {
+                enqueue(api, f.scores, args, batch * c.heads * seen * 32)?
+            }
+            if seen >= 64 {
+                enqueue(api, f.softmax_warp, [s.scores, c.heads, seen, batch], batch * c.heads * 32)?
+            } else {
+                enqueue(api, f.softmax, [s.scores, c.heads, seen, batch], batch * c.heads)?
+            }
+            enqueue(api, f.attend, [s.scores, values, s.a, c.heads, head, c.kv_heads, seen, batch], batch * e)?
+        }
+        residual(api, m, w.o, s.a, e, batch)?
+        enqueue(api, f.rms, [s.x, w.ffn_norm.ptr, s.h, e, eps, w.ffn_norm.kind], batch * 128)?
+        if batch == 1 && (m.fast.quant == 0 || (w.gate.kind <= 1 && w.up.kind <= 1)) {
+            enqueue(api, f.gate_up, [w.gate.ptr, w.up.ptr, s.h, s.g, s.u, c.ff, e,
+                                     w.gate.kind, w.up.kind], 2 * c.ff * 32)?
+        } else {
+            project(api, m, w.gate, s.h, s.g, c.ff, e, batch)?
+            project(api, m, w.up, s.h, s.u, c.ff, e, batch, w.gate.kind)?
+        }
+        enqueue(api, f.combine, [s.g, s.u, batch * c.ff, 2], batch * c.ff)?
+        residual(api, m, w.down, s.g, c.ff, batch)?
+    }
+}
+
+priv fn residual(api: Api, m: Resident, w: RawMatrix, x: u64, k: u64, batch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let e = m.config.embed
+    let s = m.scratch
+    if batch == 1 && (m.fast.quant == 0 || w.kind <= 1) {
+        enqueue(api, m.functions.residual, [w.ptr, x, s.x, e, k, w.kind], e * 32)?
+    } else {
+        project(api, m, w, x, s.h, e, k, batch)?
+        enqueue(api, m.functions.combine, [s.x, s.h, batch * e, 0], batch * e)?
+    }
+}
+
+/// A single input token travels in the launch parameters. Later greedy
+/// steps read their input from the previous argmax on the same stream.
+priv fn predict(api: Api, m: Resident, pos: u64, tokens: [u32], count: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let ids = m.scratch.ids
+    if tokens.len() > 1 {
+        let bytes = tokens.len() * 4
+        let _ = Driver.copy_prompt(m.pinned, tokens, bytes)
+        check_status("upload prompt", Driver.transfer(api.upload, ids, m.pinned, bytes))?
+    }
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < tokens.len() {
+        last = chunk_size(tokens.len() - at, m.fast.flash != 0)
+        advance(api, m, m.scratch, pos + at, last, tokens[at].to_u64(), ids + at * 4)?
+        at += last
+    }
+    head(api, m, last)?
+    for i in 0..count {
+        let out = ids + 4 * i
+        if i > 0 {
+            advance(api, m, m.scratch, pos + tokens.len() + i - 1, 1, std.u32.MAX.to_u64(), out - 4)?
+            head(api, m, 1)?
+        }
+        enqueue(api, m.functions.argmax, [m.scratch.logits, m.config.vocab, out], 128)?
+    }
+    // The synchronous read waits for the stream, including the last launch.
+    let src = if count == 0 { m.scratch.logits } else { ids }
+    let n = if count == 0 { m.config.vocab } else { count }
+    check_status("cuMemcpyDtoH", Driver.transfer(api.download, m.pinned, src, n * 4))?
+}
+
+priv fn head(api: Api, m: Resident, batch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let c = m.config
+    let eps = c.norm_eps.to_bits().to_u64()
+    let last = m.scratch.x + (batch - 1) * c.embed * 4
+    let norm = m.weights.norm
+    enqueue(api, m.functions.rms, [last, norm.ptr, m.scratch.h, c.embed, eps, norm.kind], 128)?
+    project(api, m, m.weights.output, m.scratch.h, m.scratch.logits, c.vocab, c.embed, 1)?
+}
+
+priv fn run_tokens(mut d: Device, tokens: [u32], count: u64) needs { Driver, std.Unsafe } fails { Error } {
+    d.pos = run_at(d.api, d.owner.context, d.model, d.pos, tokens, count)?
+}
+
+priv fn run_at(api: Api, context: u64, model: Resident, pos: u64, tokens: [u32], count: u64) -> u64
+    needs { Driver, std.Unsafe } fails { Error } {
+    let extra = if count > 0 { count - 1 } else { 0 }
+    let left = model.capacity - pos
+    if tokens.len() == 0 || tokens.len() > left || extra > left - tokens.len() {
+        fail Error { message: "empty input or KV cache full" }
+    }
+    for t in tokens {
+        if t.to_u64() >= model.config.vocab { fail Error { message: "invalid token $t" } }
+    }
+    check_status("cuCtxPushCurrent", Driver.push_context(api.push, context))?
+    let outcome = try predict(api, model, pos, tokens, count)
+    let popped: u64 = 0
+    check_status("cuCtxPopCurrent", Driver.pop_context(api.pop, mut popped))?
+    match move outcome {
+        .Ok(_) => pos + tokens.len() + extra,
+        .Err(e) => fail e,
+    }
+}
+
+/// Append the input and return the final logit vector.
+pub fn Device.eval(mut d: Device, tokens: [u32]) -> Vec<f32> needs { Driver, std.Unsafe } fails { Error } {
+    run_tokens(mut d, tokens, 0)?
+    let out: Vec<f32> = Vec.filled(d.model.config.vocab, 0.0)
+    let _ = Driver.copy_logits(mut out, d.model.pinned, d.model.config.vocab * 4)
+    out
+}
+
+/// Return exactly count greedy predictions without stopping on special IDs.
+/// The last prediction has not entered the cache. Pass it to the next call.
+/// The host receives the complete ID vector in one transfer.
+pub fn Device.greedy(mut d: Device, tokens: [u32], count: u64) -> Vec<u32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    if count == 0 { fail Error { message: "zero greedy predictions" } }
+    run_tokens(mut d, tokens, count)?
+    let out: Vec<u32> = Vec.filled(count, 0)
+    let _ = Driver.copy_ids(mut out, d.model.pinned, count * 4)
+    out
+}

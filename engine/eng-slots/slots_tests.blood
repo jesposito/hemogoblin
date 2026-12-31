@@ -1,0 +1,193 @@
+namespace slots
+
+priv struct Fake {
+    history: Vec<u32>,
+    truncatable: bool,
+}
+
+impl State for Fake {
+    fn len(state: Fake) -> u64 { state.history.len() }
+    fn snapshot(state: Fake) -> Fake {
+        Fake { history: state.history.clone(), truncatable: state.truncatable }
+    }
+    fn truncate(mut state: Fake, len: u64) -> bool {
+        if !state.truncatable || len > state.history.len() { return false }
+        state.history.truncate(len)
+        true
+    }
+}
+
+priv fn config() -> Config {
+    Config { min_similarity: 0.0, checkpoint_interval: 0, max_checkpoints: 0 }
+}
+
+priv fn manager(count: u64, truncatable: bool, c: Config) -> Manager<Fake> fails { Error } {
+    let states: Vec<Fake> = []
+    for _ in 0..count { states.push(Fake { history: [], truncatable }) }
+    Manager.new(move states, c)?
+}
+
+priv fn saved(tokens: [u32], truncatable: bool) -> Saved<Fake> {
+    Saved { tokens: tokens.to_vec(), state: Fake { history: tokens.to_vec(), truncatable }, checkpoints: [] }
+}
+
+priv fn install(move manager: Manager<Fake>, slot: u64, tokens: [u32], truncatable: bool) -> Manager<Fake> fails { Error } {
+    manager.install(slot, saved(tokens, truncatable))?
+    manager
+}
+
+priv fn feed(move manager: Manager<Fake>, slot: u64, tokens: [u32]) -> Manager<Fake> fails { Error } {
+    let _: () = manager.with_state(slot, { state =>
+        for token in tokens { state.history.push(token) }
+    })?
+    manager.advance(slot, tokens)?
+    manager
+}
+
+test "common prefix stops at the first divergence or shorter input" {
+    assert common_prefix([1, 2, 3], [1, 2, 9]) == 2
+    assert common_prefix([1, 2], [1, 2, 9]) == 2
+    assert common_prefix([1], [2]) == 0
+    assert common_prefix([], [1]) == 0
+}
+
+test "longest prefix wins and equal prefixes use the least recently used slot" {
+    let m = manager(3, true, config())?
+    m = install(move m, 0, [1, 2, 3, 4], true)?
+    m = install(move m, 1, [1, 2, 9], true)?
+    m = install(move m, 2, [8], true)?
+    let d = m.prepare([1, 2, 3, 7])?
+    assert d.slot == 0 && d.common == 3 && d.keep == 3 && d.evaluate == 1 && !d.evicted
+    let tied = manager(2, true, config())?
+    tied = install(move tied, 0, [1, 2, 3], true)?
+    tied = install(move tied, 1, [1, 2, 9], true)?
+    let d = tied.prepare([1, 2, 7])?
+    assert d.slot == 0 && d.keep == 2 && d.evaluate == 1
+}
+
+test "similarity is strict and a failed match evicts the LRU history" {
+    let c = config()
+    c.min_similarity = 0.5
+    let m = manager(2, true, c)?
+    m = install(move m, 0, [1, 2, 3, 4], true)?
+    m = install(move m, 1, [8, 9], true)?
+    let d = m.prepare([1, 2, 7, 8])?
+    assert d.slot == 0 && d.keep == 0 && d.evaluate == 4 && d.evicted && d.restored
+    assert m.tokens(0)?.is_empty()
+    let c = config()
+    c.min_similarity = 0.49
+    let m = manager(1, true, c)?
+    m = install(move m, 0, [1, 2, 3, 4], true)?
+    let d = m.prepare([1, 2, 7, 8])?
+    assert d.keep == 2 && d.evaluate == 2 && !d.evicted
+}
+
+test "an empty slot is preferred before evicting an occupied one" {
+    let m = manager(2, true, config())?
+    m = install(move m, 1, [8, 9], true)?
+    let d = m.prepare([1, 2])?
+    assert d.slot == 0 && d.keep == 0 && !d.evicted && !d.restored
+}
+
+test "direct truncation keeps the exact prefix and invalidates later checkpoints" {
+    let c = config()
+    c.checkpoint_interval = 2
+    c.max_checkpoints = 4
+    let m = manager(1, true, c)?
+    m = feed(move m, 0, [1, 2])?
+    m = feed(move m, 0, [3, 4])?
+    m = feed(move m, 0, [5, 6])?
+    assert m.checkpoint_positions(0)? == [2, 4, 6]
+    let d = m.prepare([1, 2, 3, 9])?
+    assert d.common == 3 && d.keep == 3 && d.evaluate == 1 && !d.restored
+    assert m.state(0)?.len() == 3
+    assert m.tokens(0)? == [1, 2, 3]
+    assert m.checkpoint_positions(0)? == [2]
+}
+
+test "non-truncatable state restores the nearest preceding checkpoint" {
+    let c = config()
+    c.checkpoint_interval = 2
+    c.max_checkpoints = 4
+    let m = manager(1, false, c)?
+    m = feed(move m, 0, [1, 2])?
+    m = feed(move m, 0, [3, 4])?
+    m = feed(move m, 0, [5, 6])?
+    let d = m.prepare([1, 2, 3, 9])?
+    assert d.common == 3 && d.keep == 2 && d.evaluate == 2 && d.restored
+    assert m.state(0)?.history == [1, 2]
+    assert m.tokens(0)? == [1, 2]
+    assert m.checkpoint_positions(0)? == [2]
+}
+
+test "checkpoint capacity evicts oldest and no match resets recurrent state" {
+    let c = config()
+    c.checkpoint_interval = 2
+    c.max_checkpoints = 2
+    let m = manager(1, false, c)?
+    m = feed(move m, 0, [1, 2])?
+    m = feed(move m, 0, [3, 4])?
+    m = feed(move m, 0, [5, 6])?
+    m = feed(move m, 0, [7, 8])?
+    assert m.checkpoint_positions(0)? == [6, 8]
+    let d = m.prepare([1, 2, 3, 4, 5, 6, 7, 9])?
+    assert d.keep == 6 && d.restored
+    let d = m.prepare([9])?
+    assert d.keep == 0 && d.evaluate == 1 && d.evicted && d.restored
+    assert m.state(0)?.history.is_empty()
+}
+
+test "periodic checkpoints use actual positions across chunk boundaries" {
+    let c = config()
+    c.checkpoint_interval = 3
+    c.max_checkpoints = 4
+    let m = manager(1, false, c)?
+    m = feed(move m, 0, [1, 2])?
+    assert m.checkpoint_positions(0)?.is_empty()
+    m = feed(move m, 0, [3, 4])?
+    m = feed(move m, 0, [5, 6, 7, 8, 9])?
+    assert m.checkpoint_positions(0)? == [4, 9]
+}
+
+priv struct Memory {
+    values: Map<str, Saved<Fake>>,
+}
+
+impl Store<Fake> for Memory {
+    fn save(mut store: Memory, path: str, value: Saved<Fake>) fails { std.sys.IoError } {
+        store.values.insert(path.clone(), value.clone())
+    }
+    fn restore(store: Memory, path: str) -> Option<Saved<Fake>> fails { std.sys.IoError } {
+        store.values.lookup(path)
+    }
+}
+
+test "save and restore round-trip tokens, state and checkpoints through the Store interface" {
+    let c = config()
+    c.checkpoint_interval = 2
+    c.max_checkpoints = 2
+    let m = manager(1, false, c)?
+    m = feed(move m, 0, [1, 2, 3, 4])?
+    let store = Memory { values: Map.new() }
+    m.save(0, mut store, "slot.zero")?
+    let d = m.prepare([9])?
+    assert d.keep == 0
+    m.restore(0, store, "slot.zero")?
+    assert m.tokens(0)? == [1, 2, 3, 4]
+    assert m.state(0)?.history == [1, 2, 3, 4]
+    assert m.checkpoint_positions(0)? == [4]
+    m.restore(0, store, "missing")?
+    assert m.tokens(0)? == [1, 2, 3, 4]
+}
+
+test "invalid configs, empty prompts, bad slots and inconsistent states fail" {
+    let c = config()
+    assert (try Manager.new<Fake>([], c)) is .Err(_)
+    let m = manager(1, true, c)?
+    assert (try m.prepare([])) is .Err(_)
+    assert (try m.state(1)) is .Err(_)
+    let bad = Saved {
+        tokens: [1u32, 2u32].to_vec(), state: Fake { history: [1u32].to_vec(), truncatable: true }, checkpoints: Vec.new<Checkpoint<Fake>>(),
+    }
+    assert (try m.install(0, bad)) is .Err(_)
+}

@@ -1,0 +1,11 @@
+namespace engine_cli
+
+test "the command line maps onto generation options" {
+    let c = cli.parse<Cli>(["m.gguf", "--ids", "1,2", "--max-tokens", "5", "--temperature", "0.5", "--top-k", "40", "--seed", "9", "--threads", "2"])?
+    assert c.model == "m.gguf" && c.ids == Option<str>.Some("1,2") && c.prompt is .None && c.threads == 2
+    let o = c.options([3])
+    assert o.max_tokens == 5 && o.seed == 9 && o.stop == [3]
+    assert o.sampling.temperature == 0.5 && o.sampling.top_k == 40 && o.sampling.top_p == 1.0 && o.sampling.repeat_penalty == 1.0
+    // Greedy by default.
+    assert cli.parse<Cli>(["m.gguf", "--prompt", "hi"])?.options([]).sampling.temperature == 0.0
+}

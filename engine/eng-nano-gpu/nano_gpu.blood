@@ -1,0 +1,446 @@
+/// The Nano target on the card, composed from the GPU leaves: every step runs on the device.
+/// Only the embedding rows and the experts that are not in a pool slot come from the host.
+namespace nano_gpu
+
+priv fn fault(message: str) -> eng_gpu.Error { eng_gpu.Error { message: message.clone() } }
+priv fn word(x: u64) -> eng_gpu.Arg { .Value { bits: x } }
+priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
+
+priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let p = s.alloc_f32(values.len())?
+    s.upload(p.offset(), values)?
+    p
+}
+
+priv fn resident(mut s: eng_gpu.Session, m: quant.Matrix) -> eng_gpu.Matrix needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    eng_gpu.matrix(mut s, m.bytes(), m.kind().to_u64(), m.outputs(), m.inputs())?
+}
+
+/// How one branch reads the streams and writes back: three read weights, the norm's gains on
+/// the device, three write weights and each stream's retention.
+priv struct Conn {
+    read: Vec<f32>,
+    norm: eng_gpu.DevicePtr<f32>,
+    write: Vec<f32>,
+    keep: Vec<f32>,
+}
+
+priv fn conn(mut s: eng_gpu.Session, c: nano.Connection) -> Conn needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if c.read.len() != 3 || c.write.len() != 3 || c.mix.len() != 9 { fail fault("a Nano branch reads and writes three streams") }
+    Conn { read: c.read.clone(), norm: floats(mut s, c.norm)?, write: c.write.clone(), keep: [c.mix[0], c.mix[4], c.mix[8]] }
+}
+
+priv enum Branch {
+    None,
+    Dense { conn: Conn, up: eng_gpu.Matrix, down: eng_gpu.Matrix },
+    /// `read` and `norm` are the shortcut input's, taken before the mixer writes; `pool` counts
+    /// the expert blocks before this one.
+    Experts { conn: Conn, read: Vec<f32>, norm: eng_gpu.DevicePtr<f32>, moe: nanomoe_gpu.Moe, pool: u64 },
+}
+
+/// One expert block's bank encodings.
+@derive(Copy)
+priv struct Bank { up: u64, down: u64 }
+
+priv struct Block {
+    attn: Conn,
+    /// The recurrent mixer's weights, or sparse attention's: a block has one of the two.
+    gdp: Option<nano_delta_gpu.Layer>,
+    sparse: Option<nanoattn_gpu.Weights>,
+    ffn: Branch,
+}
+
+/// The model's device side. The embedding and the expert banks stay with the bound
+/// `nano.Model`, which must outlive this.
+pub struct Model {
+    pub embed: u64,
+    pub vocab: u64,
+    pub layers: u64,
+    /// Most tokens one call takes.
+    pub capacity: u64,
+    /// Set at upload. On, every product but the routers, the attention's K, V and indexer rows
+    /// and types without such a kernel uses the driver's int8-activation product: faster, not
+    /// exact. Off, attention sums K and V in the reference's order.
+    pub fast: bool,
+    priv eps: f32,
+    priv blocks: Vec<Block>,
+    priv head: Vec<f32>,
+    priv norm: eng_gpu.DevicePtr<f32>,
+    priv output: eng_gpu.Matrix,
+    priv read_norm: eng_gpu.Kernel,
+    priv write_streams: eng_gpu.Kernel,
+    priv activate: eng_gpu.Kernel,
+    priv attention: Option<nanoattn_gpu.Work>,
+    priv experts: Option<nanomoe_gpu.Work>,
+    /// One expert bank's kinds, for the pools; the model's expert blocks share them.
+    priv bank: Vec<Bank>,
+    priv history: u64,
+    /// Three streams of `embed` floats a token.
+    pub x: eng_gpu.DevicePtr<f32>,
+    priv mixed: eng_gpu.DevicePtr<f32>,
+    priv input: eng_gpu.DevicePtr<f32>,
+    priv shortcut: eng_gpu.DevicePtr<f32>,
+    priv out: eng_gpu.DevicePtr<f32>,
+    priv hidden: eng_gpu.DevicePtr<f32>,
+    /// A row of `vocab` logits a token, after `logits`.
+    pub scores: eng_gpu.DevicePtr<f32>,
+    priv ids: eng_gpu.DevicePtr<u32>,
+}
+
+/// An upper bound on the arena bytes the whole non-expert model takes on the card, from the
+/// header alone (a header-only `m` will do): every resident tensor but the embedding, which
+/// stays on the host, and the working buffers for `capacity` tokens a call. The expert banks'
+/// hot set and each sequence's mixer state come on top, sized by their own packages.
+pub fn required(m: nano.Model, capacity: u64) -> u64 {
+    let weights = m.header.resident_bytes - m.header.embedding_bytes + 256 * m.header.bound
+    weights + capacity * 4 * (7 * m.embed + std.num.max(m.layout.dense, 1) + m.vocab + 1)
+}
+
+/// An upper bound on what `upload` and one `State` add to `required`: the recurrent cache, the
+/// attention and expert work areas, `history` cells a sparse block, `slots` experts an expert
+/// block. Needs a bound `m`.
+pub fn state_bytes(m: nano.Model, capacity: u64, history: u64, slots: u64, fast: bool = false) -> u64 fails { eng_gpu.Error } {
+    let l = m.layout
+    let attn = nanoattn_gpu.Shape {
+        embed: m.embed, heads: l.heads, head_size: l.head_size, index_heads: l.index_heads, index_size: l.index_size,
+        top_k: l.top_k, ln_eps: l.ln_eps, tokens: capacity, cells: history, ordered: !fast, fast,
+    }
+    let total: u64 = if l.sparse_slots > 0 { nanoattn_gpu.work_bytes(attn) + l.sparse_slots * nanoattn_gpu.cache_bytes(attn, history) } else { 0 }
+    let work: u64 = 0
+    for b in m.blocks {
+        if b.ffn is .Experts { w, .. } {
+            let count = w.router.outputs()
+            let shape = nanomoe_gpu.Shape {
+                d: m.embed, experts: count, used: m.route.used, latent: w.latent_down.outputs(), ff: w.up.outputs() / count,
+                shared_ff: w.shared_up.outputs(), tokens: capacity, fast,
+            }
+            work = nanomoe_gpu.work_bytes(shape)
+            let held = std.num.min(std.num.max(slots, shape.used), count)
+            total += nanomoe_gpu.pool_bytes(shape, held, w.up.kind().to_u64(), w.down.kind().to_u64())?
+        }
+    }
+    total + work + nano_delta_gpu.cache_bytes(l.shape, std.num.max(l.gdp_slots, 1), 1, capacity)?
+}
+
+/// Copies every non-expert weight of the bound model into the arena, in its stored encoding,
+/// and makes working room for `capacity` tokens a call and `history` tokens a sequence.
+pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64, fast: bool = false) -> Model needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if capacity == 0 || history < capacity || m.head.len() != 3 { fail fault("Nano upload needs a target model, a capacity and a history at least as long") }
+    let d = m.embed
+    let l = m.layout
+    let blocks: Vec<Block> = []
+    let bank: Vec<Bank> = []
+    let widest: u64 = 1
+    let attention: Option<nanoattn_gpu.Work> = .None
+    let experts: Option<nanomoe_gpu.Work> = .None
+    for b in m.blocks {
+        let ffn: Branch = match b.ffn {
+            .None => .None,
+            .Dense { conn: c, w } => {
+                widest = std.num.max(widest, w.up.outputs())
+                .Dense { conn: conn(mut s, c)?, up: resident(mut s, w.up)?, down: resident(mut s, w.down)? }
+            },
+            .Experts { conn: c, w } => {
+                let count = w.router.outputs()
+                let shape = nanomoe_gpu.Shape {
+                    d, experts: count, used: m.route.used, latent: w.latent_down.outputs(), ff: w.up.outputs() / count,
+                    shared_ff: w.shared_up.outputs(), tokens: capacity, fast,
+                }
+                if experts is .Some(have) {
+                    let h = have.shape
+                    if h.experts != shape.experts || h.latent != shape.latent || h.ff != shape.ff || h.shared_ff != shape.shared_ff {
+                        fail fault("Nano expert blocks of different shapes")
+                    }
+                } else {
+                    experts = .Some(nanomoe_gpu.Work.new(mut s, shape)?)
+                }
+                bank.push(Bank { up: w.up.kind().to_u64(), down: w.down.kind().to_u64() })
+                .Experts {
+                    conn: conn(mut s, c)?, read: w.read.clone(), norm: floats(mut s, w.norm)?, pool: bank.len() - 1,
+                    moe: nanomoe_gpu.Moe {
+                        router: resident(mut s, w.router)?, bias: floats(mut s, w.bias)?, latent_down: resident(mut s, w.latent_down)?,
+                        latent_up: resident(mut s, w.latent_up)?, routed_norm: floats(mut s, w.routed_norm)?,
+                        shared_up: resident(mut s, w.shared_up)?, shared_down: resident(mut s, w.shared_down)?,
+                    },
+                }
+            },
+        }
+        let gdp: Option<nano_delta_gpu.Layer> = .None
+        let sparse: Option<nanoattn_gpu.Weights> = .None
+        match b.mixer {
+            .Gdp { w, .. } => gdp = .Some(nano_delta_gpu.upload(mut s, w)?),
+            .Sparse { w, .. } => {
+                if attention.is_none() {
+                    attention = .Some(nanoattn_gpu.Work.new(mut s, nanoattn_gpu.Shape {
+                        embed: d, heads: l.heads, head_size: l.head_size, index_heads: l.index_heads, index_size: l.index_size,
+                        top_k: l.top_k, ln_eps: l.ln_eps, tokens: capacity, cells: history, ordered: !fast, fast,
+                    })?)
+                }
+                sparse = .Some(nanoattn_gpu.Weights {
+                    q: resident(mut s, w.q)?, k: resident(mut s, w.k)?, v: resident(mut s, w.v)?, output: resident(mut s, w.output)?,
+                    index_q: resident(mut s, w.index_q)?, index_k: resident(mut s, w.index_k)?, index_proj: resident(mut s, w.index_proj)?,
+                    index_q_norm: floats(mut s, w.q_norm)?, index_q_bias: floats(mut s, w.q_bias)?,
+                    index_k_norm: floats(mut s, w.k_norm)?, index_k_bias: floats(mut s, w.k_bias)?,
+                })
+            },
+        }
+        blocks.push(Block { attn: conn(mut s, b.attn)?, gdp, sparse, ffn: move ffn })
+    }
+    let module = s.load_module(nano_ptx())?
+    Model {
+        fast,
+        embed: d, vocab: m.vocab, layers: m.layers, capacity, eps: m.route.eps, blocks: move blocks,
+        head: m.head.clone(), norm: floats(mut s, m.norm)?, output: resident(mut s, m.output)?,
+        read_norm: s.lookup(module, c"read_norm")?, write_streams: s.lookup(module, c"write_streams")?,
+        activate: s.lookup(module, c"activate")?, attention, experts, bank: move bank, history,
+        x: s.alloc_f32(capacity * 3 * d)?, mixed: s.alloc_f32(capacity * d)?, input: s.alloc_f32(capacity * d)?,
+        shortcut: s.alloc_f32(capacity * d)?, out: s.alloc_f32(capacity * d)?, hidden: s.alloc_f32(capacity * widest)?,
+        scores: s.alloc_f32(capacity * m.vocab)?, ids: s.alloc_u32(capacity)?,
+    }
+}
+
+/// One sequence on the device: the recurrent mixers' history, each sparse block's cells, and
+/// each expert block's pool of resident experts.
+/// ponytail: the pools sit here, so a second sequence would hold its own; share them when
+/// more than one sequence is served.
+pub struct State {
+    priv pos: u64,
+    priv delta: nano_delta_gpu.Cache,
+    priv cells: Vec<nanoattn_gpu.Cache>,
+    priv pools: Vec<eng_gpu.ExpertPool>,
+    /// The expert ids of the last expert feed-forward run, `used` a token, best first.
+    pub experts: Vec<u32>,
+    /// Records each expert block's routed ids when switched on; off by default.
+    pub routes: routing.Recorder,
+    /// Above zero, every expert block also notes each token's this many best router scores in
+    /// `scores`, a line a token: the block, then `id score` pairs, best first. Two downloads a
+    /// block, so for a trace run only.
+    pub score_top: u64,
+    pub scores: Vec<str>,
+}
+
+/// `slots` is how many experts each expert block keeps resident, at least the number a token
+/// uses and at most all of them; an expert outside the pool is copied from the host on use.
+pub fn State.new(mut s: eng_gpu.Session, g: Model, m: nano.Model, slots: u64) -> State needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let l = m.layout
+    let cells: Vec<nanoattn_gpu.Cache> = []
+    if g.attention is .Some(work) {
+        for _ in 0..l.sparse_slots { cells.push(nanoattn_gpu.Cache.new(mut s, work.shape, g.history)?) }
+    }
+    let pools: Vec<eng_gpu.ExpertPool> = []
+    if g.experts is .Some(work) {
+        let held = std.num.min(std.num.max(slots, work.shape.used), work.shape.experts)
+        for b in g.bank { pools.push(nanomoe_gpu.pool(mut s, work.shape, held, b.up, b.down)?) }
+    }
+    State {
+        pos: 0, delta: nano_delta_gpu.Cache.new(mut s, l.shape, m.route.eps, std.num.max(l.gdp_slots, 1), 1, g.capacity)?,
+        cells: move cells, pools: move pools, experts: [], routes: routing.Recorder.off(), score_top: 0, scores: [],
+    }
+}
+
+/// Sparse block `slot`'s cells, for reading what was stored.
+pub fn State.cells(st: State, slot: u64) -> nanoattn_gpu.Cache { st.cells[slot] }
+
+/// The cells token `t` of the last sparse attention call attended.
+pub fn Model.selected(g: Model, mut s: eng_gpu.Session, t: u64) -> Vec<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let .Some(work) = g.attention else { fail fault("model uploaded without sparse attention") }
+    nanoattn_gpu.selected(mut s, work, t)?
+}
+
+/// Tokens consumed so far.
+pub fn State.len(st: State) -> u64 { st.pos }
+
+/// Loads experts `ids` of block `i` into its pool ahead of use, from the bound model's banks.
+/// Fails for a block without experts.
+pub fn Model.prewarm(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, ids: [u32])
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let .Experts { pool, .. } = g.blocks[i].ffn else { fail fault("block has no experts") }
+    let .Experts { w, .. } = m.blocks[i].ffn else { fail fault("device and host blocks disagree") }
+    st.pools[pool].prewarm(mut s, ids, w.up.bytes(), w.down.bytes())?
+}
+
+/// Forgets the sequence. The expert pools keep what they hold.
+pub fn State.reset(mut st: State) fails { eng_gpu.Error } {
+    st.delta.reset_sequence(0)?
+    for i in 0..st.cells.len() { st.cells[i].reset() }
+    st.pos = 0
+}
+
+/// The matrix types of `m` that `fast` leaves on the exact product because the driver has no
+/// int8 kernel for them at one token, as "name:type" words. The routers, the attention's K, V
+/// and indexer rows are exact by design and not listed.
+pub fn exact_kinds(m: nano.Model) -> str {
+    let seen: Vec<str> = []
+    let out = ""
+    let all: Vec<(str, quant.Matrix)> = [("head", m.output)]
+    for b in m.blocks {
+        match b.ffn {
+            .None => {},
+            .Dense { w, .. } => { all.push(("dense.up", w.up)); all.push(("dense.down", w.down)) },
+            .Experts { w, .. } => {
+                all.push(("moe.latent_down", w.latent_down)); all.push(("moe.latent_up", w.latent_up)); all.push(("moe.up", w.up))
+                all.push(("moe.down", w.down)); all.push(("moe.shared_up", w.shared_up)); all.push(("moe.shared_down", w.shared_down))
+            },
+        }
+        match b.mixer {
+            .Gdp { w, .. } => {
+                all.push(("gdp.q", w.q)); all.push(("gdp.k", w.k)); all.push(("gdp.v", w.v)); all.push(("gdp.gate", w.gate))
+                all.push(("gdp.alpha", w.alpha)); all.push(("gdp.beta", w.beta)); all.push(("gdp.output", w.output))
+            },
+            .Sparse { w, .. } => { all.push(("attn.q", w.q)); all.push(("attn.output", w.output)) },
+        }
+    }
+    for (name, w) in all {
+        let word = "$name:${w.kind()}"
+        if !eng_gpu.supports_fast_rows(w.kind().to_u64(), w.inputs(), 1) && !seen.contains(word) {
+            out = if out.is_empty() { word.clone() } else { "$out $word" }
+            seen.push(word)
+        }
+    }
+    out
+}
+
+/// A product of this model: exact, or with int8 activations when `g.fast` is on and the driver
+/// has that kernel for the type and the input fits its scratch.
+priv fn Model.rows(g: Model, mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if g.fast && eng_gpu.supports_fast_rows(m.kind, m.k, tokens) { return s.fast_rows(m, x, y, tokens)? }
+    s.project_matrix(m, x, y, tokens)?
+}
+
+/// Puts each token's embedding row in all three streams of `g.x`.
+/// ponytail: the embedding stays on the host, so its rows cross once a call.
+pub fn Model.start(g: Model, mut s: eng_gpu.Session, m: nano.Model, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let d = g.embed
+    if tokens.len() == 0 || tokens.len() > g.capacity { fail fault("token count outside the model's capacity") }
+    let rows: Vec<f32> = Vec.filled(tokens.len() * 3 * d, 0.0f32)
+    for t in 0..tokens.len() {
+        let at = t * 3 * d
+        m.embedding.row(tokens[t].to_u64(), mut rows[at..at + d]) catch { _ => fail fault("token outside the vocabulary") }
+        for i in 0..d {
+            rows[at + d + i] = rows[at + i]
+            rows[at + 2 * d + i] = rows[at + i]
+        }
+    }
+    s.upload(g.x.offset(), rows)?
+}
+
+/// `to` = the normed read of the streams with weights `read`, for `n` tokens; `g.mixed` keeps
+/// the read before the norm.
+pub fn Model.read(g: Model, mut s: eng_gpu.Session, read: [f32], norm: eng_gpu.DevicePtr<f32>, to: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let args: Vec<eng_gpu.Arg> = [g.x.arg(), g.mixed.arg(), to.arg(), norm.arg(), real(read[0]), real(read[1]), real(read[2]),
+        word(g.embed), word(n), real(g.eps)]
+    s.dispatch(g.read_norm, args, n * 128)?
+}
+
+/// Adds `g.out` into the streams by `c`'s write weights and retention.
+pub fn Model.write(g: Model, mut s: eng_gpu.Session, c: Conn, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let args: Vec<eng_gpu.Arg> = [g.x.arg(), g.out.arg(), real(c.keep[0]), real(c.keep[1]), real(c.keep[2]),
+        real(c.write[0]), real(c.write[1]), real(c.write[2]), word(g.embed), word(n)]
+    s.dispatch(g.write_streams, args, n * g.embed)?
+}
+
+/// Block `i`'s mixer for `n` tokens: read, mix, write. The shortcut input of an expert
+/// feed-forward is taken first, before the write.
+pub fn Model.mix(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let b = g.blocks[i]
+    if b.ffn is .Experts { read, norm, .. } { g.read(mut s, read, norm, g.shortcut, n)? }
+    g.read(mut s, b.attn.read, b.attn.norm, g.input, n)?
+    match m.blocks[i].mixer {
+        .Gdp { slot, .. } => {
+            let .Some(layer) = b.gdp else { fail fault("device and host blocks disagree") }
+            st.delta.eval(mut s, slot, 0, layer, g.input, g.out, n, g.fast)?
+        },
+        .Sparse { slot, .. } => {
+            let .Some(w) = b.sparse else { fail fault("device and host blocks disagree") }
+            let .Some(work) = g.attention else { fail fault("model uploaded without sparse attention") }
+            nanoattn_gpu.eval(mut s, work, w, mut st.cells[slot], g.input, g.out, n)?
+        },
+    }
+    g.write(mut s, b.attn, n)?
+}
+
+/// Block `i`'s feed-forward for `n` tokens, if it has one. Experts a token is routed to and
+/// that no pool slot holds are copied from the host's banks first.
+pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    match g.blocks[i].ffn {
+        .None => (),
+        .Dense { conn: c, up, down } => {
+            g.read(mut s, c.read, c.norm, g.input, n)?
+            g.rows(mut s, up, g.input, g.hidden, n)?
+            s.dispatch(g.activate, [g.hidden.arg(), word(n * up.rows)], n * up.rows)?
+            g.rows(mut s, down, g.hidden, g.out, n)?
+            g.write(mut s, c, n)?
+        },
+        .Experts { conn: c, moe, pool, .. } => {
+            g.read(mut s, c.read, c.norm, g.input, n)?
+            let .Experts { w, .. } = m.blocks[i].ffn else { fail fault("device and host blocks disagree") }
+            let .Some(work) = g.experts else { fail fault("model uploaded without experts") }
+            st.experts = nanomoe_gpu.moe(mut s, work, moe, mut st.pools[pool], nanomoe_gpu.Config { scale: m.route.scale, eps: m.route.eps },
+                w.up.bytes(), w.down.bytes(), g.shortcut, g.input, g.out, n)?
+            let used = st.experts.len() / n
+            for t in 0..n { st.routes.note(i, st.experts[t * used..(t + 1) * used]) }
+            if st.score_top > 0 {
+                let (ids, scores) = nanomoe_gpu.top_scores(mut s, work, moe, n, st.score_top)?
+                for t in 0..n {
+                    let line = "$i"
+                    for r in 0..st.score_top {
+                        let at = t * st.score_top + r
+                        if r < used && ids[at] != st.experts[t * used + r] { fail fault("the best router scores are not the chosen experts") }
+                        line = "$line ${ids[at]} ${scores[at]}"
+                    }
+                    st.scores.push(line)
+                }
+            }
+            g.write(mut s, c, n)?
+        },
+    }
+}
+
+/// Feeds `tokens` through every block, leaving the finished streams in `g.x`.
+priv fn Model.run(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32])
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    if st.pos > m.context || n > m.context - st.pos || n > g.history - st.pos { fail fault("past the model's context or the state's history") }
+    g.start(mut s, m, tokens)?
+    for i in 0..g.layers {
+        g.mix(mut s, m, mut st, i, n)?
+        g.feed(mut s, m, mut st, i, n)?
+    }
+    st.pos += n
+}
+
+/// The head over the `n` tokens in `g.x`: logits of the last `count` go to `g.scores`.
+pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if count == 0 || count > n || n > g.capacity { fail fault("logit rows outside the batch") }
+    g.read(mut s, g.head, g.norm, g.input, n)?
+    g.rows(mut s, g.output, g.input.slice((n - count) * g.embed, count * g.embed)?, g.scores, count)?
+}
+
+/// Appends `tokens` and returns the last one's logits.
+pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> Vec<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    g.run(mut s, m, mut st, tokens)?
+    g.logits(mut s, tokens.len(), 1)?
+    s.download(g.scores.offset(), g.vocab)?
+}
+
+/// Appends `tokens` and returns a row of logits for each.
+pub fn Model.prefill(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> Vec<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    g.run(mut s, m, mut st, tokens)?
+    g.logits(mut s, tokens.len(), tokens.len())?
+    s.download(g.scores.offset(), tokens.len() * g.vocab)?
+}
+
+/// `eval` with the likeliest next token chosen on the device: one `u32` comes back.
+pub fn Model.greedy(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> u32
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    g.run(mut s, m, mut st, tokens)?
+    g.logits(mut s, tokens.len(), 1)?
+    s.core(c"argmax", [g.scores.arg(), word(g.vocab), g.ids.arg()], 128)?
+    s.download_u32(g.ids.offset(), 1)?[0]
+}

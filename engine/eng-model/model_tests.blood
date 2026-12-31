@@ -1,0 +1,120 @@
+namespace eng_model
+
+priv fn check_decoder(m: Model, family: Family) needs { std.tasks.Tasks } fails { Error } {
+    assert m.family() == family && m.context > 0 && m.vocab > 0
+    let planned = m.device_bytes(std.num.min(m.context, 128)) ?? 0
+    assert planned > 0
+    let prompt = m.text.chat([eng_tokens.Message { role: "user", content: "A" }])?
+    assert prompt.len() > 1 && prompt.len() < m.context
+    let s = m.new_state()?
+    let logits = m.eval(mut s, [12, 34])?
+    assert logits.len() == m.vocab && s.len() == 2
+    let next = forward.greedy(logits)
+    let saved = s.snapshot()
+    let step = m.eval(mut s, [next])?
+    assert saved.len() == 2 && s.len() == 3
+    assert step == m.eval(mut saved, [next])?
+    let cold = m.new_state()?
+    assert forward.greedy(step) == forward.greedy(m.eval(mut cold, [12, 34, next])?)
+    assert !s.truncate(4) && s.len() == 3
+    assert s.truncate(2) == (family == .Llama)
+    let before = s.len()
+    assert (try m.eval(mut s, [])).is_err()
+    assert (try m.eval(mut s, [m.vocab.to_u32()])).is_err() && s.len() == before
+}
+
+priv fn fixture(path: str, family: Family) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError } {
+    let name = if std.sys.Fs.exists("workspace.blood")? { path.clone() } else { "../$path" }
+    let files = Vec.new_linear<Files>()
+    defer { files.drain_with { move f => f.close() } }
+    files.push_linear(open([name])?)
+    let passed: bool = with_models(files.view_linear(), 2) { m => (try check_decoder(m[0], family)).is_ok() }?
+    assert passed
+}
+
+/// True, with the test marked skipped, when a model fixture is absent. `models/` is not in the
+/// repository.
+priv fn no_models() -> bool needs { std.sys.Fs, std.test.Asserts } {
+    let root = if std.sys.Fs.exists("workspace.blood") ?? false { "models" } else { "../models" }
+    for name in ["SmolLM2-135M-Instruct-Q8_0.gguf", "ref-qwen4/tiny.gguf", "ref-qwen4/loop.gguf", "ref-qwen35/tiny.gguf", "ref-nano/chat.gguf", "ref-nano/tiny.gguf"] {
+        if !(std.sys.Fs.exists("$root/$name") ?? false) {
+            std.test.skip("models/$name is absent")
+            return true
+        }
+    }
+    false
+}
+
+test "prefill, step and snapshot agree on all CPU decoders" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        fixture("models/ref-qwen4/tiny.gguf", .Qwen4)?
+        fixture("models/ref-qwen35/tiny.gguf", .Qwen35)?
+        fixture("models/ref-nano/chat.gguf", .Nano)?
+        fixture("models/SmolLM2-135M-Instruct-Q8_0.gguf", .Llama)?
+    }
+}
+
+test "refuse empty and malformed shard sets" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let empty: Result<Files, Error> = try open([])
+        match move empty {
+            .Ok(f) => { f.close(); assert false },
+            .Err(_) => (),
+        }
+        let path = if std.sys.Fs.exists("workspace.blood")? { "models/ref-qwen4/tiny.gguf" } else { "../models/ref-qwen4/tiny.gguf" }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open([path.clone(), path])?)
+        let bound: Result<bool, Error> = try with_models(files.view_linear(), 1) { _m => true }
+        assert bound.is_err()
+    }
+}
+
+test "Qwen4 with two passes uses the loop and Nano without a tokenizer is refused" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/ref-qwen4/tiny.gguf", "$root/ref-qwen4/loop.gguf"], 2)?)
+        files.push_linear(open(["$root/ref-qwen4/tiny.gguf"])?)
+        let passed = with_models(files.view_linear(), 1) { models =>
+            try {
+                check_decoder(models[0], .Qwen4)?
+                let s = models[0].new_state()?
+                let plain = models[1].new_state()?
+                models[0].eval(mut s, [12, 34])? != models[1].eval(mut plain, [12, 34])?
+            } catch { Error { .. } => false }
+        }?
+        assert passed
+        let missing = Vec.new_linear<Files>()
+        defer { missing.drain_with { move f => f.close() } }
+        missing.push_linear(open(["$root/ref-nano/tiny.gguf"])?)
+        let reason = with_models(missing.view_linear(), 1) { _m => "" } catch { Error { message } => message }
+        assert reason.contains("tokenizer")
+    }
+}
+
+test "chat keeps one leading BOS and preserves repeated ordinary tokens" {
+    assert single_bos([128000, 128000, 128006], .Some(128000)) == [128000, 128006]
+    assert single_bos([128000], .Some(128000)) == [128000]
+    assert single_bos([8, 8], .Some(128000)) == [8, 8]
+    assert single_bos([8, 8], .None) == [8, 8]
+}
+
+test "Phi-3 switches from short to long RoPE after the original serving context" {
+    provide { std.sys.SystemFs } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "engine" } else { "../engine" }
+        let file = open(["$root/testdata/phi3_long.gguf"])?
+        defer file.close()
+        let short = bind_forward(file.parts.view_linear()[0], 128, false)?
+        let long = bind_forward(file.parts.view_linear()[0], 129, false)?
+        let factors = Vec.filled(4, 0.0f32)
+        let _ = short.rope(mut factors)
+        assert factors[3] == 2.8f32
+        let _ = long.rope(mut factors)
+        assert factors[3] == 60.0f32
+    }
+}

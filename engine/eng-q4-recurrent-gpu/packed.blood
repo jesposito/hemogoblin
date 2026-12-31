@@ -1,0 +1,69 @@
+/// Host views of already-bound projections. Merge neighbouring rows with the
+/// same GGML encoding, preserving the byte order and avoiding decoded copies.
+namespace recurrent_gpu
+
+@derive(Copy)
+pub struct Packed {
+    pub bytes: [u8],
+    pub kind: u64,
+    pub rows: u64,
+    pub k: u64,
+}
+
+pub fn pack(mut s: eng_gpu.Session, pieces: [Packed]) -> Vec<eng_gpu.Matrix>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let projections: Vec<eng_gpu.Matrix> = []
+    let start: u64 = 0
+    while start < pieces.len() {
+        let first = pieces[start]
+        let stride = eng_gpu.row_bytes(first.kind, first.k)?
+        let end = start
+        let rows: u64 = 0
+        while end < pieces.len() && pieces[end].kind == first.kind && pieces[end].k == first.k {
+            let piece = pieces[end]
+            if piece.rows == 0 || piece.rows > std.u32.MAX.to_u64()/piece.k - rows ||
+                piece.bytes.len() != piece.rows * stride {
+                fail eng_gpu.Error { message: "invalid packed recurrent projection" }
+            }
+            rows += piece.rows
+            end += 1
+        }
+        let data = s.alloc_bytes(rows * stride)?
+        let at = data.offset()
+        for j in start..end {
+            s.upload_bytes(at, pieces[j].bytes)?
+            at += pieces[j].bytes.len()
+        }
+        projections.push(eng_gpu.Matrix { data, kind: first.kind, rows, k: first.k })
+        start = end
+    }
+    projections
+}
+
+/// Upload split projections from bound matrix views without scanning a GGUF.
+pub fn upload_split(mut s: eng_gpu.Session, c: recurrent.Config, w: recurrent.Weights<Packed>) -> Layer
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let d = dimensions(c)?
+    let .Separate { qkv, z, beta, alpha } = w.inputs else { fail eng_gpu.Error { message: "expected split inputs" } }
+    let g = w.kernel
+    if c.family != .Qwen35 || qkv.rows != d.channels || z.rows != d.inner ||
+        beta.rows != c.value_heads || alpha.rows != c.value_heads ||
+        qkv.k != c.embed || z.k != c.embed || beta.k != c.embed || alpha.k != c.embed ||
+        g.conv.len() != 4*d.channels || g.a.len() != c.value_heads || g.dt.len() != c.value_heads ||
+        g.norm.len() != c.head_size || w.out.k != d.inner || w.out.rows != c.embed {
+        fail eng_gpu.Error { message: "invalid split projection shape" }
+    }
+    let inputs: Vec<Projection> = []
+    for p in pack(mut s, [qkv,z,beta,alpha])? {
+        inputs.push(Projection { data: p.data, kind: p.kind, rows: p.rows })
+    }
+    let params = s.alloc_bytes(4*(g.conv.len()+2*c.value_heads+c.head_size))?
+    let at = params.offset()
+    s.upload(at, g.conv)?
+    at += 4*g.conv.len()
+    s.upload(at, g.a)?
+    s.upload(at+4*c.value_heads, g.dt)?
+    s.upload(at+8*c.value_heads, g.norm)?
+    let o = eng_gpu.matrix(mut s, w.out.bytes, w.out.kind, c.embed, d.inner)?
+    Layer { config: c, inputs, params, output: Projection { data: o.data, kind: o.kind, rows: o.rows } }
+}

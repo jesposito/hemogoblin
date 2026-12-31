@@ -1,0 +1,214 @@
+/// Benchmark packed resident weight ranges, including loop weights. This is
+/// independent of inference. Model mappings only supply headers and samples.
+namespace gpu_switch
+
+priv struct Plan { path: str, spans: Vec<load.Span>, end: u64, bytes: u64 }
+priv const SLOT: u64 = 16 * 1024 * 1024
+
+priv fn plan(path: str, model: weights.Model, base: u64, nano: bool, all: bool = false) -> Plan fails { eng_gpu.Error } {
+    let ranges: Vec<load.Span> = []
+    for t in model.tensors() {
+        if !all && (t.name == "token_embd.weight" || t.name == "per_layer_token_embd.weight") { continue }
+        if nano && (t.name.ends_with(".ffn_up_exps.weight") || t.name.ends_with(".ffn_down_exps.weight")) { continue }
+        if !all && !nano && t.name.starts_with("blk.40.") { continue }
+        ranges.push(load.Span { file_offset: t.offset, len: t.byte_len, dst_offset: 0 })
+    }
+    ranges.sort_by(|a, b| a.file_offset.cmp(b.file_offset))
+    let spans: Vec<load.Span> = []
+    let cursor = base
+    let bytes: u64 = 0
+    for r in ranges {
+        let at = (cursor + 15) / 16 * 16
+        if r.len == 0 || r.len > 25000000000 || at > 25000000000 - r.len {
+            fail eng_gpu.Error { message: "bad packed range" }
+        }
+        cursor = at + r.len
+        bytes += r.len
+        if spans.len() > 0 {
+            let i = spans.len() - 1
+            if spans[i].file_offset + spans[i].len == r.file_offset && spans[i].dst_offset + spans[i].len == at {
+                spans[i].len += r.len
+                continue
+            }
+        }
+        spans.push(load.Span { file_offset: r.file_offset, dst_offset: at, len: r.len })
+    }
+    if spans.len() == 0 { fail eng_gpu.Error { message: "empty model" } }
+    Plan { path: path.clone(), spans: move spans, bytes, end: (cursor + 15) / 16 * 16 }
+}
+
+priv fn verify(mut s: eng_gpu.Session, p: Plan, model: weights.Model)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    for r in p.spans {
+        let n = std.num.min(r.len, 64)
+        for pos in [0u64, (r.len - n) / 2, r.len - n] {
+            let off = r.file_offset + pos
+            if s.download_bytes(r.dst_offset + pos, n)? != model.bytes()[off..off+n].to_vec() {
+                fail eng_gpu.Error { message: "readback mismatch at $off" }
+            }
+        }
+    }
+}
+
+priv fn report(label: str, bytes: u64, start: u64) needs { std.sys.Stdio } {
+    let elapsed = std.perf.now_ns() - start
+    std.sys.Stdio.eprintln("$label $bytes bytes ${elapsed / 1000} us ${bytes.to_f64() / elapsed.to_f64()} GB/s")
+}
+
+priv fn replace(mut s: eng_gpu.Session, key: u64, size: u64)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio } fails { eng_gpu.Error } {
+    for k in 1..3 {
+        if s.contains(k) {
+            let start = std.perf.now_ns()
+            s.drop_model(k)?
+            std.sys.Stdio.eprintln("unload $k ${(std.perf.now_ns() - start) / 1000} us")
+        }
+    }
+    let _ = s.reserve(key, size)?
+}
+
+priv fn run(mut s: eng_gpu.Session, coder: Plan, addon: Plan, voice: Plan, a: weights.Model, b: weights.Model, c: weights.Model, real: bool)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio, load.Disk, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let size = addon.end + voice.end
+    if s.capacity() < size { fail eng_gpu.Error { message: "both resident regions require $size bytes" } }
+    let margin = s.capacity() - size
+    std.sys.Stdio.eprintln("resident weights $size arena ${s.capacity()} spare $margin bytes")
+    let slots: u64 = if real { 8 } else { 2 }
+    s.prepare_staging(slots, SLOT)?
+    let ptrs: Vec<u64> = []
+    for i in 0..slots { ptrs.push(s.staging_address(i)?) }
+    for pass in 0..3 {
+        let label = if pass == 0 { "direct" } else if pass == 1 { "buffered-fill" } else { "buffered-repeat" }
+        replace(mut s, 1, addon.end)?
+        let start = std.perf.now_ns()
+        send_file(mut s, coder, ptrs, pass == 0)?
+        send_file(mut s, addon, ptrs, pass == 0)?
+        report("$label Qwen4 + loop", coder.bytes + addon.bytes, start)
+        verify(mut s, coder, a)?
+        verify(mut s, addon, b)?
+        if pass == 2 {
+            let _ = s.reserve(2, voice.end)?
+        } else {
+            replace(mut s, 2, voice.end)?
+        }
+        start = std.perf.now_ns()
+        send_file(mut s, voice, ptrs, pass == 0)?
+        report("$label Nano", voice.bytes, start)
+        verify(mut s, voice, c)?
+    }
+    let start = std.perf.now_ns()
+    for _i in 0..500 { s.activate(1)?; s.activate(2)? }
+    std.sys.Stdio.eprintln("1000 resident activations ${(std.perf.now_ns() - start) / 1000} us")
+    s.activate(1)?
+    verify(mut s, coder, a)?
+    verify(mut s, addon, b)?
+    s.activate(2)?
+    verify(mut s, voice, c)?
+    std.sys.Stdio.eprintln("both resident, first/middle/last bytes of every span checked")
+}
+
+priv fn measure(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Buffer, load.Disk, std.Unsafe, eng_gpu.Driver }
+    fails { std.sys.IoError, weights.Error, eng_gpu.Error } {
+    if args[0] == "warm" || args[0] == "dry-warm" { warm(args)?; return }
+    if args[0].ends_with("files") { generic(args)?; return }
+    let a = weights.open(args[1])?
+    defer { a.close() ?? () }
+    let b = weights.open(args[2])?
+    defer { b.close() ?? () }
+    let c = weights.open(args[3])?
+    defer { c.close() ?? () }
+    let coder = plan(args[1], a, 0, false)?
+    let addon = plan(args[2], b, coder.end, false)?
+    let voice = plan(args[3], c, 0, true)?
+    let needed = addon.end + voice.end
+    let real = args[0] == "real"
+    std.sys.Stdio.eprintln("Qwen4 ${coder.bytes} loop ${addon.bytes} Nano ${voice.bytes} bytes. Minimum arena $needed")
+    if args[0] == "plan" { return }
+    if real && (voice.bytes != 2841025084 || coder.bytes < 17000000000 || needed > 22500000000) {
+        fail eng_gpu.Error { message: "unexpected model geometry" }
+    }
+    if !real && needed > 67108864 { fail eng_gpu.Error { message: "tiny budget exceeded" } }
+    if args[0] == "dry" {
+        dry(coder, a.bytes())?
+        dry(addon, b.bytes())?
+        dry(voice, c.bytes())?
+        std.sys.Stdio.eprintln("All direct and buffered pieces match the mapped bytes")
+        return
+    }
+    let budget = if real { needed + 1320000000 } else { needed }
+    let s = eng_gpu.new_session(budget, .Index { index: 0 }, true)?
+    let result = try run(mut s, coder, addon, voice, a, b, c, real)
+    s.close()?
+    if result is .Err(e) { fail e }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, weights.Error } {
+    let args = std.os.args()
+    let files = args.len() >= 3 && (args[0] == "files" || args[0] == "dry-files" || args[0] == "plan-files")
+    let prewarm = (args.len() == 3 || args.len() == 4) && (args[0] == "warm" || args[0] == "dry-warm")
+    if !files && !prewarm && (args.len() != 4 || (args[0] != "plan" && args[0] != "dry" && args[0] != "real" && args[0] != "tiny")) { return 2 }
+    if args[0] != "dry-warm" && args[0] != "plan-files" && args[0] != "dry-files" && args[0] != "plan" && args[0] != "dry" && (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { return 2 }
+    if args[0] == "real" && (std.os.env("HEMO_SWITCH_WINDOW") ?? "") != "open" { return 2 }
+    provide { std.Unsafe, eng_gpu.Driver, Buffer, load.Disk, std.tasks.PoolTasks } {
+        measure(args) catch {
+            eng_gpu.Error { message } => { std.sys.Stdio.eprintln(message); return 1 },
+            _ => ?,
+        }
+    }
+    0
+}
+
+/// Ordinary GGUF files use the full tensor list, including embedding rows.
+/// No architecture metadata or model-specific tensor names are required.
+priv fn generic(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Buffer, load.Disk, std.Unsafe, eng_gpu.Driver }
+    fails { std.sys.IoError, weights.Error, eng_gpu.Error } {
+    let plans: Vec<Plan> = []
+    let size: u64 = 0
+    for i in 1..args.len() {
+        let f = weights.open(args[i])?
+        defer { f.close() ?? () }
+        let p = plan(args[i], f, 0, false, true)?
+        std.sys.Stdio.eprintln("model $i ${p.path} ${p.bytes} packed bytes")
+        if p.end > 2147483648 - size { fail eng_gpu.Error { message: "combined arenas exceed 2 GiB" } }
+        size += p.end
+        if args[0] == "dry-files" { dry(p, f.bytes())? }
+        plans.push(move p)
+    }
+    std.sys.Stdio.eprintln("resident weights $size bytes across ${plans.len()} files")
+    if args[0] == "dry-files" || args[0] == "plan-files" { return }
+    let s = eng_gpu.new_session(size)?
+    defer { s.close() ?? () }
+    s.prepare_staging(8, SLOT)?
+    let ptrs: Vec<u64> = []
+    for i in 0..8 { ptrs.push(s.staging_address(i)?) }
+    let previous: u64 = 0
+    for pass in 0..3 {
+        let label = if pass == 0 { "direct" } else if pass == 1 { "buffered-fill" } else { "buffered-repeat" }
+        for i in 0..plans.len() {
+            if previous != 0 {
+                let at = std.perf.now_ns()
+                s.drop_model(previous)?
+                std.sys.Stdio.eprintln("unload $previous ${(std.perf.now_ns() - at) / 1000} us")
+            }
+            let key = i + 1
+            let _ = s.reserve(key, plans[i].end)?
+            let start = std.perf.now_ns()
+            send_file(mut s, plans[i], ptrs, pass == 0)?
+            report("$label ${plans[i].path}", plans[i].bytes, start)
+            previous = if pass == 2 { 0 } else { key }
+            let f = weights.open(plans[i].path)?
+            defer { f.close() ?? () }
+            verify(mut s, plans[i], f)?
+        }
+    }
+    let start = std.perf.now_ns()
+    for i in 0..1000 { s.activate(i % plans.len() + 1)? }
+    std.sys.Stdio.eprintln("1000 resident activations ${(std.perf.now_ns() - start) / 1000} us")
+    for i in 0..plans.len() {
+        s.activate(i + 1)?
+        let f = weights.open(plans[i].path)?
+        defer { f.close() ?? () }
+        verify(mut s, plans[i], f)?
+    }
+    std.sys.Stdio.eprintln("all resident, first/middle/last bytes of every span checked")
+}

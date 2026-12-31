@@ -1,0 +1,9 @@
+namespace nextn
+
+impl slots.State for State {
+    fn len(state: State) -> u64 { state.cache.len(0, 0) ?? 0 }
+    fn snapshot(state: State) -> State { state.clone() }
+    fn truncate(mut state: State, len: u64) -> bool {
+        (try state.cache.truncate(0, 0, len)).is_ok()
+    }
+}

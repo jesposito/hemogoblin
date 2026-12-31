@@ -1,0 +1,68 @@
+namespace eng_gpu
+
+priv fn nop_source() -> std.ffi.CStr {
+    std.ffi.cstr_static("""
+.version 7.1
+.target sm_50
+.address_size 64
+.visible .entry noop(.param .u64 a, .param .u64 b, .param .u64 c, .param .u64 d,
+                     .param .u64 e, .param .u64 f, .param .u64 g, .param .u64 h) { ret; }
+""")
+}
+
+priv fn launch_interval(mut s: Session, module: Module, kernel: Kernel, mode: u64, count: u64)
+    -> f64 needs { std.Unsafe, Driver } fails { Error } {
+    let args = Vec.filled(8, Arg.Value { bits: 1 })
+    let values = Vec.filled(8, 1u64)
+    let raw = Driver.host_alloc(64)
+    if raw == 0 { fail Error { message: "cannot prepare launch timing" } }
+    defer { Driver.host_free(raw) }
+    let host = std.ffi.MutPtr.from_raw<u64>(raw)
+    let params: Vec<u64> = []
+    for i in 0..8 { host.write_at(i, 1); params.push(host.add(i).raw()) }
+    s.sync()?
+    let start = std.perf.now_ns()
+    if mode < 2 {
+        enter(s)?
+        let result = try {
+            for _i in 0..count {
+                if mode == 0 {
+                    check_status("raw launch", Driver.launch(s.api.launch, kernel.handle, 1, 1, 1, 128, 1, 1, 0, 0, params, 0))?
+                } else { enqueue(s.api, kernel.handle, values, 128)? }
+            }
+        }
+        leave(s, move result)?
+    } else {
+        for _i in 0..count {
+            if mode == 3 { s.launch(module, c"noop", args, 128)? }
+            else if mode == 5 { s.sync()? }
+            else {
+                s.dispatch(kernel, args, 128)?
+                if mode == 4 { s.sync()? }
+            }
+        }
+    }
+    s.sync()?
+    (std.perf.now_ns() - start).to_f64() / (count * 1000).to_f64()
+}
+
+test "gpu empty launch overhead" {
+    assert nop_source().to_str()?.contains("noop")
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let module = s.load_module(nop_source())?
+        let kernel = s.lookup(module, c"noop")?
+        assert kernel.widths.len() == 8
+        let names = ["raw", "enqueue", "dispatch", "lookup+dispatch", "dispatch+sync", "sync"]
+        for mode in 0..6 {
+            let _ = launch_interval(mut s, module, kernel, mode, 128)?
+            for _trial in 0..5 {
+                let us = launch_interval(mut s, module, kernel, mode, 4096)?
+                std.sys.Stdio.eprintln("empty launch ${names[mode]} $us us/op")
+                assert us > 0.0
+            }
+        }
+    }
+}

@@ -1,0 +1,47 @@
+namespace nano_delta_gpu
+
+priv fn measure_gdp(mut s: eng_gpu.Session, root: str)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, eng_gpu.Error, weights.Error, arch.Error, nano.Error } {
+    let file = weights.open("$root/tiny.gguf")?
+    defer { file.close() ?? () }
+    let desc = arch.describe(file.metadata()?, file.tensors())?
+    let source = nano.File { bytes: file.bytes() }
+    let m = nano.bind(desc, source)?
+    let .Gdp { slot, w } = m.blocks[0].mixer else { assert false; return }
+    let layer = upload(mut s, w)?
+    let e = layer.output.rows
+    let cache = Cache.new(mut s, m.layout.shape, m.route.eps, 1, 1, 1)?
+    let x = s.alloc_f32(e)?
+    let y = s.alloc_f32(e)?
+    let input = floats("$root/taps/blk.0.x_mix.f32")?
+    s.upload(x.offset(), input.view_of()[0..e])?
+    let before = s.stats().launches
+    cache.eval(mut s, slot, 0, layer, x, y, 1)?
+    assert s.stats().launches == before+3
+    let expected = floats("$root/taps/blk.0.u_mix.f32")?
+    assert diff(s.download(y.offset(), e)?, expected.view_of()[0..e]) <= 0.0001
+    for _ in 0..7 {
+        cache.reset(slot, 0)?
+        s.sync()?
+        let start = std.perf.now_ns()
+        for _ in 0..128 { cache.eval(mut s, slot, 0, layer, x, y, 1)? }
+        s.sync()?
+        let ms = (std.perf.now_ns()-start).to_f64() / 128000000.0
+        std.sys.Stdio.eprintln("GDP block 3 launches $ms ms")
+    }
+}
+
+test "time the combined GDP projections on the full-width fixture" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") != "1" {
+            std.test.skip("Set HEMO_GPU_BENCH=1 with an exclusive GPU slot")
+            return
+        }
+        let root = std.sys.Env.var("NANO_GEOM") ?? "../models/ref-nano/geom"
+        let s = eng_gpu.new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        measure_gdp(mut s, root)?
+        footprint()?
+    }
+}

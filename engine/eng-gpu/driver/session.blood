@@ -1,0 +1,462 @@
+/// One CUDA context, one device arena, the resident projection kernels and
+/// any number of caller-supplied PTX modules. Calls share the default stream.
+namespace eng_gpu
+
+pub linear struct Session {
+    priv lib: u64,
+    priv api: Api,
+    priv owner: Resources,
+    priv id: u64,
+    priv info: u64,
+    priv adapter: i32,
+    priv total: u64,
+    priv base: u64,
+    priv pool: Pool = Pool {},
+    priv batch: Transfers = Transfers {},
+    priv counts: Stats = Stats {},
+    priv profiling: bool = false,
+    priv epoch: u64 = 0,
+    priv fast_module: u64 = 0,
+    priv mv_quant: u64 = 0,
+    priv mv_kernels: Vec<u64> = [],
+    priv custom: Vec<Custom> = [],
+    priv projections: Projections,
+    priv bytes: u64,
+    priv cursor: u64,
+}
+
+@derive(Copy)
+pub struct Module { priv owner: u64, priv index: u64 }
+
+priv struct Custom { text: str, index: u64 }
+
+priv struct Setup { dev: i32, id: u64, bytes: u64, projections: Projections }
+
+priv fn open_session(api: Api, get_id: u64, mut r: Resources, request: u64, adapter: Adapter, fit: bool, headroom: u64) -> Setup
+    needs { Driver, std.Unsafe } fails { Error } {
+    let dev = select_device(api, adapter)?
+    let ctx: u64 = 0
+    check_status("cuCtxCreate", Driver.create(api.create, mut ctx, 0, dev))?
+    r.context = ctx
+    let id: u64 = 0
+    check_status("cuCtxGetId", Driver.context_id(get_id, ctx, mut id))?
+    let core: u64 = 0
+    check_status("cuModuleLoadData", Driver.load(api.load, mut core, block_ptx()))?
+    r.module = core
+    let projections = load_projections(api, core)?
+    let bytes = size_arena(api, request, fit, headroom)?
+    r.a = allocate(api, (bytes + 3) / 4)?
+    let popped: u64 = 0
+    check_status("cuCtxPopCurrent", Driver.pop_context(api.pop, mut popped))?
+    Setup { dev, id, bytes, projections }
+}
+
+/// Create an arena with the standard projections and no custom modules.
+pub fn new_session(bytes: u64, adapter: Adapter = .Index { index: 0 }, fit: bool = false, headroom: u64 = DEFAULT_HEADROOM) -> Session needs { Driver, std.Unsafe } fails { Error } {
+    if bytes == 0 { fail Error { message: "invalid session arena size" } }
+    let lib = Driver.open(c"libcuda.so.1", RTLD_NOW)
+    if lib == 0 { fail Error { message: "could not open libcuda.so.1" } }
+    errdefer { let _ = Driver.close(lib) }
+    let api = resolve(lib)?
+    let get_id = required(lib, c"cuCtxGetId")?
+    let info = required(lib, c"cuFuncGetParamInfo")?
+    let owner = Resources {}
+    let setup = open_session(api, get_id, mut owner, bytes, adapter, fit, headroom) catch {
+        Error { message } => {
+            let faults = cleanup(move owner, api.free, api.unload, api.destroy)
+            fail Error { message: "$message$faults" }
+        },
+    }
+    let base = owner.a
+    Session { lib, api, owner: move owner, id: setup.id, info, adapter: setup.dev, total: setup.bytes,
+              base, projections: setup.projections, bytes: setup.bytes, cursor: 0 }
+}
+
+pub fn session(ptx: std.ffi.CStr, bytes: u64, adapter: Adapter = .Index { index: 0 }, fit: bool = false, headroom: u64 = DEFAULT_HEADROOM) -> Session needs { Driver, std.Unsafe } fails { Error } {
+    let s = new_session(bytes, adapter, fit, headroom)?
+    let _ = s.load_module(ptx) catch {
+        Error { message } => {
+            s.close()?
+            fail Error { message }
+        },
+    }
+    move s
+}
+
+pub fn Session.close(move s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    let Session { lib, api, owner, .. } = move s
+    defer { let _ = Driver.close(lib) }
+    release_owner(api, move owner)?
+}
+
+pub fn Session.capacity(s: Session) -> u64 { s.total }
+pub fn Session.used(s: Session) -> u64 { s.cursor }
+
+priv fn enter(s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    if s.batch.base != 0 { fail Error { message: "finish the pending model upload before computing" } }
+    enter_upload(s)?
+}
+
+priv fn enter_upload(s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    check_status("cuCtxPushCurrent", Driver.push_context(s.api.push, s.owner.context))?
+}
+
+priv fn leave<T>(s: Session, move result: Result<T, Error>) -> T needs { Driver, std.Unsafe } fails { Error } {
+    let popped: u64 = 0
+    check_status("cuCtxPopCurrent", Driver.pop_context(s.api.pop, mut popped))?
+    match move result {
+        .Ok(value) => value,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Session.sync(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    enter(s)?
+    leave(s, try check_status("cuCtxSynchronize", Driver.sync(s.api.sync)))?
+    s.counts.syncs += 1
+}
+
+/// PTX is trusted executable code. The session owns the resulting module.
+pub fn Session.load_module(mut s: Session, ptx: std.ffi.CStr) -> Module needs { Driver, std.Unsafe } fails { Error } {
+    let text = ptx.to_str() ?? fail Error { message: "invalid PTX text" }
+    for saved in s.custom {
+        if saved.text == text { return Module { owner: s.id, index: saved.index } }
+    }
+    let index = s.owner.modules.len()
+    let handle: u64 = 0
+    enter_upload(s)?
+    let status = Driver.load(s.api.load, mut handle, ptx)
+    if status == 0 {
+        s.owner.modules.push(handle)
+        s.custom.push(Custom { text: text.clone(), index })
+    }
+    leave(s, try check_status("cuModuleLoadData", status))?
+    Module { owner: s.id, index }
+}
+
+pub fn Session.initial(s: Session) -> Module fails { Error } {
+    if s.custom.len() == 0 { fail Error { message: "no PTX module loaded" } }
+    Module { owner: s.id, index: s.custom[0].index }
+}
+
+/// Typed suballocation. Offsets are always bytes. Lengths are elements.
+/// The context ID prevents the use of a handle from an expired session.
+@derive(Copy)
+pub struct DevicePtr<T> {
+    priv owner: u64,
+    priv epoch: u64,
+    priv start: u64,
+    priv count: u64,
+    priv stride: u64,
+}
+
+pub fn DevicePtr.offset<T>(p: DevicePtr<T>) -> u64 { p.start }
+pub fn DevicePtr.len<T>(p: DevicePtr<T>) -> u64 { p.count }
+pub fn DevicePtr.slice<T>(p: DevicePtr<T>, first: u64, n: u64) -> DevicePtr<T> fails { Error } {
+    if first > p.count || n == 0 || n > p.count - first { fail Error { message: "invalid device slice" } }
+    DevicePtr { owner: p.owner, epoch: p.epoch, start: p.start + first * p.stride, count: n, stride: p.stride }
+}
+
+priv fn suballoc<T>(id: u64, bytes: u64, mut cursor: u64, count: u64, stride: u64, epoch: u64 = 0) -> DevicePtr<T> fails { Error } {
+    let start = (cursor + 15) / 16 * 16
+    if count == 0 || start > bytes || count > (bytes - start) / stride {
+        fail Error { message: "session allocation outside arena" }
+    }
+    cursor = start + count * stride
+    DevicePtr { owner: id, epoch, start, count, stride }
+}
+
+pub fn Session.alloc_f32(mut s: Session, n: u64) -> DevicePtr<f32> fails { Error } {
+    suballoc<f32>(s.id, s.bytes, mut s.cursor, n, 4, s.epoch)?
+}
+
+pub fn Session.alloc_u32(mut s: Session, n: u64) -> DevicePtr<u32> fails { Error } {
+    suballoc<u32>(s.id, s.bytes, mut s.cursor, n, 4, s.epoch)?
+}
+
+pub fn Session.alloc_bytes(mut s: Session, n: u64) -> DevicePtr<u8> fails { Error } {
+    suballoc<u8>(s.id, s.bytes, mut s.cursor, n, 1, s.epoch)?
+}
+
+priv fn check_range(bytes: u64, offset: u64, len: u64, align: u64) fails { Error } {
+    if offset > bytes || len == 0 || len > bytes - offset || offset % align != 0 {
+        fail Error { message: "invalid session byte range" }
+    }
+}
+
+priv fn address(s: Session, offset: u64, n: u64, width: u64) -> u64 fails { Error } {
+    if n > s.bytes / width { fail Error { message: "transfer exceeds arena" } }
+    check_range(s.bytes, offset, n * width, width)?
+    s.base + offset
+}
+
+pub fn Session.owns<T>(s: Session, p: DevicePtr<T>) -> bool { s.id == p.owner && s.epoch == p.epoch }
+
+pub fn Session.upload(mut s: Session, offset: u64, values: [f32]) needs { Driver, std.Unsafe } fails { Error } {
+    let dst = address(s, offset, values.len(), 4)?
+    check_destination(s.batch, offset, values.len() * 4)?
+    enter_upload(s)?
+    leave(s, try check_status("upload f32", Driver.upload(s.api.upload, dst, values, values.len() * 4)))?
+    count_upload(mut s)
+}
+
+pub fn Session.upload_bytes(mut s: Session, offset: u64, values: [u8]) needs { Driver, std.Unsafe } fails { Error } {
+    let dst = address(s, offset, values.len(), 1)?
+    if queue_bytes(mut s.batch, offset, values)? { return }
+    enter_upload(s)?
+    let result = try transfer_bytes(mut s, dst, values)
+    leave(s, move result)?
+    count_upload(mut s)
+}
+
+pub fn Session.upload_u32(mut s: Session, offset: u64, values: [u32]) needs { Driver, std.Unsafe } fails { Error } {
+    let dst = address(s, offset, values.len(), 4)?
+    check_destination(s.batch, offset, values.len() * 4)?
+    enter_upload(s)?
+    leave(s, try check_status("upload u32", Driver.upload_words(s.api.upload, dst, values, values.len() * 4)))?
+    count_upload(mut s)
+}
+
+pub fn Session.download(mut s: Session, offset: u64, n: u64) -> Vec<f32> needs { Driver, std.Unsafe } fails { Error } {
+    let src = address(s, offset, n, 4)?
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    enter(s)?
+    leave(s, try check_status("download f32", Driver.download(s.api.download, mut out, src, n * 4)))?
+    count_download(mut s)
+    out
+}
+
+pub fn Session.download_bytes(mut s: Session, offset: u64, n: u64) -> Vec<u8> needs { Driver, std.Unsafe } fails { Error } {
+    let src = address(s, offset, n, 1)?
+    let out: Vec<u8> = Vec.filled(n, 0)
+    enter(s)?
+    leave(s, try check_status("download bytes", Driver.download_bytes(s.api.download, mut out, src, n)))?
+    count_download(mut s)
+    out
+}
+
+pub fn Session.download_u32(mut s: Session, offset: u64, n: u64) -> Vec<u32> needs { Driver, std.Unsafe } fails { Error } {
+    let src = address(s, offset, n, 4)?
+    let out: Vec<u32> = Vec.filled(n, 0)
+    enter(s)?
+    leave(s, try check_status("download u32", Driver.download_words(s.api.download, mut out, src, n * 4)))?
+    count_download(mut s)
+    out
+}
+
+/// For a trusted PTX kernel, scalars carry the low-order bits of a parameter.
+/// Ptr refers to an explicit byte offset. Prefer p.arg() for ownership checks.
+@derive(Copy)
+pub enum Arg {
+    Value { bits: u64 },
+    Ptr { offset: u64 },
+    Bound { owner: u64, epoch: u64, offset: u64 },
+}
+
+pub fn DevicePtr.arg<T>(p: DevicePtr<T>) -> Arg { .Bound { owner: p.owner, epoch: p.epoch, offset: p.start } }
+
+/// A cached function and the size in bytes of each PTX parameter.
+pub struct Kernel {
+    priv owner: u64,
+    priv handle: u64,
+    priv widths: Vec<u64>,
+}
+
+priv fn find_kernel(s: Session, module: Module, name: std.ffi.CStr) -> Kernel
+    needs { Driver, std.Unsafe } fails { Error } {
+    if module.owner != s.id || module.index >= s.owner.modules.len() { fail Error { message: "foreign module" } }
+    inspect_kernel(s, s.owner.modules[module.index], name)?
+}
+
+priv fn inspect_kernel(s: Session, raw: u64, name: std.ffi.CStr) -> Kernel
+    needs { Driver, std.Unsafe } fails { Error } {
+    let handle = function(s.api, raw, name)?
+    let widths: Vec<u64> = []
+    for i in 0..65 {
+        let offset: u64 = 0
+        let size: u64 = 0
+        let code = Driver.param_info(s.info, handle, i, mut offset, mut size)
+        // CUDA_ERROR_INVALID_VALUE marks the first out-of-range parameter.
+        if code == 1 { return Kernel { owner: s.id, handle, widths } }
+        check_status("cuFuncGetParamInfo", code)?
+        if size == 0 || size > 8 { fail Error { message: "kernel parameter exceeds scalar slot" } }
+        widths.push(size)
+    }
+    fail Error { message: "kernel has more than 64 parameters" }
+}
+
+pub fn Session.lookup(mut s: Session, module: Module, name: std.ffi.CStr) -> Kernel
+    needs { Driver, std.Unsafe } fails { Error } {
+    enter_upload(s)?
+    leave(s, try find_kernel(s, module, name))?
+}
+
+priv fn resolve_args(id: u64, base: u64, bytes: u64, kernel: Kernel, args: [Arg], threads: u64, current: u64 = 0)
+    -> Vec<u64> fails { Error } {
+    if kernel.owner != id || args.len() != kernel.widths.len() || threads == 0 || threads > std.u32.MAX.to_u64() {
+        fail Error { message: "foreign kernel, bad argument count or invalid grid" }
+    }
+    let slots: Vec<u64> = []
+    for i in 0..args.len() {
+        let width = kernel.widths[i]
+        match args[i] {
+            .Value { bits } => {
+                if width < 8 && bits >> (width * 8) != 0 { fail Error { message: "scalar argument too wide" } }
+                slots.push(bits)
+            },
+            .Ptr { offset } => {
+                if width != 8 || offset >= bytes { fail Error { message: "invalid device pointer argument" } }
+                slots.push(base + offset)
+            },
+            .Bound { owner, epoch, offset } => {
+                if owner != id || epoch != current || width != 8 || offset >= bytes { fail Error { message: "foreign or invalid device pointer" } }
+                slots.push(base + offset)
+            },
+        }
+    }
+    slots
+}
+
+pub fn Session.dispatch(mut s: Session, kernel: Kernel, args: [Arg], threads: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let slots = resolve_args(s.id, s.base, s.bytes, kernel, args, threads, s.epoch)?
+    enter(s)?
+    leave(s, try enqueue(s.api, kernel.handle, slots, threads))?
+    s.counts.launches += 1
+}
+
+pub fn Session.launch(mut s: Session, module: Module, name: std.ffi.CStr, args: [Arg], threads: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let kernel = s.lookup(module, name)?
+    s.dispatch(kernel, args, threads)?
+}
+
+pub fn Session.enqueue(mut s: Session, name: std.ffi.CStr, args: [Arg], threads: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let module = s.initial()?
+    s.launch(module, name, args, threads)?
+}
+
+/// Size of one complete GGML matrix row in bytes.
+pub fn row_bytes(kind: u64, k: u64) -> u64 fails { Error } {
+    match kind {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 10 | 11 | 12 | 13 | 14 | 16 | 17 | 18 | 20 | 21 | 22 | 23 | 30 => (),
+        _ => fail Error { message: "unsupported matrix type $kind" },
+    }
+    let .Some(layout) = gguf.block_layout(kind.to_u32()) else { fail Error { message: "unknown GGML type" } }
+    if k == 0 || k > std.u32.MAX.to_u64() || k % layout.elements != 0 { fail Error { message: "invalid row width" } }
+    k / layout.elements * layout.bytes
+}
+
+priv fn check_dims(rows: u64, k: u64, batch: u64) fails { Error } {
+    let limit = std.u32.MAX.to_u64()
+    if rows == 0 || k == 0 || batch == 0 || rows > limit / k || batch > limit / k || rows > 134217728 / batch {
+        fail Error { message: "invalid projection dimensions" }
+    }
+}
+
+priv fn overlaps(a: u64, n: u64, b: u64, m: u64) -> bool { a < b + m && b < a + n }
+
+/// Byte-offset interface. Computes Y[batch,rows] = X[batch,k] times W[rows,k] transposed.
+pub fn Session.project(mut s: Session, kind: u64, w: u64, x: u64, y: u64, rows: u64, k: u64, batch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_dims(rows, k, batch)?
+    let weights = row_bytes(kind, k)? * rows
+    let inputs = k * batch * 4
+    let outputs = rows * batch * 4
+    check_range(s.bytes, w, weights, if kind == 0 { 4 } else { 2 })?
+    check_range(s.bytes, x, inputs, 4)?
+    check_range(s.bytes, y, outputs, 4)?
+    if overlaps(w, weights, y, outputs) || overlaps(x, inputs, y, outputs) {
+        fail Error { message: "projection would overwrite input" }
+    }
+    let base = s.base
+    let matrix = RawMatrix { ptr: base + w, kind }
+    enter(s)?
+    leave(s, try launch_projection(s.api, s.projections, matrix, base + x, base + y, rows, k, batch))?
+    s.counts.launches += 1
+}
+
+priv fn fits<T>(s: Session, p: DevicePtr<T>, bytes: u64) -> bool {
+    s.owns(p) && bytes <= p.count * p.stride
+}
+
+/// Select count consecutive rows of a resident weight matrix, starting at first.
+pub fn Session.project_rows<T>(mut s: Session, kind: u64, w: DevicePtr<T>, x: DevicePtr<f32>, y: DevicePtr<f32>,
+    first: u64, count: u64, k: u64, batch: u64) needs { Driver, std.Unsafe } fails { Error } {
+    check_dims(count, k, batch)?
+    let stride = row_bytes(kind, k)?
+    let available = w.count * w.stride / stride
+    if !s.owns(w) || first > available || count > available - first ||
+        !fits(s, x, k * batch * 4) || !fits(s, y, count * batch * 4) {
+        fail Error { message: "foreign or short projection buffer" }
+    }
+    s.project(kind, w.start + first * stride, x.start, y.start, count, k, batch)?
+}
+
+pub fn Session.project_into<T>(mut s: Session, kind: u64, w: DevicePtr<T>, x: DevicePtr<f32>, y: DevicePtr<f32>,
+    rows: u64, k: u64, batch: u64) needs { Driver, std.Unsafe } fails { Error } {
+    s.project_rows(kind, w, x, y, 0, rows, k, batch)?
+}
+
+/// Expand only the requested rows of a resident table.
+pub fn Session.decode_rows<T>(mut s: Session, kind: u64, w: DevicePtr<T>, y: DevicePtr<f32>,
+    first: u64, count: u64, k: u64) needs { Driver, std.Unsafe } fails { Error } {
+    check_dims(count, k, 1)?
+    let stride = row_bytes(kind, k)?
+    let available = w.count * w.stride / stride
+    let n = count * k
+    if !s.owns(w) || first > available || count > available - first || !fits(s, y, n * 4) {
+        fail Error { message: "foreign or short row buffer" }
+    }
+    let start = w.start + first * stride
+    check_range(s.bytes, start, count * stride, if kind == 0 { 4 } else { 2 })?
+    if overlaps(start, count * stride, y.start, n * 4) { fail Error { message: "row decode overlaps weights" } }
+    let base = s.base
+    enter(s)?
+    leave(s, try enqueue(s.api, s.projections.unpack, [base + start, base + y.start, n, kind], n))?
+    s.counts.launches += 1
+}
+
+/// W[banks,rows,k], IDs[groups], Y[groups,rows]. X is one vector of k
+/// elements or one per group. Invalid IDs produce zero rows.
+pub fn Session.gather<T>(mut s: Session, kind: u64, w: DevicePtr<T>, x: DevicePtr<f32>, y: DevicePtr<f32>,
+    ids: DevicePtr<u32>, banks: u64, rows: u64, k: u64, per_group: bool)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let groups = ids.count
+    check_dims(rows, k, groups)?
+    let stride = rows * row_bytes(kind, k)?
+    if banks == 0 || banks > std.u32.MAX.to_u64() || banks > w.count * w.stride / stride {
+        fail Error { message: "invalid expert bank dimensions" }
+    }
+    let weights = banks * stride
+    let inputs = k * 4 * (if per_group { groups } else { 1 })
+    let outputs = rows * groups * 4
+    if !s.owns(ids) || !fits(s, w, weights) || !fits(s, x, inputs) || !fits(s, y, outputs) ||
+        overlaps(w.start, weights, y.start, outputs) || overlaps(x.start, inputs, y.start, outputs) ||
+        overlaps(ids.start, groups * 4, y.start, outputs) {
+        fail Error { message: "invalid expert buffers" }
+    }
+    check_range(s.bytes, w.start, weights, if kind == 0 { 4 } else { 2 })?
+    let b = s.base
+    let args: Vec<u64> = [b + w.start, b + x.start, b + y.start, b + ids.start,
+                          groups, banks, rows, k, kind, if per_group { 1 } else { 0 }, stride]
+    enter(s)?
+    leave(s, try enqueue(s.api, s.projections.gather, args, groups * rows * 32))?
+    s.counts.launches += 1
+}
+
+/// Native extension point for the built-in entry points in kernels/block.cu.
+/// The caller must obey the kernel's layout, launch geometry and buffer sizes.
+pub fn Session.core(mut s: Session, name: std.ffi.CStr, args: [Arg], threads: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let kernel = s.core_kernel(name)?
+    s.dispatch(kernel, args, threads)?
+}
+
+/// Resolve once during upload and use dispatch on the decode path.
+pub fn Session.core_kernel(mut s: Session, name: std.ffi.CStr) -> Kernel
+    needs { Driver, std.Unsafe } fails { Error } {
+    enter_upload(s)?
+    leave(s, try inspect_kernel(s, s.owner.module, name))?
+}

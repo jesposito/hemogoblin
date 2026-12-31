@@ -1,0 +1,15 @@
+/// `engine`: loads a GGUF model through `weights` into `forward` and generates tokens with a
+/// streaming callback. `engine-cli` is its command line.
+Package {
+    name: "engine"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Stdio, .Scheduler, .Env]
+    deps: [
+        Dep { name: "forward", caps: [] }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "eng_tokens", caps: [] }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

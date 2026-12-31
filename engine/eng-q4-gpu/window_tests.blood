@@ -1,0 +1,173 @@
+/// The whole model on an emptied card, through the same calls on any model. Runs only with
+/// `Q4_GPU_FULL=1`. `Q4_FIRST` (and `Q4_SECOND` for a split model), `Q4_LOOP`, `Q4_IDS` (prompt),
+/// `Q4_STEPS`, `Q4_GPU_ARENA_MIB`; optional `Q4_PREFILL` (prompt lengths to time, e.g. 512,4096), `Q4_DUMPS` + `Q4_CPU_REF` + `Q4_DUMP_IDS` for block
+/// parity (see `prep_tests`), `Q4_WANT_1` / `Q4_WANT_3` for the CPU package's greedy ids.
+namespace q4_gpu
+
+priv fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
+
+priv fn list(text: str) -> Vec<u32> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u32> = []
+    if text == "" { return out }
+    for w in text.split(",") { out.push(std.num.parse_u64(w.trim())?.to_u32()) }
+    out
+}
+
+priv fn seconds(since: u64) -> f64 { (std.perf.now_ns() - since).to_f64() / 1.0e9 }
+
+/// Every block from the dumped residual before it against the CPU package's saved output.
+priv fn blocks(mut s: eng_gpu.Session, g: Model, m: q4.Model, mut st: State, tokens: [u32], dumps: str, cpu: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
+    let n = tokens.len()
+    let wide = g.embed * g.streams
+    let worst: f32 = 0.0
+    for phys in 0..g.layers {
+        let input = floats_at(if phys == 0 { "$dumps/hc_init.f32" } else { "$dumps/l_last-${phys - 1}.f32" })?
+        let want = floats_at("$cpu/block-$phys.f32")?
+        if input.len() != n * wide || want.len() != n * wide { fail fault("residual file has the wrong size") }
+        st.reset()?
+        s.upload(g.x.offset(), input)?
+        g.block(mut s, m, mut st, phys, phys, tokens, 2)?
+        let got = s.download(g.x.offset(), n * wide)?
+        let most: f32 = 0.0
+        let peak: f32 = 0.0
+        for i in 0..got.len() {
+            most = std.f32.max(most, (got[i] - want[i]).abs())
+            peak = std.f32.max(peak, want[i].abs())
+        }
+        worst = std.f32.max(worst, most / std.f32.max(peak, 1.0))
+        std.sys.Stdio.eprintln("window block $phys: max abs diff $most from CPU q4, largest value $peak")
+    }
+    std.sys.Stdio.eprintln("window blocks: worst difference $worst of the largest value")
+    assert worst <= 1.0e-4
+}
+
+/// One call's tokens through every block, looped if `l` is there, and the likeliest next id.
+priv fn feed(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, tokens: [u32]) -> u32
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    if l is .Some(lp) {
+        g.looped(mut s, m, lp, mut st, tokens, 2)?
+        return g.pick(mut s, tokens.len())?
+    }
+    g.greedy(mut s, m, mut st, tokens, 2)?
+}
+
+priv fn show(ids: [u32]) -> str {
+    let out = ""
+    for id in ids { out = "$out $id" }
+    out
+}
+
+/// Greedy decoding after `prompt`, timed, then the same steps fed `want` (the CPU package's
+/// ids) to count how often the card agrees on the next one.
+priv fn decode(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: Option<Loop>, mut st: State, prompt: [u32], steps: u64, want: [u32], label: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    st.reset()?
+    let at = std.perf.now_ns()
+    let next = feed(mut s, g, m, l, mut st, prompt)?
+    let prefill = seconds(at)
+    let ids: Vec<u32> = [next]
+    let began = std.perf.now_ns()
+    for _ in 1..steps {
+        next = feed(mut s, g, m, l, mut st, [next])?
+        ids.push(next)
+    }
+    let took = seconds(began)
+    std.sys.Stdio.eprintln("window $label: prefill ${prompt.len()} tokens in $prefill s (${prompt.len().to_f64() / prefill} tokens/s); decode ${(steps - 1).to_f64() / took} tokens/s")
+    std.sys.Stdio.eprintln("window $label greedy ids:${show(ids)}")
+    if want.len() == 0 { return }
+    st.reset()?
+    let same: u64 = 0
+    let guess = feed(mut s, g, m, l, mut st, prompt)?
+    for t in 0..want.len() {
+        if guess == want[t] { same += 1 }
+        if t + 1 < want.len() { guess = feed(mut s, g, m, l, mut st, want[t..t + 1])? }
+    }
+    std.sys.Stdio.eprintln("window $label: fed the CPU ids, the card's next id equals the CPU's at $same of ${want.len()} steps")
+}
+
+/// A prompt of `n` made-up tokens in calls of `g.capacity`, timed to the last one's next id.
+priv fn prefill(mut s: eng_gpu.Session, g: Model, m: q4.Model, mut st: State, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let tokens: Vec<u32> = []
+    for i in 0..n { tokens.push(((i * 7919 + 1000) % 200000).to_u32()) }
+    st.reset()?
+    let began = std.perf.now_ns()
+    let at: u64 = 0
+    let next: u32 = 0
+    while at < n {
+        let count = std.num.min(g.capacity, n - at)
+        next = feed(mut s, g, m, .None, mut st, tokens[at..at + count])?
+        at += count
+    }
+    let took = seconds(began)
+    std.sys.Stdio.eprintln("window prefill: $n tokens in $took s (${n.to_f64() / took} tokens/s), ${g.capacity} a call; next id $next")
+}
+
+priv fn run(mut s: eng_gpu.Session, m: q4.Model, host: Option<q4.Loop>, first: [u8], prompt: [u32], steps: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let at = std.perf.now_ns()
+    let long = list(env("Q4_PREFILL"))?
+    let most: u64 = 0
+    for n in long { most = std.num.max(most, n.to_u64()) }
+    let g = upload(mut s, m, first, if most > 0 { 128 } else { std.num.max(prompt.len(), 8) })?
+    let history = std.num.max(prompt.len() + steps + 8, most)
+    let st = State.new(mut s, g, m, g.slots(), history)?
+    s.sync()?
+    std.sys.Stdio.eprintln("window upload: ${s.used()} arena bytes in ${seconds(at)} s")
+    if env("Q4_CPU_REF") != "" { blocks(mut s, g, m, mut st, list(env("Q4_DUMP_IDS"))?, env("Q4_DUMPS"), env("Q4_CPU_REF"))? }
+    decode(mut s, g, m, .None, mut st, prompt, steps, list(env("Q4_WANT_1"))?, "plain")?
+    for n in long { prefill(mut s, g, m, mut st, n.to_u64())? }
+    if host is .Some(h) {
+        let l = upload_loop(mut s, g, m, h)?
+        let looped = State.new(mut s, g, m, l.runs(g.layers), prompt.len() + steps + 8)?
+        let passes = l.passes
+        decode(mut s, g, m, .Some(l), mut looped, prompt, steps, list(env("Q4_WANT_3"))?, "loop$passes")?
+    }
+    std.sys.Stdio.eprintln("window done: ${s.used()} arena bytes used")
+}
+
+priv fn window() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    if env("Q4_GPU_FULL") != "1" {
+        std.test.skip("whole-model GPU run skipped (Q4_GPU_FULL is not 1)")
+        return
+    }
+    let one = weights.open(env("Q4_FIRST"))?
+    defer { one.close() ?? () }
+    let split = env("Q4_SECOND") != ""
+    let two = weights.open(if split { env("Q4_SECOND") } else { env("Q4_FIRST") })?
+    defer { two.close() ?? () }
+    let addon = weights.open(env("Q4_LOOP"))?
+    defer { addon.close() ?? () }
+    let a = if split { arch.split(one, two)? } else { arch.describe(one.metadata()?, one.tensors())? }
+    let f = q4.Files { first: one.bytes(), second: if split { two.bytes() } else { [] }, addon: addon.bytes() }
+    let passes = std.num.parse_u64(env("Q4_PASSES"))?.to_u32()
+    let host: Option<q4.Loop> = if passes > 1 { .Some(q4.bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?) } else { .None }
+    let m = q4.bind(a, f)?
+    let arena = std.num.parse_u64(env("Q4_GPU_ARENA_MIB"))? * 1024 * 1024
+    let spare = std.num.parse_u64(env("Q4_GPU_SPARE_MIB"))? * 1024 * 1024
+    let wanted = required(one.tensors(), addon.tensors(), m.layers, spare)
+    std.sys.Stdio.eprintln("window sizing: $wanted bytes needed by the headers, $arena in the arena")
+    if wanted > arena { fail eng_gpu.Error { message: "the model does not fit the arena; not started" } }
+    if env("Q4_GPU_SIZE_ONLY") == "1" { return }
+    let prompt = list(env("Q4_IDS"))?
+    let steps = std.num.parse_u64(env("Q4_STEPS"))?
+    let made: Result<eng_gpu.Session, eng_gpu.Error> = try eng_gpu.new_session(arena)
+    if made is .Err(e) { std.sys.Stdio.eprintln("window failed before upload: ${e.message}") }
+    let s = made?
+    let result: Result<(), eng_gpu.Error> = try {
+        run(mut s, m, host, one.bytes(), prompt, steps) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a reference file is missing or malformed" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("window failed: ${e.message}") }
+    result?
+}
+
+test "GPU Qwen4Exp, whole model: block parity, greedy ids and tokens a second" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { window()? }
+}

@@ -1,0 +1,46 @@
+namespace stage
+
+test "a staged plan built from the voice model's test file header matches its binding" {
+    provide { std.sys.Host } {
+        let root = if std.sys.Fs.exists("models/ref-nano/geom/tiny.gguf")? { "." } else { ".." }
+        let path = "$root/models/ref-nano/geom/tiny.gguf"
+        if !std.sys.Fs.exists(path)? { std.test.skip("models/ref-nano/geom/tiny.gguf is absent"); return }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let a = arch.describe(file.metadata()?, file.tensors())?
+        let m = nano.bind(a, nano.File { bytes: file.bytes(), header_only: true })?
+        // Token rows stay on the host, so they are left out of the core.
+        let tensors: Vec<Tensor> = []
+        for t in file.tensors() {
+            if t.name == "token_embd.weight" { continue }
+            let .Some(p) = m.header.placements.lookup(t.name) else { assert false; return }
+            let experts: u64 = if p.tier == .HostBank { t.byte_len / p.stride } else { 0 }
+            tensors.push(Tensor { name: t.name.clone(), file_offset: t.offset, len: t.byte_len, experts })
+        }
+        let l = layout(tensors)?
+        let core: u64 = 0
+        for s in l.core { core = core + s.len }
+        assert core == m.header.resident_bytes - m.header.embedding_bytes
+        assert l.banks.len() == m.header.banks
+        let t = Tracker.new(move l, [Count { block: 1, expert: 300, count: 9 }], 268435456)?
+        // A miss on expert 7 gets exactly the ranges the binding names for it.
+        let .Load { parts } = t.demand(1, 7)? else { assert false; return }
+        for name in ["blk.1.ffn_up_exps.weight", "blk.1.ffn_down_exps.weight"] {
+            let .Some(p) = m.header.placements.lookup(name) else { assert false; return }
+            let .Some(want) = p.expert_span(7) else { assert false; return }
+            let found = false
+            for part in parts { if part.span.file_offset == want.offset && part.span.len == want.length { found = true } }
+            assert found
+        }
+        let bytes: u64 = 0
+        for part in parts { bytes = bytes + part.span.len }
+        let first = true
+        while true {
+            let .Some(s) = t.next_stage() else { break }
+            if first { assert s.units[0] == Unit { block: 1, expert: 300 } }
+            first = false
+            for part in s.parts { bytes = bytes + part.span.len }
+        }
+        assert bytes == m.header.bank_bytes
+    }
+}

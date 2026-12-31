@@ -1,0 +1,54 @@
+namespace eng_gpu
+
+test "gpu fast rows dense and routed products agree on exactly representable inputs" {
+    assert !supports_fast_rows(0, 256, 1)
+    assert !supports_fast_rows(12, 32, 1)
+    assert !supports_fast_rows(23, 3072, 100)
+    assert supports_fast_rows(18, 3072, 1)
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let x = s.alloc_f32(512)?
+        let y = s.alloc_f32(16)?
+        let ids = s.alloc_u32(4)?
+        let input: Vec<f32> = []
+        // Every group has a peak of 127/128 so the Q8 scale is exactly 1/128.
+        for i in 0..512 {
+            let v = if i % 32 == 0 { 127.0f32 } else { ((i * 67) % 255).to_f32() - 127.0f32 }
+            input.push(v / 128.0f32)
+        }
+        s.upload(x.offset(), input)?
+        s.upload_u32(ids.offset(), [1, 0, 0, MISS])?
+        for kind in [18u32, 22u32, 23u32, 21u32, 12u32] {
+            let bytes = row_bytes(kind.to_u64(), 256)?
+            let source = iq_fixture(kind, bytes, 8)
+            if kind == 12 { for i in 0..8 { source.put_u16_le(i * bytes + 2, 0x1000) } }
+            let cpu = quant.Matrix.from_bytes(source, kind, 256, 8)?
+            let m = matrix(mut s, source, kind.to_u64(), 8, 256)?
+            let row: Vec<f32> = Vec.filled(8, 0.0)
+            let reference: Vec<f32> = []
+            for i in 0..2 {
+                cpu.matvec(input.view_of()[i*256..i*256+256], mut row)?
+                for v in row { reference.push(v) }
+            }
+            s.fast_rows(m, x, y, 2)?
+            let dense = s.download(y.offset(), 16)?
+            let error = difference(reference, dense)
+            std.sys.Stdio.eprintln("fast rows kind $kind dense max $error")
+            assert error < 0.0001
+            s.fast_rows(m, x, y, 2, .Some(ids), 2, 2)?
+            let out = s.download(y.offset(), 16)?
+            for i in 0..4 {
+                assert out[i] == dense[i+4] && out[i+4] == dense[i]
+                assert out[i+8] == dense[i+8] && out[i+12] == dense[i+12]
+            }
+            s.fast_rows(m, x, y, 2, .Some(ids.slice(0,2)?), 2, 1)?
+            let down = s.download(y.offset(), 8)?
+            for i in 0..4 { assert down[i] == dense[i+4] && down[i+4] == dense[i+8] }
+            assert (try s.fast_rows(m, x, x, 1)) is .Err(_)
+            assert (try s.fast_rows(m, x, y, 2, .Some(ids), 2, 1)) is .Err(_)
+        }
+        std.sys.Stdio.eprintln("fast rows all five formats matched, routed results bitwise equal to dense")
+    }
+}

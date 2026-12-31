@@ -1,0 +1,118 @@
+namespace recurrent_gpu
+
+// A second fixture exercises real-width recurrent heads, split Qwen35
+// projections, different weight encodings and quantized ssm_out.
+priv struct Fixture { header: Vec<u8>, payload: Vec<u8> }
+
+priv fn align(mut bytes: Vec<u8>) {
+    while bytes.len() % 32 != 0 { bytes.push(0) }
+}
+
+priv fn add(mut f: Fixture, name: str, width: u64, rows: u64, kind: u32, data: [f32]) {
+    align(mut f.payload)
+    f.header.push_u64_le(name.len())
+    f.header.push_bytes(name)
+    f.header.push_u32_le(if rows == 0 { 1 } else { 2 })
+    f.header.push_u64_le(width)
+    if rows > 0 { f.header.push_u64_le(rows) }
+    f.header.push_u32_le(kind)
+    f.header.push_u64_le(f.payload.len())
+    for i in 0..data.len() {
+        if kind == 8 {
+            if i % 32 == 0 { f.payload.push_u16_le(0.03125f32.to_f16().to_bits()) }
+            let code = (data[i] * 32.0f32).to_i32()
+            f.payload.push(((code + 256) % 256).to_u8())
+        } else { f.payload.push_u32_le(data[i].to_bits()) }
+    }
+}
+
+priv fn samples(n: u64, seed: u64) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(rng.range_i32(-4, 5).to_f32() / 32.0f32) }
+    out
+}
+
+priv fn packed_fixture() -> Vec<u8> {
+    let f = Fixture { header: [], payload: [] }
+    f.header.push_u32_le(gguf.MAGIC_LE)
+    f.header.push_u32_le(3)
+    f.header.push_u64_le(9)
+    f.header.push_u64_le(0)
+    add(mut f, "blk.0.attn_qkv.weight", 32, 640, 8, samples(32 * 640, 1))
+    add(mut f, "blk.0.attn_gate.weight", 32, 384, 0, samples(32 * 384, 2))
+    add(mut f, "blk.0.ssm_beta.weight", 32, 3, 8, samples(32 * 3, 3))
+    add(mut f, "blk.0.ssm_alpha.weight", 32, 3, 8, samples(32 * 3, 4))
+    add(mut f, "blk.0.ssm_conv1d.weight", 4, 640, 0, samples(4 * 640, 5))
+    add(mut f, "blk.0.ssm_a", 3, 0, 0, [-0.5, -0.25, -1.0])
+    add(mut f, "blk.0.ssm_dt.bias", 3, 0, 0, [0.25, 0.0, -0.5])
+    add(mut f, "blk.0.ssm_norm.weight", 128, 0, 0, Vec.filled(128, 1.0f32))
+    add(mut f, "blk.0.ssm_out.weight", 384, 32, 8, samples(384 * 32, 6))
+    align(mut f.header)
+    f.header.append_copy(f.payload)
+    f.header
+}
+
+priv fn split_config() -> recurrent.Config {
+    recurrent.Config { family: .Qwen35, embed: 32, head_size: 128, key_heads: 1, value_heads: 3, norm_eps: 0.000001 }
+}
+
+test "mixed packed projections keep their original tensor spans" {
+    let file = packed_fixture()
+    let p = plan(file, split_config(), 0)?
+    assert p.inputs.len() == 4
+    assert p.inputs[0].size == 640 * 34
+    assert p.inputs[1].size == 384 * 32 * 4
+    assert p.output.size == 384 * 34
+    assert (try plan(file, tiny(), 0)).is_err()
+    let wrong = split_config()
+    wrong.embed = 64
+    assert (try plan(file, wrong, 0)).is_err()
+    assert (try plan(file.view_of()[0..file.len() - 1], split_config(), 0)).is_err()
+}
+
+priv fn check_packed(mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks, std.sys.Stdio } fails { eng_gpu.Error, recurrent.Error } {
+    let c = split_config()
+    let cpu = recurrent.Cache.new(c, 1, 1)?
+    let qkv = samples(32 * 640, 1)
+    let z = samples(32 * 384, 2)
+    let beta = samples(32 * 3, 3)
+    let alpha = samples(32 * 3, 4)
+    let taps = samples(4 * 640, 5)
+    let norm = Vec.filled(128, 1.0f32)
+    let output = samples(384 * 32, 6)
+    let dense = recurrent.Weights {
+        inputs: .Separate {
+            qkv: forward.Dense { w: qkv.view_of(), inputs: 32 },
+            z: forward.Dense { w: z.view_of(), inputs: 32 },
+            beta: forward.Dense { w: beta.view_of(), inputs: 32 },
+            alpha: forward.Dense { w: alpha.view_of(), inputs: 32 },
+        },
+        kernel: recurrent.Kernel { conv: taps.view_of(), a: [-0.5, -0.25, -1.0],
+            dt: [0.25, 0.0, -0.5], norm: norm.view_of() },
+        out: forward.Dense { w: output.view_of(), inputs: 384 },
+    }
+    let x = samples(32 * 9, 7)
+    let y = Vec.filled(x.len(), 0.0f32)
+    cpu.eval(0, 0, dense, x, mut y)?
+    assert y[0].abs() > 0.0
+    let cache = Cache.new(mut s, c, 1, 1, 8)?
+    let layer = upload_gguf(mut s, packed_fixture(), c, 0)?
+    assert layer.inputs.len() == 3
+    let src = s.alloc_f32(x.len())?
+    let dst = s.alloc_f32(x.len())?
+    s.upload(src.offset(), x)?
+    cache.eval(mut s, 0, 0, layer, src, dst, 8)?
+    cache.eval(mut s, 0, 0, layer, src.slice(256, 32)?, dst.slice(256, 32)?, 1)?
+    let error = difference(s.download(dst.offset(), x.len())?, y)
+    let expected = s.download(dst.offset(), x.len())?
+    cache.reset(0, 0)?
+    cache.reserve_verify(mut s, 8)?
+    cache.begin_verify(0, 8)?
+    cache.eval(mut s, 0, 0, layer, src, dst, 8)?
+    cache.finish_verify(mut s, 3)?
+    cache.eval(mut s, 0, 0, layer, src.slice(96, 192)?, dst.slice(96, 192)?, 6)?
+    assert expected == s.download(dst.offset(), x.len())?
+    std.sys.Stdio.eprintln("Qwen35 mixed Q8_0 and F32 CPU max error $error")
+}

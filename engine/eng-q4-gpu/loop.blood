@@ -1,0 +1,151 @@
+/// The repeated core on the device: `q4`'s loop transforms (`q4.Model.enter`, `steer`,
+/// `looped`) with every residual kept in the arena.
+namespace q4_gpu
+
+priv struct Steer {
+    at: u64,
+    norm: eng_gpu.DevicePtr<f32>,
+    a: eng_gpu.Matrix,
+    b: eng_gpu.Matrix,
+    gamma: eng_gpu.DevicePtr<f32>,
+    opd: eng_gpu.DevicePtr<f32>,
+}
+
+pub struct Loop {
+    pub start: u64,
+    pub end: u64,
+    pub passes: u64,
+    /// Block runs one token makes, for `State.new`.
+    pub slots: u64,
+    priv eps: f32,
+    priv norm_a: eng_gpu.DevicePtr<f32>,
+    priv norm_s: eng_gpu.DevicePtr<f32>,
+    priv gs: eng_gpu.DevicePtr<f32>,
+    priv gm: eng_gpu.DevicePtr<f32>,
+    priv entry_a: eng_gpu.Matrix,
+    priv entry_b: eng_gpu.Matrix,
+    priv steers: Vec<Steer>,
+    priv copy: eng_gpu.Kernel,
+    priv norm: eng_gpu.Kernel,
+    priv enter: eng_gpu.Kernel,
+    priv steer: eng_gpu.Kernel,
+    /// The residual that entered the core on the first pass, and what the pass before left.
+    pub anchor: eng_gpu.DevicePtr<f32>,
+    pub prev: eng_gpu.DevicePtr<f32>,
+    priv cat: eng_gpu.DevicePtr<f32>,
+    priv mid: eng_gpu.DevicePtr<f32>,
+    priv delta: eng_gpu.DevicePtr<f32>,
+}
+
+/// Copies the add-on's tensors for a bound loop into the arena. LoopCD (a non-zero omega) is
+/// refused: no file or dump has it on, so it has never run anywhere.
+pub fn upload_loop(mut s: eng_gpu.Session, g: Model, m: q4.Model, l: q4.Loop) -> Loop needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if l.omega != 0.0 { fail fault("LoopCD is not implemented on the device") }
+    let wide = g.embed * g.streams
+    if l.passes < 2 || l.end > g.layers || l.entry_a.inputs() != 2 * wide || l.entry_b.outputs() != wide || l.gs.len() != (l.passes - 1) * wide {
+        fail fault("loop add-on does not match the model")
+    }
+    let rank = l.entry_a.outputs()
+    let steers: Vec<Steer> = []
+    for st in l.steers {
+        if st.a.inputs() != wide || st.b.outputs() != wide { fail fault("loop mixer does not match the model") }
+        rank = std.num.max(rank, st.a.outputs())
+        steers.push(Steer {
+            at: st.at, norm: q4moe_gpu.floats(mut s, st.norm)?, a: resident(mut s, st.a)?, b: resident(mut s, st.b)?,
+            gamma: q4moe_gpu.floats(mut s, st.gamma)?, opd: q4moe_gpu.floats(mut s, st.opd)?,
+        })
+    }
+    let module = s.load_module(q4_ptx())?
+    let n = g.capacity
+    Loop {
+        start: l.start, end: l.end, passes: l.passes, slots: l.slots, eps: m.eps,
+        norm_a: q4moe_gpu.floats(mut s, l.norm_a)?, norm_s: q4moe_gpu.floats(mut s, l.norm_s)?,
+        gs: q4moe_gpu.floats(mut s, l.gs)?, gm: q4moe_gpu.floats(mut s, l.gm)?,
+        entry_a: resident(mut s, l.entry_a)?, entry_b: resident(mut s, l.entry_b)?, steers: move steers,
+        copy: s.lookup(module, c"copy")?, norm: s.lookup(module, c"loop_norm")?,
+        enter: s.lookup(module, c"loop_enter")?, steer: s.lookup(module, c"loop_steer")?,
+        anchor: s.alloc_f32(n * wide)?, prev: s.alloc_f32(n * wide)?, cat: s.alloc_f32(n * 2 * wide)?,
+        mid: s.alloc_f32(n * rank)?, delta: s.alloc_f32(n * wide)?,
+    }
+}
+
+priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
+
+priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
+
+/// Copies `n` tokens' residual from one arena buffer to another.
+pub fn Model.keep(g: Model, mut s: eng_gpu.Session, l: Loop, from: eng_gpu.DevicePtr<f32>, to: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let count = n * g.embed * g.streams
+    if from.len() < count || to.len() < count { fail fault("short residual buffer") }
+    s.dispatch(l.copy, [from.arg(), to.arg(), value(count)], count)?
+}
+
+/// Starts extra pass `pass` (1 is the first repeat): writes into `g.x` the residual the core
+/// begins from, made from `l.anchor` and `l.prev`.
+pub fn Model.enter(g: Model, mut s: eng_gpu.Session, l: Loop, pass: u64, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if pass == 0 || pass >= l.passes || n == 0 || n > g.capacity { fail fault("pass or token count outside the loop") }
+    let d = g.embed
+    let wide = d * g.streams
+    let rows = n * g.streams
+    s.dispatch(l.norm, [l.prev.arg(), l.norm_s.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(2 * g.streams), value(0), real(l.eps)], rows * 128)?
+    s.dispatch(l.norm, [l.anchor.arg(), l.norm_a.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(2 * g.streams), value(g.streams), real(l.eps)], rows * 128)?
+    s.project_matrix(l.entry_a, l.cat, l.mid, n)?
+    s.project_matrix(l.entry_b, l.mid, l.delta, n)?
+    let plane = (pass - 1) * wide
+    s.dispatch(l.enter, [l.anchor.arg(), l.cat.arg(), l.delta.arg(), l.gs.slice(plane, wide)?.arg(), l.gm.slice(plane, wide)?.arg(), g.x.arg(),
+        value(d), value(g.streams), value(n), real(l.eps)], rows * 128)?
+}
+
+/// Steers `g.x` just before block `phys` on extra pass `pass`, if the add-on has a mixer there.
+pub fn Model.steer(g: Model, mut s: eng_gpu.Session, l: Loop, pass: u64, phys: u64, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if pass == 0 || pass >= l.passes || n == 0 || n > g.capacity { fail fault("pass or token count outside the loop") }
+    let d = g.embed
+    let wide = d * g.streams
+    let rows = n * g.streams
+    let plane = (pass - 1) * wide
+    for st in l.steers {
+        if st.at != phys { continue }
+        // `cat` is free between entries; its first `wide` floats a token hold the normed residual.
+        s.dispatch(l.norm, [l.prev.arg(), st.norm.arg(), l.cat.arg(), value(d), value(g.streams), value(n), value(g.streams), value(0), real(l.eps)], rows * 128)?
+        s.project_matrix(st.a, l.cat, l.mid, n)?
+        s.project_matrix(st.b, l.mid, l.delta, n)?
+        s.dispatch(l.steer, [l.delta.arg(), st.opd.slice(plane, wide)?.arg(), st.gamma.slice(plane, wide)?.arg(), g.x.arg(), value(d), value(g.streams), value(n), real(l.eps)], rows * 128)?
+    }
+}
+
+/// The cache slot block `phys` uses on extra pass `pass`.
+pub fn Loop.slot(l: Loop, layers: u64, pass: u64, phys: u64) -> u64 requires pass >= 1 && phys >= l.start && phys < l.end {
+    layers + (l.end - l.start) * (pass - 1) + phys - l.start
+}
+
+/// The block each cache slot runs, for `State.new`: every block once, then the core's blocks
+/// again for each extra pass.
+pub fn Loop.runs(l: Loop, layers: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..layers { out.push(i) }
+    for _ in 1..l.passes {
+        for i in l.start..l.end { out.push(i) }
+    }
+    out
+}
+
+/// Every block with the core repeated as `l` says, leaving the finished residual in `g.x`.
+/// `st` is made with `l.runs(g.layers)`.
+pub fn Model.looped(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: State, tokens: [u32], workers: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    g.start(mut s, tokens)?
+    for i in 0..l.start { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    g.keep(mut s, l, g.x, l.anchor, n)?
+    for i in l.start..l.end { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    for pass in 1..l.passes {
+        g.keep(mut s, l, g.x, l.prev, n)?
+        g.enter(mut s, l, pass, n)?
+        for i in l.start..l.end {
+            g.steer(mut s, l, pass, i, n)?
+            g.block(mut s, m, mut st, i, l.slot(g.layers, pass, i), tokens, workers)?
+        }
+    }
+    for i in l.end..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+}

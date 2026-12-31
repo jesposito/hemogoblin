@@ -1,0 +1,57 @@
+namespace recurrent
+
+test "verify marks retain each slot's matrix and three prior rows before the update" {
+    provide { std.tasks.PoolTasks } {
+        let c = small(.Qwen4Exp)
+        let cache = Cache.new(c, 2, 1)?
+        let taps = Vec.filled(24, 0.25f32)
+        let matrix = values(13, 16)
+        let w = Weights {
+            inputs: .Fused { qkvz: dense(matrix.view_of(), 2), beta_alpha: dense([0.5, 0.5, 0.5, 0.5], 2) },
+            kernel: Kernel { conv: taps.view_of(), a: [-1.0], dt: [0.2], norm: [1.0, 2.0] },
+            out: dense([1.0, 0.0, 0.0, 1.0], 2),
+        }
+        let x = values(14, 8)
+        let y = Vec.filled(8, 0.0f32)
+        cache.begin_verify(4)?
+        cache.eval(1, 0, w, x, mut y)?
+        assert (try cache.eval(1, 0, w, x, mut y)).is_err()
+        let marks = cache.finish_verify()?
+        assert marks.len() == 8
+        for j in 0..5 { assert marks[j].bytes() == 0 }
+        for j in 5..8 { assert marks[j].bytes() == (18 + 4) * 4 }
+        for j in 0..4 {
+            let i = (3 - j) * 2
+            let mark = marks.pop()?
+            cache.restore(1, 0, move mark)?
+            let out = Vec.filled(8 - i, 0.0f32)
+            cache.eval(1, 0, w, x.view_of()[i..8], mut out)?
+            assert out.view_of() == y.view_of()[i..8]
+        }
+        let other = Cache.new(c, 1, 1, .Ggml)?
+        let state = cache.snapshot(1, 0)?
+        assert (try other.restore(0, 0, move state)).is_err()
+    }
+}
+
+test "partial and cancelled verification always release their marks" {
+    let c = small(.Qwen4Exp)
+    let multi = Cache.new(c, 1, 2)?
+    assert (try multi.begin_verify(1)).is_err()
+    let cache = Cache.new(c, 1, 1)?
+    assert (try cache.begin_verify(0)).is_err()
+    cache.begin_verify(2)?
+    assert (try cache.begin_verify(2)).is_err()
+    cache.cancel_verify()
+    assert (try cache.finish_verify()).is_err()
+    cache.begin_verify(2)?
+    let taps = Vec.filled(24, 1.0f32)
+    let k = Kernel { conv: taps.view_of(), a: [-1.0], dt: [0.0], norm: [1.0, 1.0] }
+    let y = Vec.filled(2, 0.0f32)
+    cache.step(0, 0, k, values(1, 8), [1.0, 1.0], mut y)?
+    assert (try cache.finish_verify()).is_err()
+    cache.begin_verify(1)?
+    cache.step(0, 0, k, values(3, 8), [1.0, 1.0], mut y)?
+    let marks = cache.finish_verify()?
+    assert marks[0].bytes() == 88
+}

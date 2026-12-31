@@ -1,0 +1,16 @@
+Package {
+    name: "nextn"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "slots" }
+        Dep { name: "forward", source: .Path { path: "../eng-forward" }, caps: [] }
+        Dep { name: "q4moe", source: .Path { path: "../eng-q4-moe" }, caps: [] }
+        Dep { name: "attention", source: .Path { path: "../eng-q4-attn" }, caps: [] }
+    ]
+    test_caps: [.Scheduler, .Fs, .Env, .Stdio]
+    test_deps: [
+        Dep { name: "weights", source: .Path { path: "../eng-weights" }, caps: [.Fs] }
+        Dep { name: "quant", source: .Path { path: "../eng-quant" }, caps: [.Fs] }
+    ]
+}

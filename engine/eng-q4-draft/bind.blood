@@ -1,0 +1,86 @@
+namespace q4_draft
+
+/// Small decoded vectors for the single NextN block. The larger tensors
+/// stay in the GGUF file that owns the main blocks (the first shard).
+priv struct Norms {
+    hnorm: Vec<f32>,
+    enorm: Vec<f32>,
+    a: Vec<f32>,
+    f: Vec<f32>,
+    head: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    iq_norm: Vec<f32>,
+    ik_norm: Vec<f32>,
+    shared_router: Vec<f32>,
+}
+
+priv fn Norms.new(model: weights.Model, index: u64) -> Norms fails { weights.Error } {
+    let hnorm = model.values("blk.$index.nextn.hnorm.weight")?
+    let enorm = model.values("blk.$index.nextn.enorm.weight")?
+    let a = model.values("blk.$index.hc_attn_norm.weight")?
+    let f = model.values("blk.$index.hc_ffn_norm.weight")?
+    let head = model.values("blk.$index.nextn.hc_head_norm.weight")?
+    let q_norm = model.values("blk.$index.attn_q_norm.weight")?
+    let k_norm = model.values("blk.$index.attn_k_norm.weight")?
+    let iq_norm = model.values("blk.$index.indexer.q_norm.weight")?
+    let ik_norm = model.values("blk.$index.indexer.k_norm.weight")?
+    let shared_router = model.values("blk.$index.ffn_gate_inp_shexp.weight")?
+    Norms { hnorm, enorm, a, f, head, q_norm, k_norm, iq_norm, ik_norm, shared_router }
+}
+
+priv fn folded(model: weights.Model, name: str) -> quant.Matrix from { model } fails { weights.Error, quant.Error } {
+    let t = model.tensor(name)?
+    if t.n_dims != 3 { fail quant.Error.Shape }
+    quant.Matrix.from_bytes(model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, t.dims[0], t.dims[1] * t.dims[2])?
+}
+
+/// Bind the sole NextN block for the duration of body. All projections
+/// and expert banks borrow the first GGUF mapping.
+@inline
+pub fn with_layer(model: weights.Model, target: q4.Model, body: (nextn.Layer<quant.Matrix>) -> () fails E)
+    fails { weights.Error, quant.Error, E } {
+    let norms = Norms.new(model, target.layers)?
+    let index = target.layers
+    let q = quant.matrix(model, "blk.$index.attn_q.weight")?
+    let k = quant.matrix(model, "blk.$index.attn_k.weight")?
+    let v = quant.matrix(model, "blk.$index.attn_v.weight")?
+    let o = quant.matrix(model, "blk.$index.attn_output.weight")?
+    let iq = quant.matrix(model, "blk.$index.indexer.q_proj.weight")?
+    let ik = quant.matrix(model, "blk.$index.indexer.k_proj.weight")?
+    let gate = folded(model, "blk.$index.ffn_gate_exps.weight")?
+    let up = folded(model, "blk.$index.ffn_up_exps.weight")?
+    let down = folded(model, "blk.$index.ffn_down_exps.weight")?
+    let output: nextn.Layer<quant.Matrix> = nextn.Layer {
+        hnorm: norms.hnorm.view_of(), enorm: norms.enorm.view_of(), eh_proj: quant.matrix(model, "blk.$index.nextn.eh_proj.weight")?,
+        attn_mix: q4moe.Mixer {
+            norm: norms.a.view_of(), down: quant.matrix(model, "blk.$index.hc_attn_down_inject.weight")?,
+            up: quant.matrix(model, "blk.$index.hc_attn_up.weight")?,
+        },
+        attn: attention.Weights {
+            q, k, v, output: o, q_norm: norms.q_norm.view_of(), k_norm: norms.k_norm.view_of(),
+            indexer: .Some(attention.IndexerWeights {
+                q: iq, k: ik, q_norm: norms.iq_norm.view_of(), k_norm: norms.ik_norm.view_of(),
+                config: target.indexer,
+            }),
+        },
+        ffn_mix: q4moe.Mixer {
+            norm: norms.f.view_of(), down: quant.matrix(model, "blk.$index.hc_ffn_down_inject.weight")?,
+            up: quant.matrix(model, "blk.$index.hc_ffn_up.weight")?,
+        },
+        experts: q4moe.Moe {
+            router: quant.matrix(model, "blk.$index.ffn_gate_inp.weight")?,
+            gate, up, down, shared_router: norms.shared_router.view_of(),
+            shared_gate: quant.matrix(model, "blk.$index.ffn_gate_shexp.weight")?,
+            shared_up: quant.matrix(model, "blk.$index.ffn_up_shexp.weight")?,
+            shared_down: quant.matrix(model, "blk.$index.ffn_down_shexp.weight")?,
+        },
+        used: target.used,
+        head: q4moe.Mixer {
+            norm: norms.head.view_of(), down: quant.matrix(model, "blk.$index.nextn.hc_head_down.weight")?,
+            up: quant.matrix(model, "blk.$index.nextn.hc_head_up.weight")?,
+        },
+        output: quant.matrix(model, "output.weight")?,
+    }
+    body(output)?
+}

@@ -1,0 +1,104 @@
+namespace safetensors
+
+priv fn file(header: str, data: [u8]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u64_le(header.len())
+    b.push_bytes(header)
+    b.push_bytes(data)
+    b
+}
+
+test "integer accessors preserve the full range and floating accessors round" {
+    provide { std.sys.MemFs } {
+        let h = """
+            {"i64":{"dtype":"I64","shape":[3],"data_offsets":[12,36]},
+            "u8":{"dtype":"U8","shape":[2],"data_offsets":[2,4]},
+            "i8":{"shape":[2],"data_offsets":[0,2],"dtype":"I8"},
+            "i32":{"dtype":"I32","shape":[2],"data_offsets":[4,12]}}
+            """
+        let b: Vec<u8> = [128, 127, 0, 255]
+        b.push_u32_le(0x80000000)
+        b.push_u32_le(0x7fffffff)
+        b.push_u64_le(0x8000000000000000)
+        b.push_u64_le(0x7fffffffffffffff)
+        b.push_u64_le(0xffffffffffffffff)
+        std.sys.Fs.write("/numbers", file(h, b))?
+        let model = open("/numbers")?
+        defer { model.close() ?? () }
+        assert model.tensors()[0].name == "i8"
+        assert model.tensors()[0].offset == h.len() + 8
+        assert model.values_i8("i8")? == [std.i8.MIN, std.i8.MAX]
+        assert model.values_u8("u8")? == [0, 255]
+        assert model.values_i32("i32")? == [std.i32.MIN, std.i32.MAX]
+        assert model.values_i64("i64")? == [std.i64.MIN, std.i64.MAX, -1]
+        assert model.values("i8")? == [-128.0, 127.0]
+        assert model.values("u8")? == [0.0, 255.0]
+        assert model.values("i32")? == [-2147483648.0, 2147483648.0]
+        assert model.values("i64")? == [std.i64.MIN.to_f32(), std.i64.MAX.to_f32(), -1.0]
+        assert (try model.values_i32("i64")) is .Err(.TypeMismatch { expected: .I32, actual: .I64 })
+        assert (try model.values("bad")) is .Err(.UnknownTensor { name: "bad" })
+    }
+}
+
+test "float formats keep the bit patterns of signed zero and subnormals" {
+    provide { std.sys.MemFs } {
+        let h = """
+            {"fp":{"dtype":"F32","shape":[2],"data_offsets":[0,8]},
+            "half":{"dtype":"F16","shape":[2],"data_offsets":[8,12]},
+            "bf":{"dtype":"BF16","shape":[2],"data_offsets":[12,16]}}
+            """
+        let b: Vec<u8> = [0, 0, 0, 128, 1, 0, 0, 0, 0, 128, 1, 0, 0, 128, 1, 0]
+        std.sys.Fs.write("/floats", file(h, b))?
+        let model = open("/floats")?
+        defer { model.close() ?? () }
+        let fp = model.values("fp")?
+        let half = model.values("half")?
+        let bf = model.values("bf")?
+        assert fp[0].to_bits() == 0x80000000 && fp[1].to_bits() == 1
+        assert half[0].to_bits() == 0x80000000 && half[1].to_bits() == 0x33800000
+        assert bf[0].to_bits() == 0x80000000 && bf[1].to_bits() == 0x00010000
+    }
+}
+
+test "row ranges flatten high ranks and survive close" {
+    provide { std.sys.MemFs } {
+        let header = """
+            {"x":{"dtype":"U8","shape":[2,1,1,2,3],"data_offsets":[0,12]}}
+            """
+        std.sys.Fs.write("/cube", file(header, [0,1,2,3,4,5,6,7,8,9,10,11]))?
+        let part = {
+            let model = open("/cube")?
+            defer { model.close() ?? () }
+            let t = model.tensor("x")?
+            assert t.n_dims == 5
+            assert t.dims == [3,2,1,1,2]
+            assert model.rows("x", 4, 0)?.is_empty()
+            assert (try model.rows("x", 4, 1)) is .Err(.RowRange)
+            assert (try model.rows("x", 2, std.u64.MAX)) is .Err(.RowRange)
+            assert (try model.rows("x", std.u64.MAX, 0)) is .Err(.RowRange)
+            model.rows("x", 1, 2)?
+        }
+        assert part == [3.0,4.0,5.0,6.0,7.0,8.0]
+    }
+}
+
+test "scalar and empty tensors may share offsets and escaped names decode" {
+    provide { std.sys.MemFs } {
+        let h = """
+            {"__metadata__":{"format":"pt"},
+            "one":{"dtype":"U8","shape":[],"data_offsets":[0,1]},
+            "empty":{"dtype":"F16","shape":[0,2],"data_offsets":[0,0]},
+            "z\\u0065ro":{"dtype":"F32","shape":[3,0],"data_offsets":[1,1]}}
+            """
+        std.sys.Fs.write("/edge", file(h, [42]))?
+        let model = open("/edge")?
+        defer { model.close() ?? () }
+        assert model.tensors().len() == 3
+        assert model.tensor("one")?.n_dims == 0
+        assert model.rows("one", 0, 1)? == [42.0]
+        assert model.values("empty")?.is_empty()
+        assert model.rows("empty", 0, 0)?.is_empty()
+        assert (try model.rows("empty", 0, 1)) is .Err(.RowRange)
+        assert model.rows("zero", 1, 2)?.is_empty()
+    }
+}

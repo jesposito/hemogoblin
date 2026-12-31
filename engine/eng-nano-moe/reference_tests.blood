@@ -1,0 +1,167 @@
+/// Parity with the Strata CPU oracle (commit 03bfd7fa) on the fabricated `models/ref-nano`
+/// fixture, whose blocks 2 and 3 have a shortcut MoE. Inputs come from the `x_sc` and `x_sh`
+/// taps; every later tap of the block is compared. Set `NANO_REF` to the fixture folder to
+/// require the tests; without it a missing folder skips.
+namespace nanomoe
+
+priv const TOL: f32 = 1.0e-5
+priv const TOKENS: u64 = 12
+priv const D: u64 = 64
+priv const LATENT: u64 = 32
+
+priv fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    assert b.len() % 4 == 0
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+priv fn worst(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    most
+}
+
+priv fn fixture() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let given = std.sys.Env.var("NANO_REF")
+    let root: str = if given is .Some(dir) { dir.clone() } else if std.sys.Fs.exists("models")? { "models/ref-nano" } else { "../models/ref-nano" }
+    if given.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+        std.sys.Stdio.eprintln("Skipping Strata oracle parity, set NANO_REF to the fabricated Nano fixture directory")
+        return .None
+    }
+    .Some(root)
+}
+
+priv fn tiny() -> Config {
+    Config { used: 2, scale: 3.16, eps: 1.0e-5 }
+}
+
+priv fn tensors(model: weights.Model, block: u64) -> Vec<Vec<f32>> fails { weights.Error } {
+    let out: Vec<Vec<f32>> = []
+    for name in ["ffn_gate_inp.weight", "exp_probs_b.bias", "ffn_latent_down.weight", "ffn_latent_up.weight", "ffn_routed_norm.weight",
+        "ffn_up_exps.weight", "ffn_down_exps.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight"] {
+        out.push(model.values("blk.$block.$name")?)
+    }
+    out
+}
+
+priv fn dense(t: [Vec<f32>]) -> Moe<forward.Dense> from { t } {
+    Moe {
+        router: forward.Dense { w: t[0], inputs: D }, bias: t[1],
+        latent_down: forward.Dense { w: t[2], inputs: D }, latent_up: forward.Dense { w: t[3], inputs: LATENT }, routed_norm: t[4],
+        up: forward.Dense { w: t[5], inputs: LATENT }, down: forward.Dense { w: t[6], inputs: D },
+        shared_up: forward.Dense { w: t[7], inputs: D }, shared_down: forward.Dense { w: t[8], inputs: D },
+    }
+}
+
+priv fn block(model: weights.Model, root: str, b: u64) -> f32 needs { std.tasks.Tasks, std.sys.Fs }
+    fails { weights.Error, quant.Error, std.sys.IoError } {
+    let t = tensors(model, b)?
+    let m = dense(t)
+    let c = tiny()
+    let dir = "$root/taps/blk.$b"
+    let x_sc = floats("$dir.x_sc.f32")?
+    let x_sh = floats("$dir.x_sh.f32")?
+    let r_logits = floats("$dir.r_logits.f32")?
+    let r_prob = floats("$dir.r_prob.f32")?
+    let ids = floats("$dir.expert_ids.f32")?
+    let gains = floats("$dir.expert_weights.f32")?
+    let z_in = floats("$dir.z_in.f32")?
+    let o_e = floats("$dir.o_e.f32")?
+    let z_routed = floats("$dir.z_routed.f32")?
+    let u_routed = floats("$dir.u_routed.f32")?
+    let h_sh = floats("$dir.h_sh.f32")?
+    let u_shared = floats("$dir.u_shared.f32")?
+    assert x_sc.len() == TOKENS * D
+    let want: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    for i in 0..want.len() { want[i] = u_routed[i] + u_shared[i] }
+
+    let s = Scratch.new()
+    let steps: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    let routed: Vec<f32> = Vec.filled(D, 0.0f32)
+    let most: f32 = 0.0
+    for i in 0..TOKENS {
+        moe(m, c, x_sc[i * D..(i + 1) * D], x_sh[i * D..(i + 1) * D], mut s, mut steps[i * D..(i + 1) * D], 1)
+        for r in 0..2 { assert s.order[r] == ids[i * 2 + r].to_u32() }
+        most = std.f32.max(most, worst(s.weights, gains[i * 2..(i + 1) * 2]))
+        most = std.f32.max(most, worst(s.probs, r_prob[i * 8..(i + 1) * 8]))
+        most = std.f32.max(most, worst(s.z, z_in[i * LATENT..(i + 1) * LATENT]))
+        most = std.f32.max(most, worst(s.sum, z_routed[i * LATENT..(i + 1) * LATENT]))
+        most = std.f32.max(most, worst(s.h, h_sh[i * D..(i + 1) * D]))
+        most = std.f32.max(most, worst(s.y, u_shared[i * D..(i + 1) * D]))
+        for j in 0..D { routed[j] = steps[i * D + j] - s.y[j] }
+        most = std.f32.max(most, worst(routed, u_routed[i * D..(i + 1) * D]))
+    }
+    most = std.f32.max(most, worst(steps, want))
+    assert most <= TOL
+
+    // The router on its own, from the oracle's logits.
+    let order: Vec<u32> = Vec.filled(2, 0u32)
+    let share: Vec<f32> = Vec.filled(2, 0.0f32)
+    let probs = r_logits.slice(0, 8)
+    route(mut probs, m.bias, c.scale, mut order, mut share)
+    assert order[0] == ids[0].to_u32() && order[1] == ids[1].to_u32() && worst(share, gains[0..2]) <= TOL
+
+    // The last expert of a token against `o_e`, whose second half is that expert's output.
+    let h: Vec<f32> = Vec.filled(D, 0.0f32)
+    let o: Vec<f32> = Vec.filled(LATENT, 0.0f32)
+    let e = ids[1].to_u64()
+    forward.apply(m.up, z_in[0..LATENT], e * D, mut h, 1)
+    for j in 0..D { h[j] = activation(h[j]) }
+    forward.apply(m.down, h, e * LATENT, mut o, 1)
+    assert worst(o, o_e[LATENT..2 * LATENT]) <= TOL
+
+    // Prefill on four threads gives the floats of the steps.
+    let whole: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    moe_all(m, c, x_sc, x_sh, mut s, mut whole, 4)
+    assert whole == steps
+
+    // The same weights as mapped views of the file, expert banks folded, give the same floats.
+    let mapped = Moe {
+        router: quant.matrix(model, "blk.$b.ffn_gate_inp.weight")?, bias: t[1],
+        latent_down: quant.matrix(model, "blk.$b.ffn_latent_down.weight")?, latent_up: quant.matrix(model, "blk.$b.ffn_latent_up.weight")?,
+        routed_norm: t[4],
+        up: quant.experts(model, "blk.$b.ffn_up_exps.weight")?.folded(), down: quant.experts(model, "blk.$b.ffn_down_exps.weight")?.folded(),
+        shared_up: quant.matrix(model, "blk.$b.ffn_up_shexp.weight")?, shared_down: quant.matrix(model, "blk.$b.ffn_down_shexp.weight")?,
+    }
+    let again: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    moe_all(mapped, c, x_sc, x_sh, mut s, mut again, 4)
+    assert again == steps
+
+    // Negative controls. Without the router bias some token picks other experts.
+    let zeros: Vec<f32> = Vec.filled(8, 0.0f32)
+    let plain = Moe {
+        router: m.router, bias: zeros, latent_down: m.latent_down, latent_up: m.latent_up, routed_norm: m.routed_norm,
+        up: m.up, down: m.down, shared_up: m.shared_up, shared_down: m.shared_down,
+    }
+    let moved: u64 = 0
+    for i in 0..TOKENS {
+        moe(plain, c, x_sc[i * D..(i + 1) * D], x_sh[i * D..(i + 1) * D], mut s, mut routed, 1)
+        if s.order[0] != ids[i * 2].to_u32() || s.order[1] != ids[i * 2 + 1].to_u32() { moved += 1 }
+    }
+    assert moved > 0
+    // The two inputs are not interchangeable, and the scale and expert count matter.
+    moe_all(m, c, x_sh, x_sc, mut s, mut again, 1)
+    assert worst(again, want) > TOL
+    moe_all(m, Config { used: 2, scale: 1.0, eps: 1.0e-5 }, x_sc, x_sh, mut s, mut again, 1)
+    assert worst(again, want) > TOL
+    moe_all(m, Config { used: 1, scale: 3.16, eps: 1.0e-5 }, x_sc, x_sh, mut s, mut again, 1)
+    assert worst(again, want) > TOL
+    most
+}
+
+priv fn parity() needs { std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, quant.Error, std.sys.IoError } {
+    let .Some(root) = fixture()? else { return }
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let two = block(model, root, 2)?
+    let three = block(model, root, 3)?
+    std.sys.Stdio.eprintln("nanomoe max abs over every tap: blk.2 $two, blk.3 $three; expert ids identical; prefill and mapped banks exact")
+}
+
+test "Strata oracle shortcut MoE matches every tap, expert ids, prefill and steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { parity()? }
+}

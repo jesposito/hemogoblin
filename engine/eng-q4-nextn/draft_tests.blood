@@ -1,0 +1,109 @@
+namespace nextn
+
+priv fn small() -> attention.Config {
+    attention.Config { embed: 2, heads: 1, kv_heads: 1, head_size: 2, rope_dim: 2, rope_base: 10000.0, norm_eps: 1.0e-6 }
+}
+
+priv fn difference(got: [f32], expected: [f32], tolerance: f32) -> f32 {
+    assert got.len() == expected.len()
+    let max: f32 = 0.0
+    for i in 0..got.len() {
+        let delta = (got[i] - expected[i]).abs()
+        assert delta <= tolerance
+        max = std.f32.max(max, delta)
+    }
+    max
+}
+
+test "a missing pass or inconsistent norm epsilon is a configuration error" {
+    let bad = attention.Config { norm_eps: 1.0e-4, ..small() }
+    for passes in 0u64..=1u64 {
+        let config = if passes == 0 { small() } else { bad }
+        let rejected = try { let _ = State.new(config, passes)?; false } catch {
+            Error.BadConfig => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "draft cache rejects simultaneous loop passes" {
+    for passes in 2u64..=8u64 {
+        let rejected = try { let _ = State.new(small(), passes)?; false } catch {
+            Error.LoopEnabled => true,
+            _ => ?,
+        }
+        assert rejected
+    }
+}
+
+test "draft flattens hidden norm, concatenates embedding first and preserves the residual for reuse" {
+    provide { std.tasks.PoolTasks } {
+        let zeros: [f32; 40] = [0.0; 40]
+        let ones: [f32; 8] = [1.0; 8]
+        let hw: [f32; 8] = [5.0; 8]
+        let ew: [f32; 2] = [1.0, 2.0]
+        let proj: [f32; 8] = [1.0,0.0,2.0,0.0, 0.0,1.0,0.0,3.0]
+        let identity: [f32; 4] = [1.0,0.0,0.0,1.0]
+        let mixer = q4moe.Mixer {
+            norm: ones, down: forward.Dense { w: zeros, inputs: 8 }, up: forward.Dense { w: zeros[0..8], inputs: 1 },
+        }
+        let head = q4moe.Mixer { norm: ones, down: forward.Dense { w: zeros[0..8], inputs: 8 }, up: mixer.up }
+        let gate = forward.Dense { w: zeros[0..2], inputs: 2 }
+        let down = forward.Dense { w: zeros[0..2], inputs: 1 }
+        let zero_square = forward.Dense { w: zeros[0..4], inputs: 2 }
+        let layer = Layer {
+            hnorm: hw, enorm: ew, eh_proj: forward.Dense { w: proj, inputs: 4 },
+            attn_mix: mixer, ffn_mix: mixer, head, output: forward.Dense { w: identity, inputs: 2 },
+            attn: attention.Weights {
+                q: forward.Dense { w: zeros[0..8], inputs: 2 }, k: zero_square, v: zero_square, output: zero_square,
+                q_norm: ones[0..2], k_norm: ones[0..2],
+                indexer: .Some(attention.IndexerWeights {
+                    config: attention.Indexer { heads: 1, head_size: 2, top_k: 4 },
+                    q: zero_square, k: zero_square, q_norm: ones[0..2], k_norm: ones[0..2],
+                }),
+            },
+            used: 1,
+            experts: q4moe.Moe {
+                router: gate, gate, up: gate, down, shared_router: zeros[0..2],
+                shared_gate: gate, shared_up: gate, shared_down: down,
+            },
+        }
+        let state = State.new(small(), 1)?
+        let h: [f32; 8] = [3.0,4.0,0.0,0.0,-3.0,-4.0,0.0,0.0]
+        let logits: [f32; 2] = [0.0; 2]
+        let rejected = try { state.eval(layer, [2.0], mut h, mut logits)?; false } catch {
+            Error.BadShape => true,
+            _ => ?,
+        }
+        assert rejected
+        assert state.len()? == 0
+        let empty: [f32; 0] = []
+        let no_logits: [f32; 0] = []
+        state.eval(layer, [], mut empty, mut no_logits)?
+        assert state.len()? == 0
+        state.eval(layer, [2.0,2.0], mut h, mut logits)?
+        // Flat RMS = sqrt(50/8) = 2.5, so hnorm scales by two.
+        // The repeated (1,2) adds to (2h0,3h1) in each stream.
+        // Both residual branches are zero. Three positive streams and
+        // one negative give a head mean of (1,2)/(4 sqrt(2.5)).
+        let _ = difference(h, [13.0,26.0,1.0,2.0,-11.0,-22.0,1.0,2.0], 1.0e-5)
+        let _ = difference(logits, [0.15811388,0.31622777], 1.0e-6)
+        assert state.len()? == 1
+        // With a zero embedding only the previous draft contributes.
+        let rms = (1460.0f32 / 8.0 + 1.0e-6).sqrt()
+        state.eval(layer, [0.0,0.0], mut h, mut logits)?
+        assert (h[0] - 130.0 / rms).abs() < 1.0e-5
+        assert (h[1] - 390.0 / rms).abs() < 1.0e-5
+        assert state.len()? == 2
+        let invalid = Layer { used: 2, ..layer }
+        let bad_count = try { state.eval(invalid, [0.0,0.0], mut h, mut logits)?; false } catch {
+            Error.BadShape => true,
+            _ => ?,
+        }
+        assert bad_count
+        assert state.len()? == 2
+        state.reset()?
+        assert state.len()? == 0
+    }
+}

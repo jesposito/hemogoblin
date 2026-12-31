@@ -1,0 +1,80 @@
+namespace arch
+
+test "Nano schedule separates recurrence from attention and rejects ambiguous branches" {
+    let m = tiny()
+    m.architecture = "nemochonk"
+    m.head_count_kv_by_layer = [0, 1]
+    m.feed_forward_length_by_layer = [16, 0]
+    m.expert_feed_forward_length_by_layer = [0, 12]
+    m.ssm_time_step_rank = .Some(2)
+    m.expert_count = .Some(8)
+    m.expert_used_count = .Some(2)
+    m.expert_shared_count = .Some(1)
+    m.expert_weights_scale = .Some(3.16)
+    m.expert_weights_norm = .Some(true)
+    m.expert_gating_func = .Some(2)
+    m.moe_latent_size = .Some(4)
+    m.router_bias_space = .Some("score")
+    m.hyper_connection_count = .Some(3)
+    m.layer_norm_epsilon = .Some(1.0e-6)
+    m.indexer_head_count = .Some(2)
+    m.indexer_key_length = .Some(2)
+    m.indexer_top_k = .Some(4)
+    let c = nano_config(m)?
+    assert c.heads == 2 && c.key_dim == 2 && c.value_dim == 4
+    let names = Map.new<str, Location>()
+    assert (try nano_schedule(m, c, 1, true, names)) is .Err(.InvalidTensor)
+    m.expert_feed_forward_length_by_layer = [8, 12]
+    assert (try nano_schedule(m, c, 1, true, names)) is .Err(.InvalidSchedule)
+    m.head_count_kv_by_layer = [0]
+    assert (try nano_config(m)) is .Err(.InvalidSchedule)
+    m.head_count_kv_by_layer = [0, 1]
+    m.router_bias_space = .Some("logit")
+    assert (try nano_config(m)) is .Err(.Unsupported)
+}
+
+// Descriptor digests are from a separate little-endian header parser.
+// These checks never ask the mapping for any tensor data.
+test "Nano base and standalone MTP maps agree with all 2125 reference descriptors" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCH_NANO").is_none() { std.test.skip("ARCH_NANO is not set"); return }
+        let verified: u32 = 0
+        for key in ["ARCH_NANO", "ARCH_NANO_STOCK", "ARCH_NANO_MTP"] {
+            let file = path(key)?
+            let model = weights.open(file)?
+            defer { model.close() ?? () }
+            let draft = key == "ARCH_NANO_MTP"
+            let digest = match key {
+                "ARCH_NANO" => "b882ca275f14867308945c5d6814a3f571091552805d025a4aff7e9af4a3dad9",
+                "ARCH_NANO_STOCK" => "99fc62bfa33449afb70657e16eafbe5180afcf7b389cf3ff029707d59e3f9a31",
+                _ => "6ce5af6c734cf1eaa735073a178555f6622b87fbc296e8e24e15ee2a24b6e129",
+            }
+            assert descriptors(model.tensors()) == digest
+            let a = describe(model.metadata()?, model.tensors())?
+            let .NemoChonk { config, draft_only } = a.family else { fail Error.Unsupported }
+            assert draft_only == draft && !a.tied_head && a.vocab == 262144 && a.main_layers == 40
+            assert config.heads == 24 && config.key_dim == 128 && config.value_dim == 64
+            assert config.top_k == 10 && config.experts == 512 && config.index_top_k == 2048
+            assert config.latent == 768 && config.scale == 3.16
+            assert a.layers.len() == a.metadata.block_count.to_u64() && a.names.len() == model.tensors().len()
+            let sparse: Vec<u64> = [3, 7, 12, 17, 22, 27, 32, 36]
+            let skip: Vec<u64> = [2, 6, 11, 16, 21, 26, 31, 35]
+            for i in 0..40 {
+                let l = a.layers[i]
+                assert !l.nextn && l.present != draft && l.rope_dim == 0
+                if sparse.contains(i) { assert l.attention == .Sparse && l.kv_heads == 1 }
+                else { assert l.attention == .Gdp && l.kv_heads == 0 }
+                if skip.contains(i) { assert l.ffn == .None }
+                else if i < 2 || i >= 38 { assert l.ffn is .Dense { width: 12288 } }
+                else { assert l.ffn is .Experts { width: 4096 } }
+            }
+            if draft {
+                assert a.layers[40].nextn && a.layers[40].present && a.layers[40].attention == .Sparse
+                assert at(a.names, "blk.40.ffn_up_exps.weight")?.elem_type == 39
+            }
+            verified += 1
+            std.sys.Stdio.eprintln("Verified $key descriptors and schedule")
+        }
+        assert verified == 3
+    }
+}

@@ -1,0 +1,88 @@
+/// The same oracle on `models/ref-nano-quant`: 256 wide, heads of 64, with block 2's attention
+/// matrices stored as Q4_K, Q8_0, IQ4_XS, IQ3_S and BF16 and indexer LayerNorm weights and
+/// biases that are not one and zero. Weights are read as mapped `quant.Matrix` views. Set
+/// `NANO_QUANT_REF` to the fixture folder to require the test.
+namespace nanoattn
+
+priv fn quantised() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, quant.Error, std.sys.IoError, Error } {
+    let given = std.sys.Env.var("NANO_QUANT_REF")
+    let root: str = if given is .Some(dir) { dir.clone() } else if std.sys.Fs.exists("models")? { "models/ref-nano-quant" } else { "../models/ref-nano-quant" }
+    if given.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+        std.test.skip("Skipping quantised Strata oracle parity, set NANO_QUANT_REF to the fixture directory")
+        return
+    }
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let e: u64 = 256
+    let q_norm = model.values("blk.2.indexer.q_norm.weight")?
+    let q_bias = model.values("blk.2.indexer.q_norm.bias")?
+    let k_norm = model.values("blk.2.indexer.k_norm.weight")?
+    let k_bias = model.values("blk.2.indexer.k_norm.bias")?
+    let w = Weights {
+        q: quant.matrix(model, "blk.2.attn_q.weight")?, k: quant.matrix(model, "blk.2.attn_k.weight")?,
+        v: quant.matrix(model, "blk.2.attn_v.weight")?, output: quant.matrix(model, "blk.2.attn_output.weight")?,
+        index_q: quant.matrix(model, "blk.2.indexer.attn_q_b.weight")?, index_k: quant.matrix(model, "blk.2.indexer.attn_k.weight")?,
+        index_proj: quant.matrix(model, "blk.2.indexer.proj.weight")?,
+        index_q_norm: q_norm, index_q_bias: q_bias, index_k_norm: k_norm, index_k_bias: k_bias,
+    }
+    let c = Config { embed: e, heads: 4, head_size: 64, index_heads: 2, index_size: 16, top_k: 4, ln_eps: 1.0e-6 }
+    let x = floats("$root/taps/blk.2.x_mix.f32")?
+    let want = floats("$root/taps/blk.2.u_mix.f32")?
+    let a_out = floats("$root/taps/blk.2.a_out.f32")?
+    let ik_v = floats("$root/taps/blk.2.ik_v.f32")?
+    let picks = floats("$root/taps/blk.2.selected.f32")?
+    assert x.len() == TOKENS * e
+    let cache = Cache.new(c, 1, 3)?
+    let whole: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    cache.eval(0, 0, w, x, mut whole, 4)?
+    let most = worst(whole, want)
+    assert most <= TOL
+
+    let one: Vec<f32> = Vec.filled(e, 0.0f32)
+    let state = blank()
+    let attended: Vec<f32> = Vec.filled(256, 0.0f32)
+    let inner: f32 = 0.0
+    for i in 0..TOKENS {
+        cache.eval(0, 1, w, x[i * e..(i + 1) * e], mut one, 1)?
+        assert one == whole[i * e..(i + 1) * e]
+        assert cache.selected(0, 1)? == chosen(picks, i, 4)
+        step(c, w, x[i * e..(i + 1) * e], mut state, mut attended, 1)
+        inner = std.f32.max(inner, worst(attended, a_out[i * 256..(i + 1) * 256]))
+    }
+    assert inner <= TOL
+
+    // The indexer key's LayerNorm with this fixture's weights and biases, and two controls:
+    // without the bias, and without the weights, it misses the oracle's key.
+    let raw: Vec<f32> = Vec.filled(16, 0.0f32)
+    let key: Vec<f32> = Vec.filled(16, 0.0f32)
+    let ones: Vec<f32> = Vec.filled(16, 1.0f32)
+    let zeros: Vec<f32> = Vec.filled(16, 0.0f32)
+    forward.apply(w.index_k, x[0..e], 0, mut raw, 1)
+    layer_norm(raw, k_norm, k_bias, c.ln_eps, mut key)
+    assert worst(key, ik_v[0..16]) <= TOL
+    layer_norm(raw, k_norm, zeros, c.ln_eps, mut key)
+    assert worst(key, ik_v[0..16]) > TOL
+    layer_norm(raw, ones, k_bias, c.ln_eps, mut key)
+    assert worst(key, ik_v[0..16]) > TOL
+
+    // Negative control for the query side: unit weights and no bias on `indexer.q_norm`
+    // choose other cells on some token.
+    let wide_ones: Vec<f32> = Vec.filled(e, 1.0f32)
+    let wide_zeros: Vec<f32> = Vec.filled(e, 0.0f32)
+    let bare = Weights {
+        q: w.q, k: w.k, v: w.v, output: w.output, index_q: w.index_q, index_k: w.index_k, index_proj: w.index_proj,
+        index_q_norm: wide_ones, index_q_bias: wide_zeros, index_k_norm: k_norm, index_k_bias: k_bias,
+    }
+    let moved: u64 = 0
+    for i in 0..TOKENS {
+        cache.eval(0, 2, bare, x[i * e..(i + 1) * e], mut one, 1)?
+        if cache.selected(0, 2)? != chosen(picks, i, 4) { moved += 1 }
+    }
+    assert moved > 0
+    std.sys.Stdio.eprintln("nanoattn quantised weights: u_mix max abs $most, a_out $inner; selected identical; a plain q_norm moves the selection on $moved tokens")
+}
+
+test "quantised weights and non-unit indexer norms match the Strata oracle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { quantised()? }
+}

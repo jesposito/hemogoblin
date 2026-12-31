@@ -1,0 +1,61 @@
+namespace q4
+
+/// One batched target evaluation. Keep this with the same state and model
+/// until keep consumes it. No attention keys, values or index rows are copied.
+pub struct Verified {
+    pub hidden: Vec<f32>,
+    priv count: u64,
+    priv recurrent: Vec<recurrent.Snapshot>,
+    priv ple: q4_ple.Marks,
+}
+
+/// Saved rollback payload, excluding vector headers, scratch and model output.
+pub fn Verified.bytes(v: Verified) -> u64 {
+    let bytes = v.ple.bytes()
+    for mark in v.recurrent { bytes += mark.bytes() }
+    bytes
+}
+
+/// Record recurrent matrices and convolution history inside the normal
+/// batched block path. A mark precedes its row, including row zero.
+pub fn Model.verify(m: Model, mut st: State, tokens: [u32], workers: u64) -> Verified
+    needs { std.tasks.Tasks } fails { Error } {
+    st.recurrent.begin_verify(tokens.len()) catch { cause => fail .Recurrent { cause } }
+    st.ple.begin_verify()
+    let hidden = m.hidden(mut st, tokens, workers) catch {
+        cause => {
+            st.recurrent.cancel_verify()
+            let _ = st.ple.finish_verify()
+            fail cause
+        }
+    }
+    let ple = st.ple.finish_verify()
+    let recurrent = st.recurrent.finish_verify() catch { cause => fail .Recurrent { cause } }
+    Verified { hidden, count: tokens.len(), recurrent, ple }
+}
+
+/// Immediately commit the first kept rows of a verification batch. No
+/// restore on full acceptance. With a rejection, move one snapshot per
+/// recurrent slot, rewind PLE, and truncate attention in place.
+pub fn State.keep(mut st: State, m: Model, move v: Verified, kept: u64) fails { Error }
+    requires kept <= v.count {
+    let n = v.count
+    if kept == n { return }
+    if v.recurrent.len() / n != m.layers { fail .Recurrent { cause: .BadShape } }
+    let drop = n - kept
+    for slot in 0..m.layers {
+        if m.blocks[slot].recurrent { continue }
+        let end = st.attention.len(slot, 0) catch { cause => fail .Attention { cause } }
+        if end < n { fail .Attention { cause: .BadIndex } }
+        st.attention.truncate(slot, 0, end - drop) catch { cause => fail .Attention { cause } }
+    }
+    st.ple.keep(v.ple, kept) catch { cause => fail .Ple { cause } }
+    let index: u64 = 0
+    for point in move v.recurrent {
+        let slot = index / n
+        if index % n == kept && m.blocks[slot].recurrent {
+            st.recurrent.restore(slot, 0, move point) catch { cause => fail .Recurrent { cause } }
+        }
+        index += 1
+    }
+}

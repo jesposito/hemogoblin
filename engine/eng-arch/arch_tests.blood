@@ -1,0 +1,131 @@
+namespace arch
+
+test "duplicate names fail across shards and locations retain source offsets" {
+    let names = Map.new<str, Location>()
+    let table: Vec<weights.Tensor> = [weights.Tensor {
+        name: "t", elem_type: 0, n_dims: 2, dims: [1, 4, 1, 1], offset: 192, byte_len: 16,
+    }]
+    add(mut names, table, .Second)?
+    assert at(names, "t")?.source == .Second
+    assert at(names, "t")?.offset == 192
+    assert (try add(mut names, table, .First)) is .Err(.DuplicateTensor)
+    assert (try at(names, "absent")) is .Err(.InvalidTensor)
+    shape(names, "t", [1, 4])?
+    assert (try shape(names, "t", [1, 4, 1])) is .Err(.InvalidLoop)
+    assert (try shape(names, "t", [4, 1])) is .Err(.InvalidLoop)
+    assert (try shape(names, "absent", [4])) is .Err(.InvalidLoop)
+    assert (try need(.None)) is .Err(.MissingSetting)
+    assert (try need(.Some(0))) is .Err(.InvalidSchedule)
+}
+
+priv fn path(key: str) -> str needs { std.sys.Env } fails { Error } {
+    let .Some(p) = std.sys.Env.var(key) else { fail .MissingSetting }
+    p
+}
+
+test "both Qwen4 shards and the loop add-on agree with gguf-py descriptors" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCH_FIRST").is_none() { std.test.skip("ARCH_FIRST is not set"); return }
+        let first = weights.open(path("ARCH_FIRST")?)?
+        defer { first.close() ?? () }
+        assert descriptors(first.tensors()) == "b4c71be1c2755e2cd86b6db8ae3d765db66ea6c791be8c8bdd3a90f5d88c6fda"
+        let second = weights.open(path("ARCH_SECOND")?)?
+        defer { second.close() ?? () }
+        assert descriptors(second.tensors()) == "ce47ecebc65ee94c6caadf8946d7a98edd255603cbdd69b97287fcf0706cdcdf"
+        let addon = weights.open(path("ARCH_LOOP")?)?
+        defer { addon.close() ?? () }
+        assert descriptors(addon.tensors()) == "9781699e57802cc084c079238309bdf78649ab03c2846790607b261e05221fde"
+        assert try { let _ = split(second, first)?; false } catch { Error.InvalidSplit => true, _ => ?, }
+        assert try { let _ = split(first, first)?; false } catch { Error.InvalidSplit => true, _ => ?, }
+        assert (try describe(first.metadata()?, first.tensors())) is .Err(.InvalidTensor)
+        let a = split(first, second)?
+        assert a.main_layers == 40 && a.layers.len() == 41 && a.names.len() == 912
+        assert a.vocab == 248320 && !a.tied_head
+        assert a.family is .Qwen4Exp { streams: 4, rank: 256, experts: 256, top_k: 8, index_top_k: 2048, .. }
+        assert a.metadata.ple_layer_multipliers[0] == 23703573157769
+        assert a.metadata.ple_head_offsets[15] == 150002747
+        assert a.metadata.ple_head_vocab_sizes[15] == 10000339
+        assert a.metadata.rope_dimension_sections == [11, 11, 10, 0]
+        assert a.metadata.ple_eos_token_id == .Some(248044)
+        for i in 0..41 {
+            assert a.layers[i].ple == (i == 1)
+            assert a.layers[i].nextn == (i == 40)
+            if i % 4 == 3 || i == 40 { assert a.layers[i].attention == .Indexed { pool: 4 } }
+            else { assert a.layers[i].attention == .Recurrent }
+        }
+        let table = at(a.names, "per_layer_token_embd.weight")?
+        assert table.source == .Second && table.offset == 192 && table.byte_len == 11520258048
+        assert table.dims[1] == 160003584 && table.elem_type == 20
+        assert at(a.names, "blk.23.ffn_gate_exps.weight")?.elem_type == 21
+        assert at(a.names, "blk.24.ffn_gate_exps.weight")?.elem_type == 23
+        let plan = loop_plan(a, addon)?
+        assert plan.start == 12 && plan.end == 28 && plan.passes == 3 && plan.slots == 72
+        assert plan.mixers == [15, 19, 23, 27] && plan.names.len() == 53
+        assert at(plan.names, "blk.27.loop3_mix_gamma.weight")?.dims[2] == 2
+        assert loop_plan(a, addon, .Some(2))?.slots == 56
+        assert loop_plan(a, addon, .Some(1))?.slots == 40
+        for p in [0u32, 4, 9] { assert try { let _ = loop_plan(a, addon, .Some(p))?; false } catch { Error.InvalidLoop => true, _ => ?, } }
+        std.sys.Stdio.eprintln("Verified Qwen4Exp 911+1 and 53 loop descriptors")
+    }
+}
+
+test "Qwen3.6 uses qwen35 with 48 recurrent layers and one full NextN" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCH_QWEN").is_none() { std.test.skip("ARCH_QWEN is not set"); return }
+        let model = weights.open(path("ARCH_QWEN")?)?
+        defer { model.close() ?? () }
+        assert descriptors(model.tensors()) == "4930a56e7c6453eb208a4145ee934f0c2e07af5c34749a3957609c2ef292bb8d"
+        assert model.split()?.is_none()
+        let a = describe(model.metadata()?, model.tensors())?
+        assert a.family is .Qwen35 { ffn: 17408, delta: DeltaNet { value_heads: 48, key_heads: 16, .. } }
+        assert a.main_layers == 64 && a.layers.len() == 65 && a.names.len() == 866
+        assert !a.tied_head && a.vocab == 248320
+        for i in 0..65 {
+            assert (a.layers[i].attention == .Full) == (i % 4 == 3 || i == 64)
+            assert a.layers[i].nextn == (i == 64)
+        }
+        assert a.layers[3].rope_dim == 64 && a.layers[3].kv_heads == 4
+        assert at(a.names, "blk.64.nextn.eh_proj.weight")?.dims[0] == 10240
+        std.sys.Stdio.eprintln("Verified Qwen35 866 descriptors")
+    }
+}
+
+test "Gemma 4 varies KV count and rotary dimensions and shares global K with V" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCH_GEMMA").is_none() { std.test.skip("ARCH_GEMMA is not set"); return }
+        let model = weights.open(path("ARCH_GEMMA")?)?
+        defer { model.close() ?? () }
+        assert descriptors(model.tensors()) == "51c9c1cf163e3fdfae1d4dcdddff7ea7bc56ac7b55113e7fcdba0cac93165928"
+        let a = describe(model.metadata()?, model.tensors())?
+        assert a.family is .Gemma4 { ffn: 21504, window: 1024, shared_kv_layers: 0, .. }
+        assert a.main_layers == 60 && a.layers.len() == 60 && a.names.len() == 833
+        assert a.tied_head && a.vocab == 262144 && a.metadata.final_logit_softcapping == .Some(30.0)
+        for i in 0..60 {
+            let layer = a.layers[i]
+            if i % 6 == 5 {
+                assert layer.attention == .Full && !layer.separate_v
+                assert layer.kv_heads == 4 && layer.rope_dim == 512 && layer.rope_base == 1000000.0
+            } else {
+                assert layer.attention == .Sliding && layer.separate_v
+                assert layer.kv_heads == 16 && layer.rope_dim == 256 && layer.rope_base == 10000.0
+            }
+        }
+        assert at(a.names, "rope_freqs.weight")?.dims[0] == 256
+        std.sys.Stdio.eprintln("Verified Gemma4 833 descriptors")
+    }
+}
+
+/// gguf-py reference digests over descriptors in file order. No payload bytes.
+priv fn descriptors(tensors: [weights.Tensor]) -> str {
+    let data: Vec<u8> = []
+    for t in tensors {
+        data.push_u64_le(t.name.len())
+        data.push_bytes(t.name)
+        data.push_u32_le(t.elem_type)
+        data.push_u32_le(t.n_dims)
+        data.push_u64_le(t.offset)
+        data.push_u64_le(t.byte_len)
+        for i in 0..t.n_dims.to_u64() { data.push_u64_le(t.dims[i]) }
+    }
+    std.enc.hex_32(std.crypto.sha256(data))
+}

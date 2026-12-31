@@ -1,0 +1,185 @@
+/// The composed GPU model against llama.cpp's dumps under `models/ref-qwen4` (see its README):
+/// the all-F32 `tiny.gguf`, and `quant/tiny.gguf` in the real file's encodings against the dumps
+/// of its exact-float twin. Runs only with `HEMO_GPU_TEST=1`; `QWEN4_REF` overrides the folder.
+namespace q4_gpu
+
+priv const TOL: f32 = 1.0e-4
+
+priv fn floats_at(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+/// The largest difference between `a` and `b`, which must be within `TOL`.
+priv fn gap(what: str, a: [f32], b: [f32]) needs { std.sys.Stdio } {
+    assert a.len() == b.len()
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    std.sys.Stdio.eprintln("$what: max abs diff $most")
+    assert most <= TOL
+}
+
+priv fn best(row: [f32]) -> u32 {
+    let at: u64 = 0
+    for i in 1..row.len() {
+        if row[i] > row[at] { at = i }
+    }
+    at.to_u32()
+}
+
+/// Plain mode on one model: the 16-token prefill block by block, then one token a call.
+priv fn plain(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32], dumps: str, history: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
+    let g = upload(mut s, m, first, tokens.len())?
+    let n = tokens.len()
+    let wide = g.embed * g.streams
+    let st = State.new(mut s, g, m, g.slots(), history)?
+    g.start(mut s, tokens)?
+    gap("$dumps start", s.download(g.x.offset(), n * wide)?, floats_at("$dumps/plain/prefill/hc_init.f32")?)
+    for i in 0..g.layers {
+        g.block(mut s, m, mut st, i, i, tokens, 2)?
+        gap("$dumps block $i", s.download(g.x.offset(), n * wide)?, floats_at("$dumps/plain/prefill/l_last-$i.f32")?)
+    }
+    g.logits(mut s, n, n)?
+    let want = floats_at("$dumps/plain/prefill/logits.f32")?
+    gap("$dumps prefill logits", s.download(g.scores.offset(), n * g.vocab)?, want)
+
+    // One token a call, on fresh state: the step logits, and the device's own greedy choice.
+    let step = State.new(mut s, g, m, g.slots(), history)?
+    let got: Vec<f32> = []
+    for t in 0..n {
+        for v in g.eval(mut s, m, mut step, tokens[t..t + 1], 1)? { got.push(v) }
+    }
+    gap("$dumps step logits", got, floats_at("$dumps/plain/step/logits.f32")?)
+    let again = State.new(mut s, g, m, g.slots(), history)?
+    for t in 0..n {
+        assert g.greedy(mut s, m, mut again, tokens[t..t + 1], 1)? == best(got.view_of()[t * g.vocab..(t + 1) * g.vocab])
+    }
+}
+
+/// Indexed attention keeps its history on the device unless `Q4_GPU_ATTN=0`, which runs it on
+/// the host instead.
+priv fn history() -> u64 needs { std.sys.Env } {
+    if (std.sys.Env.var("Q4_GPU_ATTN") ?? "") == "0" { 0 } else { 64 }
+}
+
+/// The session's arena: 64 MiB, or 2 GiB for the real-geometry model of `geom_tests`.
+priv fn arena() -> u64 needs { std.sys.Env } {
+    if (std.sys.Env.var("Q4_GPU_GEOM") ?? "") == "1" { 2048 * 1024 * 1024 } else { 64 * 1024 * 1024 }
+}
+
+priv fn ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<u32> = []
+    for w in std.sys.Fs.read_text(path)?.trim().split(" ") {
+        out.push(std.num.parse_u64(w)?.to_u32())
+    }
+    out
+}
+
+/// `passes` passes on one model: the prefill block by block against every loop tap, then one
+/// token a call through `looped`.
+priv fn loops(mut s: eng_gpu.Session, m: q4.Model, host: q4.Loop, first: [u8], tokens: [u32], dir: str, history: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
+    let n = tokens.len()
+    let g = upload(mut s, m, first, n)?
+    let l = upload_loop(mut s, g, m, host)?
+    let wide = g.embed * g.streams
+    let st = State.new(mut s, g, m, l.runs(g.layers), history)?
+    g.start(mut s, tokens)?
+    for i in 0..l.start { g.block(mut s, m, mut st, i, i, tokens, 2)? }
+    g.keep(mut s, l, g.x, l.anchor, n)?
+    for i in l.start..l.end {
+        g.block(mut s, m, mut st, i, i, tokens, 2)?
+        gap("$dir block $i", s.download(g.x.offset(), n * wide)?, floats_at("$dir/prefill/l_last-$i.f32")?)
+    }
+    for pass in 1..l.passes {
+        g.keep(mut s, l, g.x, l.prev, n)?
+        g.enter(mut s, l, pass, n)?
+        gap("$dir entry $pass", s.download(g.x.offset(), n * wide)?, floats_at("$dir/prefill/loop_entry-$pass.f32")?)
+        for i in l.start..l.end {
+            g.steer(mut s, l, pass, i, n)?
+            if i == 3 { gap("$dir mixer before 3, pass $pass", s.download(g.x.offset(), n * wide)?, floats_at(if pass == 1 { "$dir/prefill/loop_mix-3.f32" } else { "$dir/prefill/loop_mix-3.2.f32" })?) }
+            let slot = l.slot(g.layers, pass, i)
+            g.block(mut s, m, mut st, i, slot, tokens, 2)?
+            gap("$dir slot $slot", s.download(g.x.offset(), n * wide)?, floats_at("$dir/prefill/l_last-$slot.f32")?)
+        }
+    }
+    g.logits(mut s, n, n)?
+    gap("$dir prefill logits", s.download(g.scores.offset(), n * g.vocab)?, floats_at("$dir/prefill/logits.f32")?)
+
+    let fresh = State.new(mut s, g, m, l.runs(g.layers), history)?
+    let got: Vec<f32> = []
+    for t in 0..n {
+        g.looped(mut s, m, l, mut fresh, tokens[t..t + 1], 1)?
+        g.logits(mut s, 1, 1)?
+        for v in s.download(g.scores.offset(), g.vocab)? { got.push(v) }
+    }
+    gap("$dir step logits", got, floats_at("$dir/step/logits.f32")?)
+}
+
+/// One model folder, `passes` passes, in a session of its own.
+priv fn looped(from: str, dumps: str, passes: u32) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    let file = weights.open("$from/tiny.gguf")?
+    defer { file.close() ?? () }
+    let addon = weights.open("$from/loop.gguf")?
+    defer { addon.close() ?? () }
+    let f = q4.Files { first: file.bytes(), addon: addon.bytes() }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let host = q4.bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?
+    let m = q4.bind(a, f)?
+    let tokens = ids("$from/tokens.txt")?
+    let s = eng_gpu.new_session(arena())?
+    let result: Result<(), eng_gpu.Error> = try {
+        loops(mut s, m, host, file.bytes(), tokens, "$dumps/loop$passes", history()) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a dump file is missing" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU q4 on $from, $passes passes, failed: ${e.message}") }
+    result?
+}
+
+/// One model folder against the dumps under `dumps`.
+priv fn oracle(from: str, dumps: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    let file = weights.open("$from/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = q4.bind(arch.describe(file.metadata()?, file.tensors())?, q4.Files { first: file.bytes() })?
+    let tokens = ids("$from/tokens.txt")?
+    let s = eng_gpu.new_session(arena())?
+    let result: Result<(), eng_gpu.Error> = try {
+        plain(mut s, m, file.bytes(), tokens, dumps, history()) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a dump file is missing" },
+        }
+    }
+    let used = s.used()
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU q4 on $from failed: ${e.message}") }
+    result?
+    std.sys.Stdio.eprintln("GPU q4 on $from: $used arena bytes")
+}
+
+priv fn oracles() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+        std.test.skip("GPU comparison skipped (HEMO_GPU_TEST is not 1)")
+        return
+    }
+    let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+    let r = std.sys.Env.var("QWEN4_REF") ?? local
+    oracle(r, r)?
+    oracle("$r/quant", "$r/exact")?
+    for passes in [2u32, 3] {
+        looped(r, r, passes)?
+        looped("$r/quant", "$r/exact", passes)?
+    }
+}
+
+test "GPU Qwen4Exp, plain and looped: residual after every block, prefill and step logits equal llama.cpp's to 1e-4" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { oracles()? }
+}

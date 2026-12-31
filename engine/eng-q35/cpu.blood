@@ -1,0 +1,207 @@
+/// Mapped target model. Keep the weights.Model open until the last evaluation.
+namespace q35
+
+priv struct Delta {
+    qkv: quant.Matrix,
+    z: quant.Matrix,
+    beta: quant.Matrix,
+    alpha: quant.Matrix,
+    out: quant.Matrix,
+    taps: Vec<f32>,
+    a: Vec<f32>,
+    dt: Vec<f32>,
+    norm: Vec<f32>,
+}
+
+priv struct Full {
+    q: quant.Matrix,
+    k: quant.Matrix,
+    v: quant.Matrix,
+    output: quant.Matrix,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+}
+
+priv struct Block {
+    attn_norm: Vec<f32>,
+    post_norm: Vec<f32>,
+    recurrent: bool,
+    slot: u64,
+    gate: quant.Matrix,
+    up: quant.Matrix,
+    down: quant.Matrix,
+}
+
+pub struct Model {
+    pub config: Config,
+    priv target_bytes: u64,
+    priv bound: u64,
+    priv arithmetic: recurrent.Arithmetic,
+    priv embedding: quant.Matrix,
+    priv output_norm: Vec<f32>,
+    priv output: quant.Matrix,
+    priv blocks: Vec<Block>,
+    priv delta: Vec<Delta>,
+    priv full: Vec<Full>,
+}
+
+priv fn mapped(file: weights.Model, name: str, kernel: quant.Kernel) -> quant.Matrix from { file }
+    fails { weights.Error, quant.Error } {
+    let t = file.tensor(name)?
+    quant.Matrix.from_bytes(file.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, t.dims[0], t.dims[1], kernel)?
+}
+
+/// Only small F32 kernels and norms are decoded. All matrices borrow the GGUF.
+pub fn load(file: weights.Model, kernel: quant.Kernel = .Fused) -> Model from { file } fails { Error, weights.Error, quant.Error, arch.Error } {
+    let h = describe(file)?
+    let blocks: Vec<Block> = []
+    let delta: Vec<Delta> = []
+    let full: Vec<Full> = []
+    for i in 0..h.config.layers {
+        let p = "blk.$i"
+        let rec = h.layout.layers[i].attention == .Recurrent
+        let slot = if rec { delta.len() } else { full.len() }
+        if rec {
+            delta.push(Delta {
+                qkv: mapped(file, "$p.attn_qkv.weight", kernel)?,
+                z: mapped(file, "$p.attn_gate.weight", kernel)?,
+                beta: mapped(file, "$p.ssm_beta.weight", kernel)?,
+                alpha: mapped(file, "$p.ssm_alpha.weight", kernel)?,
+                out: mapped(file, "$p.ssm_out.weight", kernel)?,
+                taps: file.values("$p.ssm_conv1d.weight")?,
+                a: file.values("$p.ssm_a")?, dt: file.values("$p.ssm_dt.bias")?,
+                norm: file.values("$p.ssm_norm.weight")?,
+            })
+        } else {
+            full.push(Full {
+                q: mapped(file, "$p.attn_q.weight", kernel)?,
+                k: mapped(file, "$p.attn_k.weight", kernel)?,
+                v: mapped(file, "$p.attn_v.weight", kernel)?,
+                output: mapped(file, "$p.attn_output.weight", kernel)?,
+                q_norm: file.values("$p.attn_q_norm.weight")?,
+                k_norm: file.values("$p.attn_k_norm.weight")?,
+            })
+        }
+        blocks.push(Block {
+            attn_norm: file.values("$p.attn_norm.weight")?,
+            post_norm: file.values("$p.post_attention_norm.weight")?,
+            recurrent: rec, slot,
+            gate: mapped(file, "$p.ffn_gate.weight", kernel)?,
+            up: mapped(file, "$p.ffn_up.weight", kernel)?,
+            down: mapped(file, "$p.ffn_down.weight", kernel)?,
+        })
+    }
+    Model {
+        target_bytes: h.target_bytes, bound: h.bound, config: move h.config, blocks, delta, full,
+        arithmetic: if kernel == .Ggml { .Ggml } else { .Exact },
+        embedding: mapped(file, "token_embd.weight", kernel)?,
+        output_norm: file.values("output_norm.weight")?,
+        output: mapped(file, "output.weight", kernel)?,
+    }
+}
+
+pub struct State {
+    priv pos: u64,
+    priv delta: recurrent.Cache,
+    priv full: attention.Cache,
+}
+
+pub fn State.new(m: Model) -> State fails { Error } {
+    State {
+        pos: 0,
+        delta: recurrent.Cache.new(m.config.delta, std.num.max(1u64, m.delta.len()), 1, m.arithmetic) catch { cause => fail .Recurrent { cause } },
+        full: attention.Cache.new(m.config.full, std.num.max(1u64, m.full.len()), 1) catch { cause => fail .Attention { cause } },
+    }
+}
+
+pub fn State.len(st: State) -> u64 { st.pos }
+
+pub fn State.reset(mut st: State) fails { Error } {
+    st.delta.reset_sequence(0) catch { cause => fail .Recurrent { cause } }
+    st.full.reset_sequence(0) catch { cause => fail .Attention { cause } }
+    st.pos = 0
+}
+
+priv fn check_tokens(c: Config, pos: u64, tokens: [u32], limit: u64) fails { Error } {
+    if tokens.is_empty() || pos > limit || tokens.len() > limit - pos { fail .Context }
+    for id in tokens {
+        if id.to_u64() >= c.vocab { fail .InvalidToken { id } }
+    }
+}
+
+priv fn branch(m: Model, mut st: State, b: Block, x: [f32], mut out: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { Error } {
+    if b.recurrent {
+        let r = m.delta[b.slot]
+        let w = recurrent.Weights {
+            inputs: .Separate { qkv: r.qkv, z: r.z, beta: r.beta, alpha: r.alpha },
+            kernel: recurrent.Kernel { conv: r.taps, a: r.a, dt: r.dt, norm: r.norm },
+            out: r.out,
+        }
+        st.delta.eval(b.slot, 0, w, x, mut out, workers) catch { cause => fail .Recurrent { cause } }
+    } else {
+        let f = m.full[b.slot]
+        let w = attention.Weights {
+            q: f.q, k: f.k, v: f.v, output: f.output, q_norm: f.q_norm, k_norm: f.k_norm, indexer: .None,
+        }
+        st.full.eval(b.slot, 0, w, x, mut out, workers) catch { cause => fail .Attention { cause } }
+    }
+}
+
+priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, mut trace: [f32]) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    let c = m.config
+    check_tokens(c, st.pos, tokens, c.context)?
+    let n = tokens.len()
+    let e = c.embed
+    let x = Vec.filled(n * e, 0.0f32)
+    let input = Vec.filled(n * e, 0.0f32)
+    let result = Vec.filled(n * e, 0.0f32)
+    let gate = Vec.filled(c.ffn, 0.0f32)
+    let up = Vec.filled(c.ffn, 0.0f32)
+    for t in 0..n { m.embedding.row(tokens[t].to_u64(), mut x.slice_mut(t * e, (t + 1) * e)) catch { _ => fail .Config } }
+    for i in 0..c.layers {
+        let b = m.blocks[i]
+        for t in 0..n {
+            let at = t * e
+            forward.rms_norm(x.view_of()[at..at + e], b.attn_norm, c.eps, mut input.slice_mut(at, at + e))
+        }
+        branch(m, mut st, b, input, mut result, workers)?
+        for t in 0..n {
+            let at = t * e
+            for j in at..at + e { x[j] += result[j] }
+            forward.rms_norm(x.view_of()[at..at + e], b.post_norm, c.eps, mut input.slice_mut(at, at + e))
+            forward.apply(b.gate, input.view_of()[at..at + e], 0, mut gate, workers)
+            forward.apply(b.up, input.view_of()[at..at + e], 0, mut up, workers)
+            for j in 0..c.ffn { gate[j] = forward.silu(gate[j]) * up[j] }
+            forward.apply(b.down, gate, 0, mut result.slice_mut(at, at + e), workers)
+            for j in at..at + e { x[j] += result[j] }
+        }
+        if !trace.is_empty() {
+            for j in 0..n * e { trace[i * n * e + j] = x[j] }
+        }
+    }
+    st.pos += n
+    x
+}
+
+priv fn logits(m: Model, x: [f32], workers: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let e = m.config.embed
+    let v = m.config.vocab
+    let norm = Vec.filled(e, 0.0f32)
+    for t in 0..x.len() / e {
+        forward.rms_norm(x[t * e..(t + 1) * e], m.output_norm, m.config.eps, mut norm)
+        forward.apply(m.output, norm, 0, mut out[t * v..(t + 1) * v], workers)
+    }
+}
+
+/// Append tokens and return the last token's logits. Use a separate State per sequence.
+pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    let empty: Vec<f32> = []
+    let threads = std.num.clamp(workers, 1, 8)
+    let x = pass(m, mut st, tokens, threads, mut empty)?
+    let out = Vec.filled(m.config.vocab, 0.0f32)
+    logits(m, x.view_of()[x.len() - m.config.embed..x.len()], threads, mut out)
+    out
+}

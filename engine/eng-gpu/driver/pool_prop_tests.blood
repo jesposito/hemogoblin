@@ -1,0 +1,56 @@
+namespace eng_gpu
+
+/// `gap` is the placement rule under `Pool.reserve` (a `priv fn T.f`, callable only in its own
+/// file). Whatever is placed and removed, an offered offset is 16-byte aligned, inside the
+/// arena and clear of every region; when none is offered, no aligned offset would have fit.
+test "pool gap offers only free aligned space and misses none" (seed: u64, mut t: std.Tape) {
+    let total = (t.pick(16) + 1) * 64
+    let p = Pool {}
+    assert gap(p, total, total) == .Some(0) && gap(p, total, total + 1).is_none()
+    for key in 0..t.pick(14) {
+        if !p.slots.is_empty() && t.pick(3) == 0 {
+            let _ = try p.slots.remove(t.pick(p.slots.len()))
+        }
+        let bytes = t.pick(total + 32) + 1
+        if gap(p, total, bytes) is .Some(at) {
+            assert at % 16 == 0 && at + bytes <= total
+            for r in p.slots { assert at + bytes <= r.offset || r.offset + r.size <= at }
+            p.slots.push(Slot { key, offset: at, size: bytes, used: 0, touched: key, epoch: key })
+        } else {
+            let at: u64 = 0
+            while at + bytes <= total {
+                let hit = false
+                for r in p.slots { hit = hit || (at < r.offset + r.size && r.offset < at + bytes) }
+                assert hit
+                at += 16
+            }
+        }
+    }
+}
+
+/// `mapping` and `held` stay inverses of each other, and loading into the coldest slot never
+/// evicts the expert that was touched last.
+test "expert book maps stay inverse and the last touched expert survives" (seed: u64, mut t: std.Tape) {
+    let experts = t.pick(8) + 2
+    let slots = t.pick(experts - 1) + 2
+    let b = ExpertBook.new(experts, slots)?
+    assert b.coldest() == 0 && b.slot(0).is_none()
+    let last: Option<u64> = .None
+    for _ in 0..t.pick(24) {
+        let e = t.pick(experts)
+        if b.slot(e).is_some() {
+            b.touch([e.to_u32()])
+        } else {
+            b.place(b.coldest(), e)?
+            b.touch([e.to_u32()])
+            if last is .Some(x) { assert b.slot(x).is_some() }
+        }
+        last = .Some(e)
+        for i in 0..slots {
+            assert b.held[i] == MISS || b.mapping[b.held[i].to_u64()].to_u64() == i
+        }
+        for x in 0..experts {
+            assert b.mapping[x] == MISS || b.held[b.mapping[x].to_u64()].to_u64() == x
+        }
+    }
+}

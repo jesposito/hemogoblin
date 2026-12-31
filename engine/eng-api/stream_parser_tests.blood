@@ -1,0 +1,109 @@
+namespace eng_api
+
+priv fn signatures(events: Vec<StreamEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for event in events {
+        match event {
+            .Reasoning(text) => {
+                if !out.is_empty() && out[out.len() - 1].starts_with("R:") { out[out.len() - 1].push(text) } else { out.push("R:$text") }
+            },
+            .Content(text) => {
+                if !out.is_empty() && out[out.len() - 1].starts_with("C:") { out[out.len() - 1].push(text) } else { out.push("C:$text") }
+            },
+            .ToolCall(call) => out.push("T:${call.id}:${call.name}:${call.arguments.encode()}"),
+            .Done { .. } => out.push("D"),
+        }
+    }
+    out
+}
+
+priv fn parse_whole(text: str) -> Vec<str> fails { Error } {
+    let parser = StreamParser.new()
+    let events = parser.push(text)?
+    events.append_move(parser.finish()?)
+    signatures(events)
+}
+
+priv fn parse_characters(text: str) -> Vec<str> fails { Error } {
+    let parser = StreamParser.new()
+    let events: Vec<StreamEvent> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let decoded = std.text.decode_char_bounded(text, at, text.len())
+        events.append_move(parser.push(text[at..at + decoded.len])?)
+        at += decoded.len
+    }
+    events.append_move(parser.finish()?)
+    signatures(events)
+}
+
+priv fn check_stream(text: str, want: Vec<str>) fails { Error } {
+    let whole = parse_whole(text)?
+    assert whole == want
+    let characters = parse_characters(text)?
+    assert characters == want
+}
+
+test "streaming parser splits reasoning content and Hermes JSON tool calls" {
+    check_stream("Before <think>reason</think> answer <tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call> after", [
+        "C:Before ", "R:reason", "C: answer ", "T::weather:{\"city\":\"Paris\"}", "C: after",
+    ])?
+}
+
+test "streaming parser handles multiple calls and partial tags one character at a time" {
+    check_stream("a<tool_call>{\"name\":\"one\",\"arguments\":{}}</tool_call>b<tool_call>{\"name\":\"two\",\"arguments\":[1,true]}</tool_call>c", [
+        "C:a", "T::one:{}", "C:b", "T::two:[1,true]", "C:c",
+    ])?
+}
+
+test "streaming parser leaves lookalike and unfinished text tags as content" {
+    check_stream("a < b <thinking> c <tool", ["C:a < b <thinking> c <tool"])?
+    check_stream("x<think>reason", ["C:x", "R:reason"])?
+}
+
+test "streaming parser reports an unfinished tool call" {
+    let parser = StreamParser.new()
+    let _ = parser.push("<tool_call>{\"name\":\"bad\"}")?
+    assert (try parser.finish()) is .Err(_)
+}
+
+
+test "Llama python_tag JSON calls parse with parameters alias and EOT" {
+    check_stream("before<|python_tag|>{\"name\":\"weather\",\"parameters\":{\"city\":\"Paris\"}}<|eot_id|>after", [
+        "C:before", "T::weather:{\"city\":\"Paris\"}", "C:after",
+    ])?
+}
+
+test "Mistral TOOL_CALLS JSON arrays produce one event per call" {
+    check_stream("[TOOL_CALLS][{\"name\":\"one\",\"arguments\":{}},{\"name\":\"two\",\"arguments\":[1]}]", [
+        "T::one:{}", "T::two:[1]",
+    ])?
+}
+
+test "Nano TOOL_CALLS name ARGS JSON parses and drops EOS" {
+    check_stream("before[TOOL_CALLS]weather[ARGS]{\"city\":\"Paris\"}</s>after", [
+        "C:before", "T::weather:{\"city\":\"Paris\"}", "C:after",
+    ])?
+}
+
+test "consecutive Nano calls and a Mistral array after text each give their calls" {
+    check_stream("[TOOL_CALLS]one[ARGS]{}[TOOL_CALLS]two[ARGS]{\"a\":[1]}", ["T::one:{}", "T::two:{\"a\":[1]}"])?
+    check_stream("ok [TOOL_CALLS] [{\"name\":\"one\",\"arguments\":{\"s\":\"]}\"}}]", ["C:ok ", "T::one:{\"s\":\"]}\"}"])?
+}
+
+test "Nano bracket reasoning splits from content" {
+    check_stream("[THINK]reason[/THINK]answer", ["R:reason", "C:answer"])?
+}
+
+test "Hermes closing tag text inside a JSON string does not end the call" {
+    check_stream("<tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"</tool_call>\"}}</tool_call>ok", [
+        "T::write:{\"text\":\"</tool_call>\"}", "C:ok",
+    ])?
+}
+
+test "Nano empty ARGS is a call with no arguments and a stray THINK close is dropped" {
+    check_stream("[TOOL_CALLS]now[ARGS][TOOL_CALLS]later[ARGS]</s>", ["T::now:{}", "T::later:{}"])?
+    check_stream("[TOOL_CALLS]now[ARGS]", ["T::now:{}"])?
+    check_stream("a[/THINK]b", ["C:ab"])?
+    check_stream("[THINK]x[TOOL_CALLS]y[/THINK]z", ["R:x[TOOL_CALLS]y", "C:z"])?
+}

@@ -1,0 +1,130 @@
+namespace q4_ple
+
+@derive(Copy)
+priv struct Mapped { matrix: quant.Matrix }
+
+impl RowReader for Mapped {
+    fn read_row(table: Mapped, index: u64, mut out: [f32]) fails { Error } {
+        table.matrix.row(index, mut out) catch { _ => fail .Row { index } }
+    }
+}
+
+priv fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.len() % 4 == 0
+    let values = Vec.filled(bytes.len() / 4, 0.0f32)
+    for i in 0..values.len() {
+        values[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i))
+    }
+    values
+}
+
+priv fn compare(actual: [f32], expected: [f32]) -> f32 {
+    assert actual.len() == expected.len()
+    let peak: f32 = 0.0
+    for i in 0..actual.len() {
+        let delta = (actual[i] - expected[i]).abs()
+        assert delta <= 1.0e-4
+        peak = std.f32.max(peak, delta)
+    }
+    peak
+}
+
+priv fn verify_rows(c: Config, table: Mapped, mut context: Context, tokens: [u32], dir: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let ids = std.sys.Fs.read("$dir/ple_rows.i32")?
+    let emb = floats("$dir/ple_embd.f32")?
+    let d = c.offsets.len() * table.matrix.inputs()
+    assert ids.len() == 4 * c.offsets.len() * tokens.len()
+    assert emb.len() == d * tokens.len()
+    let rows = Vec.filled(c.offsets.len(), 0u64)
+    let values = Vec.filled(d, 0.0f32)
+    for t in 0..tokens.len() {
+        indices(c, mut context, tokens[t], mut rows)
+        for h in 0..c.offsets.len() {
+            assert rows[h] == std.bytes.load_u32_le(ids, 4 * (t * c.offsets.len() + h)).to_u64()
+        }
+        gather(table, rows, mut values)?
+        assert values.view_of() == emb.view_of()[t * d..(t + 1) * d]
+    }
+}
+
+priv fn verify<M: forward.Mat>(layer: Layer<M>, table: Mapped, tokens: [u32], dir: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, Error } {
+    let prefill = "$dir/prefill"
+    let context = Context {}
+    verify_rows(layer.config, table, mut context, tokens, prefill)?
+    let x = floats("$prefill/l_last-0.f32")?
+    let split = x.clone()
+    let state = State.new()
+    apply(layer, table, mut state, tokens, mut x, [], 4)?
+    let peak = compare(x, floats("$prefill/ple_out-1.f32")?)
+    let chunks = State.new()
+    let boundaries: [u64; 6] = [1,7,8,9,11,16]
+    let start: u64 = 0
+    let width = layer.norm_key.len()
+    for end in boundaries {
+        apply(layer, table, mut chunks, tokens[start..end], mut split.slice_mut(width * start, width * end))?
+        start = end
+    }
+    assert x == split
+    assert state.history == chunks.history
+    let sequential = State.new()
+    let steps = Context {}
+    let worst: f32 = 0.0
+    for t in 0..tokens.len() {
+        let step = "$dir/step/$t"
+        let y = floats("$step/l_last-0.f32")?
+        verify_rows(layer.config, table, mut steps, tokens[t..t + 1], step)?
+        apply(layer, table, mut sequential, tokens[t..t + 1], mut y)?
+        worst = std.f32.max(worst, compare(y, floats("$step/ple_out-1.f32")?))
+    }
+    std.sys.Stdio.eprintln("$dir exact row IDs and gathers, ${x.len()} outputs, max abs prefill $peak, step $worst")
+    if std.sys.Env.var("PLE_NUMPY") is .Some(path) {
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes.len() == 8 * x.len()
+        let diff: f64 = 0.0
+        for i in 0..x.len() {
+            let expected = std.f64.from_bits(std.bytes.load_u64_le(bytes, 8 * i))
+            let delta = (x[i].to_f64() - expected).abs()
+            assert delta <= 1.0e-4
+            diff = std.f64.max(diff, delta)
+        }
+        std.sys.Stdio.eprintln("NumPy prefill max abs $diff")
+    }
+}
+
+test "mapped tiny Qwen4Exp matches llama.cpp block 1 rows and added residuals" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let given = std.sys.Env.var("QWEN4_REF")
+        let root = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+        if given.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+            std.sys.Stdio.eprintln("Skipping llama.cpp parity, set QWEN4_REF to the fabricated fixture directory")
+            return
+        }
+        let tokens: Vec<u32> = []
+        for word in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split(" ") {
+            tokens.push(std.num.parse_u64(word)?.to_u32())
+        }
+        assert tokens.len() == 16
+        let path = std.sys.Env.var("PLE_WEIGHTS") ?? "$root/tiny.gguf"
+        let model = weights.open(path)?
+        defer { model.close() ?? () }
+        let m = model.metadata()?
+        let config = Config {
+            eos: m.ple_eos_token_id ?? 0, image: m.ple_image_token_id ?? 0,
+            multipliers: m.ple_layer_multipliers, offsets: m.ple_head_offsets,
+            sizes: m.ple_head_vocab_sizes, norm_eps: m.layer_norm_rms_epsilon ?? 0.0,
+        }
+        assert tokens[8] == config.eos
+        let table = Mapped { matrix: quant.matrix(model, "per_layer_token_embd.weight")? }
+        let key = quant.matrix(model, "blk.1.ple_key.weight")?
+        let value = quant.matrix(model, "blk.1.ple_value.weight")?
+        let norm_key = model.values("blk.1.ple_norm_key.weight")?
+        let norm_query = model.values("blk.1.ple_norm_query.weight")?
+        let norm_conv = model.values("blk.1.ple_norm_conv.weight")?
+        let conv1d = model.values("blk.1.ple_conv1d.weight")?
+        let layer = Layer { config, key, value, norm_key, norm_query, norm_conv, conv1d }
+        for mode in ["plain", "loop2", "loop3"] { verify(layer, table, tokens, "$root/$mode")? }
+    }
+}

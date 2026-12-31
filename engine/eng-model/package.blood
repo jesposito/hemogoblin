@@ -1,0 +1,23 @@
+/// A GGUF decoder and its per-sequence state.
+Package {
+    name: "eng_model"
+    version: "0.1.0"
+    caps: [.Fs, .Scheduler]
+    test_caps: [.Fs, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "engine", caps: [.Fs] }
+        Dep { name: "forward" }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "arch", caps: [.Fs] }
+        Dep { name: "q4", caps: [.Fs] }
+        Dep { name: "nano", caps: [.Fs] }
+        Dep { name: "nano_gpu", caps: [.Fs, .Scheduler], allow_ffi: true }
+        Dep { name: "q4_gpu", caps: [.Fs], allow_ffi: true }
+        Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "q35", caps: [.Fs], allow_ffi: true }
+        Dep { name: "eng_tokens" }
+        Dep { name: "slots" }
+        Dep { name: "gguf", source: .Blood }
+    ]
+    ffi: Ffi {}
+}

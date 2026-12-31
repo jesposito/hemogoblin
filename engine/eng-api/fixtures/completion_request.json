@@ -1,0 +1,14 @@
+{
+  "model": "smollm",
+  "prompt": "Once upon a time",
+  "stream": true,
+  "max_tokens": 32,
+  "temperature": 0.7,
+  "top_p": 0.8,
+  "min_p": 0.1,
+  "repeat_penalty": 1.2,
+  "top_k": 20,
+  "seed": 42,
+  "stop": "\n",
+  "response_format": {"type":"text"}
+}

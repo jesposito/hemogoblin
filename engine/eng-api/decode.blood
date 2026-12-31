@@ -1,0 +1,176 @@
+namespace eng_api
+
+priv fn json_value(cursor: std.json.Cursor) -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse_bytes(cursor.raw()?)?
+}
+
+priv fn stops(cursor: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let .Some(value) = cursor.opt_field(key)? else { return [] }
+    if value.kind()? is .Str { return [value.as_str()?] }
+    if value.kind()? is .Null { return [] }
+    let out: Vec<str> = []
+    while value.next_elem()? is .Some(item) { out.push(item.as_str()?) }
+    out
+}
+
+priv fn content(cursor: std.json.Cursor) -> (str, Option<std.json.Value>) fails { std.json.Bad } {
+    let .Some(value) = cursor.opt_field("content")? else { return ("", .None) }
+    if value.kind()? is .Str { return (value.as_str()?, .None) }
+    if value.kind()? is .Null { return ("", .None) }
+    if value.kind()? is .Array {
+        let text = ""
+        while value.next_elem()? is .Some(part) {
+            if part.opt_str("type")? == .Some("text") { text.push(part.str_or("text", "")?) }
+        }
+        return (text, .None)
+    }
+    ("", .Some(json_value(value)?))
+}
+
+priv fn messages(cursor: std.json.Cursor) -> Vec<eng_tokens.Message> fails { std.json.Bad } {
+    let list = cursor.field("messages")?
+    let out: Vec<eng_tokens.Message> = []
+    while list.next_elem()? is .Some(message) {
+        let (text, content_value) = content(message)?
+        let tool_calls: Option<Vec<std.json.Value>> = match message.opt_field("tool_calls")? {
+            .Some(value) => if value.kind()? is .Null { Option<Vec<std.json.Value>>.None } else { Option<Vec<std.json.Value>>.Some(value.decode<Vec<std.json.Value>>()?) },
+            .None => .None,
+        }
+        out.push(eng_tokens.Message {
+            role: message.str_or("role", "")?,
+            content: text,
+            content_value,
+            reasoning_content: match message.opt_field("reasoning_content")? {
+                .Some(value) => .Some(json_value(value)?),
+                .None => .None,
+            },
+            tool_calls,
+            tool_call_id: message.opt_str("tool_call_id")?,
+        })
+    }
+    out
+}
+
+priv fn response_format(cursor: std.json.Cursor) -> ResponseFormat fails { std.json.Bad } {
+    let .Some(value) = cursor.opt_field("response_format")? else { return .Text }
+    match value.opt_str("type")? {
+        .Some("json_object") | .Some("json_schema") => .Json,
+        _ => .Text,
+    }
+}
+
+priv fn budget_at(cursor: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    for name in ["reasoning_budget_tokens", "thinking_token_budget", "thinking_budget", "thinking_budget_tokens"] {
+        if cursor.opt_i64(name)? is .Some(value) { return if value > 0 { .Some(value.to_u64()) } else { .None } }
+    }
+    .None
+}
+
+priv fn thinking_budget(cursor: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    if budget_at(cursor)? is .Some(value) { return .Some(value) }
+    for key in ["extra_body", "model_options"] {
+        if cursor.opt_field(key)? is .Some(options) && budget_at(options)? is .Some(value) { return .Some(value) }
+    }
+    let .Some(thinking) = cursor.opt_field("thinking")? else { return .None }
+    thinking.opt_u64("budget_tokens")?
+}
+
+priv fn reasoning_effort(cursor: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if cursor.opt_str("reasoning_effort")? is .Some(value) { return .Some(value) }
+    if cursor.opt_field("model_options")? is .Some(options) && options.opt_str("reasoning_effort")? is .Some(value) { return .Some(value) }
+    if cursor.opt_field("output_config")? is .Some(options) && options.opt_str("effort")? is .Some(value) { return .Some(value) }
+    let .Some(reasoning) = cursor.opt_field("reasoning")? else { return .None }
+    reasoning.opt_str("effort")?
+}
+
+priv fn tools(cursor: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let .Some(value) = cursor.opt_field("tools")? else { return [] }
+    if value.kind()? is .Null { return [] }
+    value.decode<Vec<std.json.Value>>()?
+}
+
+priv fn chat_fields(body: [u8]) -> Request fails { std.json.Bad } {
+    let cursor = std.json.Cursor.new(body)
+    let limit = cursor.opt_u64("max_completion_tokens")?
+    Request {
+        model: cursor.str_or("model", "")?,
+        messages: messages(cursor)?,
+        prompt: "",
+        stream: cursor.bool_or("stream", false)?,
+        max_tokens: if limit.is_some() { limit } else { cursor.opt_u64("max_tokens")? },
+        temperature: cursor.opt_f64("temperature")?.map { move value => value.to_f32() },
+        top_p: cursor.opt_f64("top_p")?.map { move value => value.to_f32() },
+        min_p: cursor.opt_f64("min_p")?.map { move value => value.to_f32() },
+        repeat_penalty: cursor.opt_f64("repeat_penalty")?.map { move value => value.to_f32() },
+        top_k: cursor.opt_u64("top_k")?,
+        seed: cursor.opt_u64("seed")?,
+        stop: stops(cursor, "stop")?,
+        thinking_budget: thinking_budget(cursor)?,
+        reasoning_effort: reasoning_effort(cursor)?,
+        response_format: response_format(cursor)?,
+        tools: tools(cursor)?,
+    }
+}
+
+pub fn chat_request(body: [u8]) -> Request fails { Error } {
+    let request = chat_fields(body) catch {
+        _ => fail Error { message: "the body must be JSON with messages, each a role and content" },
+    }
+    if request.messages.is_empty() { fail Error { message: "messages is empty" } }
+    request
+}
+
+pub fn completion_request(body: [u8]) -> Request fails { Error } {
+    let cursor = std.json.Cursor.new(body)
+    let request = Request {
+        model: cursor.str_or("model", "")?,
+        messages: [],
+        prompt: cursor.field("prompt")?.as_str()?,
+        stream: cursor.bool_or("stream", false)?,
+        max_tokens: cursor.opt_u64("max_tokens")?,
+        temperature: cursor.opt_f64("temperature")?.map { move value => value.to_f32() },
+        top_p: cursor.opt_f64("top_p")?.map { move value => value.to_f32() },
+        min_p: cursor.opt_f64("min_p")?.map { move value => value.to_f32() },
+        repeat_penalty: cursor.opt_f64("repeat_penalty")?.map { move value => value.to_f32() },
+        top_k: cursor.opt_u64("top_k")?,
+        seed: cursor.opt_u64("seed")?,
+        stop: stops(cursor, "stop")?,
+        thinking_budget: thinking_budget(cursor)?,
+        reasoning_effort: reasoning_effort(cursor)?,
+        response_format: response_format(cursor)?,
+        tools: tools(cursor)?,
+    } catch {
+        _ => fail Error { message: "the body must be JSON with a text prompt" },
+    }
+    request
+}
+
+pub fn anthropic_request(body: [u8]) -> Request fails { Error } {
+    let cursor = std.json.Cursor.new(body)
+    let system = cursor.opt_str("system") catch {
+        _ => fail Error { message: "system must be a string" },
+    }
+    let request = Request {
+        model: cursor.str_or("model", "")?,
+        messages: messages(cursor)?,
+        prompt: "",
+        stream: cursor.bool_or("stream", false)?,
+        max_tokens: cursor.opt_u64("max_tokens")?,
+        temperature: cursor.opt_f64("temperature")?.map { move value => value.to_f32() },
+        top_p: cursor.opt_f64("top_p")?.map { move value => value.to_f32() },
+        min_p: .None,
+        repeat_penalty: .None,
+        top_k: cursor.opt_u64("top_k")?,
+        seed: .None,
+        stop: stops(cursor, "stop_sequences")?,
+        thinking_budget: thinking_budget(cursor)?,
+        reasoning_effort: reasoning_effort(cursor)?,
+        response_format: response_format(cursor)?,
+        tools: tools(cursor)?,
+    } catch {
+        _ => fail Error { message: "the body must be JSON with messages and Anthropic fields" },
+    }
+    if request.messages.is_empty() { fail Error { message: "messages is empty" } }
+    if system is .Some(text) { request.messages.insert(0, eng_tokens.Message { role: "system", content: text.clone() }) ?? () }
+    request
+}

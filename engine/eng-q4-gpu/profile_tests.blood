@@ -1,0 +1,102 @@
+/// Where a prefill call's time goes, step by step, on the real-geometry model (real widths,
+/// four blocks): each step of each block is synced and timed for a one-token and a 128-token
+/// call. Runs only with `Q4_GPU_PROFILE=1`; needs about 2.3 GB on the card.
+namespace q4_gpu
+
+/// Waits for the device and returns the milliseconds since `since`, which it moves to now.
+priv fn lap(mut s: eng_gpu.Session, mut since: u64) -> f64 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.sync()?
+    let now = std.perf.now_ns()
+    let ms = (now - since).to_f64() / 1.0e6
+    since = now
+    ms
+}
+
+/// `Model.block` with a sync after each step; the steps and their order are the same.
+priv fn timed_block(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, i: u64, tokens: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    let b = g.blocks[g.at[i]]
+    let host = m.blocks[i]
+    let at = std.perf.now_ns()
+    let ple: f64 = 0.0
+    if m.ple is .Some(p) && p.at == i {
+        let .Some(r) = g.ple else { fail fault("model uploaded without its n-gram embedding") }
+        let layer = q4_ple_gpu.Layer {
+            config: q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: m.eps },
+            table: .Host { matrix: p.table }, key: r.key, value: r.value,
+            norm_key: r.norm_key, norm_query: r.norm_query, norm_conv: r.norm_conv, conv1d: r.conv1d,
+        }
+        q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens, g.x)?
+        ple = lap(mut s, mut at)?
+    }
+    q4moe_gpu.mix(mut s, g.work, b.attn, g.x, g.mixed, g.inject, n)?
+    let mix = lap(mut s, mut at)?
+    if host.recurrent {
+        st.recurrent.eval(mut s, st.dense[i], 0, g.recurrent[b.branch], g.mixed, g.branch, n)?
+    } else {
+        st.indexed.eval(mut s, st.dense[i], 0, g.indexed[b.branch], g.mixed, g.branch, n)?
+    }
+    let mixer = lap(mut s, mut at)?
+    q4moe_gpu.inject(mut s, g.work, g.x, g.branch, g.inject, n)?
+    q4moe_gpu.mix(mut s, g.work, b.ffn, g.x, g.mixed, g.inject, n)?
+    let second = lap(mut s, mut at)?
+    q4moe_gpu.moe(mut s, g.work, b.experts, g.mixed, g.branch, n)?
+    let moe = lap(mut s, mut at)?
+    q4moe_gpu.inject(mut s, g.work, g.x, g.branch, g.inject, n)?
+    let last = lap(mut s, mut at)?
+    let kind = if host.recurrent { "recurrent" } else { "indexed" }
+    std.sys.Stdio.eprintln("profile $n tokens, block $i ($kind): n-gram embedding $ple ms, mix $mix, mixer $mixer, inject+mix $second, experts $moe, inject $last")
+}
+
+priv fn profile_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, first, 128)?
+    let st = State.new(mut s, g, m, g.slots(), 1024)?
+    // Twice: the first round pays for anything lazy, the second is the one to read.
+    for round in 0u64..2u64 {
+        for n in [1u64, 128u64] {
+            st.reset()?
+            let batch = tokens[0..n]
+            let at = std.perf.now_ns()
+            g.start(mut s, batch)?
+            let start = lap(mut s, mut at)?
+            if round == 1 { std.sys.Stdio.eprintln("profile $n tokens: start $start ms") }
+            for i in 0..g.layers {
+                if round == 1 {
+                    timed_block(g, mut s, m, mut st, i, batch)?
+                } else {
+                    g.block(mut s, m, mut st, i, i, batch, 2)?
+                }
+            }
+            s.sync()?
+            at = std.perf.now_ns()
+            let _ = g.pick(mut s, n)?
+            let head = lap(mut s, mut at)?
+            if round == 1 { std.sys.Stdio.eprintln("profile $n tokens: head and argmax of the last row $head ms") }
+        }
+    }
+}
+
+priv fn profile() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    if (std.sys.Env.var("Q4_GPU_PROFILE") ?? "") != "1" {
+        std.test.skip("prefill profile skipped (Q4_GPU_PROFILE is not 1)")
+        return
+    }
+    let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+    let r = "${std.sys.Env.var("QWEN4_REF") ?? local}/geom"
+    let file = weights.open("$r/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = q4.bind(arch.describe(file.metadata()?, file.tensors())?, q4.Files { first: file.bytes() })?
+    let tokens = ids("$r/long.txt")?
+    let s = eng_gpu.new_session(2048 * 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try { profile_run(mut s, m, file.bytes(), tokens)? }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("prefill profile failed: ${e.message}") }
+    result?
+}
+
+test "GPU Qwen4Exp prefill profile: each step of each block, one token and 128" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { profile()? }
+}

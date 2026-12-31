@@ -1,0 +1,215 @@
+namespace eng_gpu
+
+priv fn compare_row(data: [u8], offset: u64, row: [f32]) -> f32 {
+    let error: f32 = 0.0
+    for i in 0..row.len() {
+        let target = std.f32.from_bits(std.bytes.load_u32_le(data, (offset * row.len() + i) * 4))
+        let delta = (target - row[i]).abs()
+        assert delta.is_finite()
+        error = std.f32.max(error, delta)
+    }
+    error
+}
+
+test "gpu fast reference" {
+    assert !supported(.Fast, 7)
+    assert supported(.Fast, 8)
+    assert !supported(.Exact, 9)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess,
+              std.Unsafe, Driver } {
+        if enabled() {
+            let root = std.os.env("HEMO_GPU_ROOT") ?? if std.sys.Fs.exists("models/ref-build-gpu/fast.txt")? { "." } else { "../.." }
+            let prefix = "$root/models/ref-build-gpu/fast"
+            let lines = std.sys.Fs.read_text("$prefix.txt")?.lines()
+            let data = std.sys.Fs.read("$prefix.f32")?
+            let file = weights.open("$root/models/SmolLM2-1.7B-Instruct-Q4_K_M.gguf")?
+            defer { file.close() ?? () }
+            let c = config(file)?
+            assert data.len() == 129 * 4 * c.vocab
+            let planned = plan_gguf(file.bytes(), c, 512, .Fast)?
+            let d = upload_gguf(file.bytes(), c, 512, .Index { index: 0 }, .Fast)?
+            defer { assert (try d.close()) is .Ok(_) }
+            if d.mode() == .Fast {
+                assert d.resident_bytes() == planned
+                let matches: u64 = 0
+                let maximum: f32 = 0.0
+                for i in 0..4 {
+                    let prompt = parse_ids(lines[2 * i])?
+                    let ids = parse_ids(lines[2 * i + 1])?
+                    assert ids.len() == 32
+                    d.reset()
+                    let logits = d.eval(prompt)?
+                    let worst = compare_row(data, i * 32, logits)
+                    let first = worst
+                    for j in 1..32 {
+                        let next = d.eval([ids[j - 1]])?
+                        worst = std.f32.max(worst, compare_row(data, i * 32 + j, next))
+                    }
+                    d.reset()
+                    let predicted = d.greedy(prompt, 32)?
+                    let same: u64 = 0
+                    for j in 0..32 {
+                        if predicted[j] != ids[j] { break }
+                        same += 1
+                    }
+                    maximum = std.f32.max(maximum, worst)
+                    if same < 32 {
+                        let offset = (32 * i + same) * c.vocab
+                        let selected = ids[same].to_u64()
+                        let other = predicted[same].to_u64()
+                        let a = std.f32.from_bits(std.bytes.load_u32_le(data, (offset + selected) * 4))
+                        let b = std.f32.from_bits(std.bytes.load_u32_le(data, (offset + other) * 4))
+                        std.sys.Stdio.eprintln("first mismatch step ${same + 1} reference $selected actual $other gap ${a - b}")
+                    }
+                    matches += same
+                    std.sys.Stdio.eprintln("prompt $i length ${prompt.len()} first $first worst $worst match $same/32")
+                }
+                let fixture = std.sys.Fs.read_text("$root/engine/testdata/ref_tokens.txt")?.lines()
+                let tokens = parse_ids(fixture[1])?
+                let batch: Vec<u32> = []
+                for i in 0..512 { batch.push(tokens[i % 32]) }
+                for trial in 0..3 {
+                    d.reset()
+                    let start = std.perf.now_ns()
+                    let full = d.eval(batch)?
+                    let rate = 512.0f64 * 1.0e9 / (std.perf.now_ns() - start).to_f64()
+                    let err = compare_row(data, 128, full)
+                    maximum = std.f32.max(maximum, err)
+                    std.sys.Stdio.eprintln("fast trial $trial pp512 $rate tokens/s, error $err")
+                }
+                if memory_sample() is .Some(mib) { std.sys.Stdio.eprintln("GPU process $mib MiB") }
+                // Covers all returned logits including the separate pp512 prompt.
+                assert maximum < 2.0
+                assert matches == 128
+            }
+        }
+    }
+}
+
+/// Cross a 64-row tile and a 64-token tile. A power-of-two block scale
+/// and a peak of 127/128 make all quantized operands exact.
+priv fn tile_fixture(mut s: Session, module: Module, kind: u32, mm: std.ffi.CStr, mv: std.ffi.CStr)
+    needs { Driver, std.Unsafe, std.r#test.Asserts } fails { Error, quant.Error } {
+    let .Some(layout) = gguf.block_layout(kind) else { fail quant.Error.Shape }
+    let blocks = 67 * 256 / layout.elements
+    let data = iq_fixture(kind, layout.bytes, blocks)
+    for i in 0..blocks {
+        let at = i * layout.bytes
+        if kind == 1 {
+            data.put_u16_le(at, (((i * 17) % 19).to_f32() / 32.0).to_f16().to_bits())
+        } else {
+            data.put_u16_le(at, 0x0c00)
+            if kind == 12 || kind == 13 { data.put_u16_le(at + 2, 0x0c00) }
+            if kind == 14 { data.put_u16_le(at + 208, 0x0c00) }
+        }
+    }
+    let w = s.alloc_bytes(data.len())?
+    s.upload_bytes(w.offset(), data)?
+    let x = s.alloc_f32(65 * 256)?
+    let y = s.alloc_f32(65 * 67)?
+    let groups = s.alloc_bytes(65 * 8 * 40)?
+    let activations: Vec<f32> = []
+    for i in 0..x.len() {
+        let code = if i % 32 == 0 { 127 } else { ((i * 7) % 61).to_i32() - 30 }
+        activations.push(if i / 256 == 1 { 0.0 } else { code.to_f32() / 128.0 })
+    }
+    s.upload(x.offset(), activations)?
+    let rows = Arg.Value { bits: 67 }
+    let k = Arg.Value { bits: 256 }
+    let n = Arg.Value { bits: 65 }
+    if kind == 1 {
+        s.launch(module, mm, [w.arg(), x.arg(), y.arg(), rows, k, n, .Value { bits: 1 }], 5 * 9 * 32)?
+    } else {
+        let affine: u64 = if kind == 12 || kind == 13 { 1 } else { 0 }
+        s.launch(module, c"quantize", [x.arg(), groups.arg(), k, n, .Value { bits: affine }], x.len() / 4)?
+        s.launch(module, mm, [w.arg(), groups.arg(), y.arg(), rows, k, n], 4 * 128)?
+    }
+    let result = s.download(y.offset(), y.len())?
+    let m = quant.Matrix.from_bytes(data, kind, 256, 67)?
+    let row: Vec<f32> = Vec.filled(67, 0.0)
+    for i in 0..65 {
+        m.matvec(activations.view_of()[i * 256..(i + 1) * 256], mut row)?
+        assert difference(row, result.view_of()[i * 67..(i + 1) * 67]) < 0.0001
+    }
+    if kind != 1 {
+        s.launch(module, c"quantize_one", [x.arg(), groups.arg(), .Value { bits: 512 }], 512)?
+        s.launch(module, mv, [w.arg(), groups.arg(), y.arg(), rows, k, .Value { bits: 2 }], 134 * 32)?
+        assert difference(result.view_of()[0..134], s.download(y.offset(), 134)?) < 0.0001
+    }
+}
+
+test "gpu fast packed and half tiles" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        assert (try plan_gguf([], tiny_config(), 2)) is .Err(_)
+        if enabled() {
+            let s = new_session(4 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let dev = select_device(s.api, .Index { index: 0 })?
+            let major: i32 = 0
+            check_status("compute capability", Driver.attribute(s.api.attribute, mut major, 75, dev))?
+            if supported(.Fast, major) {
+                let module = s.load_module(fast_ptx())?
+                tile_fixture(mut s, module, 1, c"half_gemm", c"half_gemm")?
+                tile_fixture(mut s, module, 2, c"mmq2", c"mv2")?
+                tile_fixture(mut s, module, 6, c"mmq6", c"mv6")?
+                tile_fixture(mut s, module, 8, c"mmq8", c"mv8")?
+                tile_fixture(mut s, module, 12, c"mmq12", c"mv12")?
+                tile_fixture(mut s, module, 13, c"mmq13", c"mv13")?
+                tile_fixture(mut s, module, 14, c"mmq14", c"mv14")?
+                tile_fixture(mut s, module, 16, c"mmq16", c"mv16")?
+                tile_fixture(mut s, module, 17, c"mmq17", c"mv17")?
+                tile_fixture(mut s, module, 18, c"mmq18", c"mv18")?
+                tile_fixture(mut s, module, 20, c"mmq20", c"mv20")?
+                tile_fixture(mut s, module, 21, c"mmq21", c"mv21")?
+                tile_fixture(mut s, module, 22, c"mmq22", c"mv22")?
+                tile_fixture(mut s, module, 23, c"mmq23", c"mv23")?
+            }
+        }
+    }
+}
+
+test "fast KV size is linear beyond a 512 token chunk" {
+    let c = forward.Config { layers: 24, heads: 32, kv_heads: 32, embed: 2048, ff: 8192, vocab: 49152,
+                             rope_base: 10000.0, norm_eps: 1.0e-5 }
+    assert fused_heads(c, .Fast)
+    assert !fused_heads(c, .Exact)
+    assert (try scratch_bytes(c, 38000)) is .Err(_)
+    let bytes = scratch_bytes(c, 38000, true)?
+    assert bytes - scratch_bytes(c, 37999, true)? == 4 * (24 * 2048 + 64 + 1)
+    assert group_bytes(c, 38000, true) == group_bytes(c, 512, true)
+    assert bytes < 8_000_000_000
+    assert chunk_size(513, true) == 512
+    assert chunk_size(1, true) == 1
+}
+
+test "gpu fast grouped attention across chunk boundaries" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver, std.tasks.PoolTasks } {
+        for head in [64u64, 128u64] {
+            let c = forward.Config { layers: 1, heads: 2, kv_heads: 1, embed: 2 * head, ff: 128, vocab: 32,
+                                     rope_base: 10000.0, norm_eps: 1.0e-5 }
+            let tokens: Vec<u32> = []
+            for i in 0..513 { tokens.push(((i * 7 + 3) % 31).to_u32()) }
+            let w = random_model(c, false)
+            let cpu = forward.load(w, c)?
+            let cache = forward.Cache.new(c.layers)
+            let want = cpu.eval(mut cache, tokens.view_of()[0..17])?
+            assert want.len() == c.vocab
+            if enabled() {
+                let d = upload(cpu, 513, .F16, .Index { index: 0 }, .Fast)?
+                defer { assert (try d.close()) is .Ok(_) }
+                let short = d.eval(tokens.view_of()[0..17])?
+                assert difference(want, short) < 0.01
+                d.reset()
+                let full = d.eval(tokens)?
+                assert d.len() == 513
+                d.truncate(512)?
+                let step = d.eval([tokens[512]])?
+                assert difference(step, full) < 0.0001
+                d.reset()
+                let _ = d.eval(tokens.view_of()[0..257])?
+                let tail = d.eval(tokens.view_of()[257..513])?
+                assert difference(tail, full) < 0.01
+            }
+        }
+    }
+}

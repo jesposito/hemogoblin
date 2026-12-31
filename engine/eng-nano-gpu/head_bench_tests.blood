@@ -1,0 +1,93 @@
+/// The head's matrix product at the real Nano shape on made-up weights: 262,144 rows of 3,072
+/// IQ4_XS weights (428 MB) against one hidden row, timed three ways and with int8 activations. Runs with
+/// `NANO_GPU_BENCH=1`; needs about 500 MB on the card and the card to itself.
+namespace nano_gpu
+
+priv fn ms_each(began: u64, reps: u64) -> f64 { (std.perf.now_ns() - began).to_f64() / 1.0e6 / reps.to_f64() }
+
+priv fn head_bench(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let rows: u64 = 262144
+    let k: u64 = 3072
+    let kind: u64 = 23
+    let width = eng_gpu.row_bytes(kind, k)?
+    let bytes: Vec<u8> = Vec.with_capacity(rows * width)
+    let seed: u64 = 88172645463325252
+    for _ in 0..rows * width {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        bytes.push((seed & 255).to_u8())
+    }
+    let m = eng_gpu.matrix(mut s, bytes, kind, rows, k)?
+    let hidden: Vec<f32> = Vec.with_capacity(k)
+    for i in 0..k { hidden.push(((i * 37) % 101).to_f32() / 50.0 - 1.0) }
+    let x = s.alloc_f32(k)?
+    s.upload(x.offset(), hidden)?
+    let y = s.alloc_f32(rows)?
+    let ids = s.alloc_u32(1)?
+    let reps: u64 = 20
+    s.project_matrix(m, x, y, 1)?
+    let plain = s.download(y.offset(), rows)?
+    s.sync()?
+    let at = std.perf.now_ns()
+    for _ in 0..reps { s.project_matrix(m, x, y, 1)? }
+    s.sync()?
+    let one = ms_each(at, reps)
+    at = std.perf.now_ns()
+    for _ in 0..reps { s.batched_rows(m, x, y, 0, rows, 1)? }
+    s.sync()?
+    let warp = ms_each(at, reps)
+    let same = s.download(y.offset(), rows)?
+    at = std.perf.now_ns()
+    for _ in 0..reps { s.batched_rows(m, x, y, 0, rows, 1, 0, 0, .None, .Four)? }
+    s.sync()?
+    let four = ms_each(at, reps)
+    let quarters = s.download(y.offset(), rows)?
+    // The int8-activation product: not exact, so its difference is reported beside its time.
+    s.fast_rows(m, x, y, 1)?
+    s.sync()?
+    at = std.perf.now_ns()
+    for _ in 0..reps { s.fast_rows(m, x, y, 1)? }
+    s.sync()?
+    let fast = ms_each(at, reps)
+    let coarse = s.download(y.offset(), rows)?
+    let wide: f32 = 0.0
+    let moved: u64 = 0
+    let top: u64 = 0
+    let top_fast: u64 = 0
+    for i in 0..rows {
+        wide = std.f32.max(wide, (coarse[i] - plain[i]).abs())
+        if plain[i] > plain[top] { top = i }
+        if coarse[i] > coarse[top_fast] { top_fast = i }
+    }
+    if top != top_fast { moved = 1 }
+    at = std.perf.now_ns()
+    for _ in 0..reps {
+        s.core(c"argmax", [y.arg(), word(rows), ids.arg()], 128)?
+        let _ = s.download_u32(ids.offset(), 1)?
+    }
+    let pick = ms_each(at, reps)
+    let off: f32 = 0.0
+    let gap: f32 = 0.0
+    let most: f32 = 0.0
+    for i in 0..rows {
+        off = std.f32.max(off, (same[i] - plain[i]).abs())
+        gap = std.f32.max(gap, (quarters[i] - plain[i]).abs())
+        most = std.f32.max(most, plain[i].abs())
+    }
+    std.sys.Stdio.eprintln("nano head bench, $rows x $k IQ4_XS, one token (ms a call): driver product $one; batched rows, warp order $warp (largest difference $off); batched rows, four quarters $four (largest difference $gap of values up to $most); argmax and its readback $pick")
+    std.sys.Stdio.eprintln("nano head bench, int8 activations (not exact): $fast ms a call; largest difference $wide of values up to $most; argmax row $top_fast against the exact $top (differs: $moved)")
+}
+
+test "GPU Nano head at the real shape: the driver product against the batched rows" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("NANO_GPU_BENCH") ?? "") != "1" {
+            std.test.skip("NANO_GPU_BENCH is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(640 * 1024 * 1024)?
+        let result: Result<(), eng_gpu.Error> = try { head_bench(mut s)? }
+        s.close()?
+        result?
+    }
+}

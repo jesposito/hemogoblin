@@ -1,0 +1,11 @@
+Package {
+    name: "quant"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "forward", source: .Path { path: "../eng-forward" }, caps: [] }
+        Dep { name: "weights", source: .Path { path: "../eng-weights" }, caps: [.Fs] }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

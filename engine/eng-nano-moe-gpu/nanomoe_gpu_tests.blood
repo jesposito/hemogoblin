@@ -1,0 +1,396 @@
+/// GPU against the CPU package and the Strata oracle's taps on the fabricated fixtures:
+/// `models/ref-nano` (all F32) and `models/ref-nano-quant` (the real file's encodings). Every
+/// buffer the kernels write sits between NaN guards. Runs only with `HEMO_GPU_TEST=1`;
+/// `NANO_REF` and `NANO_QUANT_REF` override the fixture folders.
+namespace nanomoe_gpu
+
+priv const TOL: f32 = 1.0e-4
+priv const NAN_BITS: u32 = 0x7fc00000
+
+priv fn enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") == "1" { return true }
+    std.sys.Stdio.eprintln("GPU comparison skipped (HEMO_GPU_TEST is not 1)")
+    false
+}
+
+priv fn tap(dir: str, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read("$dir.$name.f32")?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+priv fn worst(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    most
+}
+
+/// The float buffers made so far, each with one guard float either side.
+priv struct Guards { floats: Vec<eng_gpu.DevicePtr<f32>>, words: Vec<eng_gpu.DevicePtr<u32>> }
+
+/// `n` floats, all NaN, between two NaN guards.
+priv fn guarded(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_f32(n + 2)?
+    s.upload(storage.offset(), Vec.filled(n + 2, std.f32.NAN))?
+    g.floats.push(storage)
+    storage.slice(1, n)?
+}
+
+priv fn guarded_words(mut s: eng_gpu.Session, mut g: Guards, n: u64) -> eng_gpu.DevicePtr<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_u32(n + 2)?
+    s.upload_u32(storage.offset(), Vec.filled(n + 2, NAN_BITS))?
+    g.words.push(storage)
+    storage.slice(1, n)?
+}
+
+/// Every guard still holds what `guarded` put there.
+priv fn intact(mut s: eng_gpu.Session, g: Guards) -> bool needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    for p in g.floats {
+        if !s.download(p.offset(), 1)?[0].is_nan() || !s.download(p.offset() + (p.len() - 1) * 4, 1)?[0].is_nan() { return false }
+    }
+    for p in g.words {
+        if s.download_u32(p.offset(), 1)?[0] != NAN_BITS || s.download_u32(p.offset() + (p.len() - 1) * 4, 1)?[0] != NAN_BITS { return false }
+    }
+    true
+}
+
+/// `Work.new` with every working buffer between guards.
+priv fn work(mut s: eng_gpu.Session, mut g: Guards, c: Shape) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(nanomoe_ptx())?
+    let t = c.tokens
+    Work {
+        shape: c,
+        first: s.lookup(module, c"nmoe_first")?,
+        pick: s.lookup(module, c"nmoe_pick")?,
+        hidden: s.lookup(module, c"nmoe_hidden")?,
+        latent: s.lookup(module, c"nmoe_latent")?,
+        out: s.lookup(module, c"nmoe_out")?,
+        norm: s.lookup(module, c"nmoe_norm")?,
+        rows: s.lookup(module, c"nmoe_rows")?,
+        act: s.lookup(module, c"nmoe_act")?,
+        mix: s.lookup(module, c"nmoe_mix")?,
+        add: s.lookup(module, c"nmoe_add")?,
+        tmp: guarded(mut s, mut g, if c.fast { 2 * t * c.d } else { 1 })?,
+        parts: guarded(mut s, mut g, if c.fast { t * c.used * c.latent } else { 1 })?,
+        probs: guarded(mut s, mut g, t * c.experts)?,
+        z: guarded(mut s, mut g, t * c.latent)?,
+        shared: guarded(mut s, mut g, t * c.shared_ff)?,
+        h: guarded(mut s, mut g, t * c.used * c.ff)?,
+        sum: guarded(mut s, mut g, t * c.latent)?,
+        slots: guarded_words(mut s, mut g, t * c.used)?,
+        ids: guarded_words(mut s, mut g, t * c.used)?,
+        weights: guarded(mut s, mut g, t * c.used)?,
+    }
+}
+
+/// A tensor of the mapped file as a resident matrix; trailing dimensions fold into the rows.
+priv fn resident(mut s: eng_gpu.Session, model: weights.Model, name: str) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
+    let t = model.tensor(name)?
+    let rows: u64 = 1
+    for i in 1..t.n_dims.to_u64() { rows *= t.dims[i] }
+    eng_gpu.matrix(mut s, model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type.to_u64(), rows, t.dims[0])?
+}
+
+priv fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let p = s.alloc_f32(values.len())?
+    s.upload(p.offset(), values)?
+    p
+}
+
+/// What the blocks showed: the largest gaps, and the small pools' counters added up.
+priv struct Seen { cpu: f32, taps: f32, routed: u64, fetched: u64, evicted: u64, times: Vec<u64> }
+
+priv fn block(mut s: eng_gpu.Session, model: weights.Model, root: str, b: u64, used: u64, most: u64, pools: [u64], bench: bool, mut seen: Seen)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, std.sys.IoError } {
+    let dir = "$root/taps/blk.$b"
+    let x_sc = tap(dir, "x_sc")?
+    let x_sh = tap(dir, "x_sh")?
+    let ids = tap(dir, "expert_ids")?
+    let u_routed = tap(dir, "u_routed")?
+    let u_shared = tap(dir, "u_shared")?
+    let router = model.tensor("blk.$b.ffn_gate_inp.weight")?
+    let up = model.tensor("blk.$b.ffn_up_exps.weight")?
+    let d = router.dims[0]
+    let tokens = x_sc.len() / d
+    let c = Shape { d, experts: router.dims[1], used, latent: up.dims[0], ff: up.dims[1],
+        shared_ff: model.tensor("blk.$b.ffn_up_shexp.weight")?.dims[1], tokens }
+    let cfg = Config { scale: 3.16, eps: 1.0e-5 }
+    let want: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    for i in 0..want.len() { want[i] = u_routed[i] + u_shared[i] }
+
+    // The CPU package on the same mapped weights.
+    let bias = model.values("blk.$b.exp_probs_b.bias")?
+    let gain = model.values("blk.$b.ffn_routed_norm.weight")?
+    let host = nanomoe.Moe {
+        router: quant.matrix(model, "blk.$b.ffn_gate_inp.weight")?, bias,
+        latent_down: quant.matrix(model, "blk.$b.ffn_latent_down.weight")?, latent_up: quant.matrix(model, "blk.$b.ffn_latent_up.weight")?,
+        routed_norm: gain, up: quant.experts(model, "blk.$b.ffn_up_exps.weight")?.folded(), down: quant.experts(model, "blk.$b.ffn_down_exps.weight")?.folded(),
+        shared_up: quant.matrix(model, "blk.$b.ffn_up_shexp.weight")?, shared_down: quant.matrix(model, "blk.$b.ffn_down_shexp.weight")?,
+    }
+    let cpu: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    let scratch = nanomoe.Scratch.new()
+    nanomoe.moe_all(host, nanomoe.Config { used, scale: cfg.scale, eps: cfg.eps }, x_sc, x_sh, mut scratch, mut cpu, 1)
+
+    let g = Guards { floats: [], words: [] }
+    let m = Moe {
+        router: resident(mut s, model, "blk.$b.ffn_gate_inp.weight")?, bias: floats(mut s, bias)?,
+        latent_down: resident(mut s, model, "blk.$b.ffn_latent_down.weight")?, latent_up: resident(mut s, model, "blk.$b.ffn_latent_up.weight")?,
+        routed_norm: floats(mut s, gain)?,
+        shared_up: resident(mut s, model, "blk.$b.ffn_up_shexp.weight")?, shared_down: resident(mut s, model, "blk.$b.ffn_down_shexp.weight")?,
+    }
+    // The plain constructor stays inside its stated size.
+    let before = s.used()
+    let _ = Work.new(mut s, c)?
+    assert s.used() - before <= work_bytes(c) + 16
+    let w = work(mut s, mut g, c)?
+    let sc = floats(mut s, x_sc)?
+    let sh = floats(mut s, x_sh)?
+    let out = guarded(mut s, mut g, tokens * d)?
+
+    let bank = model.tensor("blk.$b.ffn_down_exps.weight")?
+    let up_bytes = model.bytes()[up.offset..up.offset + up.byte_len]
+    let down_bytes = model.bytes()[bank.offset..bank.offset + bank.byte_len]
+    let (up_kind, down_kind) = (up.elem_type.to_u64(), bank.elem_type.to_u64())
+
+    // The reference pool. With a slot for every expert each is fetched once and nothing is
+    // pushed out.
+    let before = s.used()
+    let full = pool(mut s, c, std.num.min(most, c.experts), up_kind, down_kind)?
+    assert s.used() - before <= pool_bytes(c, full.slots, up_kind, down_kind)? + 16
+    let r = moe(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out, tokens)?
+    for i in 0..r.len() { assert r[i] == ids[i].to_u32() }
+    let whole = s.download(out.offset(), tokens * d)?
+    if bench {
+        // The old kernels first, then the unit decoders, on the same resident experts.
+        let plain = Work.new(mut s, Shape { d: c.d, experts: c.experts, used: c.used, latent: c.latent, ff: c.ff, shared_ff: c.shared_ff, tokens: c.tokens, units: false })?
+        seen.times = timed(mut s, plain, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out)?
+        let old = s.download(out.offset(), d)?
+        for t in timed(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out)? { seen.times.push(t) }
+        seen.cpu = worst(old, s.download(out.offset(), d)?)
+        for t in probed(mut s, w, full)? { seen.times.push(t) }
+        // The int8 rows on the same experts, and how far their output is from the exact one.
+        let exact = s.download(out.offset(), d)?
+        let quick = Work.new(mut s, Shape { d: c.d, experts: c.experts, used: c.used, latent: c.latent, ff: c.ff, shared_ff: c.shared_ff, tokens: c.tokens, fast: true })?
+        for t in timed(mut s, quick, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out)? { seen.times.push(t) }
+        let rough = s.download(out.offset(), d)?
+        seen.taps = worst(exact, rough)
+        let top: f32 = 0.0
+        for v in exact { top = std.f32.max(top, v.abs()) }
+        seen.routed = (top * 1.0e6f32).to_u64()
+        return
+    }
+    seen.cpu = std.f32.max(seen.cpu, worst(whole, cpu))
+    seen.taps = std.f32.max(seen.taps, worst(whole, want))
+    assert full.fetched() > 0 && full.routed == tokens * used
+    if full.slots == c.experts { assert full.evicted() == 0 && full.fetched() <= c.experts }
+    // Again, timed: the same floats, and all hits when everything stayed resident.
+    let fetched = full.fetched()
+    let spent = Profile {}
+    let _ = moe_timed(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc, sh, out, tokens, mut spent)?
+    assert spent.calls == 1 && spent.tokens == tokens && spent.launches >= 5 && spent.route_ns > 0 && spent.finish_ns > 0
+    assert spent.fetches == full.fetched() - fetched
+    assert s.download(out.offset(), tokens * d)? == whole
+    if full.evicted() == 0 { assert full.fetched() == fetched }
+
+    // One token at a time gives the floats of the batch.
+    for t in 0..tokens {
+        let one = moe(mut s, w, m, mut full, cfg, up_bytes, down_bytes, sc.slice(t * d, d)?, sh.slice(t * d, d)?, out, 1)?
+        assert one == r[t * used..(t + 1) * used]
+        assert s.download(out.offset(), d)? == whole[t * d..(t + 1) * d]
+    }
+
+    // Pools too small for the batch, down to one token's worth: experts are fetched and pushed
+    // out between tokens of one call, and every float is the one the full pool gave.
+    for slots in pools {
+        let small = pool(mut s, c, slots, up_kind, down_kind)?
+        for pass in 0u64..2u64 {
+            let again = moe(mut s, w, m, mut small, cfg, up_bytes, down_bytes, sc, sh, out, tokens)?
+            assert again == r && s.download(out.offset(), tokens * d)? == whole
+            let _ = pass
+        }
+        assert small.fetched() > slots && small.evicted() == small.fetched() - slots
+        seen.routed += small.routed
+        seen.fetched += small.fetched()
+        seen.evicted += small.evicted()
+    }
+    // A pool smaller than one token's experts is refused.
+    assert (try pool(mut s, c, used - 1, up_kind, down_kind)).is_err()
+    // Negative control: the wrong scale is a different answer.
+    let _ = moe(mut s, w, m, mut full, Config { scale: 1.0, eps: cfg.eps }, up_bytes, down_bytes, sc, sh, out, tokens)?
+    assert worst(s.download(out.offset(), tokens * d)?, want) > TOL
+    assert intact(mut s, g)?
+}
+
+/// What a fixture's MoE blocks are, and how to squeeze them.
+/// Average nanoseconds for one token of one block, its experts resident: the two routing
+/// launches, the ids' readback, the hidden, latent and output launches each synchronised,
+/// and then a whole `moe` call as the engine makes it.
+priv fn timed(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.ExpertPool, cfg: Config, up: [u8], down: [u8],
+    sc: eng_gpu.DevicePtr<f32>, sh: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>) -> Vec<u64>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let runs: u64 = 200
+    let spent: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    let _ = moe(mut s, w, m, mut pool, cfg, up, down, sc, sh, out, 1)?
+    for _ in 0..runs + 10 {
+        s.sync()?
+        let a = std.perf.now_ns()
+        first_pick(mut s, w, m, cfg, sc, sh, 1)?
+        s.sync()?
+        let b = std.perf.now_ns()
+        let _ = s.download_u32(w.ids.offset(), w.shape.used)?
+        let c = std.perf.now_ns()
+        hidden(mut s, w, pool, 0, 1)?
+        s.sync()?
+        let d = std.perf.now_ns()
+        latent(mut s, w, pool, 0, 1)?
+        s.sync()?
+        let e = std.perf.now_ns()
+        output(mut s, w, m, cfg, out, 0, 1)?
+        s.sync()?
+        let f = std.perf.now_ns()
+        spent[0] += b - a
+        spent[1] += c - b
+        spent[2] += d - c
+        spent[3] += e - d
+        spent[4] += f - e
+    }
+    s.sync()?
+    let start = std.perf.now_ns()
+    for _ in 0..runs { let _ = moe(mut s, w, m, mut pool, cfg, up, down, sc, sh, out, 1)? }
+    s.sync()?
+    spent[5] = (std.perf.now_ns() - start) * (runs + 10) / runs
+    for i in 0..6 { spent[i] = spent[i] / (runs + 10) }
+    spent
+}
+
+/// The hidden and latent launches of one token with the kernels' timing probes: average
+/// nanoseconds for modes 1 (unit decode), 2 (bytes read, no decode), 3 (decode, no new weight
+/// bytes), 4 (nothing) and 5 (inputs not read), hidden first.
+priv fn probed(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool) -> Vec<u64> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = w.shape
+    let (up_stride, down_stride) = pool.strides()
+    let runs: u64 = 200
+    let out: Vec<u64> = []
+    for hidden in [true, false] {
+        for mode in 1u64..6u64 {
+            s.sync()?
+            let start = std.perf.now_ns()
+            for _ in 0..runs {
+                if hidden {
+                    s.dispatch(w.hidden, [pool.up.data.arg(), w.z.arg(), w.slots.arg(), w.h.arg(), value(n.latent), value(n.ff), value(n.used), value(1),
+                        value(1), value(pool.up.kind), value(up_stride), value(mode)], n.used * n.ff * 32)?
+                } else {
+                    s.dispatch(w.latent, [pool.down.data.arg(), w.h.arg(), w.slots.arg(), w.weights.arg(), w.sum.arg(), value(n.latent), value(n.ff),
+                        value(n.used), value(1), value(pool.down.kind), value(down_stride), value(mode)], n.latent * 128)?
+                }
+            }
+            s.sync()?
+            out.push((std.perf.now_ns() - start) / runs)
+        }
+    }
+    out
+}
+
+priv struct Case { root: str, first: u64, last: u64, used: u64, most: u64, pools: Vec<u64>, arena: u64, bench: bool = false }
+
+priv fn blocks(mut s: eng_gpu.Session, model: weights.Model, k: Case) -> Seen
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let seen = Seen { cpu: 0.0, taps: 0.0, routed: 0, fetched: 0, evicted: 0, times: [] }
+    for b in k.first..k.last + 1 {
+        block(mut s, model, k.root, b, k.used, k.most, k.pools, k.bench, mut seen) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "an oracle file or tensor is missing" },
+        }
+    }
+    seen
+}
+
+priv fn oracle(k: Case) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    let root = k.root.clone()
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let s = eng_gpu.new_session(k.arena)?
+    let result: Result<Seen, eng_gpu.Error> = try blocks(mut s, model, k)
+    let used = s.used()
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU nanomoe on $root failed: ${e.message}") }
+    let seen = result?
+    if k.bench {
+        let t = seen.times.clone()
+        for (name, at) in [("driver dot", 0u64), ("unit decode", 6u64)] {
+            std.sys.Stdio.eprintln("bench nanomoe real widths, $name, one token of one block, experts resident, us: route launches ${t[at] / 1000}, ids readback ${t[at + 1] / 1000}, hidden ${t[at + 2] / 1000}, latent ${t[at + 3] / 1000}, output ${t[at + 4] / 1000}; whole moe call ${t[at + 5] / 1000}")
+        }
+        std.sys.Stdio.eprintln("bench nanomoe: the two decodes differ by at most ${seen.cpu} on token 0")
+        std.sys.Stdio.eprintln("bench nanomoe real widths, int8 rows, one token of one block, experts resident, us: route launches ${t[22] / 1000}, ids readback ${t[23] / 1000}, hidden ${t[24] / 1000}, latent ${t[25] / 1000}, output ${t[26] / 1000}; whole moe call ${t[27] / 1000}; output differs from exact by at most ${seen.taps} where the largest exact value is ${seen.routed} millionths")
+        for (name, at) in [("hidden (IQ3_XXS, 40960 rows of 768)", 12u64), ("latent (IQ2_S, 768 rows of 10 x 4096)", 17u64)] {
+            std.sys.Stdio.eprintln("probe nanomoe $name, us, 200 launches back to back: unit decode ${t[at] / 1000}, bytes read but not decoded ${t[at + 1] / 1000}, decoded from one cached block ${t[at + 2] / 1000}, empty threads ${t[at + 3] / 1000}, inputs not read ${t[at + 4] / 1000}")
+        }
+        return
+    }
+    std.sys.Stdio.eprintln("GPU nanomoe on $root, blocks ${k.first}..${k.last}, batch and steps: largest difference ${seen.cpu} from the CPU package, ${seen.taps} from the oracle; expert ids identical; with pools of ${k.pools} slots ${seen.fetched} of ${seen.routed} routed experts were fetched and ${seen.evicted} pushed out, floats identical to the reference pool; guards intact; $used arena bytes")
+    assert seen.cpu <= TOL && seen.taps <= TOL
+}
+
+priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if !enabled() { return }
+    let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    // Blocks 2 and 3 are the ones with a shortcut MoE: 8 experts, 2 used.
+    oracle(Case { root: std.sys.Env.var("NANO_REF") ?? "$local/ref-nano", first: 2, last: 3, used: 2, most: 512, pools: [3, 2], arena: 16 * 1024 * 1024 })?
+    oracle(Case { root: std.sys.Env.var("NANO_QUANT_REF") ?? "$local/ref-nano-quant", first: 2, last: 3, used: 2, most: 512, pools: [3, 2], arena: 16 * 1024 * 1024 })?
+}
+
+/// The real widths on synthetic weights (`models/ref-nano/geom`): block 1 has 512 experts of
+/// 4096 hidden units over a 768-wide latent, 10 used. A pool for all 512 would be about 1.1 GB,
+/// so the reference here is 48 slots and the comparison is between pool sizes. Only with
+/// `HEMO_GPU_GEOM=1`.
+priv fn geometry() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if (std.sys.Env.var("HEMO_GPU_GEOM") ?? "") != "1" {
+        std.sys.Stdio.eprintln("GPU real-width MoE skipped (HEMO_GPU_GEOM is not 1)")
+        return
+    }
+    let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    oracle(Case { root: std.sys.Env.var("NANO_GEOM_REF") ?? "$local/ref-nano/geom", first: 1, last: 1, used: 10, most: 48, pools: [16, 10], arena: 224 * 1024 * 1024 })?
+}
+
+/// Only with `HEMO_GPU_BENCH=1` and `NANO_GEOM_REF`.
+priv fn bench() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") != "1" { return }
+    let .Some(root) = std.sys.Env.var("NANO_GEOM_REF") else { return }
+    oracle(Case { root, first: 1, last: 1, used: 10, most: 48, pools: [], arena: 224 * 1024 * 1024, bench: true })?
+}
+
+test "bench: the expert layer's launches at the real widths" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { bench()? }
+}
+
+test "GPU shortcut MoE matches the CPU package and the Strata oracle to 1e-4 with resident and host experts" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { oracles()? }
+}
+
+test "GPU shortcut MoE at Nano's real widths: 512 experts through pools of 48, 16 and 10 slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { geometry()? }
+}
+
+test "tokens run together while their experts fit the pool" {
+    // Two experts a token: tokens (1,2) (2,1) (3,1) (4,5).
+    let ids: Vec<u32> = [1, 2, 2, 1, 3, 1, 4, 5]
+    let need: Vec<u32> = []
+    assert round(3, ids, 2, 0, mut need) == 3 && need == [1, 2, 3]
+    assert round(3, ids, 2, 3, mut need) == 1 && need == [4, 5]
+    assert round(2, ids, 2, 0, mut need) == 2 && need == [1, 2]
+    assert round(2, ids, 2, 2, mut need) == 1 && need == [3, 1]
+    assert round(8, ids, 2, 0, mut need) == 4 && need.len() == 5
+    // Sizes without a session: the scratch and a pool at Nano's widths with F32 banks.
+    let c = Shape { d: 3072, experts: 512, used: 10, latent: 768, ff: 4096, shared_ff: 4096, tokens: 1 }
+    assert work_bytes(c) == 4 * (512 + 2 * 768 + 4096 + 10 * 4096) + 3 * 48 + 32
+    assert pool_bytes(c, 2, 0, 0)? == 2 * 2 * 4096 * 768 * 4 + 4 * 512
+    // A pool that cannot hold one token's experts makes no progress; `moe` refuses it first.
+    assert round(1, ids, 2, 0, mut need) == 0 && need.is_empty()
+}

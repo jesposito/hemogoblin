@@ -1,0 +1,143 @@
+namespace quant
+
+test "shape block divisibility and payload length are checked before reading" {
+    let b: Vec<u8> = Vec.filled(34, 0)
+    assert (try Matrix.from_bytes(b, 8, 0, 1)) is .Err(.Shape)
+    assert (try Matrix.from_bytes(b, 8, 32, 0)) is .Err(.Shape)
+    assert (try Matrix.from_bytes(b, 8, 31, 1)) is .Err(.Shape)
+    assert (try Matrix.from_bytes(b, 12, 128, 1)) is .Err(.Shape)
+    assert (try Matrix.from_bytes(b, 1, std.u64.MAX, 1)) is .Err(.Shape)
+    assert (try Matrix.from_bytes(b, 8, 32, std.u64.MAX)) is .Err(.PayloadLength)
+    assert (try Matrix.from_bytes(b, 0, 8, 1)) is .Err(.PayloadLength)
+    assert (try Matrix.from_bytes(b, 8, 64, 1)) is .Err(.PayloadLength)
+    assert (try Matrix.from_bytes(b, 999, 32, 1)) is .Err(.UnsupportedType { kind: 999 })
+}
+
+test "row bounds and vector lengths fail before writing" {
+    let b: Vec<u8> = Vec.filled(68, 0)
+    let w = Matrix.from_bytes(b, 8, 32, 2)?
+    let x = input_vector(32)
+    let out: Vec<f32> = [123.0]
+    let empty: Vec<f32> = []
+    assert (try w.row(0, mut out)) is .Err(.OutputLength)
+    assert (try w.row(2, mut out)) is .Err(.RowRange)
+    assert (try w.row(std.u64.MAX, mut out)) is .Err(.RowRange)
+    assert (try w.matvec(x, mut out)) is .Err(.OutputLength)
+    assert (try w.rows([1.0], 0, 1, mut out)) is .Err(.InputLength)
+    assert (try w.rows(x, 2, 1, mut out)) is .Err(.RowRange)
+    assert (try w.rows(x, std.u64.MAX, 1, mut out)) is .Err(.RowRange)
+    assert (try w.rows(x, 1, std.u64.MAX, mut out)) is .Err(.RowRange)
+    w.rows(x, 2, 0, mut empty)?
+    assert out[0] == 123.0
+}
+
+test "odd and short rows retain every f16 and f32 tail column" {
+    let lengths: Vec<u64> = [1, 7, 8, 9, 15, 16, 31, 32, 33, 47, 63, 65]
+    let kinds: Vec<u32> = [0, 1]
+    for kind in kinds {
+        for n in lengths {
+            let b: Vec<u8> = []
+            let decoded: Vec<f32> = []
+            for i in 0..(n * 3) {
+                let v = (i.to_f32() - 18.0) / 32.0
+                decoded.push(v)
+                if kind == 1 { b.push_u16_le(v.to_f16().to_bits()) }
+                else { b.push_u32_le(v.to_bits()) }
+            }
+            let w = Matrix.from_bytes(b, kind, n, 3)?
+            let x = input_vector(n)
+            let result: Vec<f32> = Vec.filled(3, 0.0)
+            w.matvec(x, mut result)?
+            for i in 0..3 { assert result[i] == forward.dot(decoded[i * n..i * n + n], x) }
+            w.matvec(x, mut result, .Ordered)?
+            for i in 0..3 { assert result[i] == plain(decoded[i * n..i * n + n], x) }
+        }
+    }
+}
+
+test "one block of every packed type agrees with scalar on every basis vector" {
+    let kinds: Vec<u32> = [2, 3, 6, 7, 8, 12, 13, 14, 20, 21, 23]
+    for kind in kinds {
+        let .Some(layout) = gguf.block_layout(kind) else { fail Error.Shape }
+        let b: Vec<u8> = []
+        for i in 0..layout.bytes { b.push(((i * 73 + 41) % 256).to_u8()) }
+        b.put_u16_le(if kind == 14 { 208 } else { 0 }, 0xa543)
+        if kind == 3 || kind == 7 || kind == 12 || kind == 13 { b.put_u16_le(2, 0x2761) }
+        let w = Matrix.from_bytes(b, kind, layout.elements, 1)?
+        let x: Vec<f32> = Vec.filled(layout.elements, 0.0)
+        let out: Vec<f32> = [0.0]
+        let decoded: Vec<f32> = Vec.filled(layout.elements, 0.0)
+        w.row(0, mut decoded)?
+        for j in 0..layout.elements {
+            x[j] = 1.0
+            let expected = scalar(b, kind, x)
+            assert decoded[j] == expected
+            w.matvec(x, mut out)?
+            assert out[0] == expected
+            w.matvec(x, mut out, .Ordered)?
+            assert out[0] == expected
+            x[j] = 0.0
+        }
+    }
+}
+
+test "workers share one matrix and write disjoint chunks including a short tail" {
+    provide { std.tasks.PoolTasks } {
+        let b: Vec<u8> = []
+        for i in 0..13 {
+            b.push_u16_le(0x3c00)
+            for _ in 0..32 { b.push(i.to_u8()) }
+        }
+        let w = Matrix.from_bytes(b, 8, 32, 13)?
+        let x: Vec<f32> = Vec.filled(32, 0.25)
+        let result: Vec<f32> = Vec.filled(13, -1.0)
+        std.tasks.par_for_chunks_mut(mut result, 4, |i: u64, mut chunk: [f32]| -> () {
+            if (try w.rows(x, i * 4, chunk.len(), mut chunk)).is_err() { chunk[0] = -2.0 }
+        })
+        for i in 0..13 { assert result[i] == i.to_f32() * 8.0 }
+    }
+}
+
+test "ordered and fused sums preserve their distinct rounding under cancellation" {
+    let b: Vec<u8> = Vec.filled(34, 1)
+    b.put_u16_le(0, 0x3c00)
+    let w = Matrix.from_bytes(b, 8, 32, 1)?
+    let x: Vec<f32> = Vec.filled(32, 0.0)
+    x[0] = 16777216.0
+    x[1] = 1.0
+    x[8] = -16777216.0
+    let result: Vec<f32> = [0.0]
+    w.matvec(x, mut result)?
+    assert result[0] == 1.0
+    w.matvec(x, mut result, .Ordered)?
+    assert result[0] == 0.0
+    w.matvec(x, mut result, .Scalar)?
+    assert result[0] == 0.0
+}
+
+priv fn project_pair<M: forward.Mat>(w: M, x: [f32], mut out: [f32]) {
+    assert w.inputs() == 32 && w.outputs() == 4
+    w.rows(x, 1, mut out)
+}
+
+test "forward.Mat accepts a folded expert bank and preserves nonzero first row" {
+    let data: Vec<u8> = []
+    for i in 0..4 {
+        data.push_u16_le(0x3c00)
+        for _ in 0..32 { data.push((i + 1).to_u8()) }
+    }
+    let bank = Experts.from_bytes(data, 8, 32, 2, 2)?
+    let x: Vec<f32> = Vec.filled(32, 0.25)
+    let out: Vec<f32> = [0.0, 0.0]
+    project_pair(bank.folded(), x, mut out)
+    assert out == [16.0, 24.0]
+}
+
+test "raw view keeps the type and exact byte range of a selected expert" {
+    let data: Vec<u8> = Vec.filled(136, 0)
+    data[68] = 13
+    let bank = Experts.from_bytes(data, 8, 32, 2, 2)?
+    let w = bank.expert(1)?
+    assert w.kind() == 8 && w.bytes().len() == 68
+    assert w.bytes()[0] == 13 && bank.folded().bytes().len() == 136
+}

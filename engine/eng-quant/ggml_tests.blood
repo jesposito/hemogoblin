@@ -1,0 +1,160 @@
+namespace quant
+
+priv fn adapter<M: forward.Mat>(m: M, x: [f32], mut out: [f32]) { m.rows(x, 0, mut out) }
+
+priv fn native_check(kind: u32, expected: [u32]) needs { std.sys.Stdio } fails { Error } {
+    let .Some(layout) = gguf.block_layout(kind) else { fail .Shape }
+    let data: Vec<u8> = []
+    if kind == 0 || kind == 1 || kind == 30 {
+        let src = input_vector(8*2048)
+        for v in src {
+            if kind == 0 { data.push_u32_le(v.to_bits()) }
+            else if kind == 1 { data.push_u16_le(v.to_f16().to_bits()) }
+            else { data.push_u16_le((rounded_bf(v).to_bits() >> 16).to_u16()) }
+        }
+    } else {
+        for i in 0..8*2048/layout.elements {
+            let start = data.len()
+            for j in 0..layout.bytes { data.push(((j*73+i*31+41)%256).to_u8()) }
+            let bits = (0x2043 + 7*i) | ((i%2) << 15)
+            data.put_u16_le(start + if kind == 14 { 208 } else { 0 }, bits.to_u16())
+            if kind == 3 || kind == 7 || kind == 12 || kind == 13 {
+                data.put_u16_le(start+2, (0x1c06 + 3*i).to_u16())
+            }
+        }
+    }
+    let m = Matrix.from_bytes(data, kind, 2048, 8)?
+    let x = input_vector(2048)
+    let got: [f32; 8] = [0.0; 8]
+    let explicit: [f32; 8] = [0.0; 8]
+    adapter(m.with_kernel(.Ggml), x, mut got)
+    run(m, x, mut explicit, .Ggml)?
+    assert got == explicit
+    for i in 0..8 {
+        if got[i].to_bits() != expected[i] {
+            std.sys.Stdio.eprintln("$kind row $i got ${got[i]} want ${std.f32.from_bits(expected[i])}")
+            assert got[i].to_bits() == expected[i]
+        }
+    }
+}
+
+// Native AVX2/FMA/F16C ggml_get_type_traits_cpu vectors from models/ref-qwen4/vec-ref.cpp.
+test "native GGML dot products and per-view dispatch" {
+    provide { std.sys.Host } {
+        native_check(0, [0x442a9da0, 0x40c639ac, 0xc10b5039, 0xc1a69f0e, 0xc1bc46e9, 0x4082743b, 0x41065d8a, 0x418d9717])?
+        native_check(1, [0x442a9da4, 0x40c6317a, 0xc10b4241, 0xc1a69dce, 0xc1bc4e4d, 0x408267bf, 0x4106695d, 0x418d95e1])?
+        native_check(2, [0xbffdedd6, 0x3ee4fa88, 0xc085dc7b, 0xc002dd7f, 0xc0d1b50e, 0x3fca8040, 0xc16059d5, 0xc0d5d447])?
+        native_check(3, [0xc06954f9, 0xc0977fab, 0xc07c2330, 0xc017b6f9, 0xc1383039, 0xc179436b, 0xc15306cb, 0xc0e20440])?
+        native_check(6, [0xc0ba5530, 0xc0915bec, 0xc0ba4c77, 0xc1946609, 0xc1980abe, 0xc17818bd, 0xc19a913f, 0xc27c0ddc])?
+        native_check(7, [0x40431fbc, 0xc0b32685, 0xc0222df0, 0xc0bf8726, 0x4123f6d6, 0xc19318cf, 0xc107a269, 0xc1967ad8])?
+        native_check(8, [0x40641dc6, 0x41e600fc, 0xc2253f1c, 0xc2051400, 0x4134aa7c, 0x42c5f5bd, 0xc305a13a, 0xc2e506b6])?
+        native_check(12, [0x42ea3629, 0x431eea7b, 0x433cfe5c, 0x43083477, 0x42c0fa3c, 0x4215d3c5, 0x42b51881, 0x42a5dc95])?
+        native_check(13, [0x43505827, 0x439a536b, 0x43a2321d, 0x42eecec9, 0x41d98443, 0x41e0eafa, 0x424a74c8, 0xc28e9c56])?
+        native_check(14, [0x42c4d4dc, 0x41002950, 0xc3b7dbf2, 0xc437b446, 0xc3ab230f, 0xc3326e41, 0xc4710740, 0xc3d18746])?
+        native_check(20, [0xc200239f, 0x410282c8, 0xc26a02a1, 0xc1bb466c, 0xc2d38de0, 0x41e4b250, 0xc3444f8e, 0xc297d694])?
+        native_check(21, [0x40aed410, 0x415e649f, 0x422134f1, 0xc24a2093, 0x40a8641e, 0xc209315a, 0xc1ecd26e, 0x4163439d])?
+        native_check(23, [0xc393c281, 0x425d36db, 0xc42fcb8e, 0x4305386c, 0xc3225f1a, 0x42eade2d, 0x42921430, 0x4310689f])?
+        native_check(30, [0x442aa27e, 0x40c71c28, 0xc10b3efc, 0xc1a627dc, 0xc1bcc2fa, 0x4082351e, 0x4106b0b2, 0x418d9cbd])?
+        native_check(16, [0x410fa215, 0xc0f93a72, 0x4099c1a7, 0xc0a65bbf, 0xc119c9f0, 0x410858bc, 0x40226c5c, 0x418ee019])?
+        native_check(17, [0xc14471ee, 0xc018af20, 0xc1980fea, 0x415d33ee, 0xc220e0c4, 0xc1a3525a, 0xc1d8b1cb, 0x413ec9ea])?
+        native_check(18, [0x416da700, 0xc1bfc793, 0xc1e674c7, 0xc25506de, 0x423ccaec, 0x421677ae, 0x42551226, 0x421e7f56])?
+        native_check(22, [0x413f6812, 0xc16bc13c, 0xbf872d54, 0x407b39d0, 0x418254a5, 0xc0d2fef6, 0xc120a5a9, 0xc1bf48cb])?
+        assert nearest(0.5) == 0 && nearest(-1.5) == -2 && nearest(2.5) == 2
+    }
+}
+
+priv fn tapped(dir: str, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$dir/$name.f32")?
+    let values: Vec<f32> = Vec.with_capacity(bytes.len()/4)
+    for i in 0..bytes.len()/4 { values.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 4*i))) }
+    values
+}
+
+priv fn projection(w: Matrix, x: [f32], expected: [f32]) -> f32 fails { Error } {
+    let y: Vec<f32> = Vec.filled(w.outputs(), 0.0)
+    w.matvec(x, mut y, .Ggml)?
+    assert y.len() == expected.len()
+    let worst: f32 = 0.0
+    for i in 0..y.len() {
+        let err = (y[i]-expected[i]).abs()
+        assert err < 1.0e-5
+        if err > worst { worst = err }
+    }
+    worst
+}
+
+test "native quantized Qwen4 projections reproduce the step graph" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("QUANT_Q4") ?? ""
+        if dir.is_empty() { std.test.skip("reference files are absent"); return }
+        let m = weights.open("$dir/tiny.gguf")?
+        defer { m.close() ?? () }
+        let worst: f32 = 0.0
+        let count: u64 = 0
+        for t in 0..16 {
+            let root = "$dir/plain/step/$t"
+            let err = projection(matrix(m, "output.weight")?, tapped(root, "result_norm")?, tapped(root, "result_output")?)?
+            if err > worst { worst = err }
+            count += 1
+            for i in 0..4 {
+                if i < 3 {
+                    let q = projection(matrix(m, "blk.$i.attn_qkv_gate.weight")?, tapped(root, "attn_mix-$i")?, tapped(root, "linear_attn_qkvz-$i")?)?
+                    if q > worst { worst = q }
+                    count += 1
+                }
+                let x = tapped(root, "ffn_mix-$i")?
+                let route = projection(matrix(m, "blk.$i.ffn_gate_inp.weight")?, x, tapped(root, "ffn_moe_logits-$i")?)?
+                if route > worst { worst = route }
+                count += 1
+                let ids = std.sys.Fs.read("$root/ffn_moe_topk-$i.i32")?
+                let hidden = tapped(root, "ffn_moe_swiglu-$i")?
+                for branch in ["gate", "up", "down"] {
+                    let want = tapped(root, "ffn_moe_${branch}-$i")?
+                    let bank = experts(m, "blk.$i.ffn_${branch}_exps.weight")?
+                    for slot in 0..2 {
+                        let j = std.bytes.load_u32_le(ids, slot*4).to_u64()
+                        let at = slot*256
+                        let src = if branch == "down" { hidden[at..at+256] } else { x.view_of() }
+                        let d = projection(bank.expert(j)?, src, want[at..at+256])?
+                        if d > worst { worst = d }
+                        count += 1
+                    }
+                }
+            }
+        }
+        assert count == 512
+        std.sys.Stdio.eprintln("Native Qwen4 $count projections max error $worst")
+    }
+}
+
+test "GGML packing handles ties signed maxima zero groups and block sums" {
+    let x: [f32; 256] = [0.0; 256]
+    x[0] = 127.0
+    x[1] = -127.0
+    x[2] = 1.5
+    x[3] = 2.5
+    x[16] = -3.5
+    let p = Packed {}
+    pack(mut p, x, 256, false)
+    assert p.scales[0] == -1.0 && p.codes[0] == -127 && p.codes[1] == 127
+    assert p.sums[0] == -4 && p.sums[1] == 4
+    pack(mut p, x, 32, true)
+    assert p.scales[0] == 1.0 && p.codes[0] == 127 && p.codes[1] == -127
+    assert p.sums[0] == 4 && p.sums[1] == -4
+    assert p.scales[1] == 0.0 && p.codes[32] == 0 && p.offsets[0] == 0.0
+}
+
+test "wide GGML rows preserve accumulation across tiles and embedding gathers" {
+    let data: Vec<u8> = Vec.filled(34*257*2, 1)
+    for i in 0..514 { data.put_u16_le(i*34, 0x3c00) }
+    let w = Matrix.from_bytes(data, 8, 8224, 2)?.with_kernel(.Ggml)
+    let x: Vec<f32> = Vec.filled(8224, 127.0)
+    x[1] = 0.5
+    let y: [f32; 1] = [0.0]
+    w.rows(x, 1, 1, mut y)?
+    assert y[0] == 127.0*8223.0
+    w.rows(x, 0, 1, mut y, .Fused)?
+    assert y[0] == 127.0*8223.0 + 0.5
+    w.row(1, mut x)?
+    for v in x { assert v == 1.0 }
+}

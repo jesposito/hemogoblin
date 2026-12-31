@@ -1,0 +1,223 @@
+namespace stage
+
+/// Core in three pieces, block 3 with up, down and gate banks of 16 experts, block 5 with two
+/// banks of 8 stored down first. Blocks are sparse on purpose.
+priv fn sample() -> Layout {
+    Layout {
+        core: [
+            load.Span { file_offset: 100, len: 900, dst_offset: 0 },
+            load.Span { file_offset: 3816, len: 184, dst_offset: 900 },
+            load.Span { file_offset: 9000, len: 500, dst_offset: 1084 },
+        ],
+        banks: [
+            Bank { block: 3, file_offset: 1000, stride: 96, experts: 16, dst_offset: 2000 },
+            Bank { block: 3, file_offset: 2536, stride: 80, experts: 16, dst_offset: 4000, role: DOWN },
+            Bank { block: 5, file_offset: 4000, stride: 200, experts: 8, dst_offset: 6000, role: DOWN },
+            Bank { block: 3, file_offset: 6000, stride: 64, experts: 16, dst_offset: 8000, role: GATE },
+            Bank { block: 5, file_offset: 7100, stride: 40, experts: 8, dst_offset: 9500 },
+        ],
+    }
+}
+
+priv fn tracker(counts: [Count], stage_bytes: u64) -> Tracker {
+    try { Tracker.new(sample(), counts, stage_bytes)? } catch { Error { .. } => Tracker { layout: Layout { core: [], banks: [] }, blocks: [], state: [], order: [], stage_bytes: 1 } }
+}
+
+priv fn refused(move layout: Layout) -> str {
+    try { let _ = Tracker.new(move layout, [], 1)?; "" } catch { Error { message } => message }
+}
+
+/// Every range of the sample layout, core included, sorted by file offset.
+priv fn every_span() -> Vec<load.Span> {
+    let l = sample()
+    let all = l.core.clone()
+    for k in l.banks {
+        for id in 0..k.experts {
+            all.push(load.Span { file_offset: k.file_offset + id * k.stride, len: k.stride, dst_offset: k.dst_offset + id * k.stride })
+        }
+    }
+    by_offset(mut all)
+    all
+}
+
+test "stages and queue jumps hand out every byte exactly once" (seed: u64) {
+    let counts: Vec<Count> = []
+    for i in 0u64..10u64 { counts.push(Count { block: if i % 2 == 0 { 3 } else { 5 }, expert: (i * 5 + seed) % 8, count: i * seed % 7 }) }
+    let t = tracker(counts, 300 + seed * 97)
+    let got = t.core()
+    let step: u64 = seed
+    while true {
+        // A miss at an arbitrary moment: already staged units answer InFlight and add nothing.
+        step = (step * 48271 + 12345) % 1000003
+        let block: u64 = if step % 3 == 0 { 5 } else { 3 }
+        let jump = try { t.demand(block, step / 3 % (if block == 5 { 8 } else { 16 }))? } catch { Error { .. } => Demand.Resident }
+        if jump is .Load { parts } { got.append_copy(spans(parts)) }
+        let .Some(s) = t.next_stage() else { break }
+        got.append_copy(spans(s.parts))
+        t.landed(s.units)
+    }
+    by_offset(mut got)
+    let want = every_span()
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+    for i in 1..got.len() { assert got[i - 1].file_offset + got[i - 1].len <= got[i].file_offset }
+    assert t.waiting() == 0
+}
+
+test "stage 0 is the layout's core and shares no byte with a bank" {
+    let t = tracker([], 1000)
+    let core = t.core()
+    assert core.len() == 3 && core[0] == sample().core[0] && core[2] == sample().core[2]
+    let overlap = sample()
+    overlap.core.push(load.Span { file_offset: 1500, len: 10, dst_offset: 0 })
+    assert refused(move overlap).contains("overlap at file offset 1500")
+    let uneven = sample()
+    uneven.banks[1].experts = 15
+    assert refused(move uneven).contains("disagree on the expert count")
+    let empty = sample()
+    empty.banks[0].stride = 0
+    assert refused(move empty).contains("empty or overflowing")
+    let twice = sample()
+    twice.banks[1].role = UP
+    assert refused(move twice).contains("one bank per role")
+}
+
+test "units are staged by count, then in layout order" {
+    let t = tracker([
+        Count { block: 5, expert: 2, count: 4 },
+        Count { block: 3, expert: 9, count: 7 },
+        Count { block: 5, expert: 2, count: 5 },
+        Count { block: 3, expert: 1, count: 7 },
+        Count { block: 8, expert: 0, count: 99 },
+        Count { block: 3, expert: 16, count: 99 },
+    ], 1)
+    let seen: Vec<Unit> = []
+    for _ in 0u64..5u64 {
+        if t.next_stage() is .Some(s) { seen.push(s.units[0]) }
+    }
+    assert seen[0] == Unit { block: 5, expert: 2 }
+    assert seen[1] == Unit { block: 3, expert: 1 }
+    assert seen[2] == Unit { block: 3, expert: 9 }
+    assert seen[3] == Unit { block: 3, expert: 0 }
+    assert seen[4] == Unit { block: 3, expert: 2 }
+}
+
+test "the hot set fills each block's pool with its hottest units and no more" {
+    let t = tracker([
+        Count { block: 3, expert: 12, count: 5 },
+        Count { block: 3, expert: 4, count: 9 },
+        Count { block: 5, expert: 7, count: 1 },
+        Count { block: 3, expert: 8, count: 2 },
+    ], 100000)
+    t.taken([Unit { block: 3, expert: 15 }])
+    let .Some(s) = t.hot_set(3) else { assert false; return }
+    // Block 3 has one slot in use, so it gets its two hottest; block 5 gets 7 and two in layout order.
+    assert s.units.len() == 5
+    assert s.units[0] == Unit { block: 3, expert: 4 } && s.units[1] == Unit { block: 3, expert: 12 }
+    assert s.units[2] == Unit { block: 5, expert: 7 } && s.units[3] == Unit { block: 5, expert: 0 } && s.units[4] == Unit { block: 5, expert: 1 }
+    assert s.parts.len() == 2 * 3 + 3 * 2
+    assert ids(s.units, 3).len() == 2 && ids(s.units, 3)[0] == 4 && ids(s.units, 3)[1] == 12
+    assert ids(s.units, 5).len() == 3 && ids(s.units, 9).is_empty()
+    for i in 1..s.parts.len() { assert s.parts[i - 1].span.file_offset < s.parts[i].span.file_offset }
+    assert t.hot_set(3) is .None
+    assert (try { t.demand(3, 4)? } catch { Error { .. } => Demand.Resident }) is .InFlight
+    t.failed([Unit { block: 3, expert: 4 }])
+    let .Some(again) = t.hot_set(3) else { assert false; return }
+    assert again.units.len() == 1 && again.units[0] == Unit { block: 3, expert: 4 }
+}
+
+test "retarget points each part at the slot its unit was given, by role" {
+    let t = tracker([Count { block: 5, expert: 3, count: 2 }], 100000)
+    let .Some(s) = t.hot_set(1) else { assert false; return }
+    assert s.units.len() == 2
+    // Pretend block 3 got a slot whose matrices start at 100000 and block 5 one at 200000,
+    // with up, down and gate 1000 apart.
+    let parts = s.parts.clone()
+    retarget(mut parts) { p => p.unit.block / 2 * 100000 + p.role * 1000 }
+    let out = spans(parts)
+    assert out.len() == 5
+    for i in 0..parts.len() {
+        assert out[i].file_offset == s.parts[i].span.file_offset && out[i].len == s.parts[i].span.len
+        assert out[i].dst_offset == (if parts[i].unit.block == 3 { 100000 } else { 200000 }) + parts[i].role * 1000
+    }
+    // Block 5 stores its down bank first in the file; the role still says which is which.
+    assert parts[2].unit == Unit { block: 5, expert: 3 } && parts[2].role == DOWN && out[2].dst_offset == 201000
+    assert parts[4].unit == Unit { block: 5, expert: 3 } && parts[4].role == UP && out[4].dst_offset == 200000
+}
+
+test "a stage stops at its byte limit and lists parts in file order" {
+    let t = tracker([], 500)
+    let .Some(s) = t.next_stage() else { assert false; return }
+    // A block 3 unit is 96 + 80 + 64 = 240 bytes, so the limit of 500 is passed by the third.
+    assert s.units.len() == 3 && s.parts.len() == 9
+    for i in 1..s.parts.len() { assert s.parts[i - 1].span.file_offset < s.parts[i].span.file_offset }
+    assert s.parts[0] == Part { unit: Unit { block: 3, expert: 0 }, bank: 0, span: load.Span { file_offset: 1000, len: 96, dst_offset: 2000 } }
+}
+
+test "demand, landed, failed, taken and evicted move a unit between states" {
+    let t = tracker([], 100000)
+    let first = try { t.demand(5, 6)? } catch { Error { .. } => Demand.Resident }
+    let .Load { parts } = first else { assert false; return }
+    assert parts.len() == 2 && parts[0].bank == 2 && parts[1].bank == 4
+    assert parts[0].role == DOWN && parts[1].role == UP
+    assert parts[0].span == load.Span { file_offset: 5200, len: 200, dst_offset: 7200 }
+    assert parts[1].span == load.Span { file_offset: 7340, len: 40, dst_offset: 9740 }
+    assert (try { t.demand(5, 6)? } catch { Error { .. } => Demand.Resident }) is .InFlight
+    assert !t.is_resident(5, 6)
+    t.failed([Unit { block: 5, expert: 6 }])
+    assert (try { t.demand(5, 6)? } catch { Error { .. } => Demand.Resident }) is .Load { .. }
+    t.landed([Unit { block: 5, expert: 6 }])
+    assert t.is_resident(5, 6)
+    assert (try { t.demand(5, 6)? } catch { Error { .. } => Demand.InFlight }) is .Resident
+    t.taken([Unit { block: 3, expert: 4 }])
+    assert t.is_resident(3, 4)
+    let .Some(s) = t.next_stage() else { assert false; return }
+    assert s.units.len() == 22 && !s.units.contains(Unit { block: 3, expert: 4 }) && !s.units.contains(Unit { block: 5, expert: 6 })
+    assert t.next_stage() is .None
+    t.evicted(5, 6)
+    assert !t.is_resident(5, 6) && t.waiting() == 1
+    assert (try { t.demand(5, 6)? } catch { Error { .. } => Demand.Resident }) is .Load { .. }
+    assert (try { let _ = t.demand(4, 0)?; "" } catch { Error { message } => message }) == "no expert 0 in block 4"
+    assert (try { let _ = t.demand(5, 8)?; "" } catch { Error { message } => message }) == "no expert 8 in block 5"
+}
+
+test "the routing histogram survives a write and a read, and appended lines add up" {
+    let counts = [Count { block: 0, expert: 255, count: 12 }, Count { block: 40, expert: 3, count: 18446744073709551615 }]
+    let text = write_counts(counts)
+    assert text == "hemo-routing 1\n0 255 12\n40 3 18446744073709551615\n"
+    let back = try { read_counts(text)? } catch { Error { .. } => [] }
+    assert back.len() == 2 && back[0] == counts[0] && back[1] == counts[1]
+    text.push("5 2 1\n\n5 2 2\n")
+    let more = try { read_counts(text)? } catch { Error { .. } => [] }
+    let t = tracker(more, 1)
+    let .Some(s) = t.next_stage() else { assert false; return }
+    assert s.units[0] == Unit { block: 5, expert: 2 }
+    assert (try { let _ = read_counts("0 1 2\n")?; "" } catch { Error { message } => message }) == "not a hemo-routing 1 file"
+    assert (try { let _ = read_counts("hemo-routing 1\n0 1\n")?; "" } catch { Error { message } => message }).starts_with("line 2")
+    assert (try { let _ = read_counts("hemo-routing 1\n0 1 2\n0 x 2\n")?; "" } catch { Error { message } => message }) == "line 3: not a number"
+}
+
+test "a layout built from header tensors matches the voice model's test file sizes" {
+    // Sizes of models/ref-nano/geom/tiny.gguf as its owner reported them: core 114,241,992
+    // bytes, one block with 512 experts of 1,204,224 and 1,007,616 bytes. Offsets are made up.
+    let l = try { layout([
+        Tensor { name: "blk.1.attn_q.weight", file_offset: 8192, len: 114241992 },
+        Tensor { name: "blk.1.ffn_up_exps.weight", file_offset: 114250240, len: 616562688, experts: 512 },
+        Tensor { name: "blk.1.ffn_down_exps.weight", file_offset: 730812928, len: 515899392, experts: 512 },
+    ])? } catch { Error { .. } => Layout { core: [], banks: [] } }
+    assert l.banks.len() == 2 && l.banks[0].block == 1 && l.banks[0].stride == 1204224 && l.banks[1].stride == 1007616
+    assert l.banks[0].role == UP && l.banks[1].role == DOWN
+    assert l.banks[0].dst_offset == 114241992 && l.banks[1].dst_offset == 114241992 + 616562688
+    let t = try { Tracker.new(move l, [], 268435456)? } catch { Error { .. } => tracker([], 1) }
+    let stages: u64 = 0
+    let bytes: u64 = 0
+    while true {
+        let .Some(s) = t.next_stage() else { break }
+        stages = stages + 1
+        for p in s.parts { bytes = bytes + p.span.len }
+    }
+    assert bytes == 1132462080 && stages == 5
+    assert (try { let _ = layout([Tensor { name: "ffn_up_exps.weight", file_offset: 0, len: 10, experts: 2 }])?; "" } catch { Error { message } => message }).contains("not named blk.")
+    assert (try { let _ = layout([Tensor { name: "blk.2.ffn_up_exps.weight", file_offset: 0, len: 10, experts: 3 }])?; "" } catch { Error { message } => message }).contains("does not divide")
+    assert (try { let _ = layout([Tensor { name: "blk.2.x", file_offset: 0, len: 10, experts: 2 }])?; "" } catch { Error { message } => message }).contains("not an up, down or gate")
+}

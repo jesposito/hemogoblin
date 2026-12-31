@@ -1,0 +1,443 @@
+namespace q4_attn_gpu
+
+priv fn module() -> std.ffi.CStr {
+    std.ffi.cstr_static("""
+.version 7.1
+.target sm_50
+.address_size 64
+
+.visible .entry normalize_rope(
+    .param .u64 raw, .param .u64 norm, .param .u64 out,
+    .param .u32 heads, .param .u32 dim, .param .u32 stride,
+    .param .u32 rope_dim, .param .u32 pos,
+    .param .f32 eps, .param .f32 step)
+{
+    .reg .pred stop, more, qhead;
+    .reg .u32 id, block, width, lane, h, j, n, d, st, rd, p, half, at;
+    .reg .u64 rp, np, op, addr, addr2;
+    .reg .f32 x, sum, mean, scale, epsv, stepv, theta, c, s, a, b, weight, neg;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 id, block, width, lane;
+    ld.param.u32 h, [heads];
+    setp.ge.u32 stop, id, h;
+    @stop ret;
+    ld.param.u64 rp, [raw];
+    ld.param.u64 np, [norm];
+    ld.param.u64 op, [out];
+    ld.param.u32 d, [dim];
+    ld.param.u32 st, [stride];
+    ld.param.u32 rd, [rope_dim];
+    ld.param.u32 p, [pos];
+    ld.param.f32 epsv, [eps];
+    ld.param.f32 stepv, [step];
+    mov.f32 sum, 0f00000000;
+    mov.u32 j, 0;
+nr_sum:
+    mad.lo.u32 at, id, st, j;
+    mad.wide.u32 addr, at, 4, rp;
+    ld.global.f32 x, [addr];
+    fma.rn.f32 sum, x, x, sum;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra nr_sum;
+    cvt.rn.f32.u32 mean, d;
+    div.rn.f32 mean, sum, mean;
+    add.f32 mean, mean, epsv;
+    sqrt.rn.f32 mean, mean;
+    rcp.rn.f32 scale, mean;
+    mov.u32 j, 0;
+nr_norm:
+    mad.lo.u32 at, id, st, j;
+    mad.wide.u32 addr, at, 4, rp;
+    ld.global.f32 x, [addr];
+    mad.wide.u32 addr2, j, 4, np;
+    ld.global.f32 weight, [addr2];
+    mul.f32 x, x, scale;
+    mul.f32 x, x, weight;
+    mad.lo.u32 at, id, d, j;
+    mad.wide.u32 addr, at, 4, op;
+    st.global.f32 [addr], x;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra nr_norm;
+    cvt.rn.f32.u32 theta, p;
+    div.u32 half, rd, 2;
+    mov.u32 j, 0;
+nr_rope:
+    mad.lo.u32 at, id, d, j;
+    mad.wide.u32 addr, at, 4, op;
+    add.u32 at, at, half;
+    mad.wide.u32 addr2, at, 4, op;
+    ld.global.f32 a, [addr];
+    ld.global.f32 b, [addr2];
+    cos.approx.f32 c, theta;
+    sin.approx.f32 s, theta;
+    mul.f32 x, a, c;
+    neg.f32 neg, b;
+    fma.rn.f32 x, neg, s, x;
+    st.global.f32 [addr], x;
+    mul.f32 x, a, s;
+    fma.rn.f32 x, b, c, x;
+    st.global.f32 [addr2], x;
+    mul.f32 theta, theta, stepv;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, half;
+    @more bra nr_rope;
+    ret;
+}
+
+.visible .entry pool_key(
+    .param .u64 raw, .param .u64 norm, .param .u64 pooled,
+    .param .u32 dim, .param .u32 count, .param .u32 rope_dim, .param .u32 pos,
+    .param .f32 eps, .param .f32 step)
+{
+    .reg .pred more;
+    .reg .u32 j, d, countv, rd, p, half, at, member;
+    .reg .u64 rp, np, pp, addr, addr2;
+    .reg .f32 x, sum, mean, scale, epsv, stepv, theta, c, s, a, b, weight, divisor, neg;
+    ld.param.u64 rp, [raw];
+    ld.param.u64 np, [norm];
+    ld.param.u64 pp, [pooled];
+    ld.param.u32 d, [dim];
+    ld.param.u32 countv, [count];
+    ld.param.u32 rd, [rope_dim];
+    ld.param.u32 p, [pos];
+    ld.param.f32 epsv, [eps];
+    ld.param.f32 stepv, [step];
+    mov.u32 j, 0;
+pk_mean:
+    mov.f32 sum, 0f00000000;
+    mov.u32 member, 0;
+pk_members:
+    mad.lo.u32 at, member, d, j;
+    mad.wide.u32 addr, at, 4, rp;
+    ld.global.f32 x, [addr];
+    add.f32 sum, sum, x;
+    add.u32 member, member, 1;
+    setp.lt.u32 more, member, countv;
+    @more bra pk_members;
+    cvt.rn.f32.u32 divisor, countv;
+    div.rn.f32 mean, sum, divisor;
+    mad.wide.u32 addr, j, 4, pp;
+    st.global.f32 [addr], mean;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra pk_mean;
+    mov.f32 sum, 0f00000000;
+    mov.u32 j, 0;
+pk_sum:
+    mad.wide.u32 addr, j, 4, pp;
+    ld.global.f32 x, [addr];
+    fma.rn.f32 sum, x, x, sum;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra pk_sum;
+    cvt.rn.f32.u32 mean, d;
+    div.rn.f32 mean, sum, mean;
+    add.f32 mean, mean, epsv;
+    sqrt.rn.f32 mean, mean;
+    rcp.rn.f32 scale, mean;
+    mov.u32 j, 0;
+pk_norm:
+    mad.wide.u32 addr, j, 4, pp;
+    ld.global.f32 x, [addr];
+    mul.f32 x, x, scale;
+    mad.wide.u32 addr2, j, 4, np;
+    ld.global.f32 weight, [addr2];
+    mul.f32 x, x, weight;
+    st.global.f32 [addr], x;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra pk_norm;
+    cvt.rn.f32.u32 theta, p;
+    div.u32 half, rd, 2;
+    mov.u32 j, 0;
+pk_rope:
+    mad.wide.u32 addr, j, 4, pp;
+    add.u32 at, j, half;
+    mad.wide.u32 addr2, at, 4, pp;
+    ld.global.f32 a, [addr];
+    ld.global.f32 b, [addr2];
+    cos.approx.f32 c, theta;
+    sin.approx.f32 s, theta;
+    mul.f32 x, a, c;
+    neg.f32 neg, b;
+    fma.rn.f32 x, neg, s, x;
+    st.global.f32 [addr], x;
+    mul.f32 x, a, s;
+    fma.rn.f32 x, b, c, x;
+    st.global.f32 [addr2], x;
+    mul.f32 theta, theta, stepv;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, half;
+    @more bra pk_rope;
+    ret;
+}
+
+.visible .entry pool_scores(
+    .param .u64 q, .param .u64 pooled, .param .u64 scores,
+    .param .u32 pools, .param .u32 heads, .param .u32 dim,
+    .param .u32 count, .param .f32 scale)
+{
+    .reg .pred stop, more, positive;
+    .reg .u32 id, block, width, lane, n, h, d, j, p, countv, at;
+    .reg .u64 qp, kp, sp, addr, addr2;
+    .reg .f32 x, y, dot, sum, scalev, zero;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 id, block, width, lane;
+    ld.param.u32 n, [pools];
+    setp.ge.u32 stop, id, n;
+    @stop ret;
+    ld.param.u64 qp, [q];
+    ld.param.u64 kp, [pooled];
+    ld.param.u64 sp, [scores];
+    ld.param.u32 h, [heads];
+    ld.param.u32 d, [dim];
+    ld.param.u32 countv, [count];
+    ld.param.f32 scalev, [scale];
+    mov.f32 sum, 0f00000000;
+    mov.f32 zero, 0f00000000;
+    mov.u32 p, 0;
+ps_heads:
+    mov.f32 dot, 0f00000000;
+    mov.u32 j, 0;
+ps_dot:
+    mad.lo.u32 at, p, d, j;
+    mad.wide.u32 addr, at, 4, qp;
+    ld.global.f32 x, [addr];
+    mad.lo.u32 at, id, countv, countv;
+    sub.u32 at, at, 1;
+    mad.lo.u32 at, at, d, j;
+    mad.wide.u32 addr2, at, 4, kp;
+    ld.global.f32 y, [addr2];
+    fma.rn.f32 dot, x, y, dot;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra ps_dot;
+    max.f32 dot, dot, zero;
+    add.f32 sum, sum, dot;
+    add.u32 p, p, 1;
+    setp.lt.u32 more, p, h;
+    @more bra ps_heads;
+    mul.f32 sum, sum, scalev;
+    mad.wide.u32 addr, id, 4, sp;
+    st.global.f32 [addr], sum;
+    ret;
+}
+
+.visible .entry fill_mask(.param .u64 mask, .param .u32 seen, .param .u32 value)
+{
+    .reg .pred stop;
+    .reg .u32 id, block, width, lane, n, v;
+    .reg .u64 mp, addr;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 id, block, width, lane;
+    ld.param.u32 n, [seen];
+    setp.ge.u32 stop, id, n;
+    @stop ret;
+    ld.param.u64 mp, [mask];
+    ld.param.u32 v, [value];
+    mad.wide.u32 addr, id, 4, mp;
+    st.global.u32 [addr], v;
+    ret;
+}
+
+.visible .entry select_pools(
+    .param .u64 scores, .param .u64 mask,
+    .param .u32 pools, .param .u32 count, .param .u32 limit, .param .u32 seen_arg)
+{
+    .reg .pred more, better;
+    .reg .u32 rank, p, best, n, countv, limitv, seen, j, at;
+    .reg .u64 sp, mp, addr;
+    .reg .f32 score, bestscore, neginf;
+    ld.param.u64 sp, [scores];
+    ld.param.u64 mp, [mask];
+    ld.param.u32 n, [pools];
+    ld.param.u32 countv, [count];
+    ld.param.u32 limitv, [limit];
+    ld.param.u32 seen, [seen_arg];
+    mov.f32 neginf, 0fff800000;
+    mov.u32 rank, 0;
+    min.u32 limitv, limitv, n;
+    setp.eq.u32 more, limitv, 0;
+    @more bra sl_tail;
+sl_rank:
+    mov.u32 best, 0;
+    mov.f32 bestscore, neginf;
+    mov.u32 p, 0;
+sl_scan:
+    mad.wide.u32 addr, p, 4, sp;
+    ld.global.f32 score, [addr];
+    setp.gt.f32 better, score, bestscore;
+    @!better bra sl_next;
+    mov.u32 best, p;
+    mov.f32 bestscore, score;
+sl_next:
+    add.u32 p, p, 1;
+    setp.lt.u32 more, p, n;
+    @more bra sl_scan;
+    mad.wide.u32 addr, best, 4, sp;
+    st.global.f32 [addr], neginf;
+    mov.u32 j, 0;
+    mul.lo.u32 at, best, countv;
+sl_members:
+    add.u32 at, at, j;
+    mad.wide.u32 addr, at, 4, mp;
+    st.global.u32 [addr], 1;
+    sub.u32 at, at, j;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, countv;
+    @more bra sl_members;
+    add.u32 rank, rank, 1;
+    setp.lt.u32 more, rank, limitv;
+    @more bra sl_rank;
+    rem.u32 at, seen, countv;
+    mov.u32 j, 0;
+sl_tail:
+    setp.eq.u32 more, at, 0;
+    @more bra sl_done;
+    sub.u32 p, seen, 1;
+    sub.u32 p, p, j;
+    mad.wide.u32 addr, p, 4, mp;
+    st.global.u32 [addr], 1;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, at;
+    @more bra sl_tail;
+sl_done:
+    ret;
+}
+
+.visible .entry gated_attention(
+    .param .u64 q, .param .u64 keys, .param .u64 values, .param .u64 mask,
+    .param .u64 gates, .param .u64 probs, .param .u64 out,
+    .param .u32 heads, .param .u32 kv_heads, .param .u32 dim,
+    .param .u32 seen, .param .f32 scale)
+{
+    .reg .pred stop, more, live;
+    .reg .u32 id, block, width, lane, h, kh, group, d, n, kv, t, j, at;
+    .reg .u64 qp, kp, vp, mp, gp, pp, op, addr, addr2;
+    .reg .f32 x, y, dot, score, maxv, sum, scalev, prob, value, gate, neginf, log2e;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 id, block, width, lane;
+    ld.param.u32 h, [heads];
+    setp.ge.u32 stop, id, h;
+    @stop ret;
+    ld.param.u64 qp, [q];
+    ld.param.u64 kp, [keys];
+    ld.param.u64 vp, [values];
+    ld.param.u64 mp, [mask];
+    ld.param.u64 gp, [gates];
+    ld.param.u64 pp, [probs];
+    ld.param.u64 op, [out];
+    ld.param.u32 kv, [kv_heads];
+    ld.param.u32 d, [dim];
+    ld.param.u32 n, [seen];
+    ld.param.f32 scalev, [scale];
+    div.u32 group, h, kv;
+    div.u32 kh, id, group;
+    mul.lo.u32 kv, kv, d;
+    mov.f32 maxv, 0fff800000;
+    mov.f32 neginf, 0fff800000;
+    mov.f32 log2e, 0f3fb8aa3b;
+    mov.u32 t, 0;
+ga_scores:
+    mad.wide.u32 addr, t, 4, mp;
+    ld.global.u32 at, [addr];
+    setp.eq.u32 live, at, 0;
+    @live bra ga_score_next;
+    mov.f32 dot, 0f00000000;
+    mov.u32 j, 0;
+ga_dot:
+    mad.lo.u32 at, id, d, j;
+    mad.wide.u32 addr, at, 4, qp;
+    ld.global.f32 x, [addr];
+    mul.lo.u32 at, kh, d;
+    add.u32 at, at, j;
+    mad.lo.u32 at, t, kv, at;
+    mad.wide.u32 addr2, at, 4, kp;
+    ld.global.f32 y, [addr2];
+    fma.rn.f32 dot, x, y, dot;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra ga_dot;
+    mul.f32 score, dot, scalev;
+    mad.lo.u32 at, id, n, t;
+    mad.wide.u32 addr, at, 4, pp;
+    st.global.f32 [addr], score;
+    max.f32 maxv, maxv, score;
+ga_score_next:
+    add.u32 t, t, 1;
+    setp.lt.u32 more, t, n;
+    @more bra ga_scores;
+    mov.f32 sum, 0f00000000;
+    mov.u32 t, 0;
+ga_exp:
+    mad.wide.u32 addr, t, 4, mp;
+    ld.global.u32 at, [addr];
+    setp.eq.u32 live, at, 0;
+    @live bra ga_exp_next;
+    mad.lo.u32 at, id, n, t;
+    mad.wide.u32 addr, at, 4, pp;
+    ld.global.f32 score, [addr];
+    sub.f32 score, score, maxv;
+    mul.f32 score, score, log2e;
+    ex2.approx.f32 score, score;
+    st.global.f32 [addr], score;
+    add.f32 sum, sum, score;
+ga_exp_next:
+    add.u32 t, t, 1;
+    setp.lt.u32 more, t, n;
+    @more bra ga_exp;
+    mov.u32 j, 0;
+ga_values:
+    mov.f32 value, 0f00000000;
+    mov.u32 t, 0;
+ga_value_row:
+    mad.wide.u32 addr, t, 4, mp;
+    ld.global.u32 at, [addr];
+    setp.eq.u32 live, at, 0;
+    @live bra ga_value_next;
+    mad.lo.u32 at, id, n, t;
+    mad.wide.u32 addr, at, 4, pp;
+    ld.global.f32 prob, [addr];
+    div.rn.f32 prob, prob, sum;
+    mul.lo.u32 at, kh, d;
+    add.u32 at, at, j;
+    mad.lo.u32 at, t, kv, at;
+    mad.wide.u32 addr2, at, 4, vp;
+    ld.global.f32 y, [addr2];
+    fma.rn.f32 value, prob, y, value;
+ga_value_next:
+    add.u32 t, t, 1;
+    setp.lt.u32 more, t, n;
+    @more bra ga_value_row;
+    mul.lo.u32 at, id, 2;
+    add.u32 at, at, 1;
+    mul.lo.u32 at, at, d;
+    add.u32 at, at, j;
+    mad.wide.u32 addr, at, 4, gp;
+    ld.global.f32 gate, [addr];
+    neg.f32 gate, gate;
+    mul.f32 gate, gate, log2e;
+    ex2.approx.f32 gate, gate;
+    add.f32 gate, gate, 0f3f800000;
+    rcp.rn.f32 gate, gate;
+    mul.f32 value, value, gate;
+    mad.lo.u32 at, id, d, j;
+    mad.wide.u32 addr, at, 4, op;
+    st.global.f32 [addr], value;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, d;
+    @more bra ga_values;
+    ret;
+}
+""")
+}

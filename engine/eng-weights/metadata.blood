@@ -1,0 +1,292 @@
+namespace weights
+
+/// Transformer settings. Absent optional keys stay absent, except that
+/// head_count_kv inherits head_count for ordinary multi-head attention.
+/// For a per-layer KV array it holds layer zero. Consult head_count_kv_by_layer
+/// for the full schedule. Missing arrays are empty.
+pub struct Metadata {
+    pub architecture: str,
+    pub block_count: u32,
+    pub context_length: u32,
+    pub embedding_length: u32,
+    pub feed_forward_length: Option<u32>,
+    pub feed_forward_length_by_layer: Vec<u32>,
+    pub expert_feed_forward_length_by_layer: Vec<u32>,
+    pub vocab_size: Option<u32>,
+    pub expert_shared_count: Option<u32>,
+    pub expert_gating_func: Option<u32>,
+    pub moe_latent_size: Option<u32>,
+    pub expert_weights_scale: Option<f32>,
+    pub expert_weights_norm: Option<bool>,
+    pub router_bias_space: Option<str>,
+    pub head_count: u32,
+    pub head_count_kv: u32,
+    pub key_length: Option<u32>,
+    pub value_length: Option<u32>,
+    pub rope_dimension_count: Option<u32>,
+    pub rope_freq_base: Option<f32>,
+    pub rope_scaling_type: Option<str>,
+    pub rope_scaling_factor: Option<f32>,
+    pub rope_original_context_length: Option<u32>,
+    pub layer_norm_epsilon: Option<f32>,
+    pub layer_norm_rms_epsilon: Option<f32>,
+    pub head_count_kv_by_layer: Vec<u32>,
+    pub nextn_predict_layers: Option<u32>,
+    pub full_attention_interval: Option<u32>,
+    pub expert_count: Option<u32>,
+    pub expert_used_count: Option<u32>,
+    pub expert_feed_forward_length: Option<u32>,
+    pub expert_shared_feed_forward_length: Option<u32>,
+    pub ssm_conv_kernel: Option<u32>,
+    pub ssm_state_size: Option<u32>,
+    pub ssm_group_count: Option<u32>,
+    pub ssm_time_step_rank: Option<u32>,
+    pub ssm_inner_size: Option<u32>,
+    pub hyper_connection_count: Option<u32>,
+    pub hyper_connection_low_rank: Option<u32>,
+    pub indexer_head_count: Option<u32>,
+    pub indexer_key_length: Option<u32>,
+    pub indexer_top_k: Option<u32>,
+    pub ple_ngram_size: Option<u32>,
+    pub ple_heads_per_ngram: Option<u32>,
+    pub ple_conv_kernel: Option<u32>,
+    pub ple_eos_token_id: Option<u32>,
+    pub ple_image_token_id: Option<u32>,
+    pub embedding_length_per_layer_input: Option<u32>,
+    pub sliding_window: Option<u32>,
+    pub shared_kv_layers: Option<u32>,
+    pub key_length_swa: Option<u32>,
+    pub value_length_swa: Option<u32>,
+    pub rope_dimension_count_swa: Option<u32>,
+    pub rope_freq_base_swa: Option<f32>,
+    pub final_logit_softcapping: Option<f32>,
+    pub rope_dimension_sections: Vec<u32>,
+    pub compress_ratios: Vec<u32>,
+    pub ple_layers: Vec<u32>,
+    pub recurrent_layers: Vec<bool>,
+    pub sliding_window_pattern: Vec<bool>,
+    /// Some models store the interval between full-attention layers as one integer.
+    pub sliding_window_period: Option<u32> = .None,
+    pub ple_layer_multipliers: Vec<u64>,
+    pub ple_head_offsets: Vec<u64>,
+    pub ple_head_vocab_sizes: Vec<u64>,
+}
+
+priv fn required(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> u32 fails { Error } {
+    let .Some(value) = integer(b, keys, key)? else { fail .MetadataKey { key: key.clone() } }
+    value
+}
+
+priv fn integer(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Option<u32> fails { Error } {
+    let .Some(entry) = keys.lookup(key) else { return .None }
+    let .Some(value) = entry.as_u32(b) else { fail .MetadataKey { key: key.clone() } }
+    .Some(value)
+}
+
+priv fn real(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Option<f32> fails { Error } {
+    let .Some(entry) = keys.lookup(key) else { return .None }
+    let .Some(value) = entry.as_f32(b) else { fail .MetadataKey { key: key.clone() } }
+    .Some(value)
+}
+
+// With a schedule the scalar holds layer zero, just like head_count_kv.
+priv fn dimension(b: [u8], keys: Map<str, gguf.KvEntry>, key: str, n: u32, mut schedule: Vec<u32>) -> Option<u32> fails { Error } {
+    let .Some(entry) = keys.lookup(key) else { return .None }
+    if entry.value_type != .Array { return integer(b, keys, key)? }
+    let values = numbers(b, keys, key)?
+    if n == 0 || values.len() != n.to_u64() { fail .MetadataKey { key: key.clone() } }
+    for v in values { schedule.push(v) }
+    .Some(values[0])
+}
+
+priv fn text_value(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Option<str> fails { Error } {
+    let .Some(entry) = keys.lookup(key) else { return .None }
+    let .Some(value) = entry.to_str(b) else { fail .MetadataKey { key: key.clone() } }
+    .Some(move value)
+}
+
+priv fn boolean(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Option<bool> fails { Error } {
+    let .Some(entry) = keys.lookup(key) else { return .None }
+    let .Some(value) = entry.as_bool(b) else { fail .MetadataKey { key: key.clone() } }
+    .Some(value)
+}
+
+/// Opening a file and reading tensors does not require transformer metadata.
+/// Missing required keys and present keys of the wrong type name the offending key.
+pub fn Model.metadata(model: Model) -> Metadata fails { Error } {
+    let b = model.bytes()
+    let keys = index_keys(b)?
+    let .Some(arch) = gguf.get_str(b, "general.architecture") else {
+        fail .MetadataKey { key: "general.architecture" }
+    }
+    let heads = required(b, keys, "$arch.attention.head_count")?
+    let scaling = text_value(b, keys, "$arch.rope.scaling.type")?
+    let factor = real(b, keys, "$arch.rope.scaling.factor")?
+    if factor.is_none() { factor = real(b, keys, "$arch.rope.scale_linear")? }
+    let layers = required(b, keys, "$arch.block_count")?
+    let kv: Vec<u32> = []
+    let dense: Vec<u32> = []
+    let experts: Vec<u32> = []
+    let pattern = "$arch.attention.sliding_window_pattern"
+    let period: Option<u32> = .None
+    if keys.lookup(pattern) is .Some(entry) && entry.value_type != .Array {
+        period = integer(b, keys, pattern)?
+    }
+    let first = dimension(b, keys, "$arch.attention.head_count_kv", layers, mut kv)? ?? heads
+    let width = dimension(b, keys, "$arch.feed_forward_length", layers, mut dense)?
+    let expert_width = dimension(b, keys, "$arch.expert_feed_forward_length", layers, mut experts)?
+    Metadata {
+        architecture: arch.clone(),
+        block_count: layers,
+        context_length: required(b, keys, "$arch.context_length")?,
+        embedding_length: required(b, keys, "$arch.embedding_length")?,
+        feed_forward_length: width,
+        feed_forward_length_by_layer: move dense,
+        expert_feed_forward_length_by_layer: move experts,
+        vocab_size: integer(b, keys, "$arch.vocab_size")?,
+        expert_shared_count: integer(b, keys, "$arch.expert_shared_count")?,
+        expert_gating_func: integer(b, keys, "$arch.expert_gating_func")?,
+        moe_latent_size: integer(b, keys, "$arch.moe_latent_size")?,
+        expert_weights_scale: real(b, keys, "$arch.expert_weights_scale")?,
+        expert_weights_norm: boolean(b, keys, "$arch.expert_weights_norm")?,
+        router_bias_space: text_value(b, keys, "$arch.router_bias_space")?,
+        head_count: heads,
+        head_count_kv: first,
+        head_count_kv_by_layer: move kv,
+        nextn_predict_layers: integer(b, keys, "$arch.nextn_predict_layers")?,
+        full_attention_interval: integer(b, keys, "$arch.full_attention_interval")?,
+        expert_count: integer(b, keys, "$arch.expert_count")?,
+        expert_used_count: integer(b, keys, "$arch.expert_used_count")?,
+        expert_feed_forward_length: expert_width,
+        expert_shared_feed_forward_length: integer(b, keys, "$arch.expert_shared_feed_forward_length")?,
+        ssm_conv_kernel: integer(b, keys, "$arch.ssm.conv_kernel")?,
+        ssm_state_size: integer(b, keys, "$arch.ssm.state_size")?,
+        ssm_group_count: integer(b, keys, "$arch.ssm.group_count")?,
+        ssm_time_step_rank: integer(b, keys, "$arch.ssm.time_step_rank")?,
+        ssm_inner_size: integer(b, keys, "$arch.ssm.inner_size")?,
+        hyper_connection_count: integer(b, keys, "$arch.hyper_connection.count")?,
+        hyper_connection_low_rank: integer(b, keys, "$arch.hyper_connection.low_rank")?,
+        indexer_head_count: integer(b, keys, "$arch.attention.indexer.head_count")?,
+        indexer_key_length: integer(b, keys, "$arch.attention.indexer.key_length")?,
+        indexer_top_k: integer(b, keys, "$arch.attention.indexer.top_k")?,
+        ple_ngram_size: integer(b, keys, "$arch.ple.ngram_size")?,
+        ple_heads_per_ngram: integer(b, keys, "$arch.ple.heads_per_ngram")?,
+        ple_conv_kernel: integer(b, keys, "$arch.ple.conv_kernel")?,
+        ple_eos_token_id: integer(b, keys, "$arch.ple.eos_token_id")?,
+        ple_image_token_id: integer(b, keys, "$arch.ple.image_token_id")?,
+        embedding_length_per_layer_input: integer(b, keys, "$arch.embedding_length_per_layer_input")?,
+        sliding_window: integer(b, keys, "$arch.attention.sliding_window")?,
+        shared_kv_layers: integer(b, keys, "$arch.attention.shared_kv_layers")?,
+        key_length_swa: integer(b, keys, "$arch.attention.key_length_swa")?,
+        value_length_swa: integer(b, keys, "$arch.attention.value_length_swa")?,
+        rope_dimension_count_swa: integer(b, keys, "$arch.rope.dimension_count_swa")?,
+        rope_freq_base_swa: real(b, keys, "$arch.rope.freq_base_swa")?,
+        final_logit_softcapping: real(b, keys, "$arch.final_logit_softcapping")?,
+        rope_dimension_sections: numbers(b, keys, "$arch.rope.dimension_sections")?,
+        compress_ratios: numbers(b, keys, "$arch.attention.compress_ratios")?,
+        ple_layers: numbers(b, keys, "$arch.ple.layers")?,
+        recurrent_layers: flags(b, keys, "$arch.attention.recurrent_layers")?,
+        sliding_window_pattern: if period.is_none() { flags(b, keys, pattern)? } else { [] },
+        sliding_window_period: period,
+        ple_layer_multipliers: wide(b, keys, "$arch.ple.layer_multipliers")?,
+        ple_head_offsets: wide(b, keys, "$arch.ple.head_offsets")?,
+        ple_head_vocab_sizes: wide(b, keys, "$arch.ple.head_vocab_sizes")?,
+        key_length: integer(b, keys, "$arch.attention.key_length")?,
+        value_length: integer(b, keys, "$arch.attention.value_length")?,
+        rope_dimension_count: integer(b, keys, "$arch.rope.dimension_count")?,
+        rope_freq_base: real(b, keys, "$arch.rope.freq_base")?,
+        rope_scaling_type: move scaling,
+        rope_scaling_factor: factor,
+        rope_original_context_length: integer(b, keys, "$arch.rope.scaling.original_context_length")?,
+        layer_norm_epsilon: real(b, keys, "$arch.attention.layer_norm_epsilon")?,
+        layer_norm_rms_epsilon: real(b, keys, "$arch.attention.layer_norm_rms_epsilon")?,
+    }
+}
+
+/// Avoid walking a multi-megabyte tokenizer array for each absent optional key.
+priv fn index_keys(b: [u8]) -> Map<str, gguf.KvEntry> fails { Error } {
+    let keys = Map.new<str, gguf.KvEntry>()
+    let it = gguf.KvIter.new(gguf.inspect_strict(b, b.len()))
+    while it.remaining() > 0 {
+        let .Some(e) = it.next(b) else { fail .MetadataKey { key: "GGUF" } }
+        let .Some(k) = e.key.to_str(b) else { fail .MetadataKey { key: "GGUF" } }
+        keys.insert(move k, e)
+    }
+    keys
+}
+
+// KvIter.next has already checked the entire array payload.
+priv fn numbers(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Vec<u32> fails { Error } {
+    let .Some(e) = keys.lookup(key) else { return [] }
+    let .Some(a) = e.as_array_info(b) else { fail .MetadataKey { key: key.clone() } }
+    if a.elem_type != .Int32 && a.elem_type != .Uint32 { fail .MetadataKey { key: key.clone() } }
+    let out: Vec<u32> = Vec.with_capacity(a.count)
+    for i in 0..a.count {
+        let n = std.bytes.load_u32_le(b, a.data_offset + 4 * i)
+        if a.elem_type == .Int32 && n > 0x7fff_ffff { fail .MetadataKey { key: key.clone() } }
+        out.push(n)
+    }
+    out
+}
+
+priv fn flags(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Vec<bool> fails { Error } {
+    let .Some(e) = keys.lookup(key) else { return [] }
+    let .Some(a) = e.as_array_info(b) else { fail .MetadataKey { key: key.clone() } }
+    if a.elem_type != .Bool { fail .MetadataKey { key: key.clone() } }
+    let out: Vec<bool> = Vec.with_capacity(a.count)
+    for i in 0..a.count {
+        let v = b[a.data_offset + i]
+        if v > 1 { fail .MetadataKey { key: key.clone() } }
+        out.push(v == 1)
+    }
+    out
+}
+
+priv fn wide(b: [u8], keys: Map<str, gguf.KvEntry>, key: str) -> Vec<u64> fails { Error } {
+    let .Some(e) = keys.lookup(key) else { return [] }
+    let .Some(a) = e.as_array_info(b) else { fail .MetadataKey { key: key.clone() } }
+    if a.elem_type != .Uint64 { fail .MetadataKey { key: key.clone() } }
+    let out: Vec<u64> = Vec.with_capacity(a.count)
+    for i in 0..a.count { out.push(std.bytes.load_u64_le(b, a.data_offset + 8 * i)) }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Split {
+    pub no: u16,
+    pub count: u16,
+    pub tensor_count: u32,
+}
+
+/// Later shards can lack general.architecture and all transformer keys.
+pub fn Model.split(model: Model) -> Option<Split> fails { Error } {
+    let b = model.bytes()
+    let keys = index_keys(b)?
+    if !keys.contains("split.no") && !keys.contains("split.count") && !keys.contains("split.tensors.count") {
+        return .None
+    }
+    let .Some(no) = gguf.get_u16(b, "split.no") else { fail .MetadataKey { key: "split.no" } }
+    let .Some(count) = gguf.get_u16(b, "split.count") else { fail .MetadataKey { key: "split.count" } }
+    if no >= count { fail .MetadataKey { key: "split.no" } }
+    .Some(Split { no, count, tensor_count: required(b, keys, "split.tensors.count")? })
+}
+
+@derive(Copy, Eq, Show)
+pub struct Loop {
+    pub start: u32,
+    pub end: u32,
+    pub count: u32,
+    pub cd_omega: Option<f32>,
+}
+
+/// Read the Qwen4 loop add-on without requiring the base model's dimensions.
+pub fn Model.loop_settings(model: Model) -> Loop fails { Error } {
+    let b = model.bytes()
+    let keys = index_keys(b)?
+    Loop {
+        start: required(b, keys, "qwen4exp.loop.start")?,
+        end: required(b, keys, "qwen4exp.loop.end")?,
+        count: required(b, keys, "qwen4exp.loop.count")?,
+        cd_omega: real(b, keys, "qwen4exp.loop.cd_omega")?,
+    }
+}

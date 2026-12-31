@@ -1,0 +1,83 @@
+namespace eng_gpu
+
+/// A single active sequence in a reserved model region. The session owns
+/// all allocations. An evicted model cannot be evaluated again.
+pub struct ResidentModel {
+    priv session_id: u64,
+    priv epoch: u64,
+    priv model: Resident,
+    priv pos: u64 = 0,
+}
+
+pub fn ResidentModel.len(m: ResidentModel) -> u64 { m.pos }
+pub fn ResidentModel.capacity(m: ResidentModel) -> u64 { m.model.capacity }
+pub fn ResidentModel.resident_bytes(m: ResidentModel) -> u64 { m.model.arena_bytes + m.model.fast.bytes }
+pub fn ResidentModel.mode(m: ResidentModel) -> Mode { if m.model.fast.quant == 0 { .Exact } else { .Fast } }
+pub fn ResidentModel.reset(mut m: ResidentModel) { m.pos = 0 }
+pub fn ResidentModel.truncate(mut m: ResidentModel, n: u64) fails { Error } {
+    if n > m.pos { fail Error { message: "cannot extend KV by truncation" } }
+    m.pos = n
+}
+
+priv fn upload_active(mut s: Session, file: [u8], c: forward.Config, capacity: u64, mode: Mode) -> ResidentModel
+    needs { Driver, std.Unsafe } fails { Error } {
+    let fast = load_fast(s.api, mut s.owner, s.adapter, mode, c, capacity, s.fast_module)?
+    if fast.quant != 0 && s.fast_module == 0 { s.fast_module = s.owner.modules[s.owner.modules.len() - 1] }
+    let actual = if fast.quant == 0 { Mode.Exact } else { Mode.Fast }
+    let (info, bytes) = inspect_plan(file, c, capacity, actual)?
+    if bytes + fast.bytes > s.bytes { fail Error { message: "model exceeds active region" } }
+    if s.owner.pinned == 0 {
+        // Shared by all model calls on the single owner. Model validation
+        // bounds both capacity and vocabulary at 2^20 four-byte elements.
+        let ptr: u64 = 0
+        check_status("cuMemAllocHost", Driver.alloc(s.api.pin, mut ptr, 4194304))?
+        s.owner.pinned = ptr
+        s.owner.unpin = s.api.unpin
+    }
+    let arena = Arena { next: s.base, end: s.base + bytes, upload: s.api.upload }
+    let functions = core_functions(s.api, s.owner.module)?
+    let scratch = make_scratch(mut arena, c, capacity, fast.flash != 0, packed_factors(file, info, c)?)?
+    let payload = file[info.data_offset..file.len()]
+    let base = reserve_bytes(mut arena, (payload.len() + 3) / 4 * 4)?
+    let weights = bind(c, file, info, base)?
+    advise_range(file, info.data_offset, payload.len())
+    transfer_bytes(mut s, base, payload)?
+    if arena.next != arena.end { fail Error { message: "incomplete region upload" } }
+    if fast.bytes != 0 { fast.groups = arena.end }
+    s.cursor = bytes + fast.bytes
+    let model = Resident { config: c, capacity, weights, scratch, functions, fast, arena_bytes: bytes, pinned: s.owner.pinned }
+    ResidentModel { session_id: s.id, epoch: s.epoch, model }
+}
+
+/// Load into a newly reserved region. On failure discard the reservation
+/// with drop_model. Other resident regions remain valid.
+pub fn resident_gguf(mut s: Session, bytes: [u8], c: forward.Config, capacity: u64, mode: Mode = .Exact) -> ResidentModel
+    needs { Driver, std.Unsafe } fails { Error } {
+    if s.epoch == 0 || s.cursor != 0 { fail Error { message: "reserve a fresh model region first" } }
+    enter(s)?
+    let outcome = try upload_active(mut s, bytes, c, capacity, mode)
+    leave(s, move outcome)?
+}
+
+priv fn run_active(mut m: ResidentModel, s: Session, ids: [u32], count: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if m.session_id != s.id || m.epoch != s.epoch { fail Error { message: "inactive or evicted model" } }
+    m.pos = run_at(s.api, s.owner.context, m.model, m.pos, ids, count)?
+}
+
+pub fn ResidentModel.eval(mut m: ResidentModel, mut s: Session, ids: [u32]) -> Vec<f32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    run_active(mut m, s, ids, 0)?
+    let out: Vec<f32> = Vec.filled(m.model.config.vocab, 0.0)
+    let _ = Driver.copy_logits(mut out, m.model.pinned, m.model.config.vocab * 4)
+    out
+}
+
+pub fn ResidentModel.greedy(mut m: ResidentModel, mut s: Session, ids: [u32], count: u64) -> Vec<u32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    if count == 0 { fail Error { message: "zero greedy predictions" } }
+    run_active(mut m, s, ids, count)?
+    let out: Vec<u32> = Vec.filled(count, 0)
+    let _ = Driver.copy_ids(mut out, m.model.pinned, count * 4)
+    out
+}

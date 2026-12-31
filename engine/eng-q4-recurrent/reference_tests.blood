@@ -1,0 +1,83 @@
+namespace recurrent
+
+priv fn tap(dir: str, name: str, slot: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$dir/$name-$slot.f32")?
+    assert bytes.len() % 4 == 0
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i))) }
+    out
+}
+
+priv fn compare(actual: [f32], expected: [f32]) -> f32 {
+    assert actual.len() == expected.len()
+    let maximum: f32 = 0.0
+    for i in 0..actual.len() {
+        let error = (actual[i] - expected[i]).abs()
+        assert error <= 0.0001
+        if error > maximum { maximum = error }
+    }
+    maximum
+}
+
+priv fn verify_slot(model: weights.Model, dir: str, slot: u64, mut cache: Cache)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { weights.Error, std.sys.IoError, Error } {
+    let layer = if slot < 3 { slot } else { 2 }
+    let prefix = "blk.$layer"
+    let qkvz = model.values("$prefix.attn_qkv_gate.weight")?
+    let ba = model.values("$prefix.ssm_beta_alpha.weight")?
+    let conv = model.values("$prefix.ssm_conv1d.weight")?
+    let dt = model.values("$prefix.ssm_dt.bias")?
+    let a = model.values("$prefix.ssm_a")?
+    let norm = model.values("$prefix.ssm_norm.weight")?
+    let out = model.values("$prefix.ssm_out.weight")?
+    let w = Weights {
+        inputs: .Fused { qkvz: dense(qkvz.view_of(), 64), beta_alpha: dense(ba.view_of(), 64) },
+        kernel: Kernel { conv: conv.view_of(), dt: dt.view_of(), a: a.view_of(), norm: norm.view_of() },
+        out: dense(out.view_of(), 64),
+    }
+    let prefill = "$dir/prefill"
+    let x = tap(prefill, "attn_mix", slot)?
+    assert x.len() == 16 * 64
+    let y = Vec.filled(x.len(), 0.0f32)
+    cache.eval(slot, 0, w, x, mut y, 4)?
+    let batch_error = compare(y, tap(prefill, "linear_attn_out", slot)?)
+    let state_error = compare(cache.states[slot].matrix, tap(prefill, "new_state", slot)?)
+    let step_error: f32 = 0.0
+    let intermediate_error: f32 = 0.0
+    let gated = Vec.filled(64, 0.0f32)
+    let one = Vec.filled(64, 0.0f32)
+    for t in 0..16 {
+        let step = "$dir/step/$t"
+        cache.eval(slot, 1, w, tap(step, "attn_mix", slot)?, mut one)?
+        step_error = std.num.max(step_error, compare(one, tap(step, "linear_attn_out", slot)?))
+        let state = cache.states[cache.slots + slot].matrix.view_of()
+        state_error = std.num.max(state_error, compare(state, tap(step, "new_state", slot)?))
+        cache.step(slot, 2, w.kernel, tap(step, "linear_attn_qkvz", slot)?, tap(step, "beta_alpha", slot)?, mut gated)?
+        intermediate_error = std.num.max(intermediate_error, compare(gated, tap(step, "final_output", slot)?))
+    }
+    std.sys.Stdio.eprintln("$dir slot $slot max errors prefill $batch_error step $step_error state $state_error gated $intermediate_error")
+}
+
+priv fn verify_reference() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, std.sys.IoError, Error } {
+    let override = std.sys.Env.var("RECURRENT_REF")
+    let root = override ?? "../models/ref-qwen4"
+    if override.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+        std.test.skip("Set RECURRENT_REF to models/ref-qwen4 to run llama.cpp parity")
+        return
+    }
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let c = Config { family: .Qwen4Exp, embed: 64, head_size: 16, key_heads: 2, value_heads: 4, norm_eps: 0.000001 }
+    for mode in ["plain", "loop2", "loop3"] {
+        let slots: u64 = if mode == "plain" { 4 } else if mode == "loop2" { 6 } else { 8 }
+        let cache = Cache.new(c, slots, 3)?
+        for slot in 0..slots {
+            if slot < 3 || slot == 4 || slot == 6 { verify_slot(model, "$root/$mode", slot, mut cache)? }
+        }
+    }
+}
+
+test "llama.cpp tiny Qwen4Exp matches prefill and individual steps including repeated slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { verify_reference()? }
+}

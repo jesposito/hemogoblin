@@ -1,0 +1,51 @@
+namespace q4
+
+test "verification rolls back every prefix without copying KV or replaying any block" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        verify_prefixes()?
+    }
+}
+
+priv fn verify_prefixes() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Overflow, std.Malformed, Error, weights.Error, arch.Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes() })?
+    let prompt = ids("$r/")?
+    let trial = prompt.view_of()[6..11]
+    let bytes: u64 = 0
+    for length in [5u64, 64] {
+        let prefix = Vec.filled(length, 3u32)
+        let base = State.new(m, m.layers)?
+        let _ = m.hidden(mut base, prefix, 1)?
+        let full = base.clone()
+        let want = m.hidden(mut full, trial, 1)?
+        for kept in 0..trial.len() + 1 {
+            let st = base.clone()
+            let v = m.verify(mut st, trial, 1)?
+            assert v.hidden == want
+            if bytes == 0 { bytes = v.bytes() }
+            assert v.bytes() == bytes
+            st.keep(m, move v, kept)?
+            let fresh = State.new(m, m.layers)?
+            let _ = m.hidden(mut fresh, prefix, 1)?
+            if kept > 0 { let _ = m.hidden(mut fresh, trial[0..kept], 1)? }
+            let actual = m.hidden(mut st, prompt, 1)?
+            let expected = m.hidden(mut fresh, prompt, 1)?
+            assert actual == expected
+        }
+        std.sys.Stdio.eprintln("verified ${trial.len()} positions after $length, rollback payload $bytes bytes")
+    }
+    let c = m.delta
+    let channels = c.head_size * (2 * c.key_heads + c.value_heads)
+    let recurrent_bytes = m.recurrent.len() * 4 * (c.value_heads * c.head_size * c.head_size + 3 * channels)
+    let ple_bytes = 4 * m.embed * m.streams + std.mem.size_of<q4_ple.Context>()
+    assert bytes == trial.len() * (recurrent_bytes + ple_bytes)
+    let empty = State.new(m, m.layers)?
+    assert (try m.verify(mut empty, [m.vocab.to_u32()], 1)).is_err()
+    let retry = m.verify(mut empty, trial, 1)?
+    empty.keep(m, move retry, 0)?
+    let clean = State.new(m, m.layers)?
+    assert m.hidden(mut empty, prompt, 1)? == m.hidden(mut clean, prompt, 1)?
+}

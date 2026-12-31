@@ -1,0 +1,144 @@
+/// The NextN draft block on the device: the block after the target's, which proposes tokens
+/// from a token's embedding and the residual before it. It follows the CPU package `nextn`.
+namespace q4_gpu
+
+pub struct Draft {
+    priv hnorm: eng_gpu.DevicePtr<f32>,
+    priv enorm: eng_gpu.DevicePtr<f32>,
+    priv eh_proj: eng_gpu.Matrix,
+    priv attn_mix: q4moe_gpu.Mixer,
+    priv attn: q4_attn_gpu.Weights,
+    priv ffn_mix: q4moe_gpu.Mixer,
+    priv experts: q4moe_gpu.Moe,
+    priv head: q4moe_gpu.Mixer,
+    priv pair: eng_gpu.Kernel,
+    priv copier: eng_gpu.Kernel,
+    priv emb: eng_gpu.DevicePtr<f32>,
+    priv pairs: eng_gpu.DevicePtr<f32>,
+    /// One row of `embed * streams` floats a token: the residual before each token going in,
+    /// the draft's residual coming out.
+    pub hidden: eng_gpu.DevicePtr<f32>,
+}
+
+/// Copies `n` floats on the device; the two ranges must not overlap.
+pub fn Draft.duplicate(d: Draft, mut s: eng_gpu.Session, from: eng_gpu.DevicePtr<f32>, to: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if from.len() < n || to.len() < n || !s.owns(from) || !s.owns(to) { fail fault("device copy outside its buffers") }
+    if n > 0 { s.dispatch(d.copier, [from.arg(), to.arg(), value(n)], n)? }
+}
+
+/// Copies the draft block `l` into the arena beside the whole model `g`, whose embedding,
+/// output matrix and working buffers it shares.
+pub fn upload_draft(mut s: eng_gpu.Session, g: Model, l: nextn.Layer<quant.Matrix>) -> Draft needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let d = g.embed
+    let wide = d * g.streams
+    let .Some(i) = l.attn.indexer else { fail fault("the draft block needs indexed attention") }
+    if l.hnorm.len() != wide || l.enorm.len() != d || l.eh_proj.inputs() != 2 * d || l.eh_proj.outputs() != d || l.used != g.work.shape.used {
+        fail fault("draft block does not match the model")
+    }
+    let gate = s.alloc_bytes(d * 4)?
+    s.upload(gate.offset(), l.experts.shared_router)?
+    let module = s.load_module(q4_ptx())?
+    let e = l.experts
+    Draft {
+        hnorm: q4moe_gpu.floats(mut s, l.hnorm)?, enorm: q4moe_gpu.floats(mut s, l.enorm)?, eh_proj: resident(mut s, l.eh_proj)?,
+        attn_mix: q4moe_gpu.Mixer { norm: q4moe_gpu.floats(mut s, l.attn_mix.norm)?, down: resident(mut s, l.attn_mix.down)?, up: resident(mut s, l.attn_mix.up)? },
+        attn: q4_attn_gpu.Weights {
+            q: resident(mut s, l.attn.q)?, k: resident(mut s, l.attn.k)?, v: resident(mut s, l.attn.v)?, output: resident(mut s, l.attn.output)?,
+            q_norm: q4moe_gpu.floats(mut s, l.attn.q_norm)?, k_norm: q4moe_gpu.floats(mut s, l.attn.k_norm)?,
+            indexer: .Some(q4_attn_gpu.IndexerWeights {
+                q: resident(mut s, i.q)?, k: resident(mut s, i.k)?, q_norm: q4moe_gpu.floats(mut s, i.q_norm)?, k_norm: q4moe_gpu.floats(mut s, i.k_norm)?,
+                config: i.config,
+            }),
+        },
+        ffn_mix: q4moe_gpu.Mixer { norm: q4moe_gpu.floats(mut s, l.ffn_mix.norm)?, down: resident(mut s, l.ffn_mix.down)?, up: resident(mut s, l.ffn_mix.up)? },
+        experts: q4moe_gpu.Moe {
+            router: resident(mut s, e.router)?, gate: resident(mut s, e.gate)?, up: resident(mut s, e.up)?, down: resident(mut s, e.down)?,
+            shared_router: eng_gpu.Matrix { data: gate, kind: 0, rows: 1, k: d },
+            shared_gate: resident(mut s, e.shared_gate)?, shared_up: resident(mut s, e.shared_up)?, shared_down: resident(mut s, e.shared_down)?,
+        },
+        head: q4moe_gpu.Mixer { norm: q4moe_gpu.floats(mut s, l.head.norm)?, down: resident(mut s, l.head.down)?, up: resident(mut s, l.head.up)? },
+        pair: s.lookup(module, c"draft_pair")?, copier: s.lookup(module, c"copy")?,
+        emb: s.alloc_f32(g.capacity * d)?, pairs: s.alloc_f32(g.capacity * g.streams * 2 * d)?, hidden: s.alloc_f32(g.capacity * wide)?,
+    }
+}
+
+/// The draft block's own attention history for one sequence, apart from the target's.
+pub struct DraftState {
+    priv cache: q4_attn_gpu.Cache,
+}
+
+/// `c` is the draft block's attention shape (norm epsilon 1e-6), `history` the most positions,
+/// `batch` the most tokens attention takes in one launch chain (a catch-up goes in such pieces).
+pub fn DraftState.new(mut s: eng_gpu.Session, c: attention.Config, indexer: attention.Indexer, history: u64, batch: u64 = 1) -> DraftState
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    DraftState { cache: q4_attn_gpu.Cache.new(mut s, c, .Some(indexer), history, 1, 1, batch)? }
+}
+
+pub fn DraftState.len(st: DraftState) -> u64 fails { eng_gpu.Error } { st.cache.len(0, 0)? }
+
+pub fn DraftState.reset(mut st: DraftState) fails { eng_gpu.Error } { st.cache.reset(0, 0)? }
+
+/// Drops every position from `len` on: the rejected proposals.
+pub fn DraftState.truncate(mut st: DraftState, len: u64) fails { eng_gpu.Error } { st.cache.truncate(0, 0, len)? }
+
+/// Projection, attention mixer and attention for `tokens`, whose previous residuals are in
+/// `d.hidden`: leaves the projected residual in `d.hidden`, the branch and its gates in `g`.
+priv fn Model.draft_prefix(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: DraftState, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    if n == 0 || n > g.capacity { fail fault("token count outside the model's capacity") }
+    let .Some(embd) = g.embd else { fail fault("model uploaded without its embedding") }
+    s.upload_u32(g.ids.offset(), tokens)?
+    s.lookup_rows(embd.kind, embd.data, g.ids.slice(0, n)?, d.emb, embd.rows, embd.k)?
+    let rows = n * g.streams
+    s.dispatch(d.pair, [d.emb.arg(), d.hidden.arg(), d.enorm.arg(), d.hnorm.arg(), d.pairs.arg(), value(g.embed), value(g.streams), value(n), real(q4moe_gpu.EPS)], rows * 128)?
+    s.project_matrix(d.eh_proj, d.pairs, d.hidden, rows)?
+    q4moe_gpu.mix(mut s, g.work, d.attn_mix, d.hidden, g.mixed, g.inject, n)?
+    st.cache.eval(mut s, 0, 0, d.attn, g.mixed, g.branch, n)?
+}
+
+/// Appends known `tokens` to the draft's history without the feed-forward half or the head.
+/// `d.hidden` holds the target's residual before each token (zeros before the first).
+pub fn Model.draft_catch_up(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: DraftState, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    g.draft_prefix(mut s, d, mut st, tokens)?
+}
+
+/// Runs the draft block on `tokens`: each row of `d.hidden` becomes that token's draft
+/// residual, and `g.scores` gets one row of logits a token.
+pub fn Model.draft(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: DraftState, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    let .Some(head) = g.head else { fail fault("model uploaded without its head") }
+    g.draft_prefix(mut s, d, mut st, tokens)?
+    q4moe_gpu.inject(mut s, g.work, d.hidden, g.branch, g.inject, n)?
+    q4moe_gpu.mix(mut s, g.work, d.ffn_mix, d.hidden, g.mixed, g.inject, n)?
+    q4moe_gpu.moe(mut s, g.work, d.experts, g.mixed, g.branch, n)?
+    q4moe_gpu.inject(mut s, g.work, d.hidden, g.branch, g.inject, n)?
+    q4moe_gpu.head(mut s, g.work, d.head, head.output, d.hidden, g.scores, n)?
+}
+
+/// One step of a draft chain: `token` after the residual in the first row of `d.hidden`, which
+/// becomes the residual for the next step. Returns the likeliest next token, chosen on the device.
+pub fn Model.draft_greedy(g: Model, mut s: eng_gpu.Session, d: Draft, mut st: DraftState, token: u32) -> u32 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    g.draft(mut s, d, mut st, [token])?
+    s.core(c"argmax", [g.scores.arg(), .Value { bits: g.vocab }, g.ids.arg()], 128)?
+    s.download_u32(g.ids.offset(), 1)?[0]
+}
+
+/// The likeliest token after each of the `n` rows of logits in `g.scores`, chosen on the device.
+pub fn Model.picks(g: Model, mut s: eng_gpu.Session, n: u64) -> Vec<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if n == 0 || n > g.capacity { fail fault("token count outside the model's capacity") }
+    for t in 0..n {
+        s.core(c"argmax", [g.scores.slice(t * g.vocab, g.vocab)?.arg(), .Value { bits: g.vocab }, g.ids.slice(t, 1)?.arg()], 128)?
+    }
+    s.download_u32(g.ids.offset(), n)?
+}
+
+/// A target pass that keeps every token's answer: feeds `tokens` through every block and
+/// returns the likeliest next token after each. The finished residuals stay in `g.x`.
+pub fn Model.greedy_all(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> Vec<u32>
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    g.start(mut s, tokens)?
+    for i in 0..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    g.logits(mut s, tokens.len(), tokens.len())?
+    g.picks(mut s, tokens.len())?
+}

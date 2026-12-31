@@ -1,0 +1,250 @@
+/// GPU against the CPU package and llama.cpp's taps on the fabricated tiny models (see
+/// `models/ref-qwen4/README.md`): the all-F32 `tiny.gguf`, and `quant/tiny.gguf` in the real
+/// file's encodings against the taps of its exact-float twin. Runs only with `HEMO_GPU_TEST=1`;
+/// `Q4MOE_REF` overrides the oracle folder.
+namespace q4moe_gpu
+
+priv fn enabled() -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") == "1" { return true }
+    std.sys.Stdio.eprintln("GPU comparison skipped (HEMO_GPU_TEST is not 1)")
+    false
+}
+
+priv fn tap(dir: str, name: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read("$dir/$name.f32")?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+/// The largest difference seen so far.
+priv fn worst(a: [f32], b: [f32], mut most: f32) {
+    assert a.len() == b.len()
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+}
+
+/// A tensor of the mapped file as a resident matrix; trailing dimensions fold into the rows.
+priv fn resident(mut s: eng_gpu.Session, model: weights.Model, name: str) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
+    let t = model.tensor(name)?
+    let rows: u64 = 1
+    for i in 1..t.n_dims.to_u64() { rows *= t.dims[i] }
+    eng_gpu.matrix(mut s, model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type.to_u64(), rows, t.dims[0])?
+}
+
+priv fn mixer(mut s: eng_gpu.Session, model: weights.Model, norm: str, down: str, up: str) -> Mixer
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
+    Mixer { norm: floats(mut s, model.values(norm)?)?, down: resident(mut s, model, down)?, up: resident(mut s, model, up)? }
+}
+
+priv const STREAMS: u64 = 4
+priv const USED: u64 = 2
+priv const MOST: u64 = 16
+priv const TOL: f32 = 1.0e-4
+
+/// How far the GPU got from the CPU package and from llama.cpp.
+@derive(Copy)
+priv struct Gap { cpu: f32, taps: f32 }
+
+priv struct Block { attn: Mixer, ffn: Mixer, experts: Moe }
+
+/// One model resident on the device, with buffers for up to `MOST` tokens.
+priv struct Rig {
+    w: Work,
+    vocab: u64,
+    blocks: Vec<Block>,
+    top: Mixer,
+    output: eng_gpu.Matrix,
+    x: eng_gpu.DevicePtr<f32>,
+    mixed: eng_gpu.DevicePtr<f32>,
+    logits: eng_gpu.DevicePtr<f32>,
+    fed: eng_gpu.DevicePtr<f32>,
+    scores: eng_gpu.DevicePtr<f32>,
+}
+
+priv fn rig(mut s: eng_gpu.Session, model: weights.Model) -> Rig needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
+    let blocks: Vec<Block> = []
+    for b in 0u64..4u64 {
+        blocks.push(Block {
+            attn: mixer(mut s, model, "blk.$b.hc_attn_norm.weight", "blk.$b.hc_attn_down_inject.weight", "blk.$b.hc_attn_up.weight")?,
+            ffn: mixer(mut s, model, "blk.$b.hc_ffn_norm.weight", "blk.$b.hc_ffn_down_inject.weight", "blk.$b.hc_ffn_up.weight")?,
+            experts: Moe {
+                router: resident(mut s, model, "blk.$b.ffn_gate_inp.weight")?,
+                gate: resident(mut s, model, "blk.$b.ffn_gate_exps.weight")?,
+                up: resident(mut s, model, "blk.$b.ffn_up_exps.weight")?,
+                down: resident(mut s, model, "blk.$b.ffn_down_exps.weight")?,
+                shared_router: resident(mut s, model, "blk.$b.ffn_gate_inp_shexp.weight")?,
+                shared_gate: resident(mut s, model, "blk.$b.ffn_gate_shexp.weight")?,
+                shared_up: resident(mut s, model, "blk.$b.ffn_up_shexp.weight")?,
+                shared_down: resident(mut s, model, "blk.$b.ffn_down_shexp.weight")?,
+            },
+        })
+    }
+    let router = model.tensor("blk.0.ffn_gate_inp.weight")?
+    let d = router.dims[0]
+    let vocab = model.tensor("output.weight")?.dims[1]
+    let shape = Shape {
+        d, streams: STREAMS, rank: model.tensor("blk.0.hc_attn_up.weight")?.dims[0], experts: router.dims[1], used: USED,
+        ff: model.tensor("blk.0.ffn_gate_exps.weight")?.dims[1], shared_ff: model.tensor("blk.0.ffn_gate_shexp.weight")?.dims[1], tokens: MOST,
+    }
+    Rig {
+        w: Work.new(mut s, shape)?,
+        vocab,
+        blocks,
+        top: mixer(mut s, model, "output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight")?,
+        output: resident(mut s, model, "output.weight")?,
+        x: s.alloc_f32(MOST * STREAMS * d)?,
+        mixed: s.alloc_f32(MOST * d)?,
+        logits: s.alloc_f32(MOST * STREAMS)?,
+        fed: s.alloc_f32(MOST * d)?,
+        scores: s.alloc_f32(MOST * vocab)?,
+    }
+}
+
+/// Every token of one dump folder. `phys[slot]` is the block whose weights cache slot `slot`
+/// uses; `inputs[slot]` names the tap with the residual that slot's attention mixer read, where
+/// the dump has one; `last` names the residual the head read and `whole` is the run's logits.
+/// Each piece starts from the tap before it, on the GPU and on the CPU.
+priv fn run(mut s: eng_gpu.Session, r: Rig, model: weights.Model, dir: str, phys: [u64], inputs: [str], last: str, whole: [f32], mut gap: Gap)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, std.sys.IoError } {
+    let cpu = q4moe.Scratch.new()
+    let d = r.w.shape.d
+    let wide = STREAMS * d
+    for slot in 0..phys.len() {
+        let b = phys[slot]
+        let combined = tap(dir, "hc_combine-$slot")?
+        let tokens = combined.len() / wide
+        if slot < inputs.len() {
+            // The attention mixer and its injection, from the residual the slot started with.
+            s.upload(r.x.offset(), tap(dir, inputs[slot])?)?
+            mix(mut s, r.w, r.blocks[b].attn, r.x, r.mixed, r.logits, tokens)?
+            worst(s.download(r.mixed.offset(), tokens * d)?, tap(dir, "attn_mix-$slot")?, mut gap.taps)
+            worst(s.download(r.logits.offset(), tokens * STREAMS)?, tap(dir, "hc_inject-$slot")?, mut gap.taps)
+            // Block 3 is the indexed-attention block; the others are recurrent.
+            s.upload(r.fed.offset(), tap(dir, if b == 3 { "attn_output-$slot" } else { "linear_attn_out-$slot" })?)?
+            inject(mut s, r.w, r.x, r.fed, r.logits, tokens)?
+            worst(s.download(r.x.offset(), tokens * wide)?, combined, mut gap.taps)
+        }
+
+        // The feed-forward mixer, from the residual after attention.
+        s.upload(r.x.offset(), combined)?
+        mix(mut s, r.w, r.blocks[b].ffn, r.x, r.mixed, r.logits, tokens)?
+        let got_mixed = s.download(r.mixed.offset(), tokens * d)?
+        let got_logits = s.download(r.logits.offset(), tokens * STREAMS)?
+        let want_mixed: Vec<f32> = Vec.filled(tokens * d, 0.0f32)
+        let want_logits: Vec<f32> = Vec.filled(tokens * STREAMS, 0.0f32)
+        let ffn = q4moe.Mixer { norm: model.values("blk.$b.hc_ffn_norm.weight")?, down: quant.matrix(model, "blk.$b.hc_ffn_down_inject.weight")?, up: quant.matrix(model, "blk.$b.hc_ffn_up.weight")? }
+        q4moe.mix_all(ffn, combined, mut cpu, mut want_mixed, mut want_logits, 1)
+        worst(got_mixed, want_mixed, mut gap.cpu)
+        worst(got_logits, want_logits, mut gap.cpu)
+        worst(got_mixed, tap(dir, "ffn_mix-$slot")?, mut gap.taps)
+        worst(got_logits, tap(dir, "hc_inject-$slot.2")?, mut gap.taps)
+
+        // The experts, routed on the device from the GPU's own mixer output.
+        moe(mut s, r.w, r.blocks[b].experts, r.mixed, r.fed, tokens)?
+        let got = s.download(r.fed.offset(), tokens * d)?
+        let host = q4moe.Moe {
+            router: quant.matrix(model, "blk.$b.ffn_gate_inp.weight")?,
+            gate: quant.experts(model, "blk.$b.ffn_gate_exps.weight")?.folded(),
+            up: quant.experts(model, "blk.$b.ffn_up_exps.weight")?.folded(),
+            down: quant.experts(model, "blk.$b.ffn_down_exps.weight")?.folded(),
+            shared_router: model.values("blk.$b.ffn_gate_inp_shexp.weight")?,
+            shared_gate: quant.matrix(model, "blk.$b.ffn_gate_shexp.weight")?,
+            shared_up: quant.matrix(model, "blk.$b.ffn_up_shexp.weight")?,
+            shared_down: quant.matrix(model, "blk.$b.ffn_down_shexp.weight")?,
+        }
+        let want: Vec<f32> = Vec.filled(tokens * d, 0.0f32)
+        q4moe.moe_all(host, USED, got_mixed, mut cpu, mut want, 1)
+        worst(got, want, mut gap.cpu)
+        worst(got, tap(dir, "ffn_out-$slot")?, mut gap.taps)
+        // The same experts in the same order as llama.cpp chose.
+        let ids = s.download_u32(r.w.ids.offset(), tokens * USED)?
+        let topk = std.sys.Fs.read("$dir/ffn_moe_topk-$slot.i32")?
+        for i in 0..tokens * USED { assert ids[i] == std.bytes.load_u32_le(topk, i * 4) }
+        worst(s.download(r.w.weights.offset(), tokens * USED)?, tap(dir, "ffn_moe_weights_norm-$slot")?, mut gap.taps)
+
+        // Injection gives the slot's output residual.
+        inject(mut s, r.w, r.x, r.fed, r.logits, tokens)?
+        let after = s.download(r.x.offset(), tokens * wide)?
+        q4moe.inject_all(mut combined, want, want_logits, tokens)
+        worst(after, combined, mut gap.cpu)
+        worst(after, tap(dir, "l_last-$slot")?, mut gap.taps)
+
+        if tokens > 5 {
+            // One token alone gives what it gave in the batch.
+            moe(mut s, r.w, r.blocks[b].experts, r.mixed.slice(5 * d, d)?, r.fed, 1)?
+            worst(s.download(r.fed.offset(), d)?, got.view_of()[5 * d..6 * d], mut gap.cpu)
+        }
+    }
+    let x = tap(dir, last)?
+    let tokens = x.len() / wide
+    s.upload(r.x.offset(), x)?
+    head(mut s, r.w, r.top, r.output, r.x, r.scores, tokens)?
+    let got = s.download(r.scores.offset(), tokens * r.vocab)?
+    let want: Vec<f32> = Vec.filled(tokens * r.vocab, 0.0f32)
+    let top = q4moe.Mixer { norm: model.values("output_hc_norm.weight")?, down: quant.matrix(model, "output_hc_down.weight")?, up: quant.matrix(model, "output_hc_up.weight")? }
+    q4moe.head_all(top, quant.matrix(model, "output.weight")?, x, mut cpu, mut want, 1)
+    worst(got, want, mut gap.cpu)
+    worst(got, tap(dir, "result_output")?, mut gap.taps)
+    worst(got, whole, mut gap.taps)
+}
+
+/// One mode: the 16-token prefill, then the sixteen one-token calls.
+priv fn mode(mut s: eng_gpu.Session, r: Rig, model: weights.Model, dir: str, phys: [u64], inputs: [str], last: str, mut gap: Gap)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, std.sys.IoError } {
+    run(mut s, r, model, "$dir/prefill", phys, inputs, last, tap("$dir/prefill", "logits")?, mut gap)?
+    let logits = tap("$dir/step", "logits")?
+    for t in 0..logits.len() / r.vocab {
+        run(mut s, r, model, "$dir/step/$t", phys, inputs, last, logits.view_of()[t * r.vocab..(t + 1) * r.vocab], mut gap)?
+    }
+}
+
+/// Plain, then the two looped runs, whose slots 4.. rerun blocks 2 and 3 (see `q4moe`'s parity
+/// test for why only the first two slots chain there).
+priv fn modes(mut s: eng_gpu.Session, model: weights.Model, dir: str, mut gap: Gap)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error, weights.Error, quant.Error, std.sys.IoError } {
+    let r = rig(mut s, model)?
+    mode(mut s, r, model, "$dir/plain", [0, 1, 2, 3], ["hc_init", "ple_out-1", "l_last-1", "l_last-2"], "h_nextn", mut gap)?
+    mode(mut s, r, model, "$dir/loop2", [0, 1, 2, 3, 2, 3], ["hc_init", "ple_out-1"], "l_last-5", mut gap)?
+    mode(mut s, r, model, "$dir/loop3", [0, 1, 2, 3, 2, 3, 2, 3], ["hc_init", "ple_out-1"], "l_last-7", mut gap)?
+}
+
+/// `modes` with one kind of failure, so the session can be closed before it is reported.
+priv fn compare(mut s: eng_gpu.Session, model: weights.Model, dir: str) -> Gap
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let gap = Gap { cpu: 0.0, taps: 0.0 }
+    modes(mut s, model, dir, mut gap) catch {
+        eng_gpu.Error { message } => fail eng_gpu.Error { message },
+        _ => fail eng_gpu.Error { message: "an oracle file or tensor is missing" },
+    }
+    gap
+}
+
+/// One model file against the taps under `dir`.
+priv fn oracle(file: str, dir: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    let model = weights.open(file)?
+    defer { model.close() ?? () }
+    let s = eng_gpu.new_session(48 * 1024 * 1024)?
+    let result: Result<Gap, eng_gpu.Error> = try compare(mut s, model, dir)
+    let used = s.used()
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU q4moe on $file failed: ${e.message}") }
+    let gap = result?
+    std.sys.Stdio.eprintln("GPU q4moe on $file, plain, loop2 and loop3, prefill and steps: largest difference ${gap.cpu} from the CPU package, ${gap.taps} from llama.cpp; $used arena bytes")
+    assert gap.cpu <= TOL && gap.taps <= TOL
+}
+
+priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    if !enabled() { return }
+    let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+    let dir = std.sys.Env.var("Q4MOE_REF") ?? local
+    oracle("$dir/tiny.gguf", dir)?
+    // The real file's encodings, against llama.cpp run on the same weights decoded to F32.
+    oracle("$dir/quant/tiny.gguf", "$dir/exact")?
+}
+
+test "GPU mixer, experts and head match the CPU package and llama.cpp on the tiny models to 1e-4, prefill and step" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { oracles()? }
+}

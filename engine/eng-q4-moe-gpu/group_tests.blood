@@ -1,0 +1,163 @@
+namespace q4moe_gpu
+
+// Finite synthetic weights, randomized F32 router and activations. Build
+// whole blocks so the binary16 scales stay finite across chunk boundaries.
+priv fn bank(mut s: eng_gpu.Session, kind: u64, rows: u64, k: u64, mut seed: u64) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let stride = eng_gpu.row_bytes(kind, if kind == 8 { 32 } else { 256 })?
+    let data: Vec<u8> = Vec.with_capacity(stride * 4093)
+    for _ in 0u64..4093u64 {
+        data.push((step(mut seed) % 256).to_u8())
+        data.push(if kind == 8 { 12 } else { 2 })
+        for i in 2..stride {
+            data.push(if kind == 12 && i == 3 { 7 } else { (step(mut seed) % 256).to_u8() })
+        }
+    }
+    synthetic(mut s, data, kind, rows, k)?
+}
+
+priv fn unchanged(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    routed(mut s, w, m, x, n)?
+    picked(mut s, w, n)?
+    hidden(mut s, w, m, x, n)?
+    summed(mut s, w, m, out, n)?
+    let ref_ids = s.download_u32(w.ids.offset(), n * c.used)?
+    let ref_weights = s.download(w.weights.offset(), n * c.used)?
+    let expected = s.download(out.offset(), n * c.d)?
+    // Poison the reusable outputs. A missing row must not borrow a valid
+    // answer from the reference pass.
+    s.upload(out.offset(), Vec.filled(n * c.d, -112.0f32))?
+    s.upload(w.a.offset(), Vec.filled(n * c.used * c.ff, -112.0f32))?
+    s.upload(w.shared_a.offset(), Vec.filled(n * c.shared_ff, -112.0f32))?
+    moe(mut s, w, m, x, out, n)?
+    assert s.download_u32(w.ids.offset(), n * c.used)? == ref_ids
+    assert s.download(w.weights.offset(), n * c.used)? == ref_weights
+    let actual = s.download(out.offset(), n * c.d)?
+    for i in 0..actual.len() {
+        assert actual[i].is_finite() && actual[i].to_bits() == expected[i].to_bits()
+    }
+}
+
+priv fn measure_group(mut s: eng_gpu.Session, timing: bool)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let seed: u64 = 270
+    let shape = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 128 }
+    let before = s.used()
+    let w = Work.new(mut s, shape)?
+    assert s.used() - before <= work_bytes(shape)
+    let input = floats(mut s, random_floats(128 * 2048, mut seed))?
+    let same = Vec.filled(128 * 2048, 0.0f32)
+    let repeated = random_floats(2048, mut seed)
+    for i in 0..same.len() { same[i] = repeated[i % 2048] }
+    let hot = floats(mut s, same)?
+    let out = s.alloc_f32(128 * 2048)?
+    let router = dense(mut s, 256, 2048, 12)?
+    let shared_router = dense(mut s, 1, 2048, 33)?
+    let down = bank(mut s, 12, 256 * 2048, 512, mut seed)?
+    let shared_gate = bank(mut s, 8, 512, 2048, mut seed)?
+    let shared_up = bank(mut s, 8, 512, 2048, mut seed)?
+    let shared_down = bank(mut s, 8, 2048, 512, mut seed)?
+    for kind in [21u64, 23u64] {
+        let gate = bank(mut s, kind, 256 * 512, 2048, mut seed)?
+        let up = bank(mut s, kind, 256 * 512, 2048, mut seed)?
+        let m = Moe { router, shared_router, gate, up, down, shared_gate, shared_up, shared_down }
+        // Force a few very popular experts in addition to scattered routes.
+        unchanged(mut s, w, m, hot, out, 128)?
+        for n in [1u64, 16u64, 31u64, 32u64, 37u64, 128u64] {
+            unchanged(mut s, w, m, input, out, n)?
+            if !timing || n == 31 || n == 32 || n == 37 { continue }
+            let reps: u64 = if n == 1 { 80 } else if n == 16 { 12 } else { 5 }
+            moe(mut s, w, m, input, out, n)?
+            let ids = s.download_u32(w.ids.offset(), n * 8)?
+            let counts = Vec.filled(256, 0u64)
+            let unique: u64 = 0
+            let peak: u64 = 0
+            for id in ids {
+                let e = id.to_u64()
+                if counts[e] == 0 { unique += 1 }
+                counts[e] += 1
+                peak = std.num.max(peak, counts[e])
+            }
+            std.sys.Stdio.eprintln("kind $kind n $n distinct $unique peak $peak")
+            for part in 0u64..6u64 {
+                // Re-establish real routes after timing in-place softmax.
+                moe(mut s, w, m, input, out, n)?
+                s.sync()?
+                let start = std.perf.now_ns()
+                for _ in 0..reps {
+                    match part {
+                        0 => routed(mut s, w, m, input, n)?,
+                        1 => picked(mut s, w, n)?,
+                        2 => hidden(mut s, w, m, input, n)?,
+                        3 => summed(mut s, w, m, out, n)?,
+                        4 => {
+                            routed(mut s, w, m, input, n)?
+                            picked(mut s, w, n)?
+                            hidden(mut s, w, m, input, n)?
+                            summed(mut s, w, m, out, n)?
+                        },
+                        _ => moe(mut s, w, m, input, out, n)?,
+                    }
+                }
+                s.sync()?
+                report("kind $kind part $part", n, reps, std.perf.now_ns() - start)
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("group profile arena ${s.used()}")
+}
+
+test "packed expert profile" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let timing = (std.sys.Env.var("Q4_PACKED_PROFILE") ?? "") == "1"
+        if !timing && (std.sys.Env.var("Q4_GROUP_PARITY") ?? "") != "1" {
+            std.r#test.skip("requires a reserved GPU slot")
+            return
+        }
+        let s = eng_gpu.new_session(896 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        measure_group(mut s, timing)?
+        std.sys.Stdio.eprintln("Packed IQ3_S and IQ4_XS matched fused expert outputs and routes bit for bit")
+    }
+}
+
+test "full-width F32 experts agree with the original kernels at prefill and step" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("Q4_GPU_GEOM") ?? "") != "1" { std.r#test.skip("requires a reserved GPU slot"); return }
+        let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+        let dir = "${std.sys.Env.var("QWEN4_REF") ?? local}/geom"
+        let file = weights.open("$dir/tiny.gguf")?
+        defer { file.close() ?? () }
+        let s = eng_gpu.new_session(256 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = Work.new(mut s, Shape { d: 2048, streams: 4, rank: 256, experts: 16, used: 8, ff: 512, shared_ff: 512, tokens: 128 })?
+        let m = Moe {
+            router: resident(mut s, file, "blk.0.ffn_gate_inp.weight")?,
+            gate: resident(mut s, file, "blk.0.ffn_gate_exps.weight")?,
+            up: resident(mut s, file, "blk.0.ffn_up_exps.weight")?,
+            down: resident(mut s, file, "blk.0.ffn_down_exps.weight")?,
+            shared_router: resident(mut s, file, "blk.0.ffn_gate_inp_shexp.weight")?,
+            shared_gate: resident(mut s, file, "blk.0.ffn_gate_shexp.weight")?,
+            shared_up: resident(mut s, file, "blk.0.ffn_up_shexp.weight")?,
+            shared_down: resident(mut s, file, "blk.0.ffn_down_shexp.weight")?,
+        }
+        let input = tap("$dir/plain/prefill", "ffn_mix-0")?
+        let answer = tap("$dir/plain/prefill", "ffn_out-0")?
+        let batch: Vec<f32> = []
+        for _ in 0..8 { for x in input { batch.push(x) } }
+        let x = floats(mut s, batch)?
+        let out = s.alloc_f32(2048 * 128)?
+        for n in [7u64, 8u64, 16u64, 128u64] {
+            unchanged(mut s, w, m, x, out, n)?
+            let got = s.download(out.offset(), 2048 * n)?
+            for i in 0..got.len() { assert (got[i] - answer[i % answer.len()]).abs() <= 1.0e-4f32 }
+        }
+        for t in 0u64..16u64 {
+            unchanged(mut s, w, m, x.slice(t * 2048, 2048)?, out, 1)?
+            let got = s.download(out.offset(), 2048)?
+            for i in 0..2048 { assert (got[i] - answer[t * 2048 + i]).abs() <= 1.0e-4f32 }
+        }
+    }
+}

@@ -1,0 +1,144 @@
+/// A run on the real weights, for `blood test --release` with a long timeout. It needs `Q4_FIRST`,
+/// `Q4_SECOND`, `Q4_LOOP` and `Q4_IDS` (comma-separated prompt token ids); `Q4_PASSES` (1 or 3,
+/// default 1), `Q4_STEPS` (default 8), `Q4_FOLLOW` (ids to feed in place of our own choices) and
+/// `Q4_TAPS` are optional. Without them it prints a note and passes.
+namespace q4
+
+/// Gigabytes the kernel says are available, or a large number where it does not say.
+priv fn available() -> u64 needs { std.sys.Fs } {
+    let text: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+    for line in (text ?? "").split("\n") {
+        if !line.starts_with("MemAvailable:") { continue }
+        for word in line.split(" ") {
+            let kb: Option<u64> = try std.num.parse_u64(word)
+            if kb is .Some(n) { return n / 1_048_576 }
+        }
+    }
+    1_000_000
+}
+
+/// The five largest logits as `id:value`, largest first.
+priv fn top5(logits: [f32]) -> str {
+    let out = ""
+    let taken: Vec<u64> = []
+    for _ in 0..5 {
+        let best: u64 = 0
+        let found = false
+        for i in 0..logits.len() {
+            if taken.contains(i) { continue }
+            if !found || logits[i] > logits[best] {
+                best = i
+                found = true
+            }
+        }
+        taken.push(best)
+        out = "$out $best:${logits[best]}"
+    }
+    out
+}
+
+priv fn feed(m: Model, loops: [Loop], mut st: State, tokens: [u32]) -> Vec<f32> needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    assert available() >= 6
+    if loops.len() == 0 { m.eval(mut st, tokens, 8)? } else { m.looped(loops[0], mut st, tokens, 8)? }
+}
+
+priv fn seconds(since: i64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns - since).to_f64() / 1.0e9
+}
+
+priv fn smoke() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let text = std.os.env("Q4_IDS") ?? ""
+    if text == "" {
+        std.test.skip("skipped: Q4_IDS is not set")
+        return
+    }
+    let ids: Vec<u32> = []
+    for w in text.split(",") { ids.push(std.num.parse_u64(w.trim())?.to_u32()) }
+    let passes = std.num.parse_u64(std.os.env("Q4_PASSES") ?? "1")?.to_u32()
+    let steps = std.num.parse_u64(std.os.env("Q4_STEPS") ?? "8")?
+    assert available() >= 12
+    let one = weights.open(std.os.env("Q4_FIRST") ?? "")?
+    defer { one.close() ?? () }
+    let two = weights.open(std.os.env("Q4_SECOND") ?? "")?
+    defer { two.close() ?? () }
+    let addon = weights.open(std.os.env("Q4_LOOP") ?? "")?
+    defer { addon.close() ?? () }
+    let f = Files { first: one.bytes(), second: two.bytes(), addon: addon.bytes(), ggml: (std.os.env("Q4_GGML") ?? "") == "1" }
+    let a = arch.split(one, two)?
+    let began = std.sys.Clock.wall().ns
+    let loops: Vec<Loop> = []
+    if passes > 1 { loops.push(bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?) }
+    let m = bind(a, f)?
+    let slots = if passes > 1 { loops[0].slots } else { m.layers }
+    std.sys.Stdio.eprintln("passes $passes, $slots slots, bound in ${seconds(began)} s, ${available()} GB available")
+
+    let taps = std.os.env("Q4_TAPS") ?? ""
+    if taps != "" && passes == 1 {
+        // Block by block against llama.cpp's residuals for the same prompt, to find where a
+        // difference starts.
+        let probe = State.new(m, slots)?
+        let x = m.start(ids)?
+        for i in 0..m.layers {
+            m.block(mut probe, i, i, ids, mut x, 8)?
+            let want = floats_at("$taps/l_last-$i.f32")?
+            let most: f32 = 0.0
+            let size: f32 = 0.0
+            let off: f64 = 0.0
+            let all: f64 = 0.0
+            for j in 0..x.len() {
+                most = std.f32.max(most, (x[j] - want[j]).abs())
+                size = std.f32.max(size, want[j].abs())
+                off += ((x[j] - want[j]) * (x[j] - want[j])).to_f64()
+                all += (want[j] * want[j]).to_f64()
+            }
+            std.sys.Stdio.eprintln("block $i: max abs diff $most of max $size; relative rms ${(off / all).sqrt()}")
+            // With Q4_FORCE each block starts from llama.cpp's residual, so its error is its own.
+            if (std.os.env("Q4_FORCE") ?? "") == "1" { x = want }
+        }
+    }
+    let st = State.new(m, slots)?
+    let at = std.sys.Clock.wall().ns
+    let logits = feed(m, loops, mut st, ids)?
+    std.sys.Stdio.eprintln("prefill of ${ids.len()} tokens: ${seconds(at)} s; top5${top5(logits)}")
+
+    let alone = State.new(m, slots)?
+    let last: Vec<f32> = []
+    let one_by_one = std.sys.Clock.wall().ns
+    for t in 0..ids.len() { last = feed(m, loops, mut alone, ids[t..t + 1])? }
+    let most: f32 = 0.0
+    for i in 0..last.len() { most = std.f32.max(most, (last[i] - logits[i]).abs()) }
+    std.sys.Stdio.eprintln("one token a call: ${seconds(one_by_one) / ids.len().to_f64()} s a token; max abs diff from prefill $most")
+
+    // With Q4_FOLLOW the given ids are fed instead of our own choice, and we count how often
+    // our choice was the same: a comparison that survives the first disagreement.
+    let follow: Vec<u64> = []
+    for w in (std.os.env("Q4_FOLLOW") ?? "").split(",") {
+        let id: Option<u64> = try std.num.parse_u64(w.trim())
+        if id is .Some(n) { follow.push(n) }
+    }
+    let same: u64 = 0
+    let made = ""
+    for s in 0..steps {
+        let best: u64 = 0
+        for i in 0..logits.len() { if logits[i] > logits[best] { best = i } }
+        if s < follow.len() {
+            if follow[s] == best { same += 1 }
+            best = follow[s]
+        }
+        made = "$made,$best"
+        let step = std.sys.Clock.wall().ns
+        logits = feed(m, loops, mut st, [best.to_u32()])?
+        std.sys.Stdio.eprintln("step $s: took $best, ${seconds(step)} s; next top5${top5(logits)}")
+    }
+    std.sys.Stdio.eprintln("fed ids:$made")
+    if follow.len() > 0 { std.sys.Stdio.eprintln("our choice was the followed id at $same of ${std.num.min(steps, follow.len())} steps") }
+    std.sys.Stdio.eprintln("${available()} GB available")
+    assert most <= 1.0e-2
+}
+
+test "real weights: prefill equals decode and greedy ids print" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        smoke()?
+    }
+}

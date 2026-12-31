@@ -1,0 +1,107 @@
+/// A few blocks of the real model on the card beside its other tenants, each against the CPU
+/// package `q4` running the same block on the same input residual. Runs only with
+/// `Q4_GPU_REAL=1`; needs `Q4_FIRST`, `Q4_SECOND` (the two shards) and `Q4_DUMPS`, a folder of
+/// llama.cpp residuals for ids 1000, 2000 .. 8000: `hc_init.f32` and `l_last-N.f32`.
+namespace q4_gpu
+
+priv const REAL_ARENA: u64 = 2000 * 1024 * 1024
+
+/// The blocks to try: the first recurrent one, the first with indexed attention, the first
+/// whose expert gate is IQ4_XS (kind 23), and the one with the n-gram embedding.
+priv fn chosen(m: q4.Model) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wants: Vec<u64> = []
+    for want in 0u64..3u64 {
+        for i in 0..m.layers {
+            let b = m.blocks[i]
+            let hit = match want {
+                0 => b.recurrent,
+                1 => !b.recurrent,
+                _ => b.gate.kind() == 23,
+            }
+            if hit {
+                wants.push(i)
+                break
+            }
+        }
+    }
+    if m.ple is .Some(p) { wants.push(p.at) }
+    for i in wants {
+        if !listed(out, i) { out.push(i) }
+    }
+    out
+}
+
+priv fn real_blocks(mut s: eng_gpu.Session, m: q4.Model, first: [u8], dumps: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
+    let tokens: [u32] = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]
+    let n = tokens.len()
+    let only = chosen(m)
+    let g = upload(mut s, m, first, n, only)?
+    let wide = g.embed * g.streams
+    std.sys.Stdio.eprintln("real q4: ${only.len()} blocks resident in ${s.used()} arena bytes")
+    let st = State.new(mut s, g, m, g.slots(), 64)?
+    for phys in only {
+        let b = m.blocks[phys]
+        let input = floats_at(if phys == 0 { "$dumps/hc_init.f32" } else { "$dumps/l_last-${phys - 1}.f32" })?
+        if input.len() != n * wide { fail fault("residual dump has the wrong size") }
+        let want = input.clone()
+        let host = q4.State.new(m, m.layers) catch { _ => fail fault("CPU state") }
+        let before = std.perf.now_ns()
+        m.block(mut host, phys, phys, tokens, mut want, 8) catch { _ => fail fault("CPU block") }
+        let cpu = std.perf.now_ns() - before
+
+        st.reset()?
+        s.upload(g.x.offset(), input)?
+        g.block(mut s, m, mut st, phys, phys, tokens, 2)?
+        let got = s.download(g.x.offset(), n * wide)?
+        let most: f32 = 0.0
+        let peak: f32 = 0.0
+        let moved: f32 = 0.0
+        for i in 0..got.len() {
+            most = std.f32.max(most, (got[i] - want[i]).abs())
+            peak = std.f32.max(peak, want[i].abs())
+            moved = std.f32.max(moved, (want[i] - input[i]).abs())
+        }
+        // One token a call after the eight, the shape decoding has.
+        let start = std.perf.now_ns()
+        for r in 0u64..20u64 {
+            g.block(mut s, m, mut st, phys, phys, tokens[r % n..r % n + 1], 2)?
+        }
+        s.sync()?
+        let step = (std.perf.now_ns() - start) / 20000
+        std.sys.Stdio.eprintln("real q4 block $phys (recurrent ${b.recurrent}, gate kind ${b.gate.kind()}): max abs diff $most from CPU q4; largest value $peak, the block moved it by up to $moved; CPU ${cpu / 1000000} ms for 8 tokens; GPU $step us a one-token call")
+        assert most <= 1.0e-4 * std.f32.max(peak, 1.0)
+        assert moved > 0.0
+    }
+}
+
+priv fn real_run() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, weights.Error, arch.Error, q4.Error } {
+    if (std.sys.Env.var("Q4_GPU_REAL") ?? "") != "1" {
+        std.test.skip("real-weights GPU blocks skipped (Q4_GPU_REAL is not 1)")
+        return
+    }
+    let one = weights.open(std.sys.Env.var("Q4_FIRST") ?? "")?
+    defer { one.close() ?? () }
+    let two = weights.open(std.sys.Env.var("Q4_SECOND") ?? "")?
+    defer { two.close() ?? () }
+    let m = q4.bind(arch.split(one, two)?, q4.Files { first: one.bytes(), second: two.bytes() })?
+    let dumps = std.sys.Env.var("Q4_DUMPS") ?? ""
+    let s = eng_gpu.new_session(REAL_ARENA)?
+    let result: Result<(), eng_gpu.Error> = try {
+        real_blocks(mut s, m, one.bytes(), dumps) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a residual dump is missing" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("real q4 blocks failed: ${e.message}") }
+    result?
+}
+
+test "GPU Qwen4Exp, real weights: chosen blocks equal the CPU package from the same residual" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        real_run()?
+    }
+}

@@ -1,0 +1,23 @@
+/// `nano_gpu`: the Nano target on one `eng_gpu.Session`, with the three residual streams kept
+/// on the device between blocks. The CPU reference is `nano`.
+Package {
+    name: "nano_gpu"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "nano", caps: [.Fs] }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "nano_delta_gpu", caps: [.Fs], allow_ffi: true }
+        Dep { name: "nanoattn_gpu", allow_ffi: true }
+        Dep { name: "nanomoe_gpu", allow_ffi: true }
+        Dep { name: "routing", caps: [] }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    test_deps: [
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "arch", caps: [.Fs] }
+        Dep { name: "eng_tokens" }
+    ]
+}

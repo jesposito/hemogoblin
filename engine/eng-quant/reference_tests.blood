@@ -1,0 +1,105 @@
+namespace quant
+
+priv fn input_vector(n: u64) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(n)
+    let bits: u32 = 8273
+    for _ in 0..n {
+        bits = bits.wrapping_mul(1664525).wrapping_add(1013904223)
+        x.push(bits.to_i32().to_f32() / 2147483648.0)
+    }
+    x
+}
+
+priv fn plain(w: [f32], x: [f32]) -> f32 {
+    let y: f32 = 0.0
+    for j in 0..x.len() { y += w[j] * x[j] }
+    y
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run(w: Matrix, x: [f32], mut y: [f32], kernel: Kernel) fails { Error } {
+    w.matvec(x, mut y, kernel)?
+}
+
+priv fn model_path(variant: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("QUANT_MODELS") is .Some(dir) {
+        return "$dir/SmolLM2-135M-Instruct-$variant.gguf"
+    }
+    let dir = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    "$dir/SmolLM2-135M-Instruct-$variant.gguf"
+}
+
+priv fn verify(variant: str, name: str, kind: u32)
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, weights.Error, Error } {
+    let path = model_path(variant)
+    if std.sys.Env.var("QUANT_MODELS").is_none() && !std.sys.Fs.exists(path)? {
+        std.test.skip("Skipping $path because it is absent")
+        return
+    }
+    let model = weights.open(path)?
+    defer { model.close() ?? () }
+    if kind == 8 {
+        let rank_ok = try { let _ = matrix(model, "output_norm.weight")?; true } catch {
+            Error.Shape => false,
+            _ => ?,
+        }
+        assert !rank_ok
+        let found = try { let _ = matrix(model, "missing")?; true } catch {
+            weights.Error.UnknownTensor { .. } => false,
+            _ => ?,
+        }
+        assert !found
+    }
+    assert model.tensor(name)?.elem_type == kind
+    let w = matrix(model, name)?
+    let x = input_vector(w.inputs())
+    let expanded = model.values(name)?
+    let decoded: Vec<f32> = Vec.filled(w.inputs(), 0.0)
+    let indices: Vec<u64> = [0, w.outputs() / 2, w.outputs() - 1]
+    for r in indices {
+        w.row(r, mut decoded)?
+        for j in 0..w.inputs() { assert decoded[j].to_bits() == expanded[r * w.inputs() + j].to_bits() }
+    }
+    let simd: Vec<f32> = Vec.filled(w.outputs(), 0.0)
+    let serial: Vec<f32> = Vec.filled(w.outputs(), 0.0)
+    let ordered: Vec<f32> = Vec.filled(w.outputs(), 0.0)
+    run(w, x, mut simd, .Fused)?
+    run(w, x, mut ordered, .Ordered)?
+    run(w, x, mut serial, .Scalar)?
+    let part: Vec<f32> = Vec.filled(7, 0.0)
+    w.rows(x, w.outputs() - 7, 7, mut part)?
+    let worst: f32 = 0.0
+    let peak: f32 = 0.0
+    for i in 0..w.outputs() {
+        let base = i * w.inputs()
+        let row = expanded.view_of()[base..base + w.inputs()]
+        let expected = plain(row, x)
+        assert serial[i] == expected
+        assert ordered[i] == expected
+        assert simd[i] == forward.dot(row, x)
+        let magnitude: f64 = 0.0
+        for j in 0..x.len() { magnitude += (row[j] * x[j]).abs().to_f64() }
+        let diff = (simd[i] - expected).abs()
+        if diff > peak { peak = diff }
+        // Cancellation can make the signed sum arbitrarily small.
+        assert diff.to_f64() <= 0.00001 * magnitude + 1.0e-8
+        if magnitude > 0.0 { worst = std.f32.max(worst, diff / magnitude.to_f32()) }
+    }
+    for i in 0..7 { assert part[i] == simd[w.outputs() - 7 + i] }
+    std.sys.Stdio.eprintln("$variant $name kind=$kind max_scaled=$worst max_abs=$peak")
+}
+
+test "mapped SmolLM2 matvecs agree with decoded f32 dots" {
+    provide { std.sys.Host } {
+        verify("F32", "blk.0.ffn_down.weight", 0)?
+        verify("f16", "blk.0.ffn_down.weight", 1)?
+        verify("Q8_0", "blk.0.ffn_down.weight", 8)?
+        verify("Q4_0", "blk.0.ffn_gate.weight", 2)?
+        verify("Q4_0", "blk.0.ffn_down.weight", 3)?
+        verify("Q5_K_M", "blk.0.ffn_gate.weight", 7)?
+        verify("Q4_K_M", "blk.0.ffn_gate.weight", 6)?
+        verify("Q4_K_M", "blk.11.ffn_down.weight", 12)?
+        verify("Q5_K_M", "blk.11.ffn_down.weight", 13)?
+        verify("Q4_K_M", "blk.0.ffn_down.weight", 14)?
+    }
+}

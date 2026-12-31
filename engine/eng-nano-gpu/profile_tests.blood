@@ -1,0 +1,170 @@
+/// Where a Nano token's time goes on the card, on the real file: the prompt and the CPU's ids
+/// are fed twice in one process without clearing the expert pools, so the first pass is cold and
+/// the second warm. Each block's mixer and feed-forward is synced and timed by kind, with the
+/// expert fetches counted. Runs with `NANO_GPU_PROFILE=1`; `NANO_FILE`, `NANO_IDS`, `NANO_WANT`
+/// and `NANO_SLOTS` as in the real-file test.
+namespace nano_gpu
+
+/// Milliseconds by kind. A mixer or feed-forward time includes its stream read and write.
+@derive(Copy)
+priv struct Times { embed: f64, gdp: f64, attention: f64, dense: f64, experts: f64, head: f64 }
+
+/// Waits for the device and returns the milliseconds since `since`, which it moves to now.
+priv fn lap(mut s: eng_gpu.Session, mut since: u64) -> f64 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.sync()?
+    let now = std.perf.now_ns()
+    let ms = (now - since).to_f64() / 1.0e6
+    since = now
+    ms
+}
+
+/// Expert selections fetched from the host so far, over every pool.
+priv fn fetched(st: State) -> u64 {
+    let n: u64 = 0
+    for p in st.pools { n += p.fetched() }
+    n
+}
+
+/// `Model.greedy` with a sync after each block's mixer and feed-forward.
+priv fn timed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32], mut t: Times, mut p: nanomoe_gpu.Profile) -> u32
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = tokens.len()
+    s.sync()?
+    let at = std.perf.now_ns()
+    g.start(mut s, m, tokens)?
+    t.embed += lap(mut s, mut at)?
+    for i in 0..g.layers {
+        g.mix(mut s, m, mut st, i, n)?
+        let ms = lap(mut s, mut at)?
+        if m.blocks[i].mixer is .Gdp { .. } { t.gdp += ms } else { t.attention += ms }
+        if g.blocks[i].ffn is .Experts { conn: c, moe, pool, .. } {
+            // `Model.feed`'s expert branch, with the timed call in place of the plain one.
+            g.read(mut s, c.read, c.norm, g.input, n)?
+            let .Experts { w, .. } = m.blocks[i].ffn else { fail fault("device and host blocks disagree") }
+            let .Some(work) = g.experts else { fail fault("model uploaded without experts") }
+            st.experts = nanomoe_gpu.moe_timed(mut s, work, moe, mut st.pools[pool], nanomoe_gpu.Config { scale: m.route.scale, eps: m.route.eps },
+                w.up.bytes(), w.down.bytes(), g.shortcut, g.input, g.out, n, mut p)?
+            g.write(mut s, c, n)?
+        } else {
+            g.feed(mut s, m, mut st, i, n)?
+        }
+        let fed = lap(mut s, mut at)?
+        match g.blocks[i].ffn {
+            .None => (),
+            .Dense { .. } => t.dense += fed,
+            .Experts { .. } => t.experts += fed,
+        }
+    }
+    st.pos += n
+    g.logits(mut s, n, 1)?
+    s.core(c"argmax", [g.scores.arg(), word(g.vocab), g.ids.arg()], 128)?
+    let id = s.download_u32(g.ids.offset(), 1)?[0]
+    t.head += lap(mut s, mut at)?
+    id
+}
+
+priv fn profile_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: [u32], slots: u64, fast: bool, margins: bool)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, std.num.max(prompt.len(), 1), prompt.len() + want.len() + 1, fast)?
+    if g.fast { std.sys.Stdio.eprintln("NANO_FAST=1: int8 activations (not exact) everywhere but the routers, attention K, V and indexer rows, and these types left exact: [${exact_kinds(m)}]") }
+    let st = State.new(mut s, g, m, slots)?
+    let stride: u64 = 0
+    for p in st.pools {
+        let (up, down) = p.strides()
+        stride = up + down
+    }
+    let kinds: Vec<u64> = [0, 0, 0, 0]
+    for b in m.blocks {
+        if b.mixer is .Gdp { .. } { kinds[0] += 1 } else { kinds[1] += 1 }
+        match b.ffn {
+            .None => (),
+            .Dense { .. } => kinds[2] += 1,
+            .Experts { .. } => kinds[3] += 1,
+        }
+    }
+    std.sys.Stdio.eprintln("nano profile: ${g.layers} blocks: ${kinds[0]} GDP mixers, ${kinds[1]} sparse attention, ${kinds[2]} dense feed-forward, ${kinds[3]} expert feed-forward; $slots slots a pool, one expert is $stride bytes; ${s.used()} arena bytes")
+    // Times the host read and the device copy of each fetched expert apart.
+    s.profile(true)
+    for pass in 0u64..2u64 {
+        st.reset()?
+        let name = if pass == 0 { "cold" } else { "warm" }
+        let sum = Times { embed: 0.0, gdp: 0.0, attention: 0.0, dense: 0.0, experts: 0.0, head: 0.0 }
+        let before = fetched(st)
+        let began = std.perf.now_ns()
+        let same: u64 = 0
+        let p = nanomoe_gpu.Profile {}
+        let c0 = s.stats()
+        for i in 0..want.len() {
+            let t = Times { embed: 0.0, gdp: 0.0, attention: 0.0, dense: 0.0, experts: 0.0, head: 0.0 }
+            let had = fetched(st)
+            let k0 = s.stats()
+            let input = if i == 0 { prompt } else { want[i - 1..i] }
+            let id = timed(g, mut s, m, mut st, input, mut t, mut p)?
+            if id == want[i] { same += 1 }
+            // A choice that is not the CPU's, or any with `margins`: the three largest logits
+            // and the CPU's, to tell a near tie from a wrong sum. Every step is fed the CPU's
+            // ids, never this run's own, so one difference does not carry into the next.
+            if margins || id != want[i] {
+                let row = s.download(g.scores.offset(), g.vocab)?
+                let best = [0u64, 0u64, 0u64]
+                for r in 0..3 {
+                    let top: u64 = if r == 0 || best[0] != 0 { 0 } else { 1 }
+                    for v in 0..g.vocab {
+                        let taken = (r > 0 && v == best[0]) || (r > 1 && v == best[1])
+                        let held = (r > 0 && top == best[0]) || (r > 1 && top == best[1])
+                        if !taken && (held || row[v] > row[top]) { top = v }
+                    }
+                    best[r] = top
+                }
+                std.sys.Stdio.eprintln("nano profile $name call $i choice: got $id, CPU ${want[i]} (logit ${row[want[i].to_u64()]}); largest ${best[0]} = ${row[best[0]]}, ${best[1]} = ${row[best[1]]}, ${best[2]} = ${row[best[2]]}")
+            }
+            let total = t.embed + t.gdp + t.attention + t.dense + t.experts + t.head
+            std.sys.Stdio.eprintln("nano profile $name call $i (${input.len()} tokens): $total ms = embedding ${t.embed}, GDP ${t.gdp}, attention ${t.attention}, dense ${t.dense}, experts ${t.experts}, head ${t.head}; ${fetched(st) - had} experts fetched")
+            let k = s.stats()
+            std.sys.Stdio.eprintln("nano profile $name call $i driver: ${k.fetches - k0.fetches} fetches, ${k.bytes - k0.bytes} bytes, host read ${(k.host_ns - k0.host_ns).to_f64() / 1.0e6} ms, device copy ${(k.device_ns - k0.device_ns).to_f64() / 1.0e6} ms; ${k.launches - k0.launches} launches, ${k.syncs - k0.syncs} syncs, ${k.uploads - k0.uploads} uploads, ${k.downloads - k0.downloads} downloads")
+            // The first call is the prompt; the sums are the single-token steps after it.
+            if i > 0 {
+                sum = Times { embed: sum.embed + t.embed, gdp: sum.gdp + t.gdp, attention: sum.attention + t.attention, dense: sum.dense + t.dense, experts: sum.experts + t.experts, head: sum.head + t.head }
+            }
+        }
+        let steps = (want.len() - 1).to_f64()
+        let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+        let all = sum.embed + sum.gdp + sum.attention + sum.dense + sum.experts + sum.head
+        let got = fetched(st) - before
+        std.sys.Stdio.eprintln("nano profile $name pass: ${want.len()} calls in $took s; ids equal the CPU's at $same of ${want.len()}; $got experts fetched (bytes: the driver line below)")
+        let ms = 1.0e6
+        let c = s.stats()
+        std.sys.Stdio.eprintln("nano profile $name pass, driver over all ${want.len()} calls: ${c.fetches - c0.fetches} fetches, ${c.bytes - c0.bytes} bytes, host read ${(c.host_ns - c0.host_ns).to_f64() / ms} ms, device copy ${(c.device_ns - c0.device_ns).to_f64() / ms} ms; ${c.launches - c0.launches} launches, ${c.syncs - c0.syncs} syncs (the profile adds 2 a block and 3 a call), ${c.uploads - c0.uploads} uploads, ${c.downloads - c0.downloads} downloads")
+        std.sys.Stdio.eprintln("nano profile $name pass, experts over all ${want.len()} calls: ${p.calls} block calls, ${p.fetches} fetches = ${p.bytes} bytes; fetching (host read and device copy together) ${p.fetch_ns.to_f64() / ms} ms, routing up to the ids on the host ${p.route_ns.to_f64() / ms} ms, expert kernels ${p.finish_ns.to_f64() / ms} ms; ${p.launches} launches, ${p.syncs} id readbacks")
+        std.sys.Stdio.eprintln("nano profile $name per single-token step (ms): total ${all / steps} = ${1000.0 * steps / all} tokens/s; embedding ${sum.embed / steps}, GDP ${sum.gdp / steps}, attention ${sum.attention / steps}, dense ${sum.dense / steps}, experts ${sum.experts / steps}, head ${sum.head / steps}")
+    }
+}
+
+priv fn profile() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
+    if (std.sys.Env.var("NANO_GPU_PROFILE") ?? "") != "1" {
+        std.test.skip("NANO_GPU_PROFILE is not 1")
+        return
+    }
+    let .Some(path) = std.sys.Env.var("NANO_FILE") else { fail eng_gpu.Error { message: "NANO_FILE is not set" } }
+    let prompt = list(std.sys.Env.var("NANO_IDS") ?? "1,42,7,99")?
+    let want = list(std.sys.Env.var("NANO_WANT") ?? "")?
+    if want.len() < 2 { fail eng_gpu.Error { message: "NANO_WANT needs at least two ids" } }
+    let slots = std.num.parse_u64(std.sys.Env.var("NANO_SLOTS") ?? "224")?
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+    let capacity = std.num.max(prompt.len(), 1)
+    let arena = required(m, capacity) + state_bytes(m, capacity, prompt.len() + want.len() + 1, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1")? + 64 * 1024 * 1024
+    let made: Result<eng_gpu.Session, eng_gpu.Error> = try eng_gpu.new_session(arena)
+    if made is .Err(e) { std.sys.Stdio.eprintln("nano profile failed before upload: ${e.message}") }
+    let s = made?
+    let result: Result<(), eng_gpu.Error> = try { profile_run(mut s, m, prompt, want, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1", (std.sys.Env.var("NANO_MARGINS") ?? "") == "1")? }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("nano profile failed: ${e.message}") }
+    result?
+}
+
+test "GPU Nano, real file: time by block kind and expert fetches, cold pass then warm" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { profile()? }
+}

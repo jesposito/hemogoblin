@@ -1,0 +1,276 @@
+namespace nano
+
+priv fn fixture(mixed: bool = false) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let key = if mixed { "NANO_QUANT_REF" } else { "NANO_REF" }
+    if std.sys.Env.var(key) is .Some(r) { return .Some(r.clone()) }
+    let name = if mixed { "ref-nano-quant" } else { "ref-nano" }
+    for dir in ["models/$name","../models/$name"] {
+        if std.sys.Fs.exists("$dir/tiny.gguf")? { return .Some(dir.clone()) }
+    }
+    std.sys.Stdio.eprintln("Skipping Strata reference tests. Set $key to models/$name.")
+    .None
+}
+
+priv fn tokens(r: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let ids: Vec<u32> = []
+    for line in std.sys.Fs.read_text("$r/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+    assert ids.len() == 12
+    ids
+}
+
+priv fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.len()%4 == 0
+    let out: Vec<f32> = Vec.with_capacity(bytes.len()/4)
+    for i in 0..bytes.len()/4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes,4*i))) }
+    out
+}
+
+priv fn diff(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let peak: f32 = 0.0
+    for i in 0..a.len() {
+        assert a[i].is_finite() && b[i].is_finite()
+        peak = std.f32.max(peak,(a[i]-b[i]).abs())
+    }
+    peak
+}
+
+test "Strata CPU prefill and steps agree across the indexer boundary and reset" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for mixed in [false,true] {
+            let .Some(root) = fixture(mixed)? else { continue }
+            let ids = tokens(root)?
+            let expected = floats("$root/taps/logits.f32")?
+            let step = floats("$root/step.f32")?
+            let file = weights.open("$root/tiny.gguf")?
+            defer { file.close() ?? () }
+            let a = arch.describe(file.metadata()?,file.tensors())?
+            let f = File { bytes: file.bytes() }
+            let m = bind(a,f)?
+            let st = State.new(m)?
+            assert m.vocab == 256 && m.embed == (if mixed { 256 } else { 64 }) && m.layers == 4 && m.context == 128
+            let all = m.prefill(mut st,ids,2)?
+            let err = diff(all,expected)
+            std.sys.Stdio.eprintln("Nano mixed=$mixed prefill max absolute logit error $err")
+            assert err <= 1.0e-5 && st.len() == 12
+            st.reset()?
+            assert st.len() == 0
+            for t in 0..ids.len() {
+                let logits = m.step(mut st,ids[t])?
+                let at = t*m.vocab
+                assert diff(logits,step[at..at+m.vocab]) <= 1.0e-5
+                assert diff(logits,all[at..at+m.vocab]) == 0.0
+            }
+            st.reset()?
+            let prefix = m.eval(mut st,ids[0..4])?
+            assert diff(prefix,all[768..1024]) == 0.0
+            let fork = st.clone()
+            let last = m.eval(mut st,ids[4..])?
+            assert diff(last,all[2816..]) == 0.0
+            assert diff(m.step(mut fork,ids[4])?,all[1024..1280]) == 0.0
+            assert st.len() == 12 && fork.len() == 5
+        }
+    }
+}
+
+test "invalid token and context fail before any position is appended" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(root) = fixture()? else { return }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let a = arch.describe(file.metadata()?,file.tensors())?
+        let f = File { bytes: file.bytes(), kernel: .Ordered }
+        let bad = File { bytes: f.bytes[0..32] }
+        assert (try bind(a,bad)).is_err()
+        let m = bind(a,f)?
+        let st = State.new(m)?
+        let _ = m.step(mut st,11)?
+        assert (try m.eval(mut st,[])) is .Err(.Empty)
+        assert (try m.prefill(mut st,[42,256])) is .Err(.Token { token: 256 })
+        assert (try m.eval(mut st,Vec.filled(128,0u32))) is .Err(.Context)
+        assert st.len() == 1
+        let logits = m.step(mut st,42)?
+        let step = floats("$root/step.f32")?
+        assert diff(logits,step[256..512]) <= 1.0e-5
+        st.layout.d = 1
+        assert (try m.step(mut st,0)) is .Err(.StateMismatch)
+    }
+}
+
+priv fn tap(root: str, name: str, t: u64, actual: [f32], mut peak: f32)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let ref = floats("$root/taps/$name.f32")?
+    let width = actual.len()
+    assert ref.len() == width*12
+    let delta = diff(actual,ref[t*width..(t+1)*width])
+    if delta > 1.0e-5 { std.sys.Stdio.eprintln("position $t $name error $delta") }
+    assert delta <= 1.0e-5
+    peak = std.f32.max(peak,delta)
+}
+
+// Strata's pack order is head-major. The kernel uses GGUF's update-major
+// order directly. Reorder only for comparison with the C++ taps.
+priv fn pack(x: [f32], mut dst: [f32]) {
+    let n = x.len()/6
+    for h in 0..2 {
+        for p in 0..3 {
+            for i in 0..n { dst[(3*h+p)*n+i] = x[(2*p+h)*n+i] }
+        }
+    }
+}
+
+priv fn projected(raw: [f32], unit: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for x in raw { out.push(x) }
+    pack(raw[64*unit..256*unit],mut out[64*unit..256*unit])
+    pack(raw[256*unit..352*unit],mut out[256*unit..352*unit])
+    if unit == 1 { pack(raw[386..],mut out[386..]) }
+    out
+}
+
+priv fn check_gdp(root: str, p: str, t: u64, st: State, slot: u64, g: Gdp, mut hist: [f32], mut peak: f32)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let s = st.scratch
+    let mem = st.memories[slot]
+    tap(root,"$p.proj",t,projected(s.proj,1),mut peak)?
+    tap(root,"$p.conv_history",t,projected(mem.history,3),mut peak)?
+    tap(root,"$p.state",t,mem.state,mut peak)?
+    tap(root,"$p.o_heads",t,s.heads,mut peak)?
+    tap(root,"$p.u_gated",t,s.gated,mut peak)?
+    // The update normalizes Q and K in place. Re-run the same convolution
+    // from the previous history to see the pre-normalization channels.
+    let y = Vec.filled(352,0.0f32)
+    convolve(s.proj,g.taps,mut hist,mut y)
+    let k = Vec.filled(192,0.0f32)
+    let v = Vec.filled(96,0.0f32)
+    pack(y[64..256],mut k)
+    pack(y[256..],mut v)
+    tap(root,"$p.q_raw",t,y[0..64],mut peak)?
+    tap(root,"$p.k_raw",t,k,mut peak)?
+    tap(root,"$p.v_conv",t,v,mut peak)?
+}
+
+test "composed target matches the stream, GDP, dense, shortcut and head taps" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for mixed in [false,true] {
+            let .Some(root) = fixture(mixed)? else { continue }
+            let ids = tokens(root)?
+            let file = weights.open("$root/tiny.gguf")?
+            defer { file.close() ?? () }
+            let a = arch.describe(file.metadata()?,file.tensors())?
+            let f = File { bytes: file.bytes() }
+            let m = bind(a,f)?
+            let st = State.new(m)?
+            let peak: f32 = 0.0
+            let logits = Vec.filled(m.vocab,0.0f32)
+            for t in 0..ids.len() {
+                start(m,ids[t],mut st.streams)?
+                tap(root,"embedding",t,st.streams[0..m.embed],mut peak)?
+                for i in 0..m.layers {
+                    let p = "blk.$i"
+                    let b = m.blocks[i]
+                    tap(root,"$p.streams_pre",t,st.streams,mut peak)?
+                    let previous = match b.mixer {
+                        .Gdp { slot, .. } => st.memories[slot].history.clone(),
+                        .Sparse { .. } => [],
+                    }
+                    mix(m,b,mut st,1)?
+                    tap(root,"$p.mixed",t,st.mixed,mut peak)?
+                    tap(root,"$p.x_mix",t,st.input,mut peak)?
+                    tap(root,"$p.u_mix",t,st.out,mut peak)?
+                    tap(root,"$p.streams_mid",t,st.streams,mut peak)?
+                    match b.mixer {
+                        .Gdp { slot, w } => check_gdp(root,p,t,st,slot,w,mut previous,mut peak)?,
+                        .Sparse { slot, .. } => {
+                            let seen = st.cache.selected(slot,0)?
+                            let selected = Vec.filled(4,-1.0f32)
+                            for j in 0..seen.len() { selected[j] = seen[j].to_f32() }
+                            tap(root,"$p.selected",t,selected,mut peak)?
+                        },
+                    }
+                    feed(m,b.ffn,mut st,1,i)
+                    match b.ffn {
+                        .None => (),
+                        .Dense { w, .. } => {
+                            tap(root,"$p.ffn_mixed",t,st.mixed,mut peak)?
+                            tap(root,"$p.x_ffn",t,st.input,mut peak)?
+                            let up = Vec.filled(w.up.outputs(),0.0f32)
+                            forward.apply(w.up,st.input,0,mut up,1)
+                            tap(root,"$p.dense_up",t,up,mut peak)?
+                            tap(root,"$p.h_dn",t,st.dense,mut peak)?
+                            tap(root,"$p.u_ffn",t,st.out,mut peak)?
+                        },
+                        .Experts { .. } => {
+                            tap(root,"$p.x_sc",t,st.shortcut,mut peak)?
+                            tap(root,"$p.mix_mid",t,st.mixed,mut peak)?
+                            tap(root,"$p.x_sh",t,st.input,mut peak)?
+                            tap(root,"$p.expert_weights",t,st.moe.weights,mut peak)?
+                            let order: Vec<f32> = []
+                            for e in st.moe.order { order.push(e.to_f32()) }
+                            tap(root,"$p.expert_ids",t,order,mut peak)?
+                        },
+                    }
+                    tap(root,"$p.streams_cur",t,st.streams,mut peak)?
+                }
+                head(m,mut st,mut logits,1)
+                tap(root,"final_mix",t,st.mixed,mut peak)?
+                tap(root,"hidden",t,st.input,mut peak)?
+                tap(root,"logits",t,logits,mut peak)?
+            }
+            std.sys.Stdio.eprintln("Nano mixed=$mixed maximum absolute tap error $peak")
+        }
+    }
+}
+
+test "stream coefficients are direct and retention is diagonal" {
+    let c = Connection {
+        read: [1.0,0.5,-1.0], write: [0.5,1.0,-1.0],
+        mix: [0.25,9.0,9.0,9.0,0.5,9.0,9.0,9.0,2.0], norm: [1.0,1.0],
+    }
+    let x: Vec<f32> = [4.0,8.0,2.0,4.0,1.0,3.0]
+    let out = Vec.filled(2,0.0f32)
+    read_streams(x,c.read,mut out)
+    assert diff(out,[4.0,7.0]) == 0.0
+    write_streams(mut x,c,[2.0,-2.0])
+    assert diff(x,[2.0,1.0,3.0,0.0,0.0,8.0]) == 0.0
+}
+
+test "clamped squared ReLU and softplus decay remain finite at both tails" {
+    let x: Vec<f32> = [-1000.0,0.0,16.0,1000.0]
+    activate(mut x)
+    assert x[0] == 0.0 && x[1] == 0.0 && x[3] == 256.0
+    assert (x[2]-148.48657).abs() < 0.0001
+    assert decay(-1.0,-1000.0) == 1.0 && decay(-1.0,1000.0) == 0.0
+    assert (decay(-1.0,0.0)-0.5).abs() < 1.0e-6
+}
+
+test "full width GDP, dense and sparse shortcut MoE match the host on packed banks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let shape = Shape { heads: 24, dk: 128, dv: 64 }
+        let mem = memory(shape)
+        assert mem.state.len() == 196608 && mem.history.len() == 50688
+        let .Some(root) = std.sys.Env.var("NANO_GEOM_REF") else { std.test.skip("NANO_GEOM_REF is not set"); return }
+        let ids = tokens(root)?
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let a = arch.describe(file.metadata()?,file.tensors())?
+        let f = File { bytes: file.bytes(), kernel: .Ordered }
+        let m = bind(a,f)?
+        assert m.header.bound == 55 && m.header.bank_bytes == 1132462080
+        assert m.layout.shape.channels() == 16896 && m.layout.top_k == 2048
+        assert m.route.used == 10 && m.embed == 3072
+        let st = State.new(m)?
+        let expected = floats("$root/taps/logits.f32")?
+        let experts = floats("$root/taps/blk.1.expert_ids.f32")?
+        let peak: f32 = 0.0
+        for t in 0..ids.len() {
+            let row = m.step(mut st,ids[t],2)?
+            peak = std.f32.max(peak,diff(row,expected[t*m.vocab..(t+1)*m.vocab]))
+            assert st.moe.order.len() == 10
+            for i in 0..10 { assert st.moe.order[i].to_f32() == experts[t*10+i] }
+        }
+        std.sys.Stdio.eprintln("Nano full width maximum absolute logit error $peak")
+        assert peak <= 1.0e-5
+    }
+}

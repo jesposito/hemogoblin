@@ -1,0 +1,12 @@
+Package {
+    name: "eng_grammar_e2e"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "eng_grammar", caps: [] },
+        Dep { name: "eng_tokens", caps: [] },
+        Dep { name: "eng_api", caps: [] },
+    ]
+}

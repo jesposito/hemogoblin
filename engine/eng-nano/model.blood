@@ -1,0 +1,197 @@
+namespace nano
+
+pub struct Sparse {
+    pub q: quant.Matrix,
+    pub k: quant.Matrix,
+    pub v: quant.Matrix,
+    pub output: quant.Matrix,
+    pub index_q: quant.Matrix,
+    pub index_k: quant.Matrix,
+    pub index_proj: quant.Matrix,
+    pub q_norm: Vec<f32>,
+    pub q_bias: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub k_bias: Vec<f32>,
+}
+
+priv fn sparse(f: File, n: Map<str, arch.Location>, i: u64) -> Sparse from { f } fails { Error } {
+    let p = "blk.$i"
+    Sparse {
+        q: view_matrix(f,locate(n,"$p.attn_q.weight")?)?,
+        k: view_matrix(f,locate(n,"$p.attn_k.weight")?)?,
+        v: view_matrix(f,locate(n,"$p.attn_v.weight")?)?,
+        output: view_matrix(f,locate(n,"$p.attn_output.weight")?)?,
+        index_q: view_matrix(f,locate(n,"$p.indexer.attn_q_b.weight")?)?,
+        index_k: view_matrix(f,locate(n,"$p.indexer.attn_k.weight")?)?,
+        index_proj: view_matrix(f,locate(n,"$p.indexer.proj.weight")?)?,
+        q_norm: values(f,n,"$p.indexer.q_norm.weight")?,
+        q_bias: values(f,n,"$p.indexer.q_norm.bias")?,
+        k_norm: values(f,n,"$p.indexer.k_norm.weight")?,
+        k_bias: values(f,n,"$p.indexer.k_norm.bias")?,
+    }
+}
+
+pub fn sparse_weights(w: Sparse) -> nanoattn.Weights<quant.Matrix> {
+    nanoattn.Weights {
+        q: w.q, k: w.k, v: w.v, output: w.output,
+        index_q: w.index_q, index_k: w.index_k, index_proj: w.index_proj,
+        index_q_norm: w.q_norm, index_q_bias: w.q_bias, index_k_norm: w.k_norm, index_k_bias: w.k_bias,
+    }
+}
+
+pub struct Experts {
+    pub read: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub bias: Vec<f32>,
+    pub routed_norm: Vec<f32>,
+    pub router: quant.Matrix,
+    pub latent_down: quant.Matrix,
+    pub latent_up: quant.Matrix,
+    pub up: quant.Matrix,
+    pub down: quant.Matrix,
+    pub shared_up: quant.Matrix,
+    pub shared_down: quant.Matrix,
+}
+
+priv fn experts(f: File, n: Map<str, arch.Location>, i: u64) -> Experts from { f } fails { Error } {
+    let p = "blk.$i"
+    Experts {
+        read: values(f,n,"$p.hc_moe_read.weight")?,
+        norm: values(f,n,"$p.ffn_pre_exp_norm.weight")?,
+        bias: values(f,n,"$p.exp_probs_b.bias")?,
+        routed_norm: values(f,n,"$p.ffn_routed_norm.weight")?,
+        router: view_matrix(f,locate(n,"$p.ffn_gate_inp.weight")?)?,
+        latent_down: view_matrix(f,locate(n,"$p.ffn_latent_down.weight")?)?,
+        latent_up: view_matrix(f,locate(n,"$p.ffn_latent_up.weight")?)?,
+        up: view_matrix(f,locate(n,"$p.ffn_up_exps.weight")?)?,
+        down: view_matrix(f,locate(n,"$p.ffn_down_exps.weight")?)?,
+        shared_up: view_matrix(f,locate(n,"$p.ffn_up_shexp.weight")?)?,
+        shared_down: view_matrix(f,locate(n,"$p.ffn_down_shexp.weight")?)?,
+    }
+}
+
+pub fn expert_weights(w: Experts) -> nanomoe.Moe<quant.Matrix> {
+    nanomoe.Moe {
+        router: w.router, bias: w.bias, latent_down: w.latent_down, latent_up: w.latent_up,
+        routed_norm: w.routed_norm, up: w.up, down: w.down, shared_up: w.shared_up, shared_down: w.shared_down,
+    }
+}
+
+pub enum Mixer {
+    Gdp { slot: u64, w: Gdp },
+    Sparse { slot: u64, w: Sparse },
+}
+
+pub enum Ffn {
+    None,
+    Dense { conn: Connection, w: Dense },
+    Experts { conn: Connection, w: Experts },
+}
+
+pub struct Block {
+    pub attn: Connection,
+    pub mixer: Mixer,
+    pub ffn: Ffn,
+}
+
+@derive(Eq)
+pub struct Layout {
+    pub d: u64,
+    pub shape: Shape,
+    pub gdp_slots: u64,
+    pub sparse_slots: u64,
+    pub dense: u64,
+    pub heads: u64,
+    pub head_size: u64,
+    pub index_heads: u64,
+    pub index_size: u64,
+    pub top_k: u64,
+    pub ln_eps: f32,
+}
+
+pub struct Model {
+    pub header: Header,
+    pub header_only: bool,
+    pub embed: u64,
+    pub vocab: u64,
+    pub context: u64,
+    pub layers: u64,
+    pub layout: Layout,
+    pub embedding: quant.Matrix,
+    pub output: quant.Matrix,
+    pub head: Vec<f32>,
+    pub norm: Vec<f32>,
+    pub blocks: Vec<Block>,
+    pub route: nanomoe.Config,
+}
+
+priv fn ffn(f: File, names: Map<str, arch.Location>, i: u64, kind: arch.FeedForward) -> Ffn from { f } fails { Error } {
+    let p = "blk.$i"
+    match kind {
+        .None => .None,
+        .Dense { .. } => .Dense {
+            conn: connection(f,names,"$p.hc_ffn","$p.ffn_norm.weight")?,
+            w: Dense {
+                up: view_matrix(f,locate(names,"$p.ffn_up.weight")?)?,
+                down: view_matrix(f,locate(names,"$p.ffn_down.weight")?)?,
+            },
+        },
+        .Experts { .. } => .Experts {
+            conn: connection(f,names,"$p.hc_ffn","$p.ffn_norm.weight")?,
+            w: experts(f,names,i)?,
+        },
+    }
+}
+
+/// Bind an arch.describe result to its source mapping. Only small vectors,
+/// convolution coefficients and stream coefficients become owned floats.
+pub fn bind(a: arch.Arch, f: File) -> Model from { f } fails { Error } {
+    let .NemoChonk { config, draft_only } = a.family else { fail .Family }
+    let meta = a.metadata
+    if (draft_only && !f.header_only) || config.kernel != 4 || config.streams != 3 || meta.context_length == 0 ||
+        meta.key_length != meta.value_length || !config.scale.is_finite() { fail .Family }
+    let eps = meta.layer_norm_rms_epsilon ?? 0.0
+    if !eps.is_finite() || eps <= 0.0 { fail .Family }
+    let header = placement(a,f,draft_only,config)?
+    let n = a.names
+    let d = meta.embedding_length.to_u64()
+    let blocks: Vec<Block> = []
+    let gs: u64 = 0
+    let ds: u64 = 0
+    let width: u64 = 0
+    let count = if draft_only { 0 } else { a.main_layers.to_u64() }
+    for i in 0..count {
+        let p = "blk.$i"
+        let layer = a.layers[i]
+        if layer.ffn is .Dense { width: size } { width = std.num.max(width,size.to_u64()) }
+        let mixer: Mixer = match layer.attention {
+            .Gdp => .Gdp { slot: gs, w: gdp(f,a.names,i)? },
+            .Sparse => .Sparse { slot: ds, w: sparse(f,a.names,i)? },
+            _ => fail .Family,
+        }
+        if layer.attention == .Gdp { gs += 1 } else { ds += 1 }
+        blocks.push(Block {
+            mixer: move mixer,
+            attn: connection(f,n,"$p.hc_attn","$p.attn_norm.weight")?,
+            ffn: ffn(f,a.names,i,layer.ffn)?,
+        })
+    }
+    let layout = Layout {
+        d, gdp_slots: gs, sparse_slots: ds, dense: width,
+        shape: Shape { heads: config.heads.to_u64(), dk: config.key_dim.to_u64(), dv: config.value_dim.to_u64() },
+        heads: meta.head_count.to_u64(), head_size: (meta.key_length ?? 1).to_u64(),
+        index_heads: config.index_heads.to_u64(), index_size: config.index_dim.to_u64(),
+        top_k: config.index_top_k.to_u64(), ln_eps: meta.layer_norm_epsilon ?? 0.0,
+    }
+    Model {
+        header: move header, header_only: f.header_only,
+        embed: d, vocab: a.vocab, layers: blocks.len(), context: meta.context_length.to_u64(), layout,
+        embedding: view_matrix(f,locate(n,"token_embd.weight")?)?,
+        output: view_matrix(f,locate(n,"output.weight")?)?,
+        head: if draft_only { [] } else { values(f,n,"hc_head_read.weight")? },
+        norm: if draft_only { [] } else { values(f,n,"output_norm.weight")? },
+        blocks: move blocks,
+        route: nanomoe.Config { used: config.top_k.to_u64(), scale: config.scale, eps },
+    }
+}
+

@@ -1,0 +1,215 @@
+namespace eng_gpu
+
+priv struct RandomWeights { tensors: Map<str, forward.Tensor> }
+
+impl forward.Weights for RandomWeights {
+    fn tensor(w: RandomWeights, name: str) -> Option<forward.Tensor> { w.tensors.lookup(name) }
+}
+
+priv fn RandomWeights.add(mut w: RandomWeights, name: str, move shape: Vec<u64>, mut rng: std.rand.Rng) {
+    let count: u64 = 1
+    for d in shape { count *= d }
+    let data: Vec<f32> = []
+    for _i in 0..count {
+        // Exactly representable in f16, so both storage formats have the same CPU oracle.
+        let value = rng.range_i32(-32, 33).to_f32() / 256.0f32
+        data.push(if shape.len() == 1 { value + 1.0 } else { value })
+    }
+    w.tensors.insert(name.clone(), forward.Tensor { shape, data })
+}
+
+priv fn random_model(c: forward.Config, tied: bool) -> RandomWeights {
+    let rng = std.rand.seeded(917)
+    let w = RandomWeights { tensors: Map.new() }
+    let e = c.embed
+    let kv = e / c.heads * c.kv_heads
+    w.add("token_embd.weight", [e, c.vocab], mut rng)
+    if !tied { w.add("output.weight", [e, c.vocab], mut rng) }
+    w.add("output_norm.weight", [e], mut rng)
+    for i in 0..c.layers {
+        w.add("blk.$i.attn_norm.weight", [e], mut rng)
+        w.add("blk.$i.attn_q.weight", [e, e], mut rng)
+        w.add("blk.$i.attn_k.weight", [e, kv], mut rng)
+        w.add("blk.$i.attn_v.weight", [e, kv], mut rng)
+        w.add("blk.$i.attn_output.weight", [e, e], mut rng)
+        w.add("blk.$i.ffn_norm.weight", [e], mut rng)
+        w.add("blk.$i.ffn_gate.weight", [e, c.ff], mut rng)
+        w.add("blk.$i.ffn_up.weight", [e, c.ff], mut rng)
+        w.add("blk.$i.ffn_down.weight", [c.ff, e], mut rng)
+    }
+    w
+}
+
+priv fn tiny_config() -> forward.Config {
+    forward.Config { layers: 2, heads: 4, kv_heads: 2, embed: 48, ff: 53, vocab: 79, rope_base: 10000.0, norm_eps: 1.0e-5 }
+}
+
+priv fn difference(a: [f32], b: [f32]) -> f32 needs { std.r#test.Asserts } {
+    assert a.len() == b.len()
+    let worst: f32 = 0.0
+    for i in 0..a.len() {
+        let diff = (a[i] - b[i]).abs()
+        assert diff.is_finite()
+        worst = std.f32.max(worst, diff)
+    }
+    worst
+}
+
+test "plan rejects over-budget cache and invalid shapes" {
+    let c = tiny_config()
+    let large = c
+    large.layers = 12
+    assert (try plan(large, 1048576, .F32, true)) is .Err(_)
+    assert (try plan(c, 0, .F32, true)) is .Err(_)
+    let full = plan(c, 8, .F32, false)?
+    let half = plan(c, 8, .F16, false)?
+    assert full > half
+    assert full - plan(c, 8, .F32, true)? == 4 * c.vocab * c.embed
+    c.attn_bias = true
+    assert (try plan(c, 8, .F32, false)) is .Err(_)
+    c.attn_bias = false
+    c.rope_split = true
+    assert (try plan(c, 8, .F32, false)) is .Err(_)
+    c.rope_split = false
+    c.head_size = 32
+    assert (try plan(c, 8, .F32, false)) is .Err(_)
+    c.head_size = 0
+    c.qk_norm = true
+    assert (try plan(c, 8, .F32, false)) is .Err(_)
+    c.qk_norm = false
+    c.heads = 0
+    assert (try plan(c, 8, .F32, false)) is .Err(_)
+}
+
+test "resident tiny grouped transformer matches CPU with both storage formats" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, Driver } {
+        let c = tiny_config()
+        let tokens: Vec<u32> = [3, 7, 1, 3, 6, 78, 0, 9]
+        let live = enabled()
+        for storage in [Storage.F32, Storage.F16] {
+            let w = random_model(c, storage == .F32)
+            let m = forward.load(w, c)?
+            let cache = forward.Cache.new(c.layers)
+            let want = m.eval(mut cache, tokens)?
+            assert want.len() == c.vocab
+            if live {
+                let d = load(w, c, 8, storage)?
+                defer { assert (try d.close()) is .Ok(_) }
+                assert d.capacity() == 8
+                check_batch(d, m)?
+                assert (try d.eval([3, 79])) is .Err(_)
+                assert (try d.eval([])) is .Err(_)
+                assert d.len() == 0
+                assert (try d.greedy([3], 0)) is .Err(_)
+                assert (try d.greedy([3], std.u64.MAX)) is .Err(_)
+                assert (try d.greedy([3, 7], 8)) is .Err(_)
+                assert d.len() == 0
+                let one = d.eval(tokens)?
+                assert d.len() == tokens.len()
+                assert (try d.eval([5])) is .Err(_)
+                d.truncate(3)?
+                assert (try d.truncate(5)) is .Err(_)
+                assert d.len() == 3
+                let alternate: Vec<u32> = [3, 7, 1, 19, 77]
+                let fork = forward.Cache.new(c.layers)
+                assert difference(d.eval([19, 77])?, m.eval(mut fork, alternate)?) < 0.001
+                d.truncate(3)?
+                assert difference(one, d.eval(tokens.view_of()[3..8])?) < 0.001
+                let worst = difference(one, want)
+                std.sys.Stdio.eprintln("tiny ${d.resident_bytes()} bytes, max logit error $worst")
+                assert worst < 0.001
+                d.reset()
+                let initial: Vec<u32> = [3, 7]
+                let generated = d.greedy(initial, 6)?
+                assert d.len() == 7
+                let sequence = forward.Cache.new(c.layers)
+                let logits = m.eval(mut sequence, initial)?
+                for t in generated {
+                    assert t == forward.greedy(logits)
+                    logits = m.eval(mut sequence, [t])?
+                }
+                assert difference(d.eval([generated[5]])?, logits) < 0.001
+                assert d.len() == 8
+                d.reset()
+                let small = forward.Cache.new(c.layers)
+                for token in tokens {
+                    let gpu = d.eval([token])?
+                    let cpu = m.eval(mut small, [token])?
+                    assert difference(gpu, cpu) < 0.001
+                }
+            }
+        }
+    }
+}
+
+/// The tiny model has 48 inputs and 24 key rows. Use the empty KV space for
+/// two activation rows. The subsequent eval overwrites every key it reads.
+priv fn check_batch(d: Device, m: forward.Model)
+    needs { Driver, std.Unsafe, std.tasks.Tasks, std.r#test.Asserts } fails { Error } {
+    let x = inputs(96, 7)
+    let factors = inputs(48, 3)
+    let cpu: Vec<f32> = Vec.filled(48, 0.0)
+    forward.matmul(m.layers[0].k, x, 48, mut cpu, 1)
+    let s = d.model.scratch
+    check_status("push batch context", Driver.push_context(d.api.push, d.owner.context))?
+    defer {
+        let popped: u64 = 0
+        assert Driver.pop_context(d.api.pop, mut popped) == 0
+    }
+    check_status("batch input", Driver.upload(d.api.upload, s.keys, x, 96 * 4))?
+    check_status("factors", Driver.upload(d.api.upload, s.a, factors, 48 * 4))?
+    project(d.api, d.model, d.model.weights.blocks[0].k, s.keys, s.q, 24, 48, 2)?
+    let gpu: Vec<f32> = Vec.filled(48, 0.0)
+    check_status("batch output", Driver.download(d.api.download, mut gpu, s.q, 48 * 4))?
+    assert difference(gpu, cpu) < 0.00001
+    enqueue(d.api, d.model.functions.combine, [s.q, s.a, 48, 1], 48)?
+    check_status("product", Driver.download(d.api.download, mut gpu, s.q, 48 * 4))?
+    for i in 0..48 { assert (gpu[i] - cpu[i] * factors[i]).abs() < 0.00001 }
+    // Ties across warps must choose the smallest vocabulary index.
+    let ties: Vec<f32> = Vec.filled(79, -3.0)
+    ties[5] = 2.0
+    ties[64] = 2.0
+    check_status("upload ties", Driver.upload(d.api.upload, s.logits, ties, 79 * 4))?
+    enqueue(d.api, d.model.functions.argmax, [s.logits, 79, s.ids], 128)?
+    check_status("read argmax", Driver.transfer(d.api.download, d.model.pinned, s.ids, 4))?
+    let result: Vec<u32> = [0]
+    let _ = Driver.copy_ids(mut result, d.model.pinned, 4)
+    assert result[0] == forward.greedy(ties)
+}
+
+test "packed input rejects malformed GGUF before CUDA" {
+    provide { std.Unsafe, Driver } {
+        let bad = try upload_gguf([], tiny_config(), 8)
+        match move bad {
+            .Err(Error { message }) => assert message == "invalid GGUF",
+            .Ok(d) => {
+                d.close()?
+                assert false
+            },
+        }
+    }
+}
+
+priv fn worker_model() -> bool needs { std.Unsafe, Driver } fails { Error, forward.LoadError } {
+    let c = tiny_config()
+    let d = load(random_model(c, true), c, 8, .F32)?
+    let result = try d.greedy([3, 7], 3)
+    d.close()?
+    match move result {
+        .Ok(ids) => ids.len() == 3,
+        .Err(e) => fail e,
+    }
+}
+
+test "one fork owns the driver and optional device" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, Driver } {
+        let live = enabled()
+        let ok = scope {
+            let worker = fork {
+                if live { worker_model() ?? false } else { (try probe(c"/dev/null")) is .Err(_) }
+            }
+            std.tasks.Task.join<bool, std.tasks.NoError>(move worker).ok() ?? false
+        }
+        assert ok
+    }
+}

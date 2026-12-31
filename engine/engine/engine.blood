@@ -1,0 +1,415 @@
+/// GGUF file to `forward.Model`, and token generation on top of it.
+namespace engine
+
+@derive(Show)
+pub enum Error {
+    /// A GGUF file does not record how RoPE pairs elements, and this name is not in `ROPE_SPLIT`.
+    Architecture { name: str },
+    /// The file has a tensor or a setting the forward pass does not do. `name` says which.
+    Feature { name: str },
+    /// A setting the forward pass needs is not in the file.
+    Setting { key: str },
+    /// The file is not a GGUF model `weights` can read.
+    File { cause: weights.Error },
+    /// A tensor is missing, cannot be decoded, or has the wrong shape for the settings.
+    Tensors { cause: forward.LoadError },
+    /// A matrix is stored in a form `quant` cannot multiply by.
+    Stored { name: str, cause: quant.Error },
+    /// The file's tokenizer or chat template is not one `eng_tokens` handles.
+    Tokenizer,
+}
+
+/// An open file as a tensor source for `forward.load`. A tensor `weights` cannot decode counts
+/// as absent.
+@derive(Copy)
+priv struct Source { file: view weights.Model }
+
+impl forward.Weights for Source {
+    fn tensor(w: Source, name: str) -> Option<forward.Tensor> {
+        let t = try { w.file.tensor(name)? } catch { weights.Error.UnknownTensor { .. } | weights.Error.UnsupportedType { .. } | weights.Error.InvalidFile { .. } | weights.Error.InvalidTensor | weights.Error.RowRange | weights.Error.MetadataKey { .. } => return .None }
+        let shape: Vec<u64> = []
+        for i in 0..t.n_dims.to_u64() { shape.push(t.dims[i]) }
+        let data = try { w.file.values(name)? } catch { weights.Error.UnknownTensor { .. } | weights.Error.UnsupportedType { .. } | weights.Error.InvalidFile { .. } | weights.Error.InvalidTensor | weights.Error.RowRange | weights.Error.MetadataKey { .. } => return .None }
+        .Some(forward.Tensor { shape, data })
+    }
+}
+
+/// Whether an architecture's RoPE pairs element `i` with `i + head / 2`. The file does not say,
+/// so this is the one thing read from the name; a name not listed here is refused.
+priv const ROPE_SPLIT: [(str, bool); 5] = [("llama", false), ("qwen2", true), ("qwen3", true), ("phi3", true), ("gemma3", true)]
+
+priv fn rope_split(name: str) -> bool fails { Error } {
+    for (known, split) in ROPE_SPLIT { if known == name { return split } }
+    fail .Architecture { name: name.clone() }
+}
+
+/// Tensors shared by all supported blocks.
+priv const BLOCK_TENSORS: [str; 9] = [
+    "attn_norm.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight",
+    "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
+]
+
+/// Refuses a file by the first tensor or setting the forward pass has no code for, whatever its
+/// architecture is called. Optional gains must occur in every block.
+priv fn features(tensors: [weights.Tensor], meta: weights.Metadata) -> (bool, bool, forward.Variant) fails { Error } {
+    let post: u64 = 0
+    let biases: u64 = 0
+    let gains: u64 = 0
+    for t in tensors {
+        let name = t.name
+        if name == "token_embd.weight" || name == "output_norm.weight" || name == "output.weight" { continue }
+        // RoPE frequency factors: `mapped_at` reads them.
+        if name == "rope_freqs.weight" || name == "rope_factors_long.weight" || name == "rope_factors_short.weight" { continue }
+        let rest = if name.starts_with("blk.") { name[4..name.len()].clone() } else { fail .Feature { name: name.clone() } }
+        let .Some(dot) = (try rest.find(".")).ok() else { fail .Feature { name: name.clone() } }
+        let part = rest[dot + 1..rest.len()]
+        if part == "attn_q.bias" || part == "attn_k.bias" || part == "attn_v.bias" {
+            biases += 1
+            continue
+        }
+        if part == "attn_q_norm.weight" || part == "attn_k_norm.weight" {
+            gains += 1
+            continue
+        }
+        if part == "post_attention_norm.weight" || part == "post_ffw_norm.weight" {
+            post += 1
+            continue
+        }
+        // Query, key and value in one tensor: `mapped_at` reads it as three row ranges.
+        let known = part == "attn_qkv.weight"
+        for b in BLOCK_TENSORS { if b == part { known = true } }
+        if !known { fail .Feature { name: name.clone() } }
+    }
+    // All three on every block, or none: `forward.load` and `mapped` name a missing one.
+    if biases != 0 && biases != 3 * meta.block_count.to_u64() { fail .Feature { name: "attention biases on some blocks only" } }
+    if gains != 0 && gains != 2 * meta.block_count.to_u64() {
+        for i in 0..meta.block_count.to_u64() {
+            for part in ["attn_q_norm.weight", "attn_k_norm.weight"] {
+                let name = "blk.$i.$part"
+                if (tensors.all { t => t.name != name }) { fail .Feature { name } }
+            }
+        }
+        fail .Feature { name: "extra attention norms" }
+    }
+    let head = meta.key_length ?? (if meta.head_count == 0 { 0 } else { meta.embedding_length / meta.head_count })
+    if head == 0 || head % 2 != 0 { fail .Feature { name: "attention.key_length" } }
+    if meta.value_length is .Some(v) && v != head { fail .Feature { name: "attention.value_length" } }
+    if meta.rope_dimension_count is .Some(r) && r != head { fail .Feature { name: "rope.dimension_count" } }
+    if meta.rope_scaling_type is .Some(kind) && kind != "none" { fail .Feature { name: "rope.scaling.type" } }
+    if post != 0 && post != 2 * meta.block_count.to_u64() {
+        for i in 0..meta.block_count.to_u64() {
+            for part in ["post_attention_norm.weight", "post_ffw_norm.weight"] {
+                let name = "blk.$i.$part"
+                if (tensors.all { t => t.name != name }) { fail .Feature { name } }
+            }
+        }
+        fail .Feature { name: "extra post norms" }
+    }
+    if post != 0 && gains == 0 { fail .Feature { name: "blk.0.attn_q_norm.weight" } }
+    let variant = block_variant(meta, head, post != 0)?
+    (biases != 0, gains != 0, variant)
+}
+
+/// GGUF does not encode the input multiplier or GEGLU as switches. Among the
+/// supported blocks, paired post norms and Q/K gains identify that combination.
+priv fn block_variant(meta: weights.Metadata, head: u32, post: bool) -> forward.Variant fails { Error } {
+    let window = meta.sliding_window ?? 0
+    if meta.key_length_swa is .Some(k) && k != head { fail .Feature { name: "attention.key_length_swa" } }
+    if meta.value_length_swa is .Some(v) && v != head { fail .Feature { name: "attention.value_length_swa" } }
+    if meta.rope_dimension_count_swa is .Some(r) && r != head { fail .Feature { name: "rope.dimension_count_swa" } }
+    if !meta.sliding_window_pattern.is_empty() { fail .Feature { name: "attention.sliding_window_pattern" } }
+    if window == 0 && meta.sliding_window_period is .Some(_) { fail .Feature { name: "attention.sliding_window_pattern" } }
+    if window == 0 && meta.rope_freq_base_swa is .Some(_) { fail .Feature { name: "rope.freq_base_swa" } }
+    let base = meta.rope_freq_base_swa ?? (if post { 10000.0f32 } else { meta.rope_freq_base ?? 10000.0 })
+    if !base.is_finite() || base <= 0.0 { fail .Feature { name: "rope.freq_base_swa" } }
+    let cap = meta.final_logit_softcapping ?? 0.0
+    if !cap.is_finite() || cap < 0.0 { fail .Feature { name: "final_logit_softcapping" } }
+    // In the 62-block layout llama.cpp scales by residual width per head.
+    let width = if post && meta.block_count == 62 && meta.head_count != 0 { meta.embedding_length / meta.head_count } else { head }
+    if width == 0 { fail .Feature { name: "attention.head_count" } }
+    forward.Variant {
+        post_attn_norm: post,
+        post_ffn_norm: post,
+        gelu: post,
+        embedding_scale: if post { meta.embedding_length.to_f32().sqrt() } else { 1.0 },
+        query_scale: if post { 1.0f32 / width.to_f32().sqrt() } else { 0.0 },
+        sliding_window: window.to_u64(),
+        window_period: (meta.sliding_window_period ?? (if post && window > 0 { 6 } else { 0 })).to_u64(),
+        window_rope_base: if window > 0 && (post || meta.rope_freq_base_swa is .Some(_)) { base } else { 0.0 },
+        logit_softcap: cap,
+    }
+}
+
+/// The forward pass settings of an open file. The vocabulary size is the embedding table's.
+pub fn config(file: weights.Model) -> forward.Config fails { Error } {
+    let (c, _) = settings(file)?
+    c
+}
+
+/// Both loaders use the same settings and walk the tensor table just once.
+pub fn settings(file: weights.Model) -> (forward.Config, forward.Variant) fails { Error } {
+    let meta = file.metadata() catch { e => fail .File { cause: e } }
+    let (attn_bias, qk_norm, variant) = features(file.tensors(), meta)?
+    let .Some(ff) = meta.feed_forward_length else { fail .Setting { key: "feed_forward_length" } }
+    let .Some(eps) = meta.layer_norm_rms_epsilon else { fail .Setting { key: "attention.layer_norm_rms_epsilon" } }
+    let c = forward.Config {
+        layers: meta.block_count.to_u64(),
+        heads: meta.head_count.to_u64(),
+        kv_heads: meta.head_count_kv.to_u64(),
+        embed: meta.embedding_length.to_u64(),
+        ff: ff.to_u64(),
+        vocab: (file.tensor("token_embd.weight") catch { e => fail .File { cause: e } }).dims[1],
+        rope_base: meta.rope_freq_base ?? 10000.0,
+        norm_eps: eps,
+        attn_bias,
+        qk_norm,
+        head_size: if meta.key_length is .Some(k) && k.to_u64() * meta.head_count.to_u64() != meta.embedding_length.to_u64() { k } else { 0 },
+        rope_split: rope_split(meta.architecture)?,
+    }
+    (c, variant)
+}
+
+/// Decodes every tensor of an open file into a model.
+pub fn model(file: weights.Model) -> forward.Model fails { Error } {
+    let (c, variant) = settings(file)?
+    forward.load_variant(Source { file }, c, variant) catch { e => fail .Tensors { cause: e } }
+}
+
+/// Opens the GGUF file at `path`. Close it with `file.close()`.
+pub fn open(path: str) -> weights.Model needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    weights.open(path) catch {
+        std.sys.IoError { path: at, kind } => fail std.sys.IoError { path: at, kind },
+        e => fail .File { cause: e },
+    }
+}
+
+priv struct MappedBlock {
+    attn_norm: Vec<f32>,
+    q: quant.Matrix,
+    k: quant.Matrix,
+    v: quant.Matrix,
+    o: quant.Matrix,
+    ffn_norm: Vec<f32>,
+    gate: quant.Matrix,
+    up: quant.Matrix,
+    down: quant.Matrix,
+    /// Empty unless `config.attn_bias`.
+    q_bias: Vec<f32>,
+    k_bias: Vec<f32>,
+    v_bias: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    post_attn_norm: Vec<f32>,
+    post_ffn_norm: Vec<f32>,
+}
+
+/// A model whose matrices stay as the file stores them, quantised or not, and are multiplied
+/// straight from the mapping. It borrows the open file: close the file after the model's last use.
+pub struct Mapped {
+    pub config: forward.Config,
+    pub variant: forward.Variant,
+    /// Threads a pass may use, capped at `forward.MAX_WORKERS`.
+    pub workers: u64,
+    priv embd: quant.Matrix,
+    priv layers: Vec<MappedBlock>,
+    priv out_norm: Vec<f32>,
+    /// `.None` ties the output head to `embd`.
+    priv output: Option<quant.Matrix>,
+    /// What each RoPE pair's angle is divided by; empty for none.
+    priv rope_factors: Vec<f32>,
+    /// What RoPE multiplies the turned values by (`rope.scaling.attn_factor`).
+    priv rope_scale: f32,
+}
+
+/// Rows `first..first + outputs` of the stored tensor `name`, which has `total` rows. Rows are
+/// whole quantisation blocks or the tensor is refused: `from_bytes` checks the row length.
+priv fn rows_of(file: weights.Model, name: str, inputs: u64, total: u64, first: u64, outputs: u64, kernel: quant.Kernel) -> quant.Matrix from { file } fails { Error } {
+    let t = file.tensor(name) catch { e => fail .File { cause: e } }
+    if t.n_dims != 2 || t.dims[0] != inputs || t.dims[1] != total || first + outputs > total { fail .Tensors { cause: .BadShape { name: name.clone() } } }
+    if t.byte_len % total != 0 { fail .Feature { name: name.clone() } }
+    let row = t.byte_len / total
+    let from = t.offset + first * row
+    quant.Matrix.from_bytes(file.bytes()[from..from + outputs * row], t.elem_type, inputs, outputs, kernel) catch { e => fail .Stored { name: name.clone(), cause: e } }
+}
+
+priv fn stored(file: weights.Model, name: str, inputs: u64, outputs: u64, kernel: quant.Kernel) -> quant.Matrix from { file } fails { Error } {
+    rows_of(file, name, inputs, outputs, 0, outputs, kernel)?
+}
+
+priv fn has(file: weights.Model, name: str) -> bool { !(file.tensors().all { t => t.name != name }) }
+
+priv fn vector(file: weights.Model, name: str, len: u64) -> Vec<f32> fails { Error } {
+    let v = file.values(name) catch { e => fail .File { cause: e } }
+    if v.len() != len { fail .Tensors { cause: .BadShape { name: name.clone() } } }
+    v
+}
+
+/// A model over an open file's own bytes: nothing but the norm weights is decoded.
+pub fn mapped(file: weights.Model) -> Mapped from { file } fails { Error } { mapped_with(file, .Fused)? }
+
+/// `mapped` with the matrix kernel chosen: `.Ggml` rounds as llama.cpp's CPU products do and
+/// adds attention in its order, for comparing logits against it.
+pub fn mapped_with(file: weights.Model, kernel: quant.Kernel) -> Mapped from { file } fails { Error } {
+    let meta = file.metadata() catch { e => fail .File { cause: e } }
+    mapped_at(file, kernel, meta.context_length.to_u64())?
+}
+
+/// `mapped_with` for a context of `context` tokens. A file with long and short RoPE factors
+/// (Phi-3) uses the long ones past its original context length, as llama.cpp does.
+pub fn mapped_at(file: weights.Model, kernel: quant.Kernel, context: u64) -> Mapped from { file } fails { Error } {
+    let meta = file.metadata() catch { e => fail .File { cause: e } }
+    let (c, variant) = settings(file)?
+    c.attn_ggml = kernel == .Ggml
+    let head = c.head_width() catch { cause => fail .Tensors { cause } }
+    let query = head * c.heads
+    let kv = head * c.kv_heads
+    let layers: Vec<MappedBlock> = []
+    for i in 0..c.layers {
+        let qkv = "blk.$i.attn_qkv.weight"
+        let fused = has(file, qkv)
+        // SwiGLU in one tensor: the first `ff` rows are the gate (the SiLU side), the rest are up.
+        let split_up = !has(file, "blk.$i.ffn_gate.weight")
+        layers.push(MappedBlock {
+            attn_norm: vector(file, "blk.$i.attn_norm.weight", c.embed)?,
+            q: if fused { rows_of(file, qkv, c.embed, query + 2 * kv, 0, query, kernel)? } else { stored(file, "blk.$i.attn_q.weight", c.embed, query, kernel)? },
+            k: if fused { rows_of(file, qkv, c.embed, query + 2 * kv, query, kv, kernel)? } else { stored(file, "blk.$i.attn_k.weight", c.embed, kv, kernel)? },
+            v: if fused { rows_of(file, qkv, c.embed, query + 2 * kv, query + kv, kv, kernel)? } else { stored(file, "blk.$i.attn_v.weight", c.embed, kv, kernel)? },
+            o: stored(file, "blk.$i.attn_output.weight", query, c.embed, kernel)?,
+            ffn_norm: vector(file, "blk.$i.ffn_norm.weight", c.embed)?,
+            gate: if split_up { rows_of(file, "blk.$i.ffn_up.weight", c.embed, 2 * c.ff, 0, c.ff, kernel)? } else { stored(file, "blk.$i.ffn_gate.weight", c.embed, c.ff, kernel)? },
+            up: if split_up { rows_of(file, "blk.$i.ffn_up.weight", c.embed, 2 * c.ff, c.ff, c.ff, kernel)? } else { stored(file, "blk.$i.ffn_up.weight", c.embed, c.ff, kernel)? },
+            down: stored(file, "blk.$i.ffn_down.weight", c.ff, c.embed, kernel)?,
+            post_attn_norm: if variant.post_attn_norm { vector(file, "blk.$i.post_attention_norm.weight", c.embed)? } else { [] },
+            post_ffn_norm: if variant.post_ffn_norm { vector(file, "blk.$i.post_ffw_norm.weight", c.embed)? } else { [] },
+            q_norm: if c.qk_norm { vector(file, "blk.$i.attn_q_norm.weight", head)? } else { [] },
+            k_norm: if c.qk_norm { vector(file, "blk.$i.attn_k_norm.weight", head)? } else { [] },
+            q_bias: if c.attn_bias { vector(file, "blk.$i.attn_q.bias", query)? } else { [] },
+            k_bias: if c.attn_bias { vector(file, "blk.$i.attn_k.bias", kv)? } else { [] },
+            v_bias: if c.attn_bias { vector(file, "blk.$i.attn_v.bias", kv)? } else { [] },
+        })
+    }
+    let tied = !has(file, "output.weight")
+    let long = context > (meta.rope_original_context_length ?? 0).to_u64()
+    let factors = if has(file, "rope_freqs.weight") { "rope_freqs.weight" } else if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }
+    Mapped {
+        config: c,
+        variant,
+        workers: forward.MAX_WORKERS,
+        embd: stored(file, "token_embd.weight", c.embed, c.vocab, kernel)?,
+        layers,
+        out_norm: vector(file, "output_norm.weight", c.embed)?,
+        output: if tied { .None } else { .Some(stored(file, "output.weight", c.embed, c.vocab, kernel)?) },
+        rope_factors: if has(file, factors) { vector(file, factors, head / 2)? } else { [] },
+        rope_scale: gguf.get_f32(file.bytes(), "${meta.architecture}.rope.scaling.attn_factor") ?? 1.0,
+    }
+}
+
+/// Shapes were checked when the model was built, so a refusal here is a bug: stop.
+priv fn times(w: quant.Matrix, x: [f32], first: u64, mut out: [f32]) {
+    let done: Option<()> = try w.rows(x, first, out.len(), mut out)
+    assert done is .Some(_)
+}
+
+impl forward.Rows for Mapped {
+    fn rows(m: Mapped, layer: u64, part: forward.Part, x: [f32], first: u64, mut out: [f32]) {
+        match part {
+            .Q => {
+                times(m.layers[layer].q, x, first, mut out)
+                forward.add_bias(m.layers[layer].q_bias, first, mut out)
+            },
+            .K => {
+                times(m.layers[layer].k, x, first, mut out)
+                forward.add_bias(m.layers[layer].k_bias, first, mut out)
+            },
+            .V => {
+                times(m.layers[layer].v, x, first, mut out)
+                forward.add_bias(m.layers[layer].v_bias, first, mut out)
+            },
+            .O => times(m.layers[layer].o, x, first, mut out),
+            .Gate => times(m.layers[layer].gate, x, first, mut out),
+            .Up => times(m.layers[layer].up, x, first, mut out),
+            .Down => times(m.layers[layer].down, x, first, mut out),
+            .Head => times(m.output ?? m.embd, x, first, mut out),
+        }
+    }
+}
+
+impl forward.Weighted for Mapped {
+    fn config(m: Mapped) -> forward.Config { m.config }
+    fn variant(m: Mapped) -> forward.Variant { m.variant }
+    fn workers(m: Mapped) -> u64 { m.workers }
+    fn embedding(m: Mapped, token: u64, mut out: [f32]) {
+        let done: Option<()> = try m.embd.row(token, mut out)
+        assert done is .Some(_)
+    }
+    fn norm(m: Mapped, layer: u64, which: forward.Norm, mut out: [f32]) {
+        let from = match which {
+            .Attn => m.layers[layer].attn_norm.view_of(),
+            .PostAttn => m.layers[layer].post_attn_norm.view_of(),
+            .PostFfn => m.layers[layer].post_ffn_norm.view_of(),
+            .Query => m.layers[layer].q_norm.view_of(),
+            .Key => m.layers[layer].k_norm.view_of(),
+            .Ffn => m.layers[layer].ffn_norm.view_of(),
+            .Out => m.out_norm.view_of(),
+        }
+        for i in 0..out.len() { out[i] = from[i] }
+    }
+    fn rope(m: Mapped, mut factors: [f32]) -> f32 {
+        for i in 0..factors.len() { factors[i] = if m.rope_factors.is_empty() { 1.0 } else { m.rope_factors[i] } }
+        m.rope_scale
+    }
+}
+
+pub struct Options {
+    pub sampling: forward.Sampling,
+    pub max_tokens: u64,
+    /// Sampling one of these ends the run; it is neither emitted nor returned.
+    pub stop: Vec<u32>,
+    pub seed: u64,
+}
+
+/// Feeds `prompt` in one pass, then samples up to `o.max_tokens` tokens, calling `emit` with each
+/// as it is chosen. A stop token ends the run without being emitted; `emit` returning `false`
+/// ends it after that token. Returns the tokens emitted. `cache` ends holding the prompt and every
+/// returned token but the last.
+pub fn generate<W: forward.Rows + forward.Weighted>(m: W, mut cache: forward.Cache, prompt: [u32], o: Options, emit: |u32| -> bool) -> Vec<u32>
+    needs { std.tasks.Tasks } fails { forward.BadToken } requires prompt.len() > 0 {
+    resume(m, mut cache, prompt, 0, o, emit)?
+}
+
+/// `generate` for a `cache` that already holds the first `fed` tokens of `prompt`, and nothing
+/// that `prompt` does not start with. The result is what `generate` gives from an empty cache.
+pub fn resume<W: forward.Rows + forward.Weighted>(m: W, mut cache: forward.Cache, prompt: [u32], fed: u64, o: Options, emit: |u32| -> bool) -> Vec<u32>
+    needs { std.tasks.Tasks } fails { forward.BadToken } requires fed < prompt.len() {
+    let bad: Option<u32> = .None
+    let out = drive(prompt, fed, o, |tokens: [u32]| -> Option<Vec<f32>> {
+        try { .Some(forward.eval(m, mut cache, tokens)?) } catch {
+            forward.BadToken { token } => {
+                bad = .Some(token)
+                .None
+            },
+        }
+    }, emit)
+    if bad is .Some(token) { fail forward.BadToken { token } }
+    out
+}
+
+/// The sampling loop over any evaluator that already holds the first `fed` tokens of `prompt`.
+/// `feed` takes the tokens that follow what it holds and returns the logits after the last of
+/// them, or `.None` to end the run there.
+pub fn drive(prompt: [u32], fed: u64, o: Options, feed: |[u32]| -> Option<Vec<f32>>, emit: |u32| -> bool) -> Vec<u32> requires fed < prompt.len() {
+    let history = prompt.to_vec()
+    let out: Vec<u32> = []
+    let rng = std.rand.seeded(o.seed)
+    let .Some(logits) = feed(prompt[fed..prompt.len()]) else { return out }
+    while out.len() < o.max_tokens {
+        let t = forward.sample(logits, history, o.sampling, mut rng)
+        if o.stop.contains(t) { break }
+        out.push(t)
+        history.push(t)
+        if !emit(t) || out.len() == o.max_tokens { break }
+        let .Some(next) = feed([t]) else { break }
+        logits = next
+    }
+    out
+}

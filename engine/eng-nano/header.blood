@@ -1,0 +1,95 @@
+namespace nano
+
+/// One possible split. These are packed weight bytes, excluding GGUF headers,
+/// padding, runtime allocations, KV, temporary buffers and allocator overhead.
+@derive(Copy, Eq, Show)
+pub enum Tier { Resident, HostBank }
+
+pub struct Placement {
+    pub tier: Tier,
+    pub tensor: arch.Location,
+    /// Nonzero for banks only. Each contiguous expert occupies this many bytes.
+    pub stride: u64,
+}
+
+pub struct Header {
+    pub draft_only: bool,
+    pub placements: Map<str, Placement>,
+    pub bound: u64,
+    pub unbound: u64,
+    pub resident_bytes: u64,
+    pub bank_bytes: u64,
+    pub banks: u64,
+    pub selected_bytes: u64,
+    pub embedding_bytes: u64,
+    pub head_bytes: u64,
+}
+
+// arch.describe has already required every branch's tensor names and exact
+// dimensions. Account for just those names, rejecting additional tensors.
+priv fn expected(a: arch.Arch, draft: bool) -> u64 {
+    let count: u64 = if draft { 2 } else { 4 }
+    for layer in a.layers {
+        if !layer.present { continue }
+        // Norm plus 11 mixer tensors. Target adds the HC triplet.
+        count += if layer.nextn { 12 + 4 } else { 12 + 3 }
+        count += match layer.ffn {
+            .None => 0,
+            .Dense { .. } => 6,
+            .Experts { .. } => if layer.nextn { 11 } else { 15 },
+        }
+    }
+    count
+}
+
+priv fn placement(a: arch.Arch, f: File, draft: bool, c: arch.Nano) -> Header fails { Error } {
+    let h = Header {
+        draft_only: draft, placements: Map.new(), bound: 0, unbound: 0,
+        resident_bytes: 0, bank_bytes: 0, banks: 0, selected_bytes: 0,
+        embedding_bytes: 0, head_bytes: 0,
+    }
+    if a.tied_head || a.names.len() != expected(a,draft) { fail .UnexpectedTensor }
+    for name in a.names.keys_view() {
+        let t = locate(a.names,name)?
+        let bank = name.ends_with(".ffn_up_exps.weight") || name.ends_with(".ffn_down_exps.weight")
+        let .Some(fmt) = gguf.block_layout(t.elem_type) else { fail .Tensor { name: name.clone() } }
+        let cols = t.dims[0]
+        if t.source != .First || t.offset > f.bytes.len() || t.byte_len > f.bytes.len()-t.offset ||
+            t.n_dims < 1 || t.n_dims > 3 || (t.n_dims == 3) != bank || cols == 0 || cols % fmt.elements != 0 ||
+            t.byte_len > f.bytes.len()-h.resident_bytes-h.bank_bytes { fail .Tensor { name: name.clone() } }
+        let size = (cols/fmt.elements).checked_mul(fmt.bytes) catch { _ => fail .Family }
+        for j in 1..t.n_dims.to_u64() { size = size.checked_mul(t.dims[j]) catch { _ => fail .Family } }
+        if size == 0 || size != t.byte_len { fail .Tensor { name: name.clone() } }
+        if t.elem_type == 39 {
+            // Standalone MXFP4 draft banks are descriptor-only at this stage.
+            if !draft || !bank || !f.header_only { fail .Tensor { name: name.clone() } }
+        } else {
+            let _ = view_matrix(f,t)?
+        }
+        let stride: u64 = 0
+        if bank {
+            if t.dims[2] != c.experts.to_u64() || c.experts == 0 { fail .Family }
+            stride = size/c.experts.to_u64()
+            h.banks += 1
+            h.bank_bytes += size
+            h.selected_bytes += stride*c.top_k.to_u64()
+        } else {
+            h.resident_bytes += size
+            if name == "token_embd.weight" { h.embedding_bytes = size }
+            if name == "output.weight" { h.head_bytes = size }
+        }
+        let tier: Tier = if bank { .HostBank } else { .Resident }
+        let _ = h.placements.insert(name.clone(),Placement { tier, tensor: t, stride })
+    }
+    h.bound = h.placements.len()
+    h.unbound = a.names.len()-h.bound
+    h
+}
+
+/// One packed expert in a rank-three GGUF bank. This also works for
+/// header-only MXFP4 draft bindings. The offset includes the GGUF header.
+pub fn Placement.expert_span(p: Placement, id: u64) -> Option<Span> {
+    if p.tier != .HostBank || p.stride == 0 || id >= p.tensor.dims[2] ||
+        id >= p.tensor.byte_len / p.stride || p.tensor.byte_len > std.u64.MAX-p.tensor.offset { return .None }
+    .Some(Span { offset: p.tensor.offset+id*p.stride, length: p.stride })
+}

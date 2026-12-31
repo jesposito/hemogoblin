@@ -1,0 +1,15 @@
+Package {
+    name: "eng_gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "forward" }, Dep { name: "gguf", source: .Blood }]
+    test_caps: [.Scheduler, .Fs, .Env, .Stdio, .Process]
+    test_deps: [Dep { name: "quant", caps: [.Fs] }, Dep { name: "weights", caps: [.Fs] }]
+    ffi: Ffi {
+        symbols: [
+            "dlopen", "dlsym", "dlclose", "malloc", "memcpy", "memmem", "madvise", "free", "@indirect",
+            "test_init", "test_count", "test_bad_init", "test_bad_count", "test_release",
+        ]
+        linux: Link { libs: ["dl"] }
+    }
+}

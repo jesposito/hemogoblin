@@ -1,0 +1,52 @@
+/// Turns byte spans of a file into block-aligned reads that each fit one slot.
+namespace load
+
+/// O_DIRECT needs file offsets, lengths and buffer addresses aligned to this.
+pub const BLOCK: u64 = 4096
+
+/// `len` bytes at `file_offset` in the file belong at `dst_offset` in the destination.
+@derive(Copy, Eq, Show)
+pub struct Span { pub file_offset: u64, pub len: u64, pub dst_offset: u64 }
+
+/// `len` bytes at `src_offset` inside a slot belong at `dst_offset` in the destination.
+@derive(Copy, Eq, Show)
+pub struct Piece { pub src_offset: u64, pub dst_offset: u64, pub len: u64 }
+
+/// One aligned read of at most one slot, and the pieces of it that are wanted.
+pub struct Read { pub file_offset: u64, pub len: u64, pub pieces: Vec<Piece> }
+
+pub struct PlanError { pub message: str }
+
+priv fn align_down(x: u64) -> u64 { x / BLOCK * BLOCK }
+
+/// Cover `spans` in the order given. Neighbouring spans share a read when the next one starts
+/// inside or right after the blocks already covered; a span longer than a slot is split.
+pub fn plan(spans: [Span], slot_bytes: u64) -> Vec<Read> fails { PlanError } {
+    if slot_bytes == 0 || slot_bytes % BLOCK != 0 {
+        fail PlanError { message: "slot_bytes must be a positive multiple of 4096" }
+    }
+    let reads: Vec<Read> = []
+    for s in spans {
+        let room = std.u64.MAX - BLOCK
+        if s.file_offset > room || s.len > room - s.file_offset || s.len > std.u64.MAX - s.dst_offset {
+            fail PlanError { message: "span end overflows" }
+        }
+        let done: u64 = 0
+        while done < s.len {
+            let at = s.file_offset + done
+            let n = reads.len()
+            let joins = n > 0 && at >= reads[n - 1].file_offset
+                && at <= reads[n - 1].file_offset + reads[n - 1].len
+                && at < reads[n - 1].file_offset + slot_bytes
+            if !joins { reads.push(Read { file_offset: align_down(at), len: 0, pieces: [] }) }
+            let i = reads.len() - 1
+            let start = reads[i].file_offset
+            let take = std.num.min(s.len - done, start + slot_bytes - at)
+            let end = align_down(at + take + BLOCK - 1) - start
+            if end > reads[i].len { reads[i].len = end }
+            reads[i].pieces.push(Piece { src_offset: at - start, dst_offset: s.dst_offset + done, len: take })
+            done = done + take
+        }
+    }
+    reads
+}

@@ -1,0 +1,34 @@
+namespace eng_gpu
+
+test "RoPE tables divide each pair angle by its own factor" {
+    let c = tiny_config()
+    let head = c.embed / c.heads
+    let f = Vec.filled(head/2, 2.0f32)
+    let plain = rotations(c, 4)
+    let scaled = rotations(c, 4, f)
+    for i in 0..head { assert scaled[2*head+i] == plain[head+i] }
+    assert (try validate_factors([0.0], c)) is .Err(_)
+    f[0] = -1.0
+    assert (try validate_factors(f, c)) is .Err(_)
+}
+
+test "gpu Llama frequency factors match twelve llama.cpp steps" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let file = weights.open("$root/engine/testdata/llama_freqs.gguf")?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let d = upload_gguf(file.bytes(), c, 256)?
+        defer { assert (try d.close()) is .Ok(_) }
+        let ref = std.sys.Fs.read("$root/engine/testdata/llama_freqs.f32")?
+        let ids: Vec<u32> = [1,7,19,4,8,13,3,27,13,25,1,29]
+        assert ref.len() == ids.len() * c.vocab * 4
+        for i in 0..ids.len() {
+            let row = d.eval([ids[i]])?
+            assert compare_row(ref, i, row) < 0.0001
+        }
+        d.reset()
+        assert compare_row(ref, 11, d.eval(ids)?) < 0.0001
+    }
+}

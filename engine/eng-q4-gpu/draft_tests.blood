@@ -1,0 +1,161 @@
+/// The draft block on the device against stock llama.cpp's MTP dumps under `models/ref-qwen4`
+/// (`mtp/`, and `exact/mtp/` for the quantised model), as `eng-q4-nextn`'s reference test does
+/// on the CPU. Runs only with `HEMO_GPU_TEST=1`.
+namespace q4_gpu
+
+priv fn drafts(mut s: eng_gpu.Session, m: q4.Model, l: nextn.Layer<quant.Matrix>, first: [u8], dumps: str, prompt: [u32], chain: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
+    let raw = std.sys.Fs.read("$dumps/mtp/ids.i32")?
+    let tokens: Vec<u32> = []
+    for t in 0..raw.len() / 4 { tokens.push(std.bytes.load_u32_le(raw, 4 * t)) }
+    let n = tokens.len()
+    let g = upload(mut s, m, first, n)?
+    let d = upload_draft(mut s, g, l)?
+    let wide = g.embed * g.streams
+    let c = attention.Config { norm_eps: 1.0e-6, ..m.softmax }
+    let st = DraftState.new(mut s, c, m.indexer, 64, 5)?
+    let incoming = floats_at("$dumps/mtp/hidden_in.f32")?
+    assert incoming.len() == n * wide
+
+    s.upload(d.hidden.offset(), incoming)?
+    g.draft(mut s, d, mut st, tokens)?
+    assert st.len()? == n
+    let hidden = s.download(d.hidden.offset(), n * wide)?
+    let logits = s.download(g.scores.offset(), n * g.vocab)?
+    gap("$dumps draft prefill hidden", hidden, floats_at("$dumps/mtp/prefill/hidden_out.f32")?)
+    let expected = floats_at("$dumps/mtp/prefill/logits.f32")?
+    gap("$dumps draft prefill logits", logits, expected)
+    let picked = g.picks(mut s, n)?
+    for t in 0..n { assert picked[t] == best(expected[t * g.vocab..(t + 1) * g.vocab]) }
+
+    st.reset()?
+    let rows: Vec<f32> = []
+    let scores: Vec<f32> = []
+    for t in 0..n {
+        s.upload(d.hidden.offset(), incoming[t * wide..(t + 1) * wide])?
+        g.draft(mut s, d, mut st, tokens[t..t + 1])?
+        for v in s.download(d.hidden.offset(), wide)? { rows.push(v) }
+        for v in s.download(g.scores.offset(), g.vocab)? { scores.push(v) }
+    }
+    gap("$dumps draft step hidden", rows, floats_at("$dumps/mtp/step/hidden_out.f32")?)
+    gap("$dumps draft step logits", scores, floats_at("$dumps/mtp/step/logits.f32")?)
+
+    // Catch up partway through an indexer group, finish, then truncate back and finish again.
+    let split: u64 = 11
+    st.reset()?
+    s.upload(d.hidden.offset(), incoming[0..split * wide])?
+    g.draft_catch_up(mut s, d, mut st, tokens[0..split])?
+    assert st.len()? == split
+    for round in 0u64..2u64 {
+        s.upload(d.hidden.offset(), incoming[split * wide..n * wide])?
+        g.draft(mut s, d, mut st, tokens[split..n])?
+        assert st.len()? == n
+        gap("$dumps draft tail hidden, round $round", s.download(d.hidden.offset(), (n - split) * wide)?, hidden[split * wide..n * wide])
+        gap("$dumps draft tail logits, round $round", s.download(g.scores.offset(), (n - split) * g.vocab)?, logits[split * g.vocab..n * g.vocab])
+        st.truncate(split)?
+        assert st.len()? == split
+    }
+
+    // The draft feeding itself: the ids stock llama.cpp gives from token 257 and a zero residual.
+    if chain.len() > 0 {
+        st.reset()?
+        s.upload(d.hidden.offset(), Vec.filled(wide, 0.0f32))?
+        let token: u32 = 257
+        for id in chain {
+            token = g.draft_greedy(mut s, d, mut st, token)?
+            assert token == id
+        }
+        std.sys.Stdio.eprintln("$dumps draft chain matched all ${chain.len()} ids")
+    }
+
+    // A target pass that keeps every row's answer.
+    let target = State.new(mut s, g, m, g.slots(), 64)?
+    let rows_of = floats_at("$dumps/plain/prefill/logits.f32")?
+    let all = g.greedy_all(mut s, m, mut target, prompt, 2)?
+    for t in 0..all.len() { assert all[t] == best(rows_of[t * g.vocab..(t + 1) * g.vocab]) }
+    std.sys.Stdio.eprintln("$dumps greedy_all matched ${all.len()} rows")
+
+    // Verify five tokens after four, keep some, carry on: every later answer must be the one
+    // the straight pass gave, as if the dropped tokens had never been fed.
+    target.reserve_verify(mut s, 5)?
+    for kept in [0u64, 2u64, 5u64] {
+        target.reset()?
+        let _ = g.greedy_all(mut s, m, mut target, prompt[0..4], 2)?
+        let seen = g.verify_greedy(mut s, m, mut target, prompt[4..9], 2)?
+        assert seen == all[4..9]
+        target.keep(mut s, kept)?
+        let rest = g.greedy_all(mut s, m, mut target, prompt[4 + kept..prompt.len()], 2)?
+        assert rest == all[4 + kept..all.len()]
+    }
+    std.sys.Stdio.eprintln("$dumps verify_greedy then keep 0, 2 and 5 of 5 matched the straight pass")
+}
+
+priv fn draft_on(from: str, dumps: str, chain: [u32]) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error, quant.Error } {
+    let file = weights.open("$from/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = q4.bind(arch.describe(file.metadata()?, file.tensors())?, q4.Files { first: file.bytes() })?
+    let p = "blk.${m.layers}"
+    let hnorm = file.values("$p.nextn.hnorm.weight")?
+    let enorm = file.values("$p.nextn.enorm.weight")?
+    let a = file.values("$p.hc_attn_norm.weight")?
+    let f = file.values("$p.hc_ffn_norm.weight")?
+    let head = file.values("$p.nextn.hc_head_norm.weight")?
+    let q_norm = file.values("$p.attn_q_norm.weight")?
+    let k_norm = file.values("$p.attn_k_norm.weight")?
+    let iq_norm = file.values("$p.indexer.q_norm.weight")?
+    let ik_norm = file.values("$p.indexer.k_norm.weight")?
+    let shared_router = file.values("$p.ffn_gate_inp_shexp.weight")?
+    let gate = quant.experts(file, "$p.ffn_gate_exps.weight")?
+    let up = quant.experts(file, "$p.ffn_up_exps.weight")?
+    let down = quant.experts(file, "$p.ffn_down_exps.weight")?
+    // ponytail: the names are spelled out here as in eng-q4-nextn's test; q4.bind leaves the draft block unbound.
+    let l = nextn.Layer {
+        hnorm, enorm, eh_proj: quant.matrix(file, "$p.nextn.eh_proj.weight")?,
+        attn_mix: q4moe.Mixer { norm: a, down: quant.matrix(file, "$p.hc_attn_down_inject.weight")?, up: quant.matrix(file, "$p.hc_attn_up.weight")? },
+        attn: attention.Weights {
+            q: quant.matrix(file, "$p.attn_q.weight")?, k: quant.matrix(file, "$p.attn_k.weight")?, v: quant.matrix(file, "$p.attn_v.weight")?,
+            output: quant.matrix(file, "$p.attn_output.weight")?, q_norm, k_norm,
+            indexer: .Some(attention.IndexerWeights {
+                q: quant.matrix(file, "$p.indexer.q_proj.weight")?, k: quant.matrix(file, "$p.indexer.k_proj.weight")?,
+                q_norm: iq_norm, k_norm: ik_norm, config: m.indexer,
+            }),
+        },
+        ffn_mix: q4moe.Mixer { norm: f, down: quant.matrix(file, "$p.hc_ffn_down_inject.weight")?, up: quant.matrix(file, "$p.hc_ffn_up.weight")? },
+        experts: q4moe.Moe {
+            router: quant.matrix(file, "$p.ffn_gate_inp.weight")?, gate: gate.folded(), up: up.folded(), down: down.folded(), shared_router,
+            shared_gate: quant.matrix(file, "$p.ffn_gate_shexp.weight")?, shared_up: quant.matrix(file, "$p.ffn_up_shexp.weight")?,
+            shared_down: quant.matrix(file, "$p.ffn_down_shexp.weight")?,
+        },
+        used: m.used,
+        head: q4moe.Mixer { norm: head, down: quant.matrix(file, "$p.nextn.hc_head_down.weight")?, up: quant.matrix(file, "$p.nextn.hc_head_up.weight")? },
+        output: quant.matrix(file, "output.weight")?,
+    }
+    let prompt = ids("$from/tokens.txt")?
+    let s = eng_gpu.new_session(64 * 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try {
+        drafts(mut s, m, l, file.bytes(), dumps, prompt, chain) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a dump file is missing" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU q4 draft on $from failed: ${e.message}") }
+    result?
+}
+
+priv fn draft_all() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error, quant.Error } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+        std.test.skip("GPU q4 draft skipped (HEMO_GPU_TEST is not 1)")
+        return
+    }
+    let given = std.sys.Env.var("QWEN4_REF")
+    let r = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+    draft_on(r, r, [106, 134, 181, 183, 180, 126, 187, 95, 108, 112, 126, 162, 111, 152, 176, 119])?
+    draft_on("$r/quant", "$r/exact", [])?
+}
+
+test "GPU Qwen4Exp draft block: hidden rows, logits, catch-up, truncation and a greedy chain equal llama.cpp's" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { draft_all()? }
+}

@@ -1,0 +1,218 @@
+namespace q4_attn_gpu
+
+priv fn tap(dir: str, name: str, slot: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$dir/$name-$slot.f32")?
+    assert bytes.len() % 4 == 0
+    let values: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { values.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i))) }
+    values
+}
+
+priv fn compare(actual: [f32], expected: [f32]) -> f32 {
+    assert actual.len() == expected.len()
+    let peak: f32 = 0.0
+    for i in 0..actual.len() {
+        let delta = (actual[i] - expected[i]).abs()
+        assert delta <= 1.0e-4
+        peak = std.f32.max(peak, delta)
+    }
+    peak
+}
+
+priv fn resident(mut s: eng_gpu.Session, model: weights.Model, name: str) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error, weights.Error } {
+    let t = model.tensor(name)?
+    let rows: u64 = 1
+    for i in 1..t.n_dims.to_u64() { rows *= t.dims[i] }
+    eng_gpu.matrix(mut s, model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type.to_u64(), rows, t.dims[0])?
+}
+
+priv fn dense(w: [f32]) -> forward.Dense from { w } {
+    forward.Dense { w, inputs: 64 }
+}
+
+priv struct Rig {
+    cache: Cache,
+    cpu: attention.Cache,
+    x: eng_gpu.DevicePtr<f32>,
+    y: eng_gpu.DevicePtr<f32>,
+}
+
+priv fn verify_slot(mut s: eng_gpu.Session, mut rig: Rig, model: weights.Model, w: Weights, dir: str, slot: u64)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver }
+    fails { eng_gpu.Error, attention.Error, weights.Error, std.sys.IoError } {
+    let tensors: Vec<Vec<f32>> = []
+    for name in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+        "indexer.q_proj.weight", "indexer.k_proj.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"] {
+        tensors.push(model.values("blk.3.$name")?)
+    }
+    let cpu_w = attention.Weights {
+        q: dense(tensors[0]), k: dense(tensors[1]), v: dense(tensors[2]), output: dense(tensors[3]),
+        q_norm: tensors[4], k_norm: tensors[5],
+        indexer: .Some(attention.IndexerWeights {
+            q: dense(tensors[6]), k: dense(tensors[7]), q_norm: tensors[8], k_norm: tensors[9],
+            config: attention.Indexer { heads: 4, head_size: 16, top_k: 8 },
+        }),
+    }
+    let prefill = "$dir/prefill"
+    let x = tap(prefill, "attn_mix", slot)?
+    let expected: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    rig.cpu.eval(slot, 0, cpu_w, x, mut expected, 4)?
+    s.upload(rig.x.offset(), x)?
+    rig.cache.eval(mut s, slot, 0, w, rig.x, rig.y, 16)?
+    let batch = s.download(rig.y.offset(), x.len())?
+    let cpu_error = compare(batch, expected)
+    let oracle_error = compare(batch, tap(prefill, "attn_output", slot)?)
+    let step_error: f32 = 0.0
+    let one: Vec<f32> = Vec.filled(64, 0.0f32)
+    for t in 0..16 {
+        let path = "$dir/step/$t"
+        let input = tap(path, "attn_mix", slot)?
+        rig.cpu.eval(slot, 1, cpu_w, input, mut one, 4)?
+        s.upload(rig.x.offset(), input)?
+        rig.cache.eval(mut s, slot, 1, w, rig.x, rig.y, 1)?
+        let actual = s.download(rig.y.offset(), 64)?
+        step_error = std.f32.max(step_error, compare(actual, one))
+        oracle_error = std.f32.max(oracle_error, compare(actual, tap(path, "attn_output", slot)?))
+    }
+    rig.cache.reset(slot, 0)?
+    s.upload(rig.x.offset(), x)?
+    for t in 0..16 {
+        rig.cache.eval(mut s, slot, 0, w, rig.x.slice(t * 64, 64)?, rig.y.slice(t * 64, 64)?, 1)?
+    }
+    assert s.download(rig.y.offset(), x.len())? == batch
+    std.sys.Stdio.eprintln("$dir slot $slot GPU-CPU prefill $cpu_error step $step_error llama.cpp $oracle_error; reset replay exact")
+}
+
+priv fn oracle(mut s: eng_gpu.Session, root: str)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver }
+    fails { eng_gpu.Error, attention.Error, weights.Error, std.sys.IoError } {
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let c = attention.Config {
+        embed: 64, heads: 4, kv_heads: 2, head_size: 16, rope_dim: 8, rope_base: 10000000.0, norm_eps: 1.0e-6,
+    }
+    let ic = attention.Indexer { heads: 4, head_size: 16, top_k: 8 }
+    let rig = Rig {
+        cache: Cache.new(mut s, c, .Some(ic), 16, 8, 2)?,
+        cpu: attention.Cache.new(c, 8, 2)?,
+        x: s.alloc_f32(1024)?, y: s.alloc_f32(1024)?,
+    }
+    let w = Weights {
+        q: resident(mut s, model, "blk.3.attn_q.weight")?,
+        k: resident(mut s, model, "blk.3.attn_k.weight")?,
+        v: resident(mut s, model, "blk.3.attn_v.weight")?,
+        output: resident(mut s, model, "blk.3.attn_output.weight")?,
+        q_norm: floats(mut s, model.values("blk.3.attn_q_norm.weight")?)?,
+        k_norm: floats(mut s, model.values("blk.3.attn_k_norm.weight")?)?,
+        indexer: .Some(IndexerWeights {
+            q: resident(mut s, model, "blk.3.indexer.q_proj.weight")?,
+            k: resident(mut s, model, "blk.3.indexer.k_proj.weight")?,
+            q_norm: floats(mut s, model.values("blk.3.indexer.q_norm.weight")?)?,
+            k_norm: floats(mut s, model.values("blk.3.indexer.k_norm.weight")?)?,
+            config: ic,
+        }),
+    }
+    verify_slot(mut s, mut rig, model, w, "$root/plain", 3)?
+    verify_slot(mut s, mut rig, model, w, "$root/loop2", 5)?
+    verify_slot(mut s, mut rig, model, w, "$root/loop3", 7)?
+}
+
+priv fn check_free_memory() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["--query-gpu=memory.free", "--format=csv,noheader,nounits"]
+    let response = std.sys.Process.run(cmd)?
+    let free = std.num.parse_u64(response.stdout.trim())?
+    assert free >= 3500
+}
+
+test "resident indexed attention matches CPU and llama.cpp on plain and repeated slots" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("GPU comparison skipped (HEMO_GPU_TEST is not 1)")
+            return
+        }
+        let root = std.sys.Env.var("QWEN4_REF") ?? "../models/ref-qwen4"
+        check_free_memory()?
+        let s = eng_gpu.new_session(8 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        halo_checks(mut s)?
+        oracle(mut s, root)?
+        selector_boundary(mut s)?
+        std.sys.Stdio.eprintln("Arena used ${s.used()} of ${s.capacity()} bytes")
+    }
+}
+
+
+priv fn packed_f32(values: [f32]) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    for x in values { bytes.push_u32_le(x.to_bits()) }
+    bytes
+}
+
+priv fn selector_boundary(mut s: eng_gpu.Session)
+    needs { std.tasks.Tasks, std.sys.Stdio, std.Unsafe, eng_gpu.Driver }
+    fails { eng_gpu.Error, attention.Error } {
+    let c = attention.Config { embed: 1, heads: 1, kv_heads: 1, head_size: 2, rope_dim: 2, rope_base: 10000.0, norm_eps: 1.0e-6 }
+    let ic = attention.Indexer { heads: 1, head_size: 2, top_k: 2048 }
+    let cache = Cache.new(mut s, c, .Some(ic), 2052, 1, 1)?
+    let x_device = s.alloc_f32(2052)?
+    let y_device = s.alloc_f32(2052)?
+    let w = Weights {
+        q: eng_gpu.matrix(mut s, packed_f32([0.0, 0.0, 0.0, 0.0]), 0, 4, 1)?,
+        k: eng_gpu.matrix(mut s, packed_f32([0.0, 0.0]), 0, 2, 1)?,
+        v: eng_gpu.matrix(mut s, packed_f32([1.0, 0.0]), 0, 2, 1)?,
+        output: eng_gpu.matrix(mut s, packed_f32([1.0, 0.0]), 0, 1, 2)?,
+        q_norm: floats(mut s, [1.0, 1.0])?, k_norm: floats(mut s, [1.0, 1.0])?,
+        indexer: .Some(IndexerWeights {
+            q: eng_gpu.matrix(mut s, packed_f32([0.0, 0.0]), 0, 2, 1)?,
+            k: eng_gpu.matrix(mut s, packed_f32([0.0, 0.0]), 0, 2, 1)?,
+            q_norm: floats(mut s, [1.0, 1.0])?, k_norm: floats(mut s, [1.0, 1.0])?, config: ic,
+        }),
+    }
+    let cpu_w = attention.Weights {
+        q: forward.Dense { w: [0.0, 0.0, 0.0, 0.0], inputs: 1 },
+        k: forward.Dense { w: [0.0, 0.0], inputs: 1 }, v: forward.Dense { w: [1.0, 0.0], inputs: 1 },
+        output: forward.Dense { w: [1.0, 0.0], inputs: 2 }, q_norm: [1.0, 1.0], k_norm: [1.0, 1.0],
+        indexer: .Some(attention.IndexerWeights {
+            q: forward.Dense { w: [0.0, 0.0], inputs: 1 }, k: forward.Dense { w: [0.0, 0.0], inputs: 1 },
+            q_norm: [1.0, 1.0], k_norm: [1.0, 1.0], config: ic,
+        }),
+    }
+    let dense_w = cpu_w
+    dense_w.indexer = .None
+    let input: Vec<f32> = Vec.filled(2052, 0.0f32)
+    for i in 2048..2052 { input[i] = 4.0 }
+    let sparse_expected: Vec<f32> = Vec.filled(2052, 0.0f32)
+    let dense_expected: Vec<f32> = Vec.filled(2052, 0.0f32)
+    let sparse_cpu = attention.Cache.new(c, 1, 1)?
+    let dense_cpu = attention.Cache.new(c, 1, 1)?
+    sparse_cpu.eval(0, 0, cpu_w, input, mut sparse_expected, 4)?
+    dense_cpu.eval(0, 0, dense_w, input, mut dense_expected, 4)?
+    s.upload(x_device.offset(), input)?
+    cache.eval(mut s, 0, 0, w, x_device, y_device, 2052)?
+    let actual = s.download(y_device.offset(), 2052)?
+    let _ = compare(actual, sparse_expected)
+    for i in 2046..2051 {
+        assert actual[i] == sparse_expected[i]
+        let _ = compare(actual[i..i + 1], dense_expected[i..i + 1])
+    }
+    // The same in batches of eight, after a three-token prefix that leaves a pool unfinished:
+    // one call then crosses from the batched path into the per-token one.
+    let batched = Cache.new(mut s, c, .Some(ic), 2052, 1, 1, 8)?
+    let y_batched = s.alloc_f32(2052)?
+    batched.eval(mut s, 0, 0, w, x_device, y_batched, 3)?
+    batched.eval(mut s, 0, 0, w, x_device.slice(3, 2049)?, y_batched.slice(3, 2049)?, 2049)?
+    assert s.download(y_batched.offset(), 2052)? == actual
+    // A cache and weights that disagree about the indexer are refused before anything is appended.
+    let plain_cache = Cache.new(mut s, c, .None, 4, 1, 1)?
+    assert (try plain_cache.eval(mut s, 0, 0, w, x_device, y_batched, 1)) is .Err(_)
+    assert (try Cache.new(mut s, attention.Config { rope_dim: 2, ..c }, .Some(attention.Indexer { heads: 1, head_size: 1, top_k: 4 }), 4, 1, 1)) is .Err(_)
+    let _ = compare([actual[2051]], [0.0])
+    let _ = compare([dense_expected[2051]], [8.0 / 2052.0])
+    cache.reset(0, 0)?
+    s.upload(x_device.offset(), [1.0])?
+    cache.eval(mut s, 0, 0, w, x_device, y_device, 1)?
+    let _ = compare(s.download(y_device.offset(), 1)?, [0.5])
+    std.sys.Stdio.eprintln("GPU selector 2047..2051 all-visible; 2052 drops pool 513; reset exact")
+}

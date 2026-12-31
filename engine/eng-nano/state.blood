@@ -1,0 +1,141 @@
+namespace nano
+
+/// One sequence, including the recurrent history and the sparse KV caches.
+/// A clone is an independent continuation at the same position.
+pub struct State {
+    priv pos: u64,
+    priv layout: Layout,
+    priv memories: Vec<Memory>,
+    priv cache: nanoattn.Cache,
+    priv scratch: Scratch,
+    priv moe: nanomoe.Scratch,
+    priv streams: Vec<f32>,
+    priv mixed: Vec<f32>,
+    priv input: Vec<f32>,
+    priv shortcut: Vec<f32>,
+    priv out: Vec<f32>,
+    priv dense: Vec<f32>,
+    /// Set `routes.on = true` to record every expert block's routed ids.
+    pub routes: routing.Recorder,
+}
+
+pub fn State.new(m: Model) -> State fails { Error } {
+    if m.header_only { fail .HeaderOnly }
+    let l = m.layout
+    let memories: Vec<Memory> = []
+    for _ in 0..l.gdp_slots { memories.push(memory(l.shape)) }
+    let cfg = nanoattn.Config {
+        embed: l.d, heads: l.heads, head_size: l.head_size,
+        index_heads: l.index_heads, index_size: l.index_size, top_k: l.top_k, ln_eps: l.ln_eps,
+    }
+    let cache = nanoattn.Cache.new(cfg,std.num.max(l.sparse_slots,1),1) catch { cause => fail .Attention { cause } }
+    State {
+        pos: 0, layout: l.clone(), memories: move memories, cache: move cache,
+        scratch: scratch(l.shape), moe: nanomoe.Scratch.new(),
+        streams: Vec.filled(3*l.d,0.0f32), mixed: Vec.filled(l.d,0.0f32), input: Vec.filled(l.d,0.0f32),
+        shortcut: Vec.filled(l.d,0.0f32), out: Vec.filled(l.d,0.0f32), dense: Vec.filled(l.dense,0.0f32),
+        routes: routing.Recorder.off(),
+    }
+}
+
+pub fn State.len(st: State) -> u64 { st.pos }
+
+pub fn State.reset(mut st: State) fails { Error } {
+    st.cache.reset_sequence(0) catch { cause => fail .Attention { cause } }
+    for i in 0..st.memories.len() {
+        for j in 0..st.memories[i].history.len() { st.memories[i].history[j] = 0.0 }
+        for j in 0..st.memories[i].state.len() { st.memories[i].state[j] = 0.0 }
+    }
+    st.pos = 0
+}
+
+priv fn start(m: Model, token: u32, mut streams: [f32]) fails { Error } {
+    let d = m.embed
+    m.embedding.row(token.to_u64(),mut streams[0..d]) catch { _ => fail .Token { token } }
+    for i in 0..d {
+        streams[d+i] = streams[i]
+        streams[2*d+i] = streams[i]
+    }
+}
+
+priv fn mix(m: Model, b: Block, mut st: State, workers: u64) needs { std.tasks.Tasks } fails { Error } {
+    // Capture the shortcut before the attention write changes the streams.
+    if b.ffn is .Experts { w, .. } {
+        read_streams(st.streams,w.read,mut st.mixed)
+        rms(st.mixed,w.norm,m.route.eps,mut st.shortcut)
+    }
+    read_streams(st.streams,b.attn.read,mut st.mixed)
+    rms(st.mixed,b.attn.norm,m.route.eps,mut st.input)
+    match b.mixer {
+        .Gdp { slot, w } => recurrent(w,m.layout.shape,m.route.eps,mut st.memories[slot],mut st.scratch,st.input,mut st.out,workers),
+        .Sparse { slot, w } => st.cache.eval(slot,0,sparse_weights(w),st.input,mut st.out,workers) catch { cause => fail .Attention { cause } },
+    }
+    write_streams(mut st.streams,b.attn,st.out)
+}
+
+priv fn feed(m: Model, branch: Ffn, mut st: State, workers: u64, block: u64) needs { std.tasks.Tasks } {
+    match branch {
+        .None => (),
+        .Dense { conn, w } => {
+            read_streams(st.streams,conn.read,mut st.mixed)
+            rms(st.mixed,conn.norm,m.route.eps,mut st.input)
+            dense(w,st.input,mut st.dense[0..w.up.outputs()],mut st.out,workers)
+            write_streams(mut st.streams,conn,st.out)
+        },
+        .Experts { conn, w } => {
+            read_streams(st.streams,conn.read,mut st.mixed)
+            rms(st.mixed,conn.norm,m.route.eps,mut st.input)
+            nanomoe.moe(expert_weights(w),m.route,st.shortcut,st.input,mut st.moe,mut st.out,workers)
+            st.routes.note(block,st.moe.order)
+            write_streams(mut st.streams,conn,st.out)
+        },
+    }
+}
+
+priv fn head(m: Model, mut st: State, mut logits: [f32], workers: u64) needs { std.tasks.Tasks } {
+    read_streams(st.streams,m.head,mut st.mixed)
+    rms(st.mixed,m.norm,m.route.eps,mut st.input)
+    forward.apply(m.output,st.input,0,mut logits,workers)
+}
+
+priv fn run(m: Model, mut st: State, tokens: [u32], all: bool, workers: u64) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    if m.header_only { fail .HeaderOnly }
+    if st.layout != m.layout { fail .StateMismatch }
+    if tokens.len() == 0 { fail .Empty }
+    if st.pos > m.context || tokens.len() > m.context-st.pos { fail .Context }
+    for token in tokens { if token.to_u64() >= m.vocab { fail .Token { token } } }
+    let rows = if all { tokens.len() } else { 1 }
+    let logits = Vec.filled(rows*m.vocab,0.0f32)
+    for i in 0..tokens.len() {
+        start(m,tokens[i],mut st.streams)?
+        for j in 0..m.layers {
+            mix(m,m.blocks[j],mut st,workers)?
+            feed(m,m.blocks[j].ffn,mut st,workers,j)
+        }
+        st.pos += 1
+        if all || i+1 == tokens.len() {
+            let offset = if all { i*m.vocab } else { 0 }
+            head(m,mut st,mut logits[offset..offset+m.vocab],workers)
+        }
+    }
+    logits
+}
+
+/// Append a nonempty sequence and compute logits for only its final token.
+pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    run(m,mut st,tokens,false,workers)?
+}
+
+/// Append tokens and return a row of vocabulary logits for each one.
+pub fn Model.prefill(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    run(m,mut st,tokens,true,workers)?
+}
+
+/// Append a single token and return its logits.
+pub fn Model.step(m: Model, mut st: State, token: u32, workers: u64 = 1) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    run(m,mut st,[token],false,workers)?
+}

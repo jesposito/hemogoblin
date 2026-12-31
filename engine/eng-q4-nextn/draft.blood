@@ -1,0 +1,138 @@
+/// Plain Qwen4Exp NextN. Drafts have their own indexed attention cache.
+namespace nextn
+
+priv const STREAMS: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Error { LoopEnabled, BadShape, BadConfig }
+
+/// Bind the draft block only. The head mixer belongs to nextn.hc_head,
+/// while output is the target's ordinary output.weight.
+pub struct Layer<M> {
+    pub hnorm: [f32],
+    pub enorm: [f32],
+    pub eh_proj: M,
+    pub attn_mix: q4moe.Mixer<M>,
+    pub attn: attention.Weights<M>,
+    pub ffn_mix: q4moe.Mixer<M>,
+    pub experts: q4moe.Moe<M>,
+    pub used: u64,
+    pub head: q4moe.Mixer<M>,
+    pub output: M,
+}
+
+/// One per draft sequence. The caller owns the flat residual so it can
+/// seed a new draft from a target row or feed back the preceding draft.
+pub struct State {
+    priv d: u64,
+    priv cache: attention.Cache,
+    priv scratch: q4moe.Scratch,
+}
+
+pub fn State.new(config: attention.Config, passes: u64) -> State fails { Error, attention.Error } {
+    if passes > 1 { fail .LoopEnabled }
+    if passes == 0 || config.norm_eps != q4moe.EPS || config.embed > std.u64.MAX / STREAMS { fail Error.BadConfig }
+    State { d: config.embed, cache: attention.Cache.new(config, 1, 1)?, scratch: q4moe.Scratch.new() }
+}
+
+pub fn State.reset(mut s: State) fails { attention.Error } { s.cache.reset(0, 0)? }
+
+pub fn State.len(s: State) -> u64 fails { attention.Error } { s.cache.len(0, 0)? }
+/// Remove speculative KV cells and indexer entries after the confirmed prefix.
+pub fn State.truncate(mut s: State, len: u64) fails { attention.Error } { s.cache.truncate(0, 0, len)? }
+
+priv fn mixer_valid<M: forward.Mat>(m: q4moe.Mixer<M>, width: u64, inject: u64) -> bool {
+    m.norm.len() == width && m.down.inputs() == width && m.up.inputs() > 0 &&
+        m.down.outputs() == m.up.inputs() + inject && m.up.outputs() == width
+}
+
+priv fn validate<M: forward.Mat>(layer: Layer<M>, d: u64) fails { Error } {
+    let width = STREAMS * d
+    if layer.hnorm.len() != width || layer.enorm.len() != d || layer.eh_proj.inputs() != 2 * d ||
+        layer.eh_proj.outputs() != d || layer.output.inputs() != d || layer.output.outputs() == 0 ||
+        !mixer_valid(layer.attn_mix, width, STREAMS) || !mixer_valid(layer.ffn_mix, width, STREAMS) ||
+        !mixer_valid(layer.head, width, 0) || layer.attn.indexer.is_none() { fail .BadShape }
+    let m = layer.experts
+    if m.router.inputs() != d || layer.used == 0 || layer.used > m.router.outputs() ||
+        m.gate.inputs() != d || m.up.inputs() != d || m.down.inputs() == 0 ||
+        m.gate.outputs() != m.up.outputs() || m.gate.outputs() % m.router.outputs() != 0 ||
+        m.gate.outputs() / m.router.outputs() != m.down.inputs() ||
+        m.down.outputs() % d != 0 || m.down.outputs() / d != m.router.outputs() ||
+        m.shared_router.len() != d || m.shared_up.inputs() != d || m.shared_gate.inputs() != d ||
+        m.shared_down.inputs() == 0 || m.shared_gate.outputs() != m.shared_down.inputs() ||
+        m.shared_up.outputs() != m.shared_down.inputs() || m.shared_down.outputs() != d { fail .BadShape }
+}
+
+// The hidden norm reduces over all four streams together. The projection
+// sees the same embedding first, then one normalized hidden stream.
+priv fn project<M: forward.Mat>(layer: Layer<M>, embeddings: [f32], hidden: [f32], mut out: [f32], workers: u64)
+    needs { std.tasks.Tasks } {
+    let d = layer.enorm.len()
+    let width = layer.hnorm.len()
+    let h = Vec.filled(width, 0.0f32)
+    let pair = Vec.filled(2 * d, 0.0f32)
+    for t in 0..embeddings.len() / d {
+        forward.rms_norm(hidden[t * width..(t + 1) * width], layer.hnorm, q4moe.EPS, mut h)
+        forward.rms_norm(embeddings[t * d..(t + 1) * d], layer.enorm, q4moe.EPS, mut pair.slice_mut(0, d))
+        for stream in 0..STREAMS {
+            for j in 0..d { pair[d + j] = h[stream * d + j] }
+            let start = t * width + stream * d
+            forward.apply(layer.eh_proj, pair, 0, mut out[start..start + d], workers)
+        }
+    }
+}
+
+/// Each unscaled D-wide token embedding pairs with a supplied previous
+/// 4D-wide hidden row. Replace each hidden row with its draft residual and
+/// write one vocabulary logit row per token. For autoregressive drafting
+/// pass a single row, then reuse that residual for the next call.
+pub fn State.eval<M: forward.Mat>(mut s: State, layer: Layer<M>, embeddings: [f32], mut hidden: [f32],
+    mut logits: [f32], workers: u64 = 1) needs { std.tasks.Tasks } fails { Error, attention.Error } {
+    validate(layer, s.d)?
+    let vocab = layer.output.outputs()
+    let n = embeddings.len() / s.d
+    if logits.len() % vocab != 0 || logits.len() / vocab != n { fail Error.BadShape }
+    let threads = std.num.clamp(workers, 1, 4)
+    let b = prefix(mut s, layer, embeddings, hidden, threads)?
+    if n == 0 { return }
+    q4moe.inject_all(mut b.x, b.branch, b.inject, n)
+    q4moe.mix_all(layer.ffn_mix, b.x, mut s.scratch, mut b.mixed, mut b.inject, threads)
+    q4moe.moe_all(layer.experts, layer.used, b.mixed, mut s.scratch, mut b.branch, threads)
+    q4moe.inject_all(mut b.x, b.branch, b.inject, n)
+    q4moe.head_all(layer.head, layer.output, b.x, mut s.scratch, mut logits, threads)
+    for i in 0..hidden.len() { hidden[i] = b.x[i] }
+}
+
+/// Append known positions to the draft cache. Pair each embedding with
+/// the preceding target hidden row. Skip the FFN and vocabulary head.
+pub fn State.catch_up<M: forward.Mat>(mut s: State, layer: Layer<M>, embeddings: [f32], hidden: [f32],
+    workers: u64 = 1) needs { std.tasks.Tasks } fails { Error, attention.Error } {
+    validate(layer, s.d)?
+    let _ = prefix(mut s, layer, embeddings, hidden, std.num.clamp(workers, 1, 4))?
+}
+
+priv struct Batch {
+    x: Vec<f32>,
+    mixed: Vec<f32>,
+    branch: Vec<f32>,
+    inject: Vec<f32>,
+}
+
+priv fn prefix<M: forward.Mat>(mut s: State, layer: Layer<M>, embeddings: [f32], hidden: [f32], threads: u64)
+    -> Batch needs { std.tasks.Tasks } fails { Error, attention.Error } {
+    let width = STREAMS * s.d
+    let n = embeddings.len() / s.d
+    if embeddings.len() % s.d != 0 || hidden.len() % width != 0 || hidden.len() / width != n {
+        fail Error.BadShape
+    }
+    let x = Vec.filled(hidden.len(), 0.0f32)
+    let mixed = Vec.filled(embeddings.len(), 0.0f32)
+    let branch = Vec.filled(embeddings.len(), 0.0f32)
+    let inject = Vec.filled(STREAMS * n, 0.0f32)
+    if n > 0 {
+        project(layer, embeddings, hidden, mut x, threads)
+        q4moe.mix_all(layer.attn_mix, x, mut s.scratch, mut mixed, mut inject, threads)
+        s.cache.eval(0, 0, layer.attn, mixed, mut branch, threads)?
+    }
+    Batch { x, mixed, branch, inject }
+}

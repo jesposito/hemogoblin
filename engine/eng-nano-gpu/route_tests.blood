@@ -1,0 +1,112 @@
+/// Records the real Nano file's expert routing on varied text, for an announced window only.
+/// Runs with `NANO_ROUTE_OUT=<file>`: `NANO_FILE` is the model, `NANO_ROUTE_TEXT` a file with one
+/// user prompt per line (or `NANO_ROUTE_CHAT`, conversations parted by blank lines), `NANO_GEN` the tokens to generate after each (default 32), `NANO_SLOTS`
+/// the expert slots a block. Each prompt goes through the model's chat template; the state is
+/// reset between prompts and the expert pools are kept. Writes the trace to `NANO_ROUTE_OUT`
+/// and the histogram to `NANO_ROUTE_OUT.hist`; with `NANO_ROUTE_SCORES=32`, each token's 32 best
+/// router scores a block to `NANO_ROUTE_OUT.scores`.
+namespace nano_gpu
+
+/// A chat's tokens: the template writes the start token itself, so encoding adds none.
+priv fn chat_ids(t: eng_tokens.Tokenizer, chat: [eng_tokens.Message]) -> Vec<u32> fails { eng_gpu.Error } {
+    let text = t.render_chat(chat, eng_tokens.ChatOptions { bos_token: "<s>", eos_token: "</s>" }) catch { _ => fail eng_gpu.Error { message: "the chat template refused a conversation" } }
+    t.encode(text, eng_tokens.EncodeOptions { parse_special: true })
+}
+
+/// Each conversation turn by turn: the whole chat so far is rendered again, with the model's
+/// decoded answers as the assistant's messages, the state reset, and `gen` tokens generated.
+priv fn route_run(mut s: eng_gpu.Session, m: nano.Model, t: eng_tokens.Tokenizer, chats: [Vec<str>], capacity: u64, gen: u64, slots: u64, out: str, top: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, capacity, capacity + gen + 1)?
+    s.sync()?
+    let st = State.new(mut s, g, m, slots)?
+    st.routes.on = true
+    st.score_top = top
+    let began = std.perf.now_ns()
+    let total: u64 = 0
+    let turns: u64 = 0
+    for c in chats {
+        let chat: Vec<eng_tokens.Message> = []
+        for turn in c {
+            chat.push(eng_tokens.Message { role: "user", content: turn.clone() })
+            let p = chat_ids(t, chat)?
+            if p.len() > capacity { fail eng_gpu.Error { message: "a rendered chat of ${p.len()} tokens is over the sized $capacity" } }
+            st.reset()?
+            let next = g.greedy(mut s, m, mut st, p)?
+            let said: Vec<u32> = [next]
+            for _ in 1..gen {
+                next = g.greedy(mut s, m, mut st, [next])?
+                said.push(next)
+            }
+            total += p.len() + said.len()
+            turns += 1
+            let answer = t.decode(said)
+            std.sys.Stdio.eprintln("nano route: ${p.len()} prompt tokens, then: $answer")
+            chat.push(eng_tokens.Message { role: "assistant", content: answer })
+        }
+    }
+    let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+    std.sys.write_text(out, st.routes.trace()) catch { _ => fail eng_gpu.Error { message: "could not write $out" } }
+    std.sys.write_text("$out.hist", st.routes.histogram()) catch { _ => fail eng_gpu.Error { message: "could not write $out.hist" } }
+    if top > 0 {
+        // A line a (block, token) in the trace's own order, so the two files line up.
+        let text = "hemo-scores 1 top $top\n"
+        for line in st.scores { text = "$text$line\n" }
+        std.sys.write_text("$out.scores", text) catch { _ => fail eng_gpu.Error { message: "could not write $out.scores" } }
+        assert st.scores.len() == st.routes.len()
+    }
+    std.sys.Stdio.eprintln("nano route: ${chats.len()} conversations, $turns turns, $total tokens, ${st.routes.len()} expert-layer calls in $took s, $slots expert slots a block; trace in $out")
+    assert st.routes.len() > 0
+}
+
+priv fn route_window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error, eng_tokens.Error } {
+    let .Some(out) = std.sys.Env.var("NANO_ROUTE_OUT") else { std.test.skip("NANO_ROUTE_OUT is not set"); return }
+    let .Some(path) = std.sys.Env.var("NANO_FILE") else { fail eng_gpu.Error { message: "NANO_FILE is not set" } }
+    let gen = std.num.parse_u64(std.sys.Env.var("NANO_GEN") ?? "32")?
+    let slots = std.num.parse_u64(std.sys.Env.var("NANO_SLOTS") ?? "16")?
+    let top = std.num.parse_u64(std.sys.Env.var("NANO_ROUTE_SCORES") ?? "0")?
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let t = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+    // NANO_ROUTE_CHAT: conversations parted by blank lines, a user turn a line. Otherwise
+    // NANO_ROUTE_TEXT: every line its own one-turn conversation.
+    let chats: Vec<Vec<str>> = []
+    if std.sys.Env.var("NANO_ROUTE_CHAT") is .Some(script) {
+        let now: Vec<str> = []
+        for line in std.sys.Fs.read_text(script)?.lines() {
+            if line.trim().is_empty() {
+                if !now.is_empty() { chats.push(move now); now = [] }
+            } else { now.push(line.trim()) }
+        }
+        if !now.is_empty() { chats.push(move now) }
+        let keep = std.num.parse_u64(std.sys.Env.var("NANO_ROUTE_CHATS") ?? "0")?
+        if keep > 0 && keep < chats.len() { chats.truncate(keep) }
+    } else {
+        let .Some(text) = std.sys.Env.var("NANO_ROUTE_TEXT") else { fail eng_gpu.Error { message: "neither NANO_ROUTE_CHAT nor NANO_ROUTE_TEXT is set" } }
+        for line in std.sys.Fs.read_text(text)?.lines() {
+            if !line.trim().is_empty() { chats.push([line.trim()]) }
+        }
+    }
+    if chats.is_empty() || gen == 0 { fail eng_gpu.Error { message: "no prompts or NANO_GEN is 0" } }
+    // The longest chat the run can render: every turn's own tokens, and an answer with a little
+    // template around it before each later turn.
+    let capacity: u64 = 1
+    for c in chats {
+        let most: u64 = (c.len() - 1) * (gen + 16)
+        for turn in c { most += chat_ids(t, [eng_tokens.Message { role: "user", content: turn.clone() }])?.len() }
+        capacity = std.num.max(capacity, most)
+    }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+    let arena = required(m, capacity) + state_bytes(m, capacity, capacity + gen + 1, slots)? + 64 * 1024 * 1024
+    std.sys.Stdio.eprintln("nano route sizing: ${chats.len()} conversations, at most $capacity prompt tokens, $gen generated a turn, $arena bytes in the arena; later turns see the decoded answers re-encoded, not the generated ids")
+    let s = eng_gpu.new_session(arena)?
+    let result: Result<(), eng_gpu.Error> = try { route_run(mut s, m, t, chats, capacity, gen, slots, out, top)? }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("nano route failed: ${e.message}") }
+    result?
+}
+
+test "GPU Nano, real file: record the expert routing of text prompts" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { route_window()? }
+}

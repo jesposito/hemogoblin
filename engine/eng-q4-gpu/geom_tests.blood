@@ -1,0 +1,78 @@
+/// The real-geometry F32 model under `models/ref-qwen4/geom` (real widths and heads, four
+/// blocks, 16 experts) against llama.cpp's dumps: plain, two and three passes, and the
+/// 2105-token run that crosses the indexer's budget. Runs only with `Q4_GPU_GEOM=1`; it holds
+/// about 1.7 GiB of the card.
+namespace q4_gpu
+
+/// 2105 tokens in llama.cpp's batches, every row of logits.
+priv fn long_run(mut s: eng_gpu.Session, m: q4.Model, first: [u8], tokens: [u32], dir: str)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { eng_gpu.Error, std.sys.IoError } {
+    let g = upload(mut s, m, first, 128)?
+    let st = State.new(mut s, g, m, g.slots(), tokens.len() + 8)?
+    let want = floats_at("$dir/long/prefill/logits.f32")?
+    assert want.len() == tokens.len() * g.vocab
+    let most: f32 = 0.0
+    let wrong: u64 = 0
+    let first_over: Option<u64> = .None
+    let worst: u64 = 0
+    let at: u64 = 0
+    let began = std.perf.now_ns()
+    while at < tokens.len() {
+        let n = std.num.min(128, tokens.len() - at)
+        let batch = tokens[at..at + n]
+        g.start(mut s, batch)?
+        for i in 0..g.layers { g.block(mut s, m, mut st, i, i, batch, 2)? }
+        g.logits(mut s, n, n)?
+        let got = s.download(g.scores.offset(), n * g.vocab)?
+        for t in 0..n {
+            let row: f32 = 0.0
+            for i in 0..g.vocab { row = std.f32.max(row, (got[t * g.vocab + i] - want[(at + t) * g.vocab + i]).abs()) }
+            if row > TOL && first_over.is_none() { first_over = .Some(at + t) }
+            if row > most {
+                most = row
+                worst = at + t
+            }
+            if best(got[t * g.vocab..(t + 1) * g.vocab]) != best(want[(at + t) * g.vocab..(at + t + 1) * g.vocab]) { wrong += 1 }
+        }
+        at += n
+    }
+    let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+    std.sys.Stdio.eprintln("geom long: ${tokens.len()} tokens, all logits max abs diff $most, largest at token $worst, first token over the bar ${first_over ?? tokens.len()}, $wrong rows with another argmax, $took s, ${s.used()} arena bytes")
+    assert most <= TOL
+    assert wrong == 0
+}
+
+priv fn geom_long(r: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    let file = weights.open("$r/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = q4.bind(arch.describe(file.metadata()?, file.tensors())?, q4.Files { first: file.bytes() })?
+    let tokens = ids("$r/long.txt")?
+    let s = eng_gpu.new_session(arena())?
+    let result: Result<(), eng_gpu.Error> = try {
+        long_run(mut s, m, file.bytes(), tokens, r) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a dump file is missing" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU q4 geom long failed: ${e.message}") }
+    result?
+}
+
+priv fn geom() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, q4.Error } {
+    if (std.sys.Env.var("Q4_GPU_GEOM") ?? "") != "1" {
+        std.test.skip("real-geometry GPU comparison skipped (Q4_GPU_GEOM is not 1)")
+        return
+    }
+    let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+    let r = "${std.sys.Env.var("QWEN4_REF") ?? local}/geom"
+    oracle(r, r)?
+    for passes in [2u32, 3] { looped(r, r, passes)? }
+    geom_long(r)?
+}
+
+test "GPU Qwen4Exp at real widths: plain, looped and 2105 tokens equal llama.cpp's to 1e-4" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { geom()? }
+}

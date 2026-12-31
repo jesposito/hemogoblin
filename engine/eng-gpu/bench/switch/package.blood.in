@@ -1,0 +1,8 @@
+Package {
+    name: "gpu_switch"
+    version: "0.1.0"
+    entry: "gpu_switch.main"
+    caps: [.Env, .Stdio, .Fs, .Scheduler]
+    deps: [Dep { name: "stage" }, Dep { name: "eng_gpu", allow_ffi: true }, Dep { name: "load", allow_ffi: true }, Dep { name: "weights", caps: [.Fs] }]
+    ffi: Ffi { symbols: ["aligned_alloc", "free", "memcmp"] }
+}

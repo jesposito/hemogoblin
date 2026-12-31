@@ -1,0 +1,8 @@
+Package {
+    name: "eng_api"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Stdio]
+    deps: [Dep { name: "eng_tokens", caps: [] }]
+}

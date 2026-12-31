@@ -1,0 +1,84 @@
+namespace weights
+
+/// Optional local dump comparison. The digest also checks the complete tensor
+/// when only the original GGUF is available. See README.md for reproduction.
+priv fn check_tensor(model: Model, variant: str, name: str, kind: u32, expected: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let t = model.tensor(name)?
+    assert t.elem_type == kind
+    let values = model.values(name)?
+    assert values.len() == t.dims[0] * t.dims[1]
+    let last = model.rows(name, t.dims[1] - 1, 1)?
+    assert last.len() == t.dims[0]
+    for i in 0..last.len() {
+        assert last[i] == values[values.len() - last.len() + i]
+    }
+    if std.sys.Env.var("WEIGHTS_DUMPS") is .Some(dir) {
+        let reference = std.sys.Fs.read("$dir/$variant-$name.f32")?
+        assert reference.len() == values.len() * 4
+        let maximum: f32 = 0.0
+        for i in 0..values.len() {
+            let wanted = std.f32.from_bits(std.bytes.load_u32_le(reference, i * 4))
+            let error = (values[i] - wanted).abs()
+            assert error <= 0.000001
+            if error > maximum { maximum = error }
+        }
+        std.sys.Stdio.eprintln("$variant $name ${values.len()} values, max absolute error $maximum")
+    }
+    assert digest(values) == expected
+}
+
+priv fn smol(variant: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    let folder = std.sys.Env.var("WEIGHTS_MODELS")
+    let path = "${folder ?? "../models"}/SmolLM2-135M-Instruct-$variant.gguf"
+    if folder.is_none() && std.sys.Env.var("WEIGHTS_DUMPS").is_none() && !std.sys.Fs.exists(path)? {
+        std.sys.Stdio.eprintln("No $path, skipping the $variant reference comparison")
+        return
+    }
+    let model = open(path)?
+    defer { model.close() ?? () }
+    assert model.tensors().len() == 272
+    let emb = model.tensors()[0]
+    assert emb.name == "token_embd.weight"
+    assert emb.n_dims == 2
+    assert emb.dims[0] == 576
+    assert emb.dims[1] == 49152
+    assert model.rows(emb.name, 123, 1)?.len() == 576
+    let meta = model.metadata()?
+    assert meta.architecture == "llama"
+    assert meta.block_count == 30
+    assert meta.head_count == 9
+    assert meta.head_count_kv == 3
+    assert meta.embedding_length == 576
+    assert meta.feed_forward_length == .Some(1536)
+    assert meta.context_length == 8192
+    assert meta.rope_dimension_count == .Some(64)
+    assert meta.rope_freq_base == .Some(100000.0)
+    assert meta.layer_norm_rms_epsilon == .Some(0.00001)
+    assert meta.layer_norm_epsilon.is_none()
+    if variant == "Q4_K_M" {
+        check_tensor(model, variant, "blk.0.attn_norm.weight", 0, "2469079d969a361823be8145fa36e15e4c1b933b5261d669357b3deead825cba")?
+        check_tensor(model, variant, "blk.0.ffn_down.weight", 14, "796fbaea980c69125b3746cbe25d76ac8a8a06b8fb847566ae132c4a4c0a9a1f")?
+        check_tensor(model, variant, "blk.0.ffn_gate.weight", 6, "74a4a7e66a475fa10b1a9b67d288a057bbf7c002ed466c19e3c050bc7441ccb0")?
+        check_tensor(model, variant, "blk.0.attn_v.weight", 8, "44c37dbf0d1983149dc406ef42bfbeb02b5f767554c45d242a49add7828007b8")?
+        check_tensor(model, variant, "blk.11.ffn_down.weight", 12, "d8ca45aa5364edd7562e91209943e68561ab1410c09bcc801caa17f56fa949a3")?
+    } else if variant == "Q4_0" {
+        check_tensor(model, variant, "blk.0.ffn_gate.weight", 2, "5994091d2f1b042569834001012f7304bf44e5ca963c788dfdb8ca5dc54b63ed")?
+    } else if variant == "Q5_K_M" {
+        check_tensor(model, variant, "blk.11.ffn_down.weight", 13, "450c51a72220c5ce74d1abb2c95d4ef6311b22eedf254f1859764f8733ee99b4")?
+    } else if variant == "Q8_0" {
+        check_tensor(model, variant, "blk.0.ffn_down.weight", 8, "8a82eb875df7f3fbe97828e5cf5cd62e0aae84307137e4b7c2739031e7f23dd7")?
+    } else {
+        check_tensor(model, variant, "blk.0.ffn_down.weight", 1, "060c83e5017841ab6ace11d1c70b011fff8ba94833843f2f5b89a1d7217e0a19")?
+    }
+}
+
+test "SmolLM2 public tensors match the gguf reference" {
+    provide { std.sys.Host } {
+        smol("Q4_K_M")?
+        smol("Q8_0")?
+        smol("Q4_0")?
+        smol("Q5_K_M")?
+        smol("f16")?
+    }
+}

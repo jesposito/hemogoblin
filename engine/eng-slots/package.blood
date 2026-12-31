@@ -1,0 +1,7 @@
+/// Prefix-reusing request slots with checkpoints and pluggable persistence.
+Package {
+    name: "slots"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+}

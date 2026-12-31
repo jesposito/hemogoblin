@@ -1,0 +1,31 @@
+namespace slots
+
+/// After any run of requests, a prepared slot holds exactly a prefix of the new prompt, in
+/// both its token list and its model state, and checkpoints stay ordered and bounded.
+test "prepare always leaves a true prefix of the prompt" (seed: u64, mut t: std.Tape) {
+    let max = t.pick(4)
+    let c = Config {
+        min_similarity: t.pick(4).to_f32() / 4.0,
+        checkpoint_interval: if max == 0 { 0 } else { t.pick(4) },
+        max_checkpoints: max,
+    }
+    let m = manager(t.pick(3) + 1, t.pick(2) == 0, c)?
+    assert m.tokens(0)?.is_empty()
+    for _ in 0..t.pick(12) {
+        // A two-token alphabet makes shared prefixes common.
+        let prompt: Vec<u32> = []
+        for _ in 0..t.pick(8) + 1 { prompt.push(t.pick(2).to_u32()) }
+        let d = m.prepare(prompt)?
+        assert d.keep <= d.common && d.common <= prompt.len() && d.evaluate == prompt.len() - d.keep
+        assert m.tokens(d.slot)?.len() == d.keep
+        assert common_prefix(m.tokens(d.slot)?, prompt) == d.keep
+        assert common_prefix(m.state(d.slot)?.history, prompt) == d.keep && m.state(d.slot)?.history.len() == d.keep
+        m = feed(move m, d.slot, prompt[d.keep..prompt.len()])?
+        assert m.state(d.slot)?.history == prompt
+        let marks = m.checkpoint_positions(d.slot)?
+        assert marks.len() <= c.max_checkpoints
+        for i in 0..marks.len() {
+            assert marks[i] <= prompt.len() && (i == 0 || marks[i - 1] < marks[i])
+        }
+    }
+}

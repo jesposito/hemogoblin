@@ -1,0 +1,93 @@
+namespace eng_gpu
+
+/// One session-wide allocation holds 8192 Q8_1 groups of 32 activations.
+/// Each group uses eight packed ints, a float scale and a float sum.
+priv const MV_LIMIT: u64 = 262144
+
+priv fn routed_name(kind: u64) -> std.ffi.CStr fails { Error } {
+    match kind {
+        2 => c"routed_mv2",
+        6 => c"routed_mv6",
+        8 => c"routed_mv8",
+        12 => c"routed_mv12",
+        13 => c"routed_mv13",
+        14 => c"routed_mv14",
+        16 => c"routed_mv16",
+        17 => c"routed_mv17",
+        18 => c"routed_mv18",
+        20 => c"routed_mv20",
+        21 => c"routed_mv21",
+        22 => c"routed_mv22",
+        23 => c"routed_mv23",
+        _ => fail Error { message: "no int8 activation kernel for type $kind" },
+    }
+}
+
+/// Shape and format support. The adapter must also be Ampere or newer.
+pub fn supports_fast_rows(kind: u64, k: u64, tokens: u64) -> bool {
+    if tokens == 0 || k == 0 || k % 32 != 0 || k > MV_LIMIT / tokens { return false }
+    (try routed_name(kind)) is .Ok(_) && (try row_bytes(kind, k)) is .Ok(_)
+}
+
+priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64,
+    ids: u64, banks: u64, fan: u64, stride: u64, name: std.ffi.CStr)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if s.fast_module == 0 {
+        let major: i32 = 0
+        check_status("cuDeviceGetAttribute", Driver.attribute(s.api.attribute, mut major, 75, s.adapter))?
+        if !supported(.Fast, major) { fail Error { message: "fast_rows requires compute capability 8.0" } }
+        let handle: u64 = 0
+        check_status("load fast rows", Driver.load(s.api.load, mut handle, fast_ptx()))?
+        s.owner.modules.push(handle)
+        s.fast_module = handle
+    }
+    if s.mv_quant == 0 {
+        s.mv_quant = function(s.api, s.fast_module, c"quantize_one")?
+        s.mv_kernels = Vec.filled(24, 0u64)
+    }
+    if s.mv_kernels[m.kind] == 0 { s.mv_kernels[m.kind] = function(s.api, s.fast_module, name)? }
+    // Sessions own their arena in A. B is private to this in-order stream.
+    if s.owner.b == 0 { s.owner.b = allocate(s.api, MV_LIMIT / 32 * 10)? }
+    let rows = m.rows / banks
+    let n = tokens * fan
+    enqueue(s.api, s.mv_quant, [x, s.owner.b, tokens * m.k], tokens * m.k)?
+    s.counts.launches += 1
+    enqueue(s.api, s.mv_kernels[m.kind], [s.base + m.data.start, s.owner.b, y, rows, m.k,
+        n, ids, fan, banks, stride], rows * n * 32)?
+    s.counts.launches += 1
+}
+
+/// Reduced precision. Quantize each of tokens input vectors once. For each
+/// output i, multiply input i/fan by the bank ids[i]. Missing or invalid
+/// bank IDs leave that output untouched. Omit ids for a dense product.
+pub fn Session.fast_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>,
+    tokens: u64, ids: Option<DevicePtr<u32>> = .None, banks: u64 = 1, fan: u64 = 1)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let name = routed_name(m.kind)?
+    if banks == 0 || banks > std.u32.MAX.to_u64() || fan == 0 || fan > banks || tokens == 0 ||
+        tokens > std.u32.MAX.to_u64() / fan || m.rows % banks != 0 || m.k == 0 || m.k % 32 != 0 ||
+        m.k > MV_LIMIT / tokens { fail Error { message: "invalid fast_rows shape" } }
+    let n = tokens * fan
+    let rows = m.rows / banks
+    check_dims(rows, m.k, n)?
+    let input = tokens * m.k * 4
+    let output = n * rows * 4
+    let width = row_bytes(m.kind, m.k)?
+    if !fits(s, x, input) || !fits(s, y, output) || !s.owns(m.data) || m.rows > m.data.len() / width ||
+        overlaps(m.data.start, m.rows * width, y.start, output) || overlaps(x.start, input, y.start, output) {
+        fail Error { message: "invalid fast_rows buffers" }
+    }
+    check_range(s.bytes, m.data.start, m.rows * width, if affine_group(m.kind) { 4 } else { 2 })?
+    let index: u64 = 0
+    if ids is .Some(p) {
+        if !s.owns(p) || p.len() != n || overlaps(p.start, n * 4, y.start, output) {
+            fail Error { message: "invalid fast_rows routing IDs" }
+        }
+        index = s.base + p.start
+    } else if banks != 1 || fan != 1 { fail Error { message: "missing fast_rows routing IDs" } }
+    let src = s.base + x.start
+    let dst = s.base + y.start
+    enter(s)?
+    let result = try enqueue_fast_rows(mut s, m, src, dst, tokens, index, banks, fan, rows * width, name)
+    leave(s, move result)?
+}

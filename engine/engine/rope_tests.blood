@@ -1,0 +1,79 @@
+/// RoPE frequency factors and fused tensors against llama.cpp, on small random F32 models made
+/// by `testdata/rope_fixture.py` (llama.cpp 050ee92d0, CPU, F32 KV, no flash attention).
+namespace engine
+
+/// The largest logit difference over twelve single-token steps of `testdata/NAME.gguf`.
+priv fn against_llama(name: str, context: u64) -> f32 needs { std.sys.Fs, std.tasks.Tasks } fails { Error, std.sys.IoError, forward.BadToken } {
+    let root = rooted("engine/testdata/$name")?
+    let file = open("$root.gguf")?
+    defer { file.close() ?? () }
+    let ref = floats(std.sys.Fs.read("$root.f32")?)
+    let m = mapped_at(file, .Fused, context)?
+    m.workers = 1
+    let ids: Vec<u32> = [1, 7, 19, 4, 8, 13, 3, 27, 13, 25, 1, 29]
+    let n = m.config.vocab
+    assert ref.len() == ids.len() * n
+    let cache = forward.Cache.new(m.config.layers)
+    let worst: f32 = 0.0
+    for i in 0..ids.len() {
+        let row = forward.eval(m, mut cache, ids[i..i + 1])?
+        for j in 0..n { worst = std.f32.max(worst, (row[j] - ref[i * n + j]).abs()) }
+    }
+    worst
+}
+
+test "fused qkv and gate/up with short RoPE factors and an attention factor match llama.cpp" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert against_llama("phi3_short", 256)? < 1.0e-4
+        // The long factors on a file that llama.cpp ran with the short ones: far off.
+        assert against_llama("phi3_short", 4096)? > 1.0e-2
+    }
+}
+
+test "long RoPE factors are used past the original context length, as llama.cpp does" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        assert against_llama("phi3_long", 256)? < 1.0e-4
+        assert against_llama("phi3_long", 64)? > 1.0e-2
+    }
+}
+
+test "rope_freqs.weight divides the angles of a LLaMA-style file, as llama.cpp does" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } { assert against_llama("llama_freqs", 256)? < 1.0e-4 }
+}
+
+test "the decoded model reads rope_freqs.weight too" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let root = rooted("engine/testdata/llama_freqs")?
+        let file = open("$root.gguf")?
+        defer { file.close() ?? () }
+        let ref = floats(std.sys.Fs.read("$root.f32")?)
+        let dense = model(file)?
+        let all = dense.eval(mut forward.Cache.new(dense.config.layers), [1, 7, 19, 4, 8, 13, 3, 27, 13, 25, 1, 29])?
+        let n = dense.config.vocab
+        for j in 0..n { assert (all[j] - ref[ref.len() - n + j]).abs() < 1.0e-4 }
+    }
+}
+
+test "Phi-3.5-mini Q2_K follows llama.cpp's tokens (set ZOO_PHI; 1.4 GB file)" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        if std.sys.Env.var("ZOO_PHI").is_none() { std.test.skip("ZOO_PHI is not set") }
+        let path = rooted("models/zoo/Phi-3.5-mini-instruct-Q2_K.gguf")?
+        if !std.sys.Fs.exists(path)? { std.test.skip("$path is not there") }
+        let file = open(path)?
+        defer { file.close() ?? () }
+        let m = mapped_at(file, .Ggml, 256)?
+        m.workers = 2
+        let lines = std.sys.Fs.read_text(rooted("models/zoo/ref/out/phi35/run-0.ids")?)?.lines()
+        let prompt = parse_ids(lines[0].trim().replace(" ", ","))?
+        let want = parse_ids(lines[1].trim().replace(" ", ","))?
+        let cache = forward.Cache.new(m.config.layers)
+        let logits = forward.eval(m, mut cache, prompt)?
+        let same: u64 = 0
+        for i in 0..32u64 {
+            if forward.greedy(logits) == want[i] { same += 1 }
+            if i < 31 { logits = forward.eval(m, mut cache, [want[i]])? }
+        }
+        // Quantised: llama.cpp changes one or two of 32 against itself between batch and steps.
+        assert same >= 29
+    }
+}

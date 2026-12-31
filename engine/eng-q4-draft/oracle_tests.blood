@@ -1,0 +1,79 @@
+namespace q4_draft
+
+// ref/greedy.cpp on the stock CPU model, no drafting.
+priv const EXPECTED: [u32; 64] = [
+    176, 220, 215, 247, 82, 133, 134, 180, 220, 172, 67, 147, 225, 239, 113, 212,
+    26, 152, 125, 236, 258, 23, 70, 232, 84, 47, 70, 105, 32, 44, 32, 239,
+    243, 113, 62, 70, 64, 32, 233, 211, 238, 104, 67, 95, 223, 56, 223, 16,
+    133, 175, 17, 104, 30, 177, 227, 169, 253, 109, 151, 108, 233, 216, 130, 231,
+]
+
+test "Qwen4 greedy continuation and caches match target-only decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let given = std.sys.Env.var("QWEN4_REF")
+        let root = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+        if given.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+            std.test.skip("Set QWEN4_REF to run the Qwen4 draft oracle")
+            return
+        }
+        let prompt: Vec<u32> = []
+        for word in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split(" ") {
+            prompt.push(std.num.parse_u64(word)?.to_u32())
+        }
+        let model = weights.open("$root/tiny.gguf")?
+        defer { model.close() ?? () }
+        let target = q4.bind(arch.describe(model.metadata()?, model.tensors())?, q4.Files { first: model.bytes() })?
+        with_layer(model, target, { layer => check_oracle(target, layer, prompt)? })?
+    }
+}
+
+priv fn check_oracle(target: q4.Model, layer: nextn.Layer<quant.Matrix>, prompt: Vec<u32>)
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { Error, q4.Error, nextn.Error, attention.Error } {
+    let config = target.softmax
+    // The stock target continues [56, 226] with [109, 56, 91].
+    // NextN agrees on 56 then diverges. With one candidate the
+    // entire draft is accepted. Two candidates force a prefix restore.
+    let match_ids: [u32; 3] = [109, 56, 91]
+    for depth in 0u64..3u64 {
+        let ts = q4.State.new(target, target.layers)?
+        let ds = nextn.State.new(config, 1)?
+        let hit = qwen(target, mut ts, layer, mut ds, [56, 226], Options { limit: 3, lookahead: depth, workers: 2 })?
+        assert hit.tokens.view_of() == match_ids
+        std.sys.Stdio.eprintln("depth $depth accepted ${hit.stats.accepted}/${hit.stats.proposed}, rollbacks ${hit.stats.rollbacks}")
+        assert hit.stats.proposed == depth
+        assert hit.stats.accepted == std.num.min(depth, 1u64)
+        assert hit.stats.rollbacks == (if depth == 2 { 1 } else { 0 })
+        assert ds.len()? == (if depth == 0 { 0 } else { 5 })
+    }
+    let baseline = q4.State.new(target, target.layers)?
+    let logits = target.eval(mut baseline, prompt, 1)?
+    for id in EXPECTED {
+        assert greedy(logits) == id
+        logits = target.eval(mut baseline, [id], 1)?
+    }
+    let state = q4.State.new(target, target.layers)?
+    let cache = nextn.State.new(config, 1)?
+    let out = qwen(target, mut state, layer, mut cache, prompt, Options { limit: 64, lookahead: 3 })?
+    std.sys.Stdio.eprintln("accepted ${out.stats.accepted}/${out.stats.proposed}, verifications ${out.stats.verifications}, rollbacks ${out.stats.rollbacks}")
+    assert out.tokens.view_of() == EXPECTED
+    assert out.stats.rollbacks > 0
+    assert out.stats.peak_snapshot_bytes == 4 * 17936
+    assert out.stats.snapshot_bytes == (out.stats.proposed + out.stats.verifications) * 17936
+    assert cache.len()? == prompt.len() + 64
+    // An independent full replay should leave both caches ready for
+    // the same next token, including the last partial indexer pool.
+    let full = prompt.clone()
+    for id in EXPECTED { full.push(id) }
+    let clean = q4.State.new(target, target.layers)?
+    let rows = target.hidden(mut clean, full, 1)?
+    let prev = Vec.filled(256, 0.0f32)
+    for i in 0..rows.len() - 256 { prev.push(rows[i]) }
+    let reference = nextn.State.new(config, 1)?
+    catch_up(layer, target, mut reference, 0, full, prev, 1)?
+    let id = greedy(logits)
+    assert target.eval(mut state, [id], 1)? == target.eval(mut baseline, [id], 1)?
+    let seed = rows.view_of()[rows.len() - 256..rows.len()].to_vec()
+    let row = seed.clone()
+    assert proposal(layer, target, mut cache, id, mut seed, 1)? == proposal(layer, target, mut reference, id, mut row, 1)?
+    assert row == seed
+}

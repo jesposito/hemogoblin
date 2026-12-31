@@ -1,0 +1,95 @@
+namespace nano
+
+test "DMTP5 validates the companion from five bounded metadata reads" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("NANO_DMTP_METADATA") else {
+            assert (try dmtp5([])) is .Err(.Header)
+            std.test.skip("No NANO_DMTP_METADATA supplied, skipping companion metadata comparison")
+            return
+        }
+        let header = std.sys.Fs.read_regular_bounded("$dir/header",16384)?
+        let manifest = std.sys.Fs.read_regular_bounded("$dir/manifest",16384)?
+        let priors = std.sys.Fs.read_regular_bounded("$dir/priors",2048)?
+        let index = std.sys.Fs.read_regular_bounded("$dir/index",16384)?
+        let fixture = std.sys.Fs.read_regular_bounded("$dir/fixture",597)?
+        let sections = section_table(header,1075544064)?
+        let d = parse_dmtp(sections.clone(),manifest,priors,index,fixture)?
+        assert d.sections.len() == 6 && d.experts.len() == 512 && d.trunk.len() == 31
+        assert d.slots == 4 && d.rank == 64 && d.absorbed_norm
+        assert d.adapter_bytes == 6352900 && d.declared_adapter_bytes == 12644356
+        assert d.fixtures.len() == 3 && d.x_f32.offset == 1075494912+597+13560
+        assert d.fixtures[2].codec == .Mxfp4 && d.fixtures[2].encoded.length == 1360
+        let .Some(tree) = d.trunk.lookup("dmtp5.W_tree") else { fail DraftError.Tensor }
+        assert tree.shape == [4,64,3072] && tree.span.offset == 16384+89238528
+        let count: u64 = 0
+        for e in d.experts {
+            if e.codec == .Mxfp4 { count += 1 }
+            assert e.up.length == e.down.length && e.up.offset+e.up.length == e.down.offset
+        }
+        assert count == 64
+        std.sys.Stdio.eprintln("DMTP5 metadata validated 31 trunk tensors, 64 MXFP4 and 448 S2_E8P pairs, 3 golden records")
+        index.set(20,index.byte(20) ^ 1)
+        assert (try parse_dmtp(sections.clone(),manifest,priors,index,fixture)) is .Err(.Expert)
+        index.set(20,index.byte(20) ^ 1)
+        priors.set(3,255)
+        assert (try parse_dmtp(sections.clone(),manifest,priors,index,fixture)) is .Err(.Prior)
+    }
+}
+
+test "DMTP5 rejects overlap, arithmetic overflow and short inputs before indexing" {
+    let header = Vec.filled(16384,0u8)
+    assert (try dmtp5(header)) is .Err(.Header)
+    std.bytes.store_u64_le_slice(mut header,0,0x0100415441525453)
+    header[8] = 1
+    header[14] = 6
+    for i in 0..6 {
+        std.bytes.store_u64_le_slice(mut header,32+64*i,16384*(i+1))
+        std.bytes.store_u64_le_slice(mut header,40+64*i,if i == 5 { 32768 } else { 16384 })
+    }
+    assert section_table(header,8*16384)?.len() == 6
+    assert (try dmtp5(header)) is .Err(.Section)
+    assert (try section_table(header[0..100],8*16384)) is .Err(.Header)
+    std.bytes.store_u64_le_slice(mut header,32,32768)
+    assert (try section_table(header,8*16384)) is .Err(.Section)
+    std.bytes.store_u64_le_slice(mut header,32,std.u64.MAX-16383)
+    assert (try section_table(header,8*16384)) is .Err(.Section)
+    let parent = Span { offset: 0, length: 32768 }
+    assert (try child(parent,std.u64.MAX,1)) is .Err(.Section)
+    assert (try child(parent,1,std.u64.MAX)) is .Err(.Section)
+    assert (try golden([255,255,255,255],parent)) is .Err(.Fixture)
+}
+
+test "DMTP5 bounds the first zstd frame and accepts only skippable padding" {
+    let payload: Vec<u8> = [123,125]
+    let first = std.compress.zstd.compress(payload)
+    assert inflate(first)? == payload
+    let joined = first.clone()
+    joined.push_u32_le(0x184d2a50)
+    joined.push_u32_le(1)
+    joined.push(0)
+    assert inflate(joined)? == payload
+    joined.push(0)
+    assert (try inflate(joined)) is .Err(.Frame)
+    assert (try inflate(first[0..first.len()-1])) is .Err(.Frame)
+    let over = std.compress.zstd.compress(Vec.filled(65537,0u8))
+    assert (try inflate(over)) is .Err(.Frame)
+    assert (try inflate(Vec.filled(65537,0u8))) is .Err(.Frame)
+}
+
+test "DMTP5 path reader bounds the fixture before fetching its fields" {
+    provide { std.sys.MemFs } {
+        let b = Vec.filled(8*16384,0u8)
+        std.bytes.store_u64_le_slice(mut b,0,0x0100415441525453)
+        b[8] = 1
+        b[14] = 6
+        for i in 0..6 {
+            std.bytes.store_u64_le_slice(mut b,32+64*i,16384*(i+1))
+            std.bytes.store_u64_le_slice(mut b,40+64*i,if i == 5 { 32768 } else { 16384 })
+        }
+        std.sys.Fs.write("/draft",b)?
+        assert try { let _ = inspect_dmtp5("/draft")?; false } catch { DraftError.Fixture => true, err => fail err }
+        b[6*16384] = 1
+        std.sys.Fs.write("/draft",b)?
+        assert try { let _ = inspect_dmtp5("/draft")?; false } catch { DraftError.Frame => true, err => fail err }
+    }
+}

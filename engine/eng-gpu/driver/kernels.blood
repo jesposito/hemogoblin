@@ -1,0 +1,109 @@
+/// One thread owns one output. The host checks that every flat index fits u32.
+namespace eng_gpu
+
+priv fn kernels() -> std.ffi.CStr {
+    std.ffi.cstr_static("""
+.version 7.1
+.target sm_50
+.address_size 64
+
+.visible .entry scale(.param .u64 values, .param .u32 count, .param .f32 factor)
+{
+    .reg .pred stop;
+    .reg .u32 i, block, width, lane, n;
+    .reg .u64 base, addr;
+    .reg .f32 x, f;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 i, block, width, lane;
+    ld.param.u32 n, [count];
+    setp.ge.u32 stop, i, n;
+    @stop ret;
+    ld.param.u64 base, [values];
+    ld.param.f32 f, [factor];
+    mad.wide.u32 addr, i, 4, base;
+    ld.global.f32 x, [addr];
+    mul.rn.f32 x, x, f;
+    st.global.f32 [addr], x;
+    ret;
+}
+
+// A[m,k] * B[k,n] -> C[m,n], all row-major.
+.visible .entry matmul(.param .u64 a, .param .u64 b, .param .u64 c,
+                       .param .u32 rows, .param .u32 inner, .param .u32 cols)
+{
+    .reg .pred stop, more;
+    .reg .u32 i, block, width, lane, m, k, n, size, row, col, j, ai, bi;
+    .reg .u64 ap, bp, cp, addr;
+    .reg .f32 x, y, sum;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 i, block, width, lane;
+    ld.param.u32 m, [rows];
+    ld.param.u32 k, [inner];
+    ld.param.u32 n, [cols];
+    mul.lo.u32 size, m, n;
+    setp.ge.u32 stop, i, size;
+    @stop ret;
+    div.u32 row, i, n;
+    rem.u32 col, i, n;
+    ld.param.u64 ap, [a];
+    ld.param.u64 bp, [b];
+    ld.param.u64 cp, [c];
+    mov.u32 j, 0;
+    mov.f32 sum, 0f00000000;
+mm_dot:
+    mad.lo.u32 ai, row, k, j;
+    mad.lo.u32 bi, j, n, col;
+    mad.wide.u32 addr, ai, 4, ap;
+    ld.global.f32 x, [addr];
+    mad.wide.u32 addr, bi, 4, bp;
+    ld.global.f32 y, [addr];
+    fma.rn.f32 sum, x, y, sum;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, k;
+    @more bra mm_dot;
+    mad.wide.u32 addr, i, 4, cp;
+    st.global.f32 [addr], sum;
+    ret;
+}
+
+// A[m,k] * x[k] -> y[m]. Both inputs contain plain f32 values.
+.visible .entry matvec(.param .u64 a, .param .u64 x, .param .u64 y,
+                       .param .u32 rows, .param .u32 inner)
+{
+    .reg .pred stop, more;
+    .reg .u32 row, block, width, lane, m, k, j, ai;
+    .reg .u64 ap, xp, yp, addr;
+    .reg .f32 av, xv, sum;
+    mov.u32 block, %ctaid.x;
+    mov.u32 width, %ntid.x;
+    mov.u32 lane, %tid.x;
+    mad.lo.u32 row, block, width, lane;
+    ld.param.u32 m, [rows];
+    setp.ge.u32 stop, row, m;
+    @stop ret;
+    ld.param.u32 k, [inner];
+    ld.param.u64 ap, [a];
+    ld.param.u64 xp, [x];
+    ld.param.u64 yp, [y];
+    mov.u32 j, 0;
+    mov.f32 sum, 0f00000000;
+mv_dot:
+    mad.lo.u32 ai, row, k, j;
+    mad.wide.u32 addr, ai, 4, ap;
+    ld.global.f32 av, [addr];
+    mad.wide.u32 addr, j, 4, xp;
+    ld.global.f32 xv, [addr];
+    fma.rn.f32 sum, av, xv, sum;
+    add.u32 j, j, 1;
+    setp.lt.u32 more, j, k;
+    @more bra mv_dot;
+    mad.wide.u32 addr, row, 4, yp;
+    st.global.f32 [addr], sum;
+    ret;
+}
+""")
+}

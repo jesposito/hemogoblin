@@ -1,0 +1,113 @@
+namespace eng_gpu
+
+/// Warp matches weight.cuh dot. Four adds four consecutive quarter-row
+/// dots from left to right, as in Qwen4's gate and up projections.
+/// Serial accumulates explicit FMAs left to right (generic prefill).
+@derive(Copy)
+pub enum DotOrder { Warp, Four, Serial }
+
+/// A batch of output slots grouped by bank. Reuse the same grouping
+/// for gate and up, then call per_route for the down projection.
+/// Do not write to the scratch allocation while using this descriptor.
+pub struct Routes {
+    priv ids: DevicePtr<u32>,
+    priv tiles: DevicePtr<u32>,
+    priv banks: u64,
+    priv bound: u64,
+    priv fan: u64,
+}
+
+pub fn Routes.per_route(r: Routes) -> Routes {
+    Routes { ids: r.ids, tiles: r.tiles, banks: r.banks, bound: r.bound, fan: 1 }
+}
+
+/// Required u32 elements for route_tiles. One tile for the first route
+/// per active bank, and each further tile requires eight more routes.
+pub fn route_words(n: u64, banks: u64) -> u64 fails { Error } {
+    if banks == 0 || banks > 512 || n == 0 || n > 134217728 {
+        fail Error { message: "invalid batched projection routes" }
+    }
+    let active = std.num.min(n, banks)
+    10 * (active + (n - active) / 8)
+}
+
+/// Prepare one output per ID. Slots [i*fan, (i+1)*fan) read input i.
+/// Out-of-range IDs including MISS leave the corresponding outputs untouched.
+pub fn Session.route_tiles(mut s: Session, ids: DevicePtr<u32>, banks: u64, fan: u64, scratch: DevicePtr<u32>) -> Routes
+    needs { Driver, std.Unsafe } fails { Error } {
+    let n = ids.len()
+    let words = route_words(n, banks)?
+    if fan == 0 || fan > banks || n % fan != 0 || !s.owns(ids) || !fits(s, scratch, words * 4)
+        || overlaps(ids.start, n * 4, scratch.start, words * 4) {
+        fail Error { message: "invalid projection tile buffers or fan" }
+    }
+    let bound = words / 10
+    let tiles = scratch.slice(0, words)?
+    s.core(c"route_tiles", [ids.arg(), tiles.arg(), .Value { bits: n }, .Value { bits: banks }, .Value { bits: bound }], 128)?
+    Routes { ids, tiles, banks, bound, fan }
+}
+
+priv fn span(n: u64, stride: u64, width: u64) -> u64 fails { Error } {
+    let max = std.u32.MAX.to_u64()
+    if stride < width || stride > max || n - 1 > (max - width) / stride {
+        fail Error { message: "invalid batched projection stride" }
+    }
+    4 * ((n - 1) * stride + width)
+}
+
+/// Project count rows starting at first within each bank. batch is the
+/// number of output vectors. Strides are in floats and zero means packed.
+/// With routes, batch equals the length of the ID list. Otherwise use
+/// one bank and one input per output. Each dot has the same order for
+/// every batch size, independent of all other tokens.
+pub fn Session.batched_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>,
+    first: u64, count: u64, batch: u64, x_stride: u64 = 0, y_stride: u64 = 0,
+    routes: Option<Routes> = .None, order: DotOrder = .Warp)
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_dims(count, m.k, batch)?
+    let bytes = row_bytes(m.kind, m.k)?
+    let parts: u64 = match order { .Warp => 1, .Four => 4, .Serial => 0 }
+    let threads = if parts == 0 { 1u64 } else { 32 * parts }
+    if parts == 4 {
+        if m.k % 4 != 0 { fail Error { message: "incomplete projection quarters" } }
+        let _ = row_bytes(m.kind, m.k / 4)?
+    }
+    let xs = if x_stride == 0 { m.k } else { x_stride }
+    let ys = if y_stride == 0 { count } else { y_stride }
+    let output = span(batch, ys, count)?
+    let fan: u64 = 1
+    let banks: u64 = 1
+    let bound = (batch + 7) / 8
+    let tiles = x.arg()
+    if routes is .Some(r) {
+        if r.ids.len() != batch || !s.owns(r.ids) || !s.owns(r.tiles)
+            || overlaps(r.ids.start, batch * 4, y.start, output)
+            || overlaps(r.tiles.start, r.tiles.len() * 4, y.start, output) {
+            fail Error { message: "invalid batched projection index" }
+        }
+        banks = r.banks
+        fan = r.fan
+        bound = r.bound
+        tiles = r.tiles.arg()
+    }
+    let rows = m.rows / banks
+    let input = span(batch / fan, xs, m.k)?
+    if m.rows % banks != 0 || first > rows || count > rows - first || m.rows > m.data.len() / bytes
+        || !s.owns(m.data) || !fits(s, x, input) || !fits(s, y, output)
+        || overlaps(m.data.start, m.rows * bytes, y.start, output) || overlaps(x.start, input, y.start, output)
+        || count * bound > std.u32.MAX.to_u64() / threads {
+        fail Error { message: "invalid batched projection buffers or launch" }
+    }
+    let w = m.data.slice(first * bytes, count * bytes)?
+    check_range(s.bytes, w.start, count * bytes, if m.kind == 0 { 4 } else { 2 })?
+    let step = if routes.is_some() { rows * bytes } else { 0u64 }
+    if parts == 0 && routes.is_none() && count % 128 == 0 && batch % 64 == 0 &&
+        m.k % 32 == 0 && xs % 4 == 0 && x.start % 16 == 0 {
+        s.core(c"serial_tiles", [w.arg(), x.arg(), y.arg(), .Value { bits: count }, .Value { bits: m.k },
+            .Value { bits: batch }, .Value { bits: m.kind }, .Value { bits: xs }, .Value { bits: ys }], count * batch / 64)?
+        return
+    }
+    s.core(c"batched_rows", [w.arg(), x.arg(), y.arg(), tiles, .Value { bits: count }, .Value { bits: m.k },
+        .Value { bits: batch }, .Value { bits: m.kind }, .Value { bits: xs }, .Value { bits: ys }, .Value { bits: fan },
+        .Value { bits: parts }, .Value { bits: bound }, .Value { bits: banks }, .Value { bits: step }], count * bound * threads)?
+}

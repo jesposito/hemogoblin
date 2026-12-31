@@ -1,0 +1,92 @@
+namespace q4_draft
+
+@derive(Copy)
+priv struct Counting {}
+
+priv struct Trace { ids: Vec<u32> = [] }
+
+impl Target<Trace, u64> for Counting {
+    fn run(model: Counting, mut state: Trace, ids: [u32], mut picks: [u32], workers: u64)
+        -> Batch<u64> fails { Error } {
+        assert workers >= 1 && workers <= 4
+        let rows: Vec<f32> = []
+        for i in 0..ids.len() {
+            state.ids.push(ids[i])
+            rows.push(ids[i].to_f32())
+            rows.push(state.ids.len().to_f32())
+            if picks.len() == ids.len() { picks[i] = ids[i] + 1 }
+        }
+        if picks.len() == 1 { picks[0] = ids[ids.len() - 1] + 1 }
+        Batch { rows, marks: state.ids.len() - ids.len(), bytes: 8 }
+    }
+
+    fn keep(model: Counting, mut state: Trace, move marks: u64, kept: u64) fails { Error } {
+        state.ids.truncate(marks + kept)
+    }
+}
+
+@derive(Copy)
+priv struct CountingDraft { miss: Option<u32> = .None }
+
+impl Draft<Counting, Trace> for CountingDraft {
+    fn propose(layer: CountingDraft, model: Counting, mut cache: Trace, token: u32, mut hidden: [f32], workers: u64)
+        -> u32 fails { Error } {
+        assert hidden[0] == cache.ids[cache.ids.len() - 1].to_f32()
+        assert hidden[1] == cache.ids.len().to_f32()
+        cache.ids.push(token)
+        hidden[0] = token.to_f32()
+        hidden[1] = cache.ids.len().to_f32()
+        if layer.miss == .Some(token) { 99 } else { token + 1 }
+    }
+
+    fn sync(layer: CountingDraft, model: Counting, mut cache: Trace, start: u64, ids: [u32], shifted: [f32], workers: u64)
+        fails { Error } {
+        cache.ids.truncate(start)
+        for i in 0..ids.len() {
+            let prev = if cache.ids.len() == 0 { 0u32 } else { cache.ids[cache.ids.len() - 1] }
+            assert shifted[2 * i] == prev.to_f32()
+            assert shifted[2 * i + 1] == cache.ids.len().to_f32()
+            cache.ids.push(ids[i])
+        }
+    }
+}
+
+priv fn count(draft: CountingDraft, options: Options, expected: [u32]) -> Stats fails { Error } {
+    let state = Trace {}
+    let cache = Trace {}
+    let out = generate(Counting {}, mut state, draft, mut cache, [0, 1], options)?
+    assert out.tokens.view_of() == expected
+    assert state.ids.len() == 2 + expected.len()
+    for i in 0..state.ids.len() { assert state.ids[i] == i.to_u32() }
+    if options.lookahead > 0 { assert cache.ids == state.ids } else { assert cache.ids.len() == 0 }
+    out.stats
+}
+
+test "partial rejection restores both caches and picks the target correction" {
+    let s = count(CountingDraft { miss: .Some(3) }, Options { limit: 7 }, [2, 3, 4, 5, 6, 7, 8])?
+    assert s.proposed == 6 && s.accepted == 4 && s.verifications == 2
+    assert s.rollbacks == 1 && s.snapshot_bytes == 16 && s.peak_snapshot_bytes == 8
+    assert s.rate() == 4.0 / 6.0
+}
+
+test "first proposal mismatch and accepted EOS both stop on the target EOS" {
+    let options = Options { limit: 7, eos: .Some(3) }
+    let miss = count(CountingDraft { miss: .Some(2) }, options, [2, 3])?
+    assert miss.accepted == 0 && miss.proposed == 3 && miss.rollbacks == 1
+    let match_all = count(CountingDraft {}, options, [2, 3])?
+    assert match_all.proposed == 1 && match_all.rate() == 1.0 && match_all.rollbacks == 0
+    let false_end = count(CountingDraft { miss: .Some(2) }, Options { limit: 3, eos: .Some(99) }, [2, 3, 4])?
+    assert false_end.rollbacks == 1 && false_end.accepted == 1
+}
+
+test "no draft, first-token EOS, zero budget, ties and empty prompt" {
+    assert greedy([-1.0, 3.0, 3.0]) == 1
+    let disabled = count(CountingDraft {}, Options { limit: 4, lookahead: 0 }, [2, 3, 4, 5])?
+    assert disabled.verifications == 0 && disabled.rate() == 0.0
+    assert count(CountingDraft {}, Options { limit: 8, eos: .Some(2) }, [2])?.proposed == 0
+    assert count(CountingDraft {}, Options { limit: 0 }, [])?.proposed == 0
+    let state = Trace {}
+    let cache = Trace {}
+    assert (try generate(Counting {}, mut state, CountingDraft {}, mut cache, [], Options { limit: 5 })).is_err()
+    assert state.ids.len() == 0 && cache.ids.len() == 0
+}

@@ -1,0 +1,55 @@
+namespace eng_gpu
+
+/// These pages are reserved for the caller's direct reads. Ordinary uploads
+/// use a separate ring, so a reader may fill another page during a copy.
+pub fn Session.prepare_staging(mut s: Session, slots: u64, slot_bytes: u64) needs { Driver, std.Unsafe } fails { Error } {
+    if slots == 0 || slots > 64 || slot_bytes == 0 || slot_bytes % 4096 != 0 || slot_bytes > (std.u64.MAX - 4095) / slots {
+        fail Error { message: "expected 1..64 staging slots of whole pages" }
+    }
+    if s.owner.direct.len() > 0 {
+        let r = s.owner.direct.get_view(0) ?? fail Error { message: "missing direct ring" }
+        if r.slot != slot_bytes || r.streams.len() != slots { fail Error { message: "staging ring is already sized" } }
+        return
+    }
+    enter_upload(s)?
+    let result = try new_ring(s.lib, s.api, slot_bytes, slots)
+    let r = leave(s, move result)?
+    s.owner.direct.push(move r)
+}
+
+priv fn staging_slot(s: Session, i: u64) -> (u64, u64, u64) fails { Error } {
+    let r = s.owner.direct.get_view(0) ?? fail Error { message: "prepare staging before use" }
+    if i >= r.streams.len() { fail Error { message: "staging slot out of bounds" } }
+    (r.aligned + i * r.slot, r.slot, r.streams[i])
+}
+
+/// Wait for this slot alone. The address is page aligned and is valid until
+/// Session.close. Join all readers before close. Stop writing before submission.
+pub fn Session.staging_address(mut s: Session, i: u64) -> u64 needs { Driver, std.Unsafe } fails { Error } {
+    let (ptr, _, stream) = staging_slot(s, i)?
+    enter_upload(s)?
+    leave(s, try check_status("recycle staging slot", Driver.release(s.owner.direct[0].sync, stream)))?
+    ptr
+}
+
+/// The caller can recycle a submitted slot when all its copies are complete.
+pub fn Session.staging_idle(mut s: Session, i: u64) -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let (_, _, stream) = staging_slot(s, i)?
+    enter_upload(s)?
+    let status = Driver.release(s.owner.direct[0].query, stream)
+    // CUDA_ERROR_NOT_READY is the expected busy result.
+    leave(s, try check_status("query staging slot", if status == 600 { 0 } else { status }))?
+    status == 0
+}
+
+/// Multiple disjoint ranges can use the same slot. Submit every piece before
+/// recycling the slot. Destination offsets are local to the active model.
+pub fn Session.upload_staged(mut s: Session, i: u64, src_offset: u64, dst_offset: u64, len: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let (ptr, bytes, stream) = staging_slot(s, i)?
+    check_range(bytes, src_offset, len, 1)?
+    let dst = address(s, dst_offset, len, 1)?
+    enter(s)?
+    let status = Driver.async_copy(s.owner.direct[0].copy, dst, ptr + src_offset, len, stream)
+    leave(s, try check_status("direct upload", status))?
+}

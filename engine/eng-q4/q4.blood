@@ -1,0 +1,382 @@
+/// Qwen4Exp from its pieces: `bind` turns the weight files into named matrix views, `State` holds
+/// what each block keeps between tokens, and `Model.block` runs one block for a run of tokens.
+namespace q4
+
+@derive(Show)
+pub enum Error {
+    /// The files are not a Qwen4Exp model.
+    Family,
+    Missing { name: str },
+    /// A tensor whose type or shape cannot be read as rows.
+    Stored { name: str },
+    Token { token: u32 },
+    Recurrent { cause: recurrent.Error },
+    Ple { cause: q4_ple.Error },
+    Attention { cause: attention.Error },
+    /// A loop plan with one pass has nothing to bind.
+    Passes,
+}
+
+/// The mapped bytes of each file a tensor can live in. A file that is not there is empty.
+@derive(Copy)
+pub struct Files {
+    pub first: [u8],
+    pub second: [u8] = [],
+    pub addon: [u8] = [],
+    /// False binds and shape-checks from the headers alone: the small tensors that are normally
+    /// decoded are left as zeros and no weight byte is read. Such a model must not be run.
+    pub decode: bool = true,
+    /// True rounds as llama.cpp does: quantised products round their input to 8 bits and sum
+    /// in ggml's order, and the recurrent blocks sum in ggml's order. False is exact float.
+    pub ggml: bool = false,
+}
+
+/// The tensor at `t` as rows of its first dimension; any later dimensions fold into the rows.
+/// Takes no name, because Blood will not return a view from a call that was handed a temporary
+/// string; `find` has already checked that `t` reads.
+pub fn view(f: Files, t: arch.Location) -> quant.Matrix from { f } fails { Error } {
+    let file = match t.source {
+        .First => f.first,
+        .Second => f.second,
+        .Loop => f.addon,
+    }
+    let outputs: u64 = 1
+    for i in 1..t.n_dims.to_u64() { outputs *= t.dims[i] }
+    if t.offset + t.byte_len > file.len() { fail .Family }
+    quant.Matrix.from_bytes(file[t.offset..t.offset + t.byte_len], t.elem_type, t.dims[0], outputs, if f.ggml { .Ggml } else { .Fused }) catch { _ => fail .Family }
+}
+
+/// Where the tensor `name` is, once it is known to be there and to read as `rows` rows of
+/// `inputs` values. A zero accepts any count.
+pub fn find(f: Files, names: Map<str, arch.Location>, name: str, inputs: u64, rows: u64) -> arch.Location fails { Error } {
+    let .Some(t) = names.lookup(name) else { fail .Missing { name: name.clone() } }
+    let m = view(f, t) catch { _ => fail .Stored { name: name.clone() } }
+    if (inputs != 0 && m.inputs() != inputs) || (rows != 0 && m.outputs() != rows) { fail .Stored { name: name.clone() } }
+    t
+}
+
+/// The `count` values of the tensor `name` decoded, for the small ones the pieces take as plain
+/// floats. A zero accepts any count.
+pub fn floats(f: Files, names: Map<str, arch.Location>, name: str, count: u64) -> Vec<f32> fails { Error } {
+    let m = view(f, find(f, names, name, 0, 0)?)?
+    let n = m.inputs()
+    if count != 0 && n * m.outputs() != count { fail .Stored { name: name.clone() } }
+    let out = Vec.filled(n * m.outputs(), 0.0f32)
+    if !f.decode { return out }
+    for r in 0..m.outputs() { m.row(r, mut out[r * n..(r + 1) * n]) catch { _ => fail .Stored { name: name.clone() } } }
+    out
+}
+
+/// The sizes every tensor is checked against.
+priv struct Dims {
+    d: u64,
+    wide: u64,
+    rank: u64,
+    experts: u64,
+    ff: u64,
+    shared: u64,
+    /// Recurrent attention: head width, key heads, value heads.
+    hs: u64,
+    kh: u64,
+    vh: u64,
+    /// Softmax attention: query heads, key-value heads, head width; indexer heads and width.
+    heads: u64,
+    kv: u64,
+    key: u64,
+    ih: u64,
+    id: u64,
+}
+
+pub struct Mix {
+    pub norm: Vec<f32>,
+    pub down: quant.Matrix,
+    pub up: quant.Matrix,
+}
+
+pub fn Mix.view(m: Mix) -> q4moe.Mixer<quant.Matrix> {
+    q4moe.Mixer { norm: m.norm, down: m.down, up: m.up }
+}
+
+pub struct Recurrent {
+    pub qkvz: quant.Matrix,
+    pub beta_alpha: quant.Matrix,
+    pub out: quant.Matrix,
+    pub conv: Vec<f32>,
+    pub a: Vec<f32>,
+    pub dt: Vec<f32>,
+    pub norm: Vec<f32>,
+}
+
+priv fn recurrent(f: Files, n: Map<str, arch.Location>, p: str, z: Dims) -> Recurrent from { f } fails { Error } {
+    let inner = z.hs * z.vh
+    let qkv = 2 * z.hs * z.kh + inner
+    Recurrent {
+        conv: floats(f, n, "$p.ssm_conv1d.weight", 4 * qkv)?, a: floats(f, n, "$p.ssm_a", z.vh)?, dt: floats(f, n, "$p.ssm_dt.bias", z.vh)?,
+        norm: floats(f, n, "$p.ssm_norm.weight", z.hs)?, qkvz: view(f, find(f, n, "$p.attn_qkv_gate.weight", z.d, qkv + inner)?)?,
+        beta_alpha: view(f, find(f, n, "$p.ssm_beta_alpha.weight", z.d, 2 * z.vh)?)?, out: view(f, find(f, n, "$p.ssm_out.weight", inner, z.d)?)?,
+    }
+}
+
+pub struct Indexed {
+    pub q: quant.Matrix,
+    pub k: quant.Matrix,
+    pub v: quant.Matrix,
+    pub output: quant.Matrix,
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub iq: quant.Matrix,
+    pub ik: quant.Matrix,
+    pub iq_norm: Vec<f32>,
+    pub ik_norm: Vec<f32>,
+}
+
+priv fn indexed(f: Files, n: Map<str, arch.Location>, p: str, z: Dims) -> Indexed from { f } fails { Error } {
+    Indexed {
+        q_norm: floats(f, n, "$p.attn_q_norm.weight", z.key)?, k_norm: floats(f, n, "$p.attn_k_norm.weight", z.key)?,
+        iq_norm: floats(f, n, "$p.indexer.q_norm.weight", z.id)?, ik_norm: floats(f, n, "$p.indexer.k_norm.weight", z.id)?,
+        q: view(f, find(f, n, "$p.attn_q.weight", z.d, z.heads * 2 * z.key)?)?, k: view(f, find(f, n, "$p.attn_k.weight", z.d, z.kv * z.key)?)?,
+        v: view(f, find(f, n, "$p.attn_v.weight", z.d, z.kv * z.key)?)?, output: view(f, find(f, n, "$p.attn_output.weight", z.heads * z.key, z.d)?)?,
+        iq: view(f, find(f, n, "$p.indexer.q_proj.weight", z.d, z.ih * z.id)?)?, ik: view(f, find(f, n, "$p.indexer.k_proj.weight", z.d, z.id)?)?,
+    }
+}
+
+pub struct Block {
+    pub attn: Mix,
+    pub ffn: Mix,
+    /// Whether the attention branch is `Model.recurrent[at]` or `Model.indexed[at]`.
+    pub recurrent: bool,
+    pub at: u64,
+    pub router: quant.Matrix,
+    pub gate: quant.Matrix,
+    pub up: quant.Matrix,
+    pub down: quant.Matrix,
+    pub shared_router: Vec<f32>,
+    pub shared_gate: quant.Matrix,
+    pub shared_up: quant.Matrix,
+    pub shared_down: quant.Matrix,
+}
+
+/// The n-gram embedding added before one block.
+pub struct Ple {
+    pub at: u64,
+    pub table: quant.Matrix,
+    pub key: quant.Matrix,
+    pub value: quant.Matrix,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    conv1d: Vec<f32>,
+    pub eos: u32,
+    pub image: u32,
+    pub multipliers: Vec<u64>,
+    pub offsets: Vec<u64>,
+    pub sizes: Vec<u64>,
+}
+
+@derive(Copy)
+priv struct Table { m: quant.Matrix }
+
+impl q4_ple.RowReader for Table {
+    fn read_row(table: Table, index: u64, mut out: [f32]) fails { q4_ple.Error } {
+        table.m.row(index, mut out) catch { _ => fail .Row { index } }
+    }
+}
+
+pub struct Model {
+    /// Width of one stream.
+    pub embed: u64,
+    pub streams: u64,
+    pub vocab: u64,
+    /// Blocks that run for ordinary logits; the draft block after them is not bound.
+    pub layers: u64,
+    /// Whether the model was bound with `Files.ggml`.
+    pub ggml: bool,
+    pub used: u64,
+    pub eps: f32,
+    pub delta: recurrent.Config,
+    pub softmax: attention.Config,
+    pub indexer: attention.Indexer,
+    pub embd: quant.Matrix,
+    pub blocks: Vec<Block>,
+    pub recurrent: Vec<Recurrent>,
+    pub indexed: Vec<Indexed>,
+    pub ple: Option<Ple>,
+    pub head: Mix,
+    pub output: quant.Matrix,
+}
+
+/// Binds every tensor the main blocks and the head use. `a` comes from `arch.describe` for one
+/// file or `arch.split` for two; `f` must hold the same files, mapped for as long as the model.
+pub fn bind(a: arch.Arch, f: Files) -> Model from { f } fails { Error } {
+    let .Qwen4Exp { delta, streams, rank, experts, top_k, expert_width, shared_width, index_heads, index_dim, index_top_k, ple_width, .. } = a.family else { fail .Family }
+    let n = a.names
+    let m = a.metadata
+    let eps = m.layer_norm_rms_epsilon ?? 1.0e-6
+    let d = m.embedding_length.to_u64()
+    let z = Dims {
+        d, wide: d * streams.to_u64(), rank: rank.to_u64(), experts: experts.to_u64(), ff: expert_width.to_u64(), shared: shared_width.to_u64(),
+        hs: delta.head_size.to_u64(), kh: delta.key_heads.to_u64(), vh: delta.value_heads.to_u64(),
+        heads: m.head_count.to_u64(), kv: 1, key: 1, ih: index_heads.to_u64(), id: index_dim.to_u64(),
+    }
+    let blocks: Vec<Block> = []
+    let rec: Vec<Recurrent> = []
+    let idx: Vec<Indexed> = []
+    let ple: Option<Ple> = .None
+    let softmax = attention.Config { embed: d, heads: z.heads, kv_heads: 1, head_size: 1, rope_dim: 0, rope_base: 0.0, norm_eps: eps }
+    for i in 0..a.main_layers.to_u64() {
+        let l = a.layers[i]
+        let p = "blk.$i"
+        let recurs = l.attention == arch.Attention.Recurrent
+        let at = if recurs { rec.len() } else { idx.len() }
+        if recurs {
+            rec.push(recurrent(f, n, p, z)?)
+        } else {
+            softmax = attention.Config { kv_heads: l.kv_heads.to_u64(), head_size: l.key_dim.to_u64(), rope_dim: l.rope_dim.to_u64(), rope_base: l.rope_base, ..softmax }
+            idx.push(indexed(f, n, p, Dims { kv: softmax.kv_heads, key: softmax.head_size, ..z })?)
+        }
+        blocks.push(Block {
+            attn: Mix {
+                norm: floats(f, n, "$p.hc_attn_norm.weight", z.wide)?, down: view(f, find(f, n, "$p.hc_attn_down_inject.weight", z.wide, z.rank + streams.to_u64())?)?,
+                up: view(f, find(f, n, "$p.hc_attn_up.weight", z.rank, z.wide)?)?,
+            },
+            ffn: Mix {
+                norm: floats(f, n, "$p.hc_ffn_norm.weight", z.wide)?, down: view(f, find(f, n, "$p.hc_ffn_down_inject.weight", z.wide, z.rank + streams.to_u64())?)?,
+                up: view(f, find(f, n, "$p.hc_ffn_up.weight", z.rank, z.wide)?)?,
+            },
+            recurrent: recurs, at,
+            router: view(f, find(f, n, "$p.ffn_gate_inp.weight", d, z.experts)?)?, gate: view(f, find(f, n, "$p.ffn_gate_exps.weight", d, z.ff * z.experts)?)?,
+            up: view(f, find(f, n, "$p.ffn_up_exps.weight", d, z.ff * z.experts)?)?, down: view(f, find(f, n, "$p.ffn_down_exps.weight", z.ff, d * z.experts)?)?,
+            shared_router: floats(f, n, "$p.ffn_gate_inp_shexp.weight", d)?, shared_gate: view(f, find(f, n, "$p.ffn_gate_shexp.weight", d, z.shared)?)?,
+            shared_up: view(f, find(f, n, "$p.ffn_up_shexp.weight", d, z.shared)?)?, shared_down: view(f, find(f, n, "$p.ffn_down_shexp.weight", z.shared, d)?)?,
+        })
+        if l.ple {
+            ple = .Some(Ple {
+                at: i, table: view(f, find(f, n, "per_layer_token_embd.weight", ple_width.to_u64(), 0)?)?,
+                key: view(f, find(f, n, "$p.ple_key.weight", d, z.wide)?)?, value: view(f, find(f, n, "$p.ple_value.weight", d, d)?)?,
+                norm_key: floats(f, n, "$p.ple_norm_key.weight", z.wide)?, norm_query: floats(f, n, "$p.ple_norm_query.weight", z.wide)?,
+                norm_conv: floats(f, n, "$p.ple_norm_conv.weight", z.wide)?, conv1d: floats(f, n, "$p.ple_conv1d.weight", 4 * z.wide)?,
+                eos: m.ple_eos_token_id ?? 0, image: m.ple_image_token_id ?? 0,
+                multipliers: m.ple_layer_multipliers.clone(), offsets: m.ple_head_offsets.clone(), sizes: m.ple_head_vocab_sizes.clone(),
+            })
+        }
+    }
+    Model {
+        embed: d, streams: streams.to_u64(), vocab: a.vocab, layers: a.main_layers.to_u64(),
+        ggml: f.ggml, used: top_k.to_u64(), eps,
+        delta: recurrent.Config { family: .Qwen4Exp, embed: d, head_size: z.hs, key_heads: z.kh, value_heads: z.vh, norm_eps: eps },
+        softmax, indexer: attention.Indexer { heads: z.ih, head_size: z.id, top_k: index_top_k.to_u64() },
+        embd: view(f, find(f, n, "token_embd.weight", d, a.vocab)?)?, blocks: move blocks, recurrent: move rec, indexed: move idx, ple: move ple,
+        head: Mix {
+            norm: floats(f, n, "output_hc_norm.weight", z.wide)?, down: view(f, find(f, n, "output_hc_down.weight", z.wide, z.rank)?)?,
+            up: view(f, find(f, n, "output_hc_up.weight", z.rank, z.wide)?)?,
+        },
+        output: view(f, find(f, n, "output.weight", d, a.vocab)?)?,
+    }
+}
+
+/// What one sequence keeps between tokens: recurrent state or keys and values for every cache
+/// slot, the n-gram window, and scratch `state.clone()` is a snapshot to return to, which is the
+/// only way back: recurrent state cannot be rewound.
+pub struct State {
+    priv recurrent: recurrent.Cache,
+    priv attention: attention.Cache,
+    priv ple: q4_ple.State,
+    priv scratch: q4moe.Scratch,
+}
+
+/// `slots` is how many block runs one token makes: `m.layers` without looping.
+pub fn State.new(m: Model, slots: u64) -> State fails { Error } {
+    State {
+        recurrent: recurrent.Cache.new(m.delta, slots, 1, if m.ggml { .Ggml } else { .Exact }) catch { cause => fail .Recurrent { cause } },
+        attention: attention.Cache.new(m.softmax, slots, 1) catch { cause => fail .Attention { cause } },
+        ple: q4_ple.State.new(), scratch: q4moe.Scratch.new(),
+    }
+}
+
+/// The unscaled embedding row of `token`, `m.embed` floats.
+pub fn Model.embedding(m: Model, token: u32, mut out: [f32]) fails { Error } {
+    m.embd.row(token.to_u64(), mut out) catch { _ => fail .Token { token } }
+}
+
+/// The residual a run of tokens starts from: each token's embedding row, once per stream.
+pub fn Model.start(m: Model, tokens: [u32]) -> Vec<f32> fails { Error } {
+    let d = m.embed
+    let wide = d * m.streams
+    let x = Vec.filled(tokens.len() * wide, 0.0f32)
+    for t in 0..tokens.len() {
+        let at = t * wide
+        m.embedding(tokens[t], mut x[at..at + d])?
+        for s in 1..m.streams {
+            for j in 0..d { x[at + s * d + j] = x[at + j] }
+        }
+    }
+    x
+}
+
+/// Runs block `phys` on the residuals `x` of `tokens`, which follow what cache slot `slot` has
+/// seen. Loop passes run a block again with the same weights and a slot of their own.
+pub fn Model.block(m: Model, mut st: State, phys: u64, slot: u64, tokens: [u32], mut x: [f32], workers: u64)
+    needs { std.tasks.Tasks } fails { Error } requires phys < m.layers && x.len() == tokens.len() * m.embed * m.streams {
+    let n = tokens.len()
+    if n == 0 { return }
+    let b = m.blocks[phys]
+    if m.ple is .Some(p) && p.at == phys {
+        let layer = q4_ple.Layer {
+            config: q4_ple.Config { eos: p.eos, image: p.image, multipliers: p.multipliers, offsets: p.offsets, sizes: p.sizes, norm_eps: m.eps },
+            key: p.key, value: p.value, norm_key: p.norm_key, norm_query: p.norm_query, norm_conv: p.norm_conv, conv1d: p.conv1d,
+        }
+        q4_ple.apply(layer, Table { m: p.table }, mut st.ple, tokens, mut x, [], workers) catch { cause => fail .Ple { cause } }
+    }
+    let mixed = Vec.filled(n * m.embed, 0.0f32)
+    let inject = Vec.filled(n * m.streams, 0.0f32)
+    q4moe.mix_all(b.attn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let out = Vec.filled(n * m.embed, 0.0f32)
+    if b.recurrent {
+        let r = m.recurrent[b.at]
+        let w = recurrent.Weights {
+            inputs: recurrent.Projections.Fused { qkvz: r.qkvz, beta_alpha: r.beta_alpha },
+            kernel: recurrent.Kernel { conv: r.conv, a: r.a, dt: r.dt, norm: r.norm }, out: r.out,
+        }
+        st.recurrent.eval(slot, 0, w, mixed, mut out, workers) catch { cause => fail .Recurrent { cause } }
+    } else {
+        let i = m.indexed[b.at]
+        let w = attention.Weights {
+            q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
+            indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
+        }
+        st.attention.eval(slot, 0, w, mixed, mut out, workers) catch { cause => fail .Attention { cause } }
+    }
+    q4moe.inject_all(mut x, out, inject, n)
+    q4moe.mix_all(b.ffn.view(), x, mut st.scratch, mut mixed, mut inject, workers)
+    let experts = q4moe.Moe {
+        router: b.router, gate: b.gate, up: b.up, down: b.down,
+        shared_router: b.shared_router, shared_gate: b.shared_gate, shared_up: b.shared_up, shared_down: b.shared_down,
+    }
+    q4moe.moe_all(experts, m.used, mixed, mut st.scratch, mut out, workers)
+    q4moe.inject_all(mut x, out, inject, n)
+}
+
+/// Logits for each token's finished residual in `x`, `m.vocab` floats a token.
+pub fn Model.logits(m: Model, mut st: State, x: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires x.len() % (m.embed * m.streams) == 0 && out.len() == x.len() / (m.embed * m.streams) * m.vocab {
+    q4moe.head_all(m.head.view(), m.output, x, mut st.scratch, mut out, workers)
+}
+
+/// Feeds `tokens`, which follow what `st` has seen, through every block once and returns each
+/// token's finished residual, `m.embed * m.streams` floats a token: what the head and the draft
+/// block read.
+pub fn Model.hidden(m: Model, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } {
+    let x = m.start(tokens)?
+    for i in 0..m.layers { m.block(mut st, i, i, tokens, mut x, workers)? }
+    x
+}
+
+/// `Model.hidden`, then the logits after the last token.
+pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } requires tokens.len() > 0 {
+    let x = m.hidden(mut st, tokens, workers)?
+    let out = Vec.filled(m.vocab, 0.0f32)
+    m.logits(mut st, x[x.len() - m.embed * m.streams..x.len()], mut out, workers)
+    out
+}

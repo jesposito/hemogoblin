@@ -1,0 +1,300 @@
+/// Nano's sparse attention: several query heads over one shared key/value head, no positional
+/// encoding. Keys and values are kept as BF16 and the indexer's keys as FP8 E4M3. Up to `top_k`
+/// cells a token attends everything; past that an indexer scores every cell and the best
+/// `top_k` are attended.
+namespace nanoattn
+
+@derive(Copy)
+pub struct Config {
+    pub embed: u64,
+    /// Query heads. All of them read the same key and value row.
+    pub heads: u64,
+    pub head_size: u64,
+    pub index_heads: u64,
+    pub index_size: u64,
+    /// The most cells one token attends.
+    pub top_k: u64,
+    /// The indexer's LayerNorm epsilon, `attention.layer_norm_epsilon`.
+    pub ln_eps: f32,
+}
+
+@derive(Copy)
+pub struct Weights<M> {
+    pub q: M,
+    pub k: M,
+    pub v: M,
+    pub output: M,
+    /// `indexer.attn_q_b`, read from the LayerNormed block input.
+    pub index_q: M,
+    /// `indexer.attn_k`, LayerNormed after the product.
+    pub index_k: M,
+    /// `indexer.proj`: one weight per indexer head for this token.
+    pub index_proj: M,
+    pub index_q_norm: [f32],
+    pub index_q_bias: [f32],
+    pub index_k_norm: [f32],
+    pub index_k_bias: [f32],
+}
+
+@derive(Copy, Show)
+pub enum Error { BadConfig, BadShape, BadIndex }
+
+priv struct State {
+    len: u64,
+    k: Vec<u16>,
+    v: Vec<u16>,
+    index: Vec<u8>,
+    selected: Vec<u32>,
+}
+
+priv fn blank() -> State {
+    State { len: 0, k: [], v: [], index: [], selected: [] }
+}
+
+priv fn duplicate(s: State) -> State {
+    State { len: s.len, k: s.k.clone(), v: s.v.clone(), index: s.index.clone(), selected: s.selected.clone() }
+}
+
+/// One slot of one sequence as it stood when `Cache.snapshot` was called.
+pub struct Snapshot {
+    priv state: State,
+}
+
+pub struct Cache {
+    priv config: Config,
+    priv slots: u64,
+    priv states: Vec<State>,
+}
+
+/// `slots` is the number of attention layers and `sequences` the number of independent contexts.
+pub fn Cache.new(c: Config, slots: u64, sequences: u64) -> Cache fails { Error } {
+    if slots == 0 || sequences == 0 || c.embed == 0 || c.heads == 0 || c.head_size == 0 ||
+        c.index_heads == 0 || c.index_size == 0 || c.top_k == 0 || !c.ln_eps.is_finite() || c.ln_eps <= 0.0 {
+        fail .BadConfig
+    }
+    let states: Vec<State> = Vec.with_capacity(slots * sequences)
+    for _ in 0..slots * sequences { states.push(blank()) }
+    Cache { config: c, slots, states }
+}
+
+priv fn Cache.at(cache: Cache, slot: u64, sequence: u64) -> u64 fails { Error } {
+    if slot >= cache.slots || sequence >= cache.states.len() / cache.slots { fail .BadIndex }
+    sequence * cache.slots + slot
+}
+
+/// Forget one slot of one sequence.
+pub fn Cache.reset(mut cache: Cache, slot: u64, sequence: u64) fails { Error } {
+    let i = cache.at(slot, sequence)?
+    cache.states[i] = blank()
+}
+
+/// Forget every slot of one sequence.
+pub fn Cache.reset_sequence(mut cache: Cache, sequence: u64) fails { Error } {
+    let first = cache.at(0, sequence)?
+    for i in first..first + cache.slots { cache.states[i] = blank() }
+}
+
+/// Number of cells held for one slot and sequence.
+pub fn Cache.len(cache: Cache, slot: u64, sequence: u64) -> u64 fails { Error } {
+    cache.states[cache.at(slot, sequence)?].len
+}
+
+/// Drop the newest cells, keeping the first `len`. The selection of the last token is forgotten.
+pub fn Cache.truncate(mut cache: Cache, slot: u64, sequence: u64, len: u64) fails { Error } {
+    let i = cache.at(slot, sequence)?
+    if len > cache.states[i].len { fail .BadIndex }
+    cache.states[i].k.truncate(len * cache.config.head_size)
+    cache.states[i].v.truncate(len * cache.config.head_size)
+    cache.states[i].index.truncate(len * cache.config.index_size)
+    cache.states[i].selected.clear()
+    cache.states[i].len = len
+}
+
+/// Copy one slot of one sequence, to put back later with `restore`.
+pub fn Cache.snapshot(cache: Cache, slot: u64, sequence: u64) -> Snapshot fails { Error } {
+    Snapshot { state: duplicate(cache.states[cache.at(slot, sequence)?]) }
+}
+
+/// Replace one slot of one sequence, which may differ from the one the snapshot came from.
+pub fn Cache.restore(mut cache: Cache, slot: u64, sequence: u64, snapshot: Snapshot) fails { Error } {
+    let i = cache.at(slot, sequence)?
+    cache.states[i] = duplicate(snapshot.state)
+}
+
+/// The cells the last evaluated token attended, lowest position first. Empty after a reset,
+/// truncate or before the first token.
+pub fn Cache.selected(cache: Cache, slot: u64, sequence: u64) -> Vec<u32> fails { Error } {
+    cache.states[cache.at(slot, sequence)?].selected.clone()
+}
+
+/// Round to BF16, ties to even, as Strata stores keys and values.
+pub fn bf16(x: f32) -> u16 {
+    let bits = x.to_bits()
+    if !x.is_finite() { return ((bits >> 16) | (if bits & 0xffff != 0 { 1 } else { 0 })).to_u16() }
+    (bits.wrapping_add(0x7fff + ((bits >> 16) & 1)) >> 16).to_u16()
+}
+
+pub fn bf16_value(b: u16) -> f32 {
+    std.f32.from_bits(b.to_u32() << 16)
+}
+
+/// Round to FP8 E4M3FN as Strata does: halves away from zero, magnitudes clamped to 448,
+/// subnormal steps of 1/512 below 1/64, and zero for a value that is not finite.
+pub fn e4m3(x: f32) -> u8 {
+    if !x.is_finite() { return 0 }
+    let sign: u8 = if x < 0.0 { 0x80 } else { 0 }
+    let ax = std.f32.min(x.abs(), 448.0f32)
+    if ax < 0.015625 {
+        return sign | std.num.min((ax * 512.0f32 + 0.5f32).floor().to_u64(), 7u64).to_u8()
+    }
+    let bits = ax.to_bits()
+    let e = (bits >> 23) - 120
+    let m = ((bits & 0x7fffff) + 0x80000) >> 20
+    if m == 8 {
+        m = 0
+        e += 1
+    }
+    if e >= 15 {
+        e = 15
+        m = std.num.min(m, 6u32)
+    }
+    sign | (e << 3 | m).to_u8()
+}
+
+pub fn e4m3_value(v: u8) -> f32 {
+    let e = (v.to_u32() >> 3) & 15
+    let m = (v & 7).to_f32()
+    let s: f32 = if v & 0x80 != 0 { -1.0 } else { 1.0 }
+    if e == 15 && v & 7 == 7 { return 0.0 }
+    if e == 0 { return s * m / 512.0f32 }
+    s * (1.0f32 + m * 0.125f32) * std.f32.from_bits((e + 120) << 23)
+}
+
+/// `out = (x - mean) / sqrt(variance + eps) * weight + bias`.
+priv fn layer_norm(x: [f32], weight: [f32], bias: [f32], eps: f32, mut out: [f32]) {
+    let n = x.len().to_f32()
+    let mean: f32 = 0.0
+    for i in 0..x.len() { mean += x[i] }
+    mean /= n
+    let variance: f32 = 0.0
+    for i in 0..x.len() { variance += (x[i] - mean) * (x[i] - mean) }
+    let scale = 1.0f32 / (variance / n + eps).sqrt()
+    for i in 0..x.len() { out[i] = (x[i] - mean) * scale * weight[i] + bias[i] }
+}
+
+priv fn check<M: forward.Mat>(m: M, inputs: u64, outputs: u64) fails { Error } {
+    if m.inputs() != inputs || m.outputs() != outputs { fail .BadShape }
+}
+
+priv fn Weights.check<M: forward.Mat>(w: Weights<M>, c: Config) fails { Error } {
+    let n = c.heads * c.head_size
+    check(w.q, c.embed, n)?
+    check(w.k, c.embed, c.head_size)?
+    check(w.v, c.embed, c.head_size)?
+    check(w.output, n, c.embed)?
+    check(w.index_q, c.embed, c.index_heads * c.index_size)?
+    check(w.index_k, c.embed, c.index_size)?
+    check(w.index_proj, c.embed, c.index_heads)?
+    if w.index_q_norm.len() != c.embed || w.index_q_bias.len() != c.embed ||
+        w.index_k_norm.len() != c.index_size || w.index_k_bias.len() != c.index_size {
+        fail .BadShape
+    }
+}
+
+@derive(Copy)
+priv struct Scored { index: u32, score: f32 }
+
+/// Choose the cells the newest token attends: every cell up to `top_k`, otherwise the `top_k`
+/// best indexer scores, equal scores to the lower position. `selected` ends lowest first.
+// ponytail: scores and sorts the whole prefix on one thread for every token. Split the scoring
+// across workers and keep a bounded heap if long contexts show up in a profile.
+priv fn select<M: forward.Mat>(c: Config, w: Weights<M>, x: [f32], mut state: State, workers: u64) needs { std.tasks.Tasks } {
+    state.selected.clear()
+    if state.len <= c.top_k {
+        for s in 0..state.len { state.selected.push(s.to_u32()) }
+        return
+    }
+    let d = c.index_size
+    let normed: Vec<f32> = Vec.filled(c.embed, 0.0f32)
+    let q: Vec<f32> = Vec.filled(c.index_heads * d, 0.0f32)
+    let head: Vec<f32> = Vec.filled(c.index_heads, 0.0f32)
+    let key: Vec<f32> = Vec.filled(d, 0.0f32)
+    layer_norm(x, w.index_q_norm, w.index_q_bias, c.ln_eps, mut normed)
+    forward.apply(w.index_q, normed, 0, mut q, workers)
+    forward.apply(w.index_proj, x, 0, mut head, workers)
+    let scale = 1.0f32 / (c.index_heads * d).to_f32().sqrt()
+    for h in 0..c.index_heads { head[h] *= scale }
+    let ranked: Vec<Scored> = Vec.with_capacity(state.len)
+    for s in 0..state.len {
+        for j in 0..d { key[j] = e4m3_value(state.index[s * d + j]) }
+        let score: f32 = 0.0
+        for h in 0..c.index_heads { score += head[h] * std.f32.max(forward.dot(q[h * d..(h + 1) * d], key), 0.0f32) }
+        ranked.push(Scored { index: s.to_u32(), score })
+    }
+    ranked.sort_by { (a: Scored, b: Scored) -> Ordering =>
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { a.index.cmp(b.index) }
+    }
+    for i in 0..c.top_k { state.selected.push(ranked[i].index) }
+    state.selected.sort()
+}
+
+/// Softmax attention of every query head over the selected cells: `out` gets one head after
+/// another. Scores are `q . k / sqrt(head_size)`.
+priv fn attend(c: Config, q: [f32], state: State, mut out: [f32]) {
+    let d = c.head_size
+    let n = state.selected.len()
+    let keys: Vec<f32> = Vec.filled(n * d, 0.0f32)
+    let values: Vec<f32> = Vec.filled(n * d, 0.0f32)
+    for i in 0..n {
+        let at = state.selected[i].to_u64() * d
+        for j in 0..d {
+            keys[i * d + j] = bf16_value(state.k[at + j])
+            values[i * d + j] = bf16_value(state.v[at + j])
+        }
+    }
+    let scale = 1.0f32 / d.to_f32().sqrt()
+    let probabilities: Vec<f32> = Vec.filled(n, 0.0f32)
+    for h in 0..c.heads {
+        for i in 0..n { probabilities[i] = forward.dot(q[h * d..(h + 1) * d], keys[i * d..(i + 1) * d]) * scale }
+        forward.softmax(mut probabilities)
+        for j in 0..d { out[h * d + j] = 0.0 }
+        for i in 0..n {
+            for j in 0..d { out[h * d + j] += probabilities[i] * values[i * d + j] }
+        }
+    }
+}
+
+/// Add one token to `state` and write what its query heads read, before `attn_output`.
+priv fn step<M: forward.Mat>(c: Config, w: Weights<M>, x: [f32], mut state: State, mut attended: [f32], workers: u64) needs { std.tasks.Tasks } {
+    let q: Vec<f32> = Vec.filled(c.heads * c.head_size, 0.0f32)
+    let row: Vec<f32> = Vec.filled(c.head_size, 0.0f32)
+    let raw: Vec<f32> = Vec.filled(c.index_size, 0.0f32)
+    let key: Vec<f32> = Vec.filled(c.index_size, 0.0f32)
+    forward.apply(w.q, x, 0, mut q, workers)
+    forward.apply(w.k, x, 0, mut row, workers)
+    for j in 0..c.head_size { state.k.push(bf16(row[j])) }
+    forward.apply(w.v, x, 0, mut row, workers)
+    for j in 0..c.head_size { state.v.push(bf16(row[j])) }
+    forward.apply(w.index_k, x, 0, mut raw, workers)
+    layer_norm(raw, w.index_k_norm, w.index_k_bias, c.ln_eps, mut key)
+    for j in 0..c.index_size { state.index.push(e4m3(key[j])) }
+    state.len += 1
+    select(c, w, x, mut state, workers)
+    attend(c, q, state, mut attended)
+}
+
+/// Consume consecutive `embed`-wide block-input rows for one sequence and write one
+/// `attn_output` row per token. A row sees itself and every earlier row since the last reset.
+pub fn Cache.eval<M: forward.Mat>(mut cache: Cache, slot: u64, sequence: u64, w: Weights<M>, x: [f32], mut out: [f32], workers: u64 = 1)
+    needs { std.tasks.Tasks } fails { Error } {
+    let index = cache.at(slot, sequence)?
+    let c = cache.config
+    w.check(c)?
+    if x.len() % c.embed != 0 || out.len() != x.len() { fail .BadShape }
+    let attended: Vec<f32> = Vec.filled(c.heads * c.head_size, 0.0f32)
+    for t in 0..x.len() / c.embed {
+        let input = x[t * c.embed..(t + 1) * c.embed]
+        step(c, w, input, mut cache.states[index], mut attended, workers)
+        forward.apply(w.output, attended, 0, mut out[t * c.embed..(t + 1) * c.embed], workers)
+    }
+}

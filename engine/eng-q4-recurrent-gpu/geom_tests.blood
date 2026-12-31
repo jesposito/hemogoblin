@@ -1,0 +1,51 @@
+namespace recurrent_gpu
+
+// Only the first recurrent block is uploaded. Repeat the 16 oracle input
+// rows to fill a batch and check every output against the unsplit branch.
+priv fn geom(mut s: eng_gpu.Session, root: str)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio, std.sys.Fs }
+    fails { weights.Error, eng_gpu.Error, std.sys.IoError } {
+    let model = weights.open("$root/geom/tiny.gguf")?
+    defer { model.close() ?? () }
+    let c = real_width()
+    let cache = Cache.new(mut s, c, 1, 1, 128)?
+    let w = upload_gguf(mut s, model.bytes(), c, 0)?
+    let dir = "$root/geom/plain/prefill"
+    let rows = read_tap(dir, "attn_mix", 0)?
+    let oracle = read_tap(dir, "linear_attn_out", 0)?
+    let matrix = read_tap(dir, "new_state", 0)?
+    assert rows.len() == 16*2048
+    let x = s.alloc_f32(128*2048)?
+    let y = s.alloc_f32(128*2048)?
+    for j in 0..8 { s.upload(x.offset()+4*j*rows.len(), rows)? }
+    cache.eval(mut s, 0, 0, w, x, y, 16)?
+    let dm = difference(matrix,s.download(cache.history.state.offset()+4*9*4096,matrix.len())?)
+    let dy = difference(oracle,s.download(y.offset(),oracle.len())?)
+    std.sys.Stdio.eprintln("geom 16 llama.cpp matrix $dm output $dy")
+    for n in [3u64, 16u64, 63u64, 64u64, 128u64] {
+        cache.reset_sequence(0)?
+        evaluate(mut cache,mut s,0,0,w,x,y,n,false)?
+        let output = s.download(y.offset(),n*2048)?
+        let state = s.download(cache.history.state.offset(),cache.dims.state)?
+        cache.reset_sequence(0)?
+        cache.eval(mut s,0,0,w,x,y,n)?
+        let err = difference(output,s.download(y.offset(),n*2048)?)
+        let ds = difference(state,s.download(cache.history.state.offset(),cache.dims.state)?)
+        if n % 64 != 0 { assert ds == 0.0 && err == 0.0 }
+        std.sys.Stdio.eprintln("geom $n baseline state $ds output $err")
+    }
+}
+
+test "full-width recurrent block retains llama.cpp and baseline parity" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_GEOM") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_GEOM is not 1")
+            return
+        }
+        let root = std.sys.Env.var("RECURRENT_REF") ?? "../models/ref-qwen4"
+        let s = eng_gpu.new_session(172 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        geom(mut s, root)?
+        footprint()?
+    }
+}

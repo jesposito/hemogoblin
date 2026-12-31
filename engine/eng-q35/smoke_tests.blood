@@ -1,0 +1,195 @@
+namespace q35
+
+priv fn available_gib() -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    for line in std.sys.Fs.read_text("/proc/meminfo")?.lines() {
+        if line.starts_with("MemAvailable:") {
+            for part in line.split(" ") {
+                let value: Option<u64> = try std.num.parse_u64(part)
+                if value is .Some(kib) { return kib / 1048576 }
+            }
+        }
+    }
+    0
+}
+
+priv fn reference_ids(t: eng_tokens.Tokenizer, dir: str) -> Vec<u32>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let want = std.sys.Fs.read_text("$dir/prompt.txt")?
+    let ref_ids = t.encode(want, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    let raw = std.sys.Fs.read("$dir/prompt.u32")?
+    assert ref_ids.len() * 4 == raw.len()
+    for i in 0..ref_ids.len() { assert ref_ids[i] == std.bytes.load_u32_le(raw, i*4) }
+    assert t.decode(ref_ids) == want
+    std.sys.Stdio.eprintln("Tokenizer matches reference IDs and text")
+    let ids: Vec<u32> = []
+    for i in 0..ref_ids.len() { ids.push(std.bytes.load_u32_le(raw, i*4)) }
+    ids
+}
+
+priv fn prompt(t: eng_tokens.Tokenizer, dir: str) -> Vec<u32>
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, eng_tokens.TemplateError, std.Malformed } {
+    let expected = reference_ids(t, dir)?
+    let want = std.sys.Fs.read_text("$dir/prompt.txt")?
+    let messages = [eng_tokens.Message { role: "user", content: "Explain why the sky looks blue." }]
+    let result = try t.render_chat(messages, eng_tokens.ChatOptions { add_generation_prompt: true, enable_thinking: .Some(false) })
+    if result is .Err(e) {
+        match e {
+            .Exception(s) | .Invalid(s) | .Unsupported(s) => std.sys.Stdio.eprintln("Template failure $s"),
+        }
+    }
+    let text = result?
+    if text != want { std.sys.Stdio.eprintln("Rendered [$text] expected [$want]") }
+    assert text == want
+    let ids = t.encode(text, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    assert ids == expected
+    let show = ""
+    for i in 0..ids.len() {
+        show = "$show ${ids[i]}"
+    }
+    assert t.decode(ids) == text
+    std.sys.Stdio.eprintln("Chat template ${text.len()} bytes and ${ids.len()} IDs match llama.cpp$show")
+    ids
+}
+
+priv fn check_vocab() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, std.Malformed, weights.Error, eng_tokens.TemplateError, eng_tokens.Error } {
+    let .Some(path) = std.sys.Env.var("Q35_VOCAB") else {
+        std.test.skip("Set Q35_VOCAB for template parity")
+        return
+    }
+    memory_guard(22)?
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let t = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+    let _ = prompt(t, std.sys.Env.var("Q35_REAL_REF") ?? "../models/ref-qwen35/real-ref")?
+}
+
+test "qwen35 real vocabulary and chat template" {
+    provide { std.sys.Host } { check_vocab()? }
+}
+
+priv fn memory_guard(limit: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    assert available_gib()? >= limit
+}
+
+priv fn elapsed(start: i64) -> f64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns - start).to_f64() / 1.0e9
+}
+
+priv fn save_rows(path: str, rows: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.with_capacity(rows.len() * 4)
+    for value in rows { bytes.push_u32_le(value.to_bits()) }
+    std.sys.Fs.write(path, bytes)?
+}
+
+priv fn max_error(x: [f32], y: [f32]) -> f32 {
+    assert x.len() == y.len()
+    let high = 0.0f32
+    for j in 0..x.len() {
+        assert x[j].is_finite() && y[j].is_finite()
+        high = std.f32.max(high, (x[j] - y[j]).abs())
+    }
+    high
+}
+
+// Compare every logit only on common prefixes. A separate continuation below
+// keeps sampling greedily even when it diverges from the reference.
+priv fn measure_cpu(m: Model, ids: [u32], name: str, dir: str, tokenizer: eng_tokens.Tokenizer)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, std.Malformed } {
+    let v = m.config.vocab
+    let st = State.new(m)?
+    let trace = Vec.filled(m.config.layers * m.config.embed * ids.len(), 0.0f32)
+    memory_guard(6)?
+    let start = std.sys.Clock.wall().ns
+    let x = pass(m, mut st, ids, 8, mut trace)?
+    let y = Vec.filled(v, 0.0f32)
+    logits(m, x.view_of()[x.len()-m.config.embed..x.len()], 8, mut y)
+    let prefill = elapsed(start)
+    std.sys.Stdio.eprintln("$name prefill $prefill s, ${ids.len().to_f64()/prefill} tokens/s")
+    if name == "float" { save_rows("$dir/cpu-blocks.f32", trace)? }
+    let step = State.new(m)?
+    let last: Vec<f32> = []
+    let started = std.sys.Clock.wall().ns
+    for id in ids {
+        memory_guard(6)?
+        last = m.eval(mut step, [id], 8)?
+    }
+    let error = max_error(last, y)
+    std.sys.Stdio.eprintln("$name prompt one by one ${elapsed(started)} s, max prefill difference $error")
+    assert last == y
+    let pre = tap("$dir/prefill.f32")?
+    let ref = tap("$dir/step.f32")?
+    assert pre.len() == 32*v && ref.len() == 32*v
+    std.sys.Stdio.eprintln("$name prompt max vs llama.cpp prefill ${max_error(y, pre.view_of()[0..v])} step ${max_error(y, ref.view_of()[0..v])}")
+    let made: Vec<u32> = []
+    let rows: Vec<f32> = Vec.with_capacity(32*v)
+    let shown = ""
+    let seconds = 0.0f64
+    let max_diff = 0.0f32
+    let same: u64 = 0
+    let common: u64 = 0
+    for i in 0..32 {
+        memory_guard(6)?
+        let next = forward.greedy(y)
+        let want = ref.view_of()[i*v..(i+1)*v]
+        let expected = forward.greedy(want)
+        if next == expected { same += 1 }
+        if common == i {
+            max_diff = std.f32.max(max_diff, max_error(y, want))
+            if next == expected { common += 1 }
+        }
+        made.push(next)
+        shown = "$shown $next"
+        rows.append_copy(y)
+        let begin = std.sys.Clock.wall().ns
+        y = m.eval(mut st, [next], 8)?
+        seconds += elapsed(begin)
+    }
+    save_rows("$dir/$name-logits.f32", rows)?
+    std.sys.Stdio.eprintln("$name greedy$shown")
+    std.sys.Stdio.eprintln("$name text [${tokenizer.decode(made)}]")
+    std.sys.Stdio.eprintln("$name ${seconds/32.0} s/token ${32.0/seconds} tokens/s, step common prefix $common, identical positions $same, max shared-prefix error $max_diff")
+    // If greedy choices split, use the saved prompt cache to follow the
+    // reference tokens and quantify the drift on identical inputs.
+    if common < 32 {
+        let agree: u64 = 0
+        let worst = 0.0f32
+        for i in 0..32 {
+            memory_guard(6)?
+            let want = ref.view_of()[i*v..(i+1)*v]
+            let id = forward.greedy(want)
+            worst = std.f32.max(worst, max_error(last, want))
+            if forward.greedy(last) == id { agree += 1 }
+            if i < 31 { last = m.eval(mut step, [id], 8)? }
+        }
+        std.sys.Stdio.eprintln("$name forced identical inputs agree $agree/32 max error $worst")
+    }
+}
+
+priv fn real_cpu() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, weights.Error, eng_tokens.Error, Error, arch.Error, quant.Error } {
+    let .Some(path) = std.sys.Env.var("Q35_CPU_FILE") else { std.test.skip("Q35_CPU_FILE is not set"); return }
+    memory_guard(22)?
+    let dir = std.sys.Env.var("Q35_REAL_REF") ?? "../models/ref-qwen35/real-ref"
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let t = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+    let ids = reference_ids(t, dir)?
+    let mode = std.sys.Env.var("Q35_MODE") ?? "both"
+    assert mode == "both" || mode == "float" || mode == "ggml"
+    if mode != "float" {
+        let m = load(file, .Ggml)?
+        measure_cpu(m, ids, "ggml", dir, t)?
+    }
+    if mode != "ggml" {
+        let m = load(file, .Fused)?
+        measure_cpu(m, ids, "float", dir, t)?
+    }
+}
+
+test "real CPU weights 32 token comparison" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        real_cpu()?
+    }
+}

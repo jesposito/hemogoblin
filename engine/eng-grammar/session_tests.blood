@@ -1,0 +1,399 @@
+namespace grammar
+
+/// Feeds `text` one code point per token, as llama.cpp's tests do, and says whether the grammar
+/// is complete at the end. A token id is written between U+E000 and U+E001.
+priv fn matches(g: Grammar, text: str) -> bool {
+    let s = Session.new(g)
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 0xEE && b[i + 1] == 0x80 && b[i + 2] == 0x80 {
+            let id: u32 = 0
+            i += 3
+            while b[i] != 0xEE {
+                id = id * 10 + (b[i] - '0').to_u32()
+                i += 1
+            }
+            i += 3
+            if (try s.accept_piece(id, std.bytes.of_str("<[$id]>"))).is_err() { return false }
+        } else {
+            let len: u64 = if b[i] < 0xC0 { 1 } else if b[i] < 0xE0 { 2 } else if b[i] < 0xF0 { 3 } else { 4 }
+            if (try s.accept_piece(0, b.view_of()[i..i + len])).is_err() { return false }
+            i += len
+        }
+    }
+    s.complete()
+}
+
+test "raw strings keep dollars" {
+    assert r#"$ref"#.len() == 4
+}
+
+priv fn vocab_of(pieces: [str], eog: u32) -> Vocab {
+    let raw: Vec<Vec<u8>> = []
+    for p in pieces { raw.push(std.bytes.of_str(p)) }
+    Vocab.new(raw, [eog])
+}
+
+/// The ids `constrain` leaves finite.
+priv fn allowed(mut s: Session, v: Vocab) -> Vec<u64> {
+    let logits: Vec<f32> = Vec.filled(v.len(), 0.0)
+    s.constrain(v, mut logits)
+    let out: Vec<u64> = []
+    for t in 0..logits.len() {
+        if logits[t] == 0.0 { out.push(t) }
+        assert s.allows(v, t.to_u32()) == (logits[t] == 0.0) || s.dead[s.dead.len() - 1]
+    }
+    out
+}
+
+test "mask allows only tokens that keep the text inside the grammar" {
+    let g = Grammar.parse("root ::= \"ab\" | \"ac\"")?
+    let v = vocab_of(["a", "b", "c", "ab", "abc", "d", "", "<eos>"], 7)
+    let s = Session.new(g)
+    assert !s.complete()
+    assert allowed(mut s, v) == [0, 3]
+    s.accept(v, 0)?
+    assert allowed(mut s, v) == [1, 2]
+    s.accept(v, 2)?
+    assert s.complete()
+    assert allowed(mut s, v) == [7]
+    s.accept(v, 7)?
+    assert s.ended()
+    assert (try s.accept(v, 7)).is_err()
+}
+
+test "allows agrees with the mask before the mask is computed" {
+    let g = Grammar.parse("root ::= \"ab\" | \"ac\"")?
+    let v = vocab_of(["a", "b", "c", "ab", "abc", "d", "", "<eos>"], 7)
+    let s = Session.new(g)
+    assert s.allows(v, 0) && s.allows(v, 3)
+    assert !s.allows(v, 1) && !s.allows(v, 4) && !s.allows(v, 6) && !s.allows(v, 7) && !s.allows(v, 99)
+    assert s.masks.len() == 0
+}
+
+test "a rejected token leaves the session where it was" {
+    let g = Grammar.parse("root ::= \"ab\"")?
+    let v = vocab_of(["a", "b", "<eos>"], 2)
+    let s = Session.new(g)
+    assert (try s.accept(v, 1)).is_err()
+    assert (try s.accept(v, 2)).is_err()
+    assert (try s.accept(v, 9)).is_err()
+    s.accept(v, 0)?
+    s.accept(v, 1)?
+    assert s.complete()
+}
+
+test "a dead end leaves end-of-generation finite and nothing else" {
+    let g = Grammar.parse("root ::= \"x\"")?
+    let v = vocab_of(["a", "<eos>"], 1)
+    let s = Session.new(g)
+    let logits: Vec<f32> = [1.0, 2.0, 3.0]
+    s.constrain(v, mut logits)
+    assert logits[0] == std.f32.NEG_INFINITY && logits[1] == 2.0 && logits[2] == std.f32.NEG_INFINITY
+    assert !s.allows(v, 1)
+    assert (try s.accept(v, 1)).is_err()
+}
+
+test "rollback undoes accepted tokens" {
+    let g = Grammar.parse("root ::= \"ab\" | \"ac\"")?
+    let v = vocab_of(["a", "b", "c", "<eos>"], 3)
+    let s = Session.new(g)
+    s.accept(v, 0)?
+    s.accept(v, 1)?
+    assert s.complete()
+    assert s.rollback(1)
+    assert !s.complete()
+    assert allowed(mut s, v) == [1, 2]
+    s.accept(v, 2)?
+    s.accept(v, 3)?
+    assert s.rollback(1)
+    assert !s.ended() && s.complete()
+    assert !s.rollback(9)
+    assert s.rollback(2)
+    assert allowed(mut s, v) == [0]
+}
+
+test "rollback remembers HISTORY tokens and no more" {
+    let g = Grammar.parse("root ::= \"a\"*")?
+    let v = vocab_of(["a", "<eos>"], 1)
+    let s = Session.new(g)
+    for _ in 0..HISTORY + 50 { s.accept(v, 0)? }
+    assert !s.rollback(HISTORY + 1)
+    assert s.rollback(HISTORY)
+    assert s.complete()
+}
+
+test "a repeated state reuses its mask" {
+    let g = Grammar.parse("root ::= \"a\"*")?
+    let v = vocab_of(["a", "b", "<eos>"], 2)
+    let s = Session.new(g)
+    for _ in 0..20 {
+        assert allowed(mut s, v) == [0, 2]
+        s.accept(v, 0)?
+    }
+    assert s.masks.len() <= 2
+}
+
+test "a two-byte character split across tokens" {
+    let g = Grammar.parse("root ::= \"é\" \"!\"")?
+    let v = Vocab.new([[0xC3], [0xA9], [0xA9, 0x21], [0x21], [0xC3, 0xA9], [0xE2], [0xA9, 0xA9], [0xC3, 0xA8]], [])
+    let s = Session.new(g)
+    assert allowed(mut s, v) == [0, 4]
+    s.accept(v, 0)?
+    assert !s.complete()
+    assert allowed(mut s, v) == [1, 2]
+    assert (try s.accept(v, 3)).is_err()
+    s.accept(v, 2)?
+    assert s.complete()
+    assert s.rollback(1)
+    s.accept(v, 1)?
+    assert allowed(mut s, v) == [3]
+    s.accept(v, 3)?
+    assert s.complete()
+}
+
+test "a three-byte character split into single bytes" {
+    let g = Grammar.parse("root ::= [一-鿿]+")?
+    let v = Vocab.new([[0xE4], [0xB8], [0x80], [0xE4, 0xB8], [0xB8, 0x80], [0x61], [0xE3]], [])
+    let s = Session.new(g)
+    assert allowed(mut s, v) == [0, 3]
+    s.accept(v, 0)?
+    assert allowed(mut s, v) == [1, 4]
+    s.accept(v, 1)?
+    assert !s.complete()
+    // B8 would finish U+4E38 and 80 finishes U+4E00: both are in the range.
+    assert allowed(mut s, v) == [1, 2]
+    s.accept(v, 2)?
+    assert s.complete()
+    assert allowed(mut s, v) == [0, 3]
+}
+
+test "a four-byte character split in the middle, under a negated class" {
+    let g = Grammar.parse("root ::= [^a]*")?
+    let v = Vocab.new([[0xF0, 0x9F], [0x94, 0xB5], [0x61], [0x62], [0x9F], [0xF0, 0x9F, 0x94, 0xB5, 0x62]], [])
+    let s = Session.new(g)
+    assert allowed(mut s, v) == [0, 3, 5]
+    s.accept(v, 0)?
+    assert !s.complete()
+    assert allowed(mut s, v) == [1, 4]
+    s.accept(v, 4)?
+    assert !s.complete()
+    assert s.rollback(1)
+    s.accept(v, 1)?
+    assert s.complete()
+}
+
+test "bytes that are not UTF-8 are never allowed" {
+    let g = Grammar.parse("root ::= .*")?
+    let v = Vocab.new([[0x61], [0x80], [0xC3, 0x28], [0x00, 0x61], []], [])
+    let s = Session.new(g)
+    assert allowed(mut s, v) == [0]
+    assert (try s.accept(v, 1)).is_err()
+}
+
+test "token elements match by id" {
+    let g = Grammar.parse("root ::= <[2]> \"a\" !<[2]>")?
+    let v = vocab_of(["a", "b", "<think>", "<eos>"], 3)
+    let s = Session.new(g)
+    assert allowed(mut s, v) == [2]
+    s.accept(v, 2)?
+    assert allowed(mut s, v) == [0]
+    s.accept(v, 0)?
+    assert allowed(mut s, v) == [0, 1]
+    s.accept(v, 1)?
+    assert s.complete()
+}
+
+test "logits past the vocabulary are masked" {
+    let g = Grammar.parse("root ::= \"a\"")?
+    let v = vocab_of(["a"], 0)
+    let s = Session.new(g)
+    let logits: Vec<f32> = [0.5, 0.5]
+    s.constrain(v, mut logits)
+    assert logits[1] == std.f32.NEG_INFINITY
+}
+
+test "grammars llama.cpp refuses to build" {
+    assert (try Grammar.parse("rot ::= expr\nexpr ::= term (\"+\" term)*\nterm ::= number\nnumber ::= [0-9]+")).is_err()
+    assert (try Grammar.parse("root ::= expr\nexpr ::= term (\"+\" term)*\nterm ::= numero\nnumber ::= [0-9]+")).is_err()
+    assert (try Grammar.parse("root ::= \"a\" | root \"a\"")).is_err()
+    assert (try Grammar.parse("root ::= asdf\nasdf ::= \"a\" | asdf \"a\"")).is_err()
+    assert (try Grammar.parse("root ::= asdf\nasdf ::= \"a\" | foo \"b\"\nfoo ::= \"c\" | asdf \"d\" | \"e\"")).is_err()
+    assert (try Grammar.parse("root ::= asdf\nasdf ::= \"a\" | foo \"b\"\nfoo ::= \"c\" | empty asdf \"d\" | \"e\"\nempty ::= \"blah\" | ")).is_err()
+    assert (try Grammar.parse_rooted("root ::= \"foobar\"", "nonexistent")).is_err()
+    assert (try Grammar.parse_rooted("foobar ::= \"foobar\"", "root")).is_err()
+    assert matches(Grammar.parse_rooted("foobar ::= \"foobar\"", "foobar")?, "foobar")
+}
+
+test "a schema drives a session end to end" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false}"#)?)?
+    let v = vocab_of(["{\"", "ok", "\":", "true", "false", "}", " ", "maybe", "<eos>"], 8)
+    let s = Session.new(g)
+    assert allowed(mut s, v) == [0]
+    for t in 0..3 { s.accept(v, t.to_u32())? }
+    assert allowed(mut s, v) == [3, 4, 6]
+    s.accept(v, 3)?
+    assert !s.complete()
+    s.accept(v, 5)?
+    assert s.complete()
+    assert allowed(mut s, v) == [8]
+}
+
+test "schema refs, enums and anyOf from a tool definition" {
+    let schema = r##"{"type":"object","properties":{"unit":{"$ref":"#/$defs/unit"},"n":{"anyOf":[{"type":"integer","minimum":1,"maximum":3},{"type":"null"}]}},"required":["unit","n"],"$defs":{"unit":{"enum":["c","f"]}}}"##
+    let g = Grammar.parse(schema_to_gbnf(schema)?)?
+    assert matches(g, r#"{"unit":"c","n":2}"#)
+    assert matches(g, r#"{ "unit": "f", "n": null }"#)
+    assert !matches(g, r#"{"unit":"k","n":2}"#)
+    assert !matches(g, r#"{"unit":"c","n":4}"#)
+    assert !matches(g, r#"{"unit":"c"}"#)
+}
+
+test "schemas the converter refuses" {
+    assert (try schema_to_gbnf("not json")).is_err()
+    assert (try schema_to_gbnf(r#"{"$ref":"https://example.com/schema.json"}"#)).is_err()
+    assert (try schema_to_gbnf(r##"{"$ref":"#/$defs/missing"}"##)).is_err()
+    assert (try schema_to_gbnf(r#"{"type":"string","pattern":"abc"}"#)).is_err()
+}
+
+/// A vocabulary of `n` short pieces over JSON-ish characters plus two-byte and split characters.
+priv fn mixed_vocab(n: u64) -> Vocab {
+    let alphabet = std.bytes.of_str("{}[]\":, \n0123456789.-truefalsnkoabcdxyzTQ_mg")
+    let raw: Vec<Vec<u8>> = [[0xC3], [0xA9], [0xC3, 0xA9, 0x22], [0x22, 0xC3], [0xE4, 0xB8], [0x80]]
+    let x: u64 = 88172645463325252
+    for _ in 0..n {
+        let p: Vec<u8> = []
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        let y = x
+        for _ in 0..1 + (x >> 20) % 5 {
+            p.push(alphabet[y % alphabet.len()])
+            y = y / alphabet.len()
+        }
+        raw.push(move p)
+    }
+    raw.push(std.bytes.of_str("<eos>"))
+    Vocab.new(raw, [(n + 6).to_u32()])
+}
+
+test "the trie walk and the per-token scan build the same mask in every state" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{"type":"object","properties":{"name":{"type":"string"},"n":{"type":"integer","minimum":3},"tags":{"type":"array","items":{"enum":["a","é"]}}},"required":["name"]}"#)?)?
+    let v = mixed_vocab(3000)
+    let s = Session.new(g)
+    let text = std.bytes.of_str("{\"name\":\"zé\\n\",\"n\":42,\"tags\":[\"a\", \"é\"]}")
+    let pure: Map<u64, Vec<bool>> = Map.new()
+    for b in text {
+        let fast = session_bits(s, v, true, mut pure)
+        assert fast == session_bits(s, v, false, mut pure)
+        let any = false
+        for w in fast { any = any || w != 0 }
+        assert any
+        s.accept_piece(0, [b])?
+    }
+    assert s.complete()
+    assert session_bits(s, v, true, mut pure) == session_bits(s, v, false, mut pure)
+    assert pure.len() > 0
+}
+
+test "a lazy grammar leaves text free until its trigger word" {
+    let g = Grammar.parse("root ::= \"<call>\" [a-z]+ \"</call>\"")?
+    let v = vocab_of(["hi ", "<ca", "ll>", "ab", "</call>", "!", "<call>x", "<eos>"], 7)
+    let s = Session.lazy(g, Triggers { tokens: [], words: ["<call>"] })
+    assert s.waiting() && s.complete()
+    assert allowed(mut s, v) == [0, 1, 2, 3, 4, 5, 6, 7]
+    s.accept(v, 0)?
+    s.accept(v, 5)?
+    s.accept(v, 1)?
+    assert s.waiting()
+    s.accept(v, 2)?
+    assert !s.waiting() && !s.complete()
+    assert allowed(mut s, v) == [3]
+    s.accept(v, 3)?
+    assert allowed(mut s, v) == [3, 4]
+    s.accept(v, 4)?
+    assert s.complete()
+    assert allowed(mut s, v) == [7]
+    assert s.rollback(3)
+    assert s.waiting()
+    assert s.rollback(1)
+    s.accept(v, 6)?
+    assert !s.waiting()
+    assert allowed(mut s, v) == [3, 4]
+}
+
+test "a lazy grammar may end as plain text, and refuses a trigger the grammar cannot continue" {
+    let g = Grammar.parse("root ::= \"<call>\" [a-z]+")?
+    let v = vocab_of(["hi", "<call>9", "<eos>"], 2)
+    let s = Session.lazy(g, Triggers { tokens: [], words: ["<call>"] })
+    assert (try s.accept(v, 1)).is_err()
+    assert s.waiting()
+    s.accept(v, 0)?
+    s.accept(v, 2)?
+    assert s.ended()
+}
+
+test "a trigger token switches a lazy grammar on" {
+    let names: Map<str, u32> = Map.new()
+    names.insert("<tool_call>", 1)
+    let g = Grammar.parse_with("root ::= <tool_call> \"{}\"", "root", names)?
+    assert g.dump() == "root: TOKEN 1 CHAR 123 CHAR 125 END 0\n"
+    let v = vocab_of(["text", "<tool_call>", "{}", "<eos>"], 3)
+    let s = Session.lazy(g, Triggers { tokens: [1], words: [] })
+    s.accept(v, 0)?
+    assert s.waiting()
+    s.accept(v, 1)?
+    assert !s.waiting()
+    assert allowed(mut s, v) == [2]
+    s.accept(v, 2)?
+    assert s.complete()
+}
+
+test "a token named by text needs its id" {
+    assert (try Grammar.parse("root ::= <think> \"a\"")).is_err()
+    assert (try Grammar.parse("root ::= <think \"a\"")).is_err()
+    let names: Map<str, u32> = Map.new()
+    names.insert("<think>", 7)
+    assert Grammar.parse_with("root ::= !<think> <[3]>", "root", names)?.dump() == "root: TOKEN_NOT 7 TOKEN 3 END 0\n"
+}
+
+test "hermes tool grammar holds calls to the tools and their parameters" {
+    let tools: Vec<std.json.Value> = [
+        std.json.Value.parse(r##"{"type":"function","function":{"name":"weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"unit":{"$ref":"#/$defs/u"}},"required":["city"],"$defs":{"u":{"enum":["c","f"]}}}}}"##)?,
+        std.json.Value.parse(r##"{"name":"add","parameters":{"type":"object","properties":{"a":{"type":"integer"},"u":{"$ref":"#/$defs/u"}},"required":["a","u"],"$defs":{"u":{"type":"boolean"}}}}"##)?,
+        std.json.Value.parse(r#"{"type":"function","function":{"name":"now"}}"#)?,
+    ]
+    let g = Grammar.parse(hermes_tools_gbnf(tools)?)?
+    assert matches(g, "<tool_call>\n{\"name\": \"weather\", \"arguments\": {\"city\": \"Paris\", \"unit\": \"c\"}}\n</tool_call>")
+    assert matches(g, "<tool_call>{\"name\":\"add\",\"arguments\":{\"a\":1,\"u\":true}}</tool_call>\n<tool_call>{\"name\":\"now\",\"arguments\":{}}</tool_call>")
+    assert !matches(g, "<tool_call>{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\",\"unit\":\"k\"}}</tool_call>")
+    assert !matches(g, "<tool_call>{\"name\":\"add\",\"arguments\":{\"a\":1,\"u\":\"c\"}}</tool_call>")
+    assert !matches(g, "<tool_call>{\"name\":\"other\",\"arguments\":{}}</tool_call>")
+    assert !matches(g, "<tool_call>{\"name\":\"weather\",\"arguments\":{}}</tool_call>")
+    assert !matches(g, "<tool_call>{\"name\":\"now\",\"arguments\":{}}")
+    assert (try hermes_tools_gbnf([])).is_err()
+    assert (try hermes_tools_gbnf([std.json.Value.parse("{}")?])).is_err()
+}
+
+test "tool grammars for the Llama, Mistral and Nano forms hold their shape" {
+    let tools: Vec<std.json.Value> = [
+        std.json.Value.parse(r#"{"type":"function","function":{"name":"add","parameters":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}}}"#)?,
+        std.json.Value.parse(r#"{"name":"now"}"#)?,
+    ]
+    let llama = Grammar.parse(tools_gbnf(tools, .Llama)?)?
+    assert matches(llama, "<|python_tag|>{\"name\": \"add\", \"parameters\": {\"a\": 1}}")
+    assert !matches(llama, "<|python_tag|>{\"name\": \"add\", \"arguments\": {\"a\": 1}}")
+    assert !matches(llama, "{\"name\": \"add\", \"parameters\": {\"a\": 1}}")
+    let mistral = Grammar.parse(tools_gbnf(tools, .Mistral)?)?
+    assert matches(mistral, "[TOOL_CALLS][{\"name\": \"add\", \"arguments\": {\"a\": 1}}, {\"name\": \"now\", \"arguments\": {}}]")
+    assert !matches(mistral, "[TOOL_CALLS][]")
+    assert !matches(mistral, "[TOOL_CALLS]{\"name\": \"now\", \"arguments\": {}}")
+    let nano = Grammar.parse(tools_gbnf(tools, .Nano)?)?
+    assert matches(nano, "[TOOL_CALLS]add[ARGS]{\"a\": 1}")
+    assert matches(nano, "[TOOL_CALLS]now[ARGS]{\"x\": [1]}[TOOL_CALLS]add[ARGS]{\"a\":2}")
+    assert !matches(nano, "[TOOL_CALLS]add[ARGS]{}")
+    assert !matches(nano, "[TOOL_CALLS]sub[ARGS]{\"a\": 1}")
+    // A tool with no parameters still takes an object, never a bare value the parser cannot end.
+    assert !matches(nano, "[TOOL_CALLS]now[ARGS]3")
+}

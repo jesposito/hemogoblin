@@ -1,0 +1,102 @@
+namespace eng_gpu
+
+test "gpu swarm switch" {
+    let variants = ["135M-Instruct-Q4_0", "135M-Instruct-Q4_K_M", "135M-Instruct-Q5_K_M", "135M-Instruct-Q8_0",
+                    "135M-Instruct-Q4_0", "135M-Instruct-Q4_K_M", "135M-Instruct-Q5_K_M", "135M-Instruct-Q8_0",
+                    "1.7B-Instruct-Q4_K_M"]
+    assert variants.len() == 9
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.Unsafe, Driver } {
+        if enabled() {
+            let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+            let prompt: Vec<u32> = [504, 3575, 282, 4649, 314]
+            let sizes: Vec<u64> = []
+            let expected: Vec<Vec<u32>> = []
+            let total: u64 = 0
+            let solo: u64 = 0
+            for suffix in variants {
+                let file = weights.open("$root/models/SmolLM2-$suffix.gguf")?
+                defer { file.close() ?? () }
+                let c = config(file)?
+                let bytes = plan_gguf(file.bytes(), c, 40)?
+                sizes.push(bytes)
+                total += (bytes + 15) / 16 * 16
+                let d = upload_gguf(file.bytes(), c, 40)?
+                defer { assert (try d.close()) is .Ok(_) }
+                let ids = d.greedy(prompt, 1)?
+                let start = std.perf.now_ns()
+                for j in 0..31 {
+                    let next = d.greedy([ids[j]], 1)?
+                    ids.push(next[0])
+                }
+                let speed = 31000000000.0f64 / (std.perf.now_ns() - start).to_f64()
+                if memory_sample() is .Some(mib) { solo += mib }
+                std.sys.Stdio.eprintln("$suffix $bytes bytes solo $speed t/s")
+                expected.push(move ids)
+            }
+            assert total < 2150 * 1024 * 1024
+            let spare: u64 = 65536
+            let s = new_session(total + spare)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let models: Vec<ResidentModel> = []
+            for i in 0..variants.len() {
+                let suffix = variants[i]
+                let file = weights.open("$root/models/SmolLM2-$suffix.gguf")?
+                defer { file.close() ?? () }
+                let c = config(file)?
+                let _ = s.reserve(i, sizes[i])?
+                let start = std.perf.now_ns()
+                let m = resident_gguf(mut s, file.bytes(), c, 40)?
+                transfer_rate("$suffix resident", file.bytes().len(), start)
+                models.push(move m)
+            }
+            assert (try s.reserve(10, total)) is .Err(_)
+            for i in 0..variants.len() {
+                s.activate(i)?
+                let first = models[i].greedy(mut s, prompt, 1)?
+                assert first[0] == expected[i][0]
+            }
+            let before = std.perf.now_ns()
+            for j in 0..31 {
+                for i in 0..variants.len() {
+                    s.activate(i)?
+                    let actual = models[i].greedy(mut s, [expected[i][j]], 1)?
+                    assert actual[0] == expected[i][j + 1]
+                }
+            }
+            let rate = 31000000000.0f64 / (std.perf.now_ns() - before).to_f64()
+            std.sys.Stdio.eprintln("swarm 288/288 IDs ${rate * 9.0} t/s aggregate $rate each arena $total bytes")
+            if memory_sample() is .Some(mib) { std.sys.Stdio.eprintln("GPU process $mib MiB solo sum $solo MiB") }
+            let seeds: Vec<u32> = []
+            for i in 0..variants.len() {
+                seeds.push(expected[i][0])
+                models[i].truncate(prompt.len())?
+            }
+            let _ = s.reserve(9, spare)?
+            let g = decode_group(mut s, models, 31)?
+            let start_group = std.perf.now_ns()
+            let grouped_ids = g.greedy(mut s, mut models, seeds, 31)?
+            let grouped_rate = 31000000000.0f64 / (std.perf.now_ns() - start_group).to_f64()
+            for j in 0..31 {
+                for i in 0..variants.len() { assert grouped_ids[9 * j + i] == expected[i][j + 1] }
+            }
+            std.sys.Stdio.eprintln("grouped 279/279 ids ${grouped_rate * 9.0} t/s aggregate $grouped_rate each")
+            s.drop_model(9)?
+            let big = weights.open("$root/models/SmolLM2-1.7B-Instruct-Q4_K_M.gguf")?
+            defer { big.close() ?? () }
+            let cfg = config(big)?
+            for trial in 0..3 {
+                let start = std.perf.now_ns()
+                s.drop_model(8)?
+                let us = (std.perf.now_ns() - start) / 1000
+                let _ = s.reserve(8, sizes[8])?
+                let t = std.perf.now_ns()
+                let m = resident_gguf(mut s, big.bytes(), cfg, 40)?
+                transfer_rate("trial $trial unload $us us reload", big.bytes().len(), t)
+                assert (try models[8].greedy(mut s, prompt, 1)) is .Err(_)
+                assert m.greedy(mut s, prompt, 32)? == expected[8]
+            }
+            let evicted = s.reserve(99, total, true)?
+            assert evicted.len() == 9 && evicted[0] == 0
+        }
+    }
+}

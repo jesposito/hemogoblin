@@ -1,0 +1,19 @@
+/// `q4`: the Qwen4Exp model put together from its pieces. Binds the weight files to named
+/// matrix views, keeps the state each block carries between tokens, and runs the blocks and the
+/// output head in order.
+Package {
+    name: "q4"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Stdio, .Env, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "forward", caps: [] }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "arch", caps: [.Fs] }
+        Dep { name: "recurrent", caps: [] }
+        Dep { name: "q4_ple", caps: [] }
+        Dep { name: "q4moe", caps: [] }
+        Dep { name: "attention", caps: [] }
+    ]
+}

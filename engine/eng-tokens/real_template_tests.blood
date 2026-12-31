@@ -1,0 +1,69 @@
+namespace eng_tokens
+
+priv fn plain_messages() -> Vec<Message> {
+    [
+        Message { role: "system", content: "You are helpful." },
+        Message { role: "user", content: "Hello, how are you?" },
+        Message { role: "assistant", content: "I am fine, thank you!" },
+    ]
+}
+
+priv fn tool_messages() -> Vec<Message> fails { std.json.Bad } {
+    let call = std.json.Value.parse("{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}}")?
+    [
+        Message { role: "system", content: "You are helpful." },
+        Message { role: "user", content: "What is the weather in Paris?" },
+        Message { role: "assistant", content: "", tool_calls: .Some([call]) },
+        Message { role: "tool", content: "{\"temperature\":20}" },
+    ]
+}
+
+priv fn weather_tool() -> std.json.Value fails { std.json.Bad } {
+    std.json.Value.parse("{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"description\":\"Read weather\",\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"}},\"required\":[\"city\"]}}}")?
+}
+
+priv fn check_real_template(model: str, reference: str, bos: str, eos: str, with_tools: bool) needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { Error, TemplateError, std.json.Bad, std.sys.IoError, std.Malformed } {
+    let .Some(path) = model_file(model) else { return }
+    let bytes = std.sys.Fs.read(path)?
+    let tokenizer = Tokenizer.from_gguf(bytes.view_of())?
+    let messages = if with_tools { tool_messages()? } else { plain_messages() }
+    let tools: Vec<std.json.Value> = if with_tools { [weather_tool()?] } else { [] }
+    let rendered = try tokenizer.render_chat(messages, ChatOptions { add_generation_prompt: true, bos_token: bos.clone(), eos_token: eos.clone(), tools, date_string: if model.starts_with("Llama") { Option<str>.Some("31 Dec 2026") } else { .None } })
+    if rendered is .Err(error) {
+        match error {
+            .Invalid(message) | .Unsupported(message) | .Exception(message) => std.sys.Stdio.eprintln("template error: $message"),
+        }
+    }
+    let got = rendered?
+    let want = std.sys.Fs.read_text(here(reference))?
+    if got != want {
+        std.sys.Stdio.eprintln("lengths: ${got.len()} ${want.len()}")
+        std.sys.Stdio.eprintln("got: $got")
+        std.sys.Stdio.eprintln("want: $want")
+    }
+    assert got == want
+}
+
+test "SmolLM2 real template without tools matches llama.cpp bytes" {
+    provide { std.sys.Host } { check_real_template("SmolLM2-135M-Instruct-Q8_0.gguf", "smollm_no_tools.txt", "<|im_start|>", "<|im_end|>", false)? }
+}
+
+test "SmolLM2 real template with tools matches llama.cpp bytes" {
+    provide { std.sys.Host } { check_real_template("SmolLM2-135M-Instruct-Q8_0.gguf", "smollm_tools.txt", "<|im_start|>", "<|im_end|>", true)? }
+}
+
+test "Qwen real template without tools matches llama.cpp bytes" {
+    provide { std.sys.Host } { check_real_template("Qwen2.5-0.5B-Instruct-Q2_K.gguf", "qwen_no_tools.txt", "<|endoftext|>", "<|im_end|>", false)? }
+}
+
+test "Qwen real template with tools matches llama.cpp bytes" {
+    provide { std.sys.Host } { check_real_template("Qwen2.5-0.5B-Instruct-Q2_K.gguf", "qwen_tools.txt", "<|endoftext|>", "<|im_end|>", true)? }
+}
+
+test "Llama 3 real template without tools matches llama.cpp bytes" {
+    provide { std.sys.Host } { check_real_template("Llama-3.2-1B-Instruct-IQ3_M.gguf", "llama_no_tools.txt", "<|begin_of_text|>", "<|eot_id|>", false)? }
+}
+
+test "Llama 3 real template with tools matches llama.cpp bytes" {
+    provide { std.sys.Host } { check_real_template("Llama-3.2-1B-Instruct-IQ3_M.gguf", "llama_tools.txt", "<|begin_of_text|>", "<|eot_id|>", true)? }
+}

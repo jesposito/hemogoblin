@@ -1,0 +1,93 @@
+namespace recurrent_gpu
+
+priv fn matrix8(mut s: eng_gpu.Session, k: u64, rows: u64, seed: u64) -> Projection
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let data = s.alloc_bytes(k / 32 * 34 * rows)?
+    let rng = std.rand.seeded(seed)
+    let buf: Vec<u8> = []
+    for _ in 0..32768 {
+        let scale = rng.range_i32(1, 4096).to_f32() / 8388608.0f32
+        buf.push_u16_le(scale.to_f16().to_bits())
+        for _ in 0..32 { buf.push(rng.range_i32(0, 256).to_u8()) }
+    }
+    let offset: u64 = 0
+    while offset < data.len() {
+        let count = std.num.min(data.len()-offset, buf.len())
+        s.upload_bytes(data.offset()+offset, buf.view_of()[0..count])?
+        offset += count
+    }
+    Projection { data, rows, kind: 8 }
+}
+
+priv fn real_width() -> recurrent.Config {
+    recurrent.Config { family: .Qwen4Exp, embed: 2048, head_size: 128, key_heads: 16, value_heads: 32, norm_eps: 0.000001 }
+}
+
+priv fn measure(mut s: eng_gpu.Session, mut cache: Cache, w: Layer, x: eng_gpu.DevicePtr<f32>,
+    y: eng_gpu.DevicePtr<f32>, batch: u64, chunks: u64, prefill: bool, reps: u64)
+    -> f64 needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    cache.reset(0, 0)?
+    s.sync()?
+    let start = std.perf.now_ns()
+    for _ in 0..reps {
+        for chunk in 0..chunks {
+            let n = batch * 2048
+            evaluate(mut cache, mut s, 0, 0, w, x.slice(chunk*n, n)?, y.slice(chunk*n, n)?, batch, prefill)?
+        }
+    }
+    s.sync()?
+    (std.perf.now_ns()-start).to_f64() / 1000000.0 / reps.to_f64()
+}
+
+priv fn run_bench(mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio, std.sys.Process } fails { eng_gpu.Error, std.sys.IoError, std.sys.Nonzero } {
+    let c = real_width()
+    let cache = Cache.new(mut s, c, 1, 1, 512)?
+    let dims = dimensions(c)?
+    let n = 4 * dims.channels + 64 + 128
+    let params = s.alloc_bytes(n*4)?
+    let values = samples(n, 31)
+    for i in 0..32 { values[4*dims.channels + i] = -0.75 }
+    s.upload(params.offset(), values)?
+    let input = matrix8(mut s, 2048, dims.projected, 17)?
+    let output = matrix8(mut s, 4096, 2048, 23)?
+    let w = Layer { config: c, inputs: [input], params, output }
+    let x = s.alloc_f32(2048*512)?
+    let y = s.alloc_f32(2048*512)?
+    let input_rows = samples(2048*512, 42)
+    for i in 0..input_rows.len() { input_rows[i] *= 1.127f32 }
+    s.upload(x.offset(), input_rows)?
+    std.sys.Stdio.eprintln("Arena ${s.used()} bytes")
+    for batch in [1u64, 16u64, 128u64, 512u64] {
+        let runs: u64 = if batch == 128 { 2 } else { 1 }
+        for i in 0..runs {
+            let chunks: u64 = if i == 0 { 1 } else { 4 }
+            let count = chunks*batch*2048
+            let _ = measure(mut s,mut cache,w,x,y,batch,chunks,false,1)?
+            let before = s.download(y.offset(),count)?
+            let state = s.download(cache.history.state.offset(),dims.state)?
+            let _ = measure(mut s,mut cache,w,x,y,batch,chunks,true,1)?
+            let dy = difference(before,s.download(y.offset(),count)?)
+            let ds = difference(state,s.download(cache.history.state.offset(),dims.state)?)
+            std.sys.Stdio.eprintln("batch $batch chunks $chunks max state $ds output $dy")
+            let reps = std.num.max(1u64, 256/(batch*chunks))
+            for _ in 0..5 {
+                let old = measure(mut s,mut cache,w,x,y,batch,chunks,false,reps)?
+                let new = measure(mut s,mut cache,w,x,y,batch,chunks,true,reps)?
+                std.sys.Stdio.eprintln("batch $batch chunks $chunks before $old after $new ms")
+            }
+        }
+    }
+    footprint()?
+}
+
+test "synthetic Qwen4Exp Q8 decode and prefill timing" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_BENCH is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(96 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        run_bench(mut s)?
+    }
+}

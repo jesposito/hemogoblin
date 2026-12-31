@@ -1,0 +1,81 @@
+/// Hand-worked cases that need no fixture: the two storage formats and the argument checks.
+namespace nanoattn
+
+test "BF16 rounds ties to even and FP8 E4M3 rounds halves away from zero" {
+    assert bf16(1.0) == 0x3f80 && bf16_value(0x3f80) == 1.0
+    // 1 + 2^-8 is halfway between two BF16 codes: the even one wins, either side.
+    assert bf16(std.f32.from_bits(0x3f808000)) == 0x3f80
+    assert bf16(std.f32.from_bits(0x3f818000)) == 0x3f82
+    assert bf16(-2.5) == 0xc020
+    // Negative control: dropping the low half instead of rounding gives another code.
+    assert (std.f32.from_bits(0x3f818000).to_bits() >> 16).to_u16() != bf16(std.f32.from_bits(0x3f818000))
+
+    assert e4m3(1.0) == 0x38 && e4m3_value(0x38) == 1.0
+    assert e4m3(-0.5) == 0xb0 && e4m3_value(0xb0) == -0.5
+    assert e4m3(448.0) == 0x7e && e4m3(1000.0) == 0x7e && e4m3_value(0x7e) == 448.0
+    assert e4m3(-1000.0) == 0xfe
+    // 1.9375 is halfway between 1.875 and 2: away from zero carries into the exponent.
+    assert e4m3(1.9375) == 0x40 && e4m3_value(0x40) == 2.0
+    // 1.0625 is halfway between 1 and 1.125.
+    assert e4m3(1.0625) == 0x39
+    // Below 1/64 the step is 1/512 and the mantissa stops at 7.
+    assert e4m3(1.0f32 / 512.0f32) == 1 && e4m3_value(1) == 1.0f32 / 512.0f32
+    assert e4m3(7.5f32 / 512.0f32) == 7 && e4m3(0.0009) == 0 && e4m3(0.001) == 1
+    assert e4m3(0.015625) == 0x08 && e4m3_value(0x08) == 0.015625
+    assert e4m3(std.f32.NAN) == 0 && e4m3(std.f32.INFINITY) == 0
+    assert e4m3_value(0x7f) == 0.0 && e4m3_value(0xff) == 0.0
+    // Every finite code survives a round trip.
+    for v in 0..256 {
+        let code = v.to_u8()
+        if code & 0x7f != 0x7f && code != 0x80 { assert e4m3(e4m3_value(code)) == code }
+    }
+    // Negative control: rounding ties to even would keep 1.0625 at 1.
+    assert e4m3(1.0625) != 0x38
+}
+
+test "LayerNorm subtracts the mean, then scales and shifts each value" {
+    // x = [1, 2, 3, 6]: mean 3, variance (4 + 1 + 0 + 9) / 4 = 3.5.
+    let out: Vec<f32> = Vec.filled(4, 0.0f32)
+    layer_norm([1.0f32, 2.0, 3.0, 6.0], [1.0f32, 2.0, 3.0, 0.5], [0.0f32, 1.0, -1.0, 0.25], 1.0e-6, mut out)
+    let s = 1.0f32 / 3.5f32.sqrt()
+    let want = [-2.0f32 * s, -2.0f32 * s + 1.0f32, -1.0f32, 1.5f32 * s + 0.25f32]
+    for i in 0..4 { assert (out[i] - want[i]).abs() <= 1.0e-6 }
+    // Negative control: without the bias the second value is one lower.
+    assert (out[1] - (-2.0f32 * s)).abs() > 0.5
+}
+
+priv fn refusals() needs { std.tasks.Tasks } {
+    let c = Config { embed: 4, heads: 2, head_size: 2, index_heads: 1, index_size: 2, top_k: 2, ln_eps: 1.0e-6 }
+    assert (try Cache.new(Config { embed: 4, heads: 2, head_size: 2, index_heads: 1, index_size: 2, top_k: 0, ln_eps: 1.0e-6 }, 1, 1)).is_err()
+    assert (try Cache.new(c, 0, 1)).is_err()
+    let made = try Cache.new(c, 1, 1)
+    let .Ok(cache) = made else { assert false; return }
+    let wide: Vec<f32> = Vec.filled(16, 0.5f32)
+    let thin: Vec<f32> = Vec.filled(8, 0.5f32)
+    let one: Vec<f32> = Vec.filled(4, 1.0f32)
+    let two: Vec<f32> = Vec.filled(2, 0.0f32)
+    let w = Weights {
+        q: forward.Dense { w: wide, inputs: 4 }, k: forward.Dense { w: thin, inputs: 4 }, v: forward.Dense { w: thin, inputs: 4 },
+        output: forward.Dense { w: wide, inputs: 4 }, index_q: forward.Dense { w: thin, inputs: 4 },
+        index_k: forward.Dense { w: thin, inputs: 4 }, index_proj: forward.Dense { w: one, inputs: 4 },
+        index_q_norm: one, index_q_bias: one, index_k_norm: two, index_k_bias: two,
+    }
+    let x: Vec<f32> = Vec.filled(4, 1.0f32)
+    let out: Vec<f32> = Vec.filled(4, 0.0f32)
+    assert (try cache.eval(0, 0, w, x, mut out, 1)).is_ok()
+    assert (try cache.eval(1, 0, w, x, mut out, 1)).is_err()
+    assert (try cache.eval(0, 1, w, x, mut out, 1)).is_err()
+    assert (try cache.eval(0, 0, w, x[0..3], mut out, 1)).is_err()
+    assert (try cache.truncate(0, 0, 2)).is_err()
+    // A value matrix as tall as the query is the wrong shape for one shared head.
+    let bad = Weights {
+        q: w.q, k: w.k, v: forward.Dense { w: wide, inputs: 4 }, output: w.output, index_q: w.index_q, index_k: w.index_k,
+        index_proj: w.index_proj, index_q_norm: one, index_q_bias: one, index_k_norm: two, index_k_bias: two,
+    }
+    assert (try cache.eval(0, 0, bad, x, mut out, 1)).is_err()
+    assert (try cache.len(0, 0)) is .Ok(1)
+}
+
+test "bad configs, shapes and indices are refused without changing the cache" {
+    provide { std.tasks.PoolTasks } { refusals() }
+}

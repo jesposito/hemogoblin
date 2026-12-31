@@ -1,0 +1,154 @@
+namespace nano
+
+@derive(Copy, Eq)
+pub struct Shape {
+    pub heads: u64,
+    pub dk: u64,
+    pub dv: u64,
+}
+
+pub fn Shape.channels(c: Shape) -> u64 { c.heads * (4*c.dk+3*c.dv) }
+
+pub struct Gdp {
+    pub q: quant.Matrix,
+    pub k: quant.Matrix,
+    pub v: quant.Matrix,
+    pub gate: quant.Matrix,
+    pub alpha: quant.Matrix,
+    pub beta: quant.Matrix,
+    pub output: quant.Matrix,
+    pub taps: Vec<f32>,
+    pub a: Vec<f32>,
+    pub dt: Vec<f32>,
+    pub norm: Vec<f32>,
+}
+
+priv fn gdp(f: File, n: Map<str, arch.Location>, i: u64) -> Gdp from { f } fails { Error } {
+    let p = "blk.$i"
+    Gdp {
+        q: view_matrix(f,locate(n,"$p.attn_q.weight")?)?,
+        k: view_matrix(f,locate(n,"$p.attn_k.weight")?)?,
+        v: view_matrix(f,locate(n,"$p.attn_v.weight")?)?,
+        gate: view_matrix(f,locate(n,"$p.attn_gate.weight")?)?,
+        alpha: view_matrix(f,locate(n,"$p.ssm_alpha.weight")?)?,
+        beta: view_matrix(f,locate(n,"$p.ssm_beta.weight")?)?,
+        output: view_matrix(f,locate(n,"$p.attn_output.weight")?)?,
+        taps: values(f,n,"$p.ssm_conv1d.weight")?,
+        a: values(f,n,"$p.ssm_a.weight")?,
+        dt: values(f,n,"$p.ssm_dt.bias")?,
+        norm: values(f,n,"$p.ssm_norm.weight")?,
+    }
+}
+
+pub struct Memory {
+    pub history: Vec<f32>,
+    pub state: Vec<f32>,
+}
+
+pub fn memory(c: Shape) -> Memory {
+    Memory { history: Vec.filled(3*c.channels(),0.0f32), state: Vec.filled(c.heads*c.dk*c.dv,0.0f32) }
+}
+
+pub struct Scratch {
+    pub proj: Vec<f32>,
+    pub conv: Vec<f32>,
+    pub heads: Vec<f32>,
+    pub gated: Vec<f32>,
+}
+
+pub fn scratch(c: Shape) -> Scratch {
+    Scratch {
+        proj: Vec.filled(c.channels()+c.heads*(c.dv+4),0.0f32),
+        conv: Vec.filled(c.channels(),0.0f32),
+        heads: Vec.filled(c.heads*c.dv,0.0f32),
+        gated: Vec.filled(c.heads*c.dv,0.0f32),
+    }
+}
+
+priv fn project(g: Gdp, c: Shape, x: [f32], mut raw: [f32], workers: u64) needs { std.tasks.Tasks } {
+    let q = c.heads*c.dk
+    let end = c.channels()
+    let alpha = end+c.heads*c.dv
+    forward.apply(g.q,x,0,mut raw[0..q],workers)
+    forward.apply(g.k,x,0,mut raw[q..4*q],workers)
+    forward.apply(g.v,x,0,mut raw[4*q..end],workers)
+    forward.apply(g.gate,x,0,mut raw[end..alpha],workers)
+    forward.apply(g.alpha,x,0,mut raw[alpha..alpha+c.heads],workers)
+    forward.apply(g.beta,x,0,mut raw[alpha+c.heads..],workers)
+}
+
+priv fn convolve(raw: [f32], taps: [f32], mut hist: [f32], mut conv: [f32]) {
+    for i in 0..conv.len() {
+        let j = 3*i
+        let k = 4*i
+        let y = hist[j]*taps[k]+hist[j+1]*taps[k+1]+hist[j+2]*taps[k+2]+raw[i]*taps[k+3]
+        conv[i] = forward.silu(y)
+        hist[j] = hist[j+1]
+        hist[j+1] = hist[j+2]
+        hist[j+2] = raw[i]
+    }
+}
+
+priv fn unit(mut v: [f32], scale: f32) {
+    let sq: f32 = 0.0
+    for i in 0..v.len() { sq += v[i]*v[i] }
+    let gain = scale/(sq+1.0e-6f32).sqrt()
+    for i in 0..v.len() { v[i] *= gain }
+}
+
+priv fn decay(a: f32, x: f32) -> f32 {
+    let soft = if x > 20.0 { x } else if x < -20.0 { x.exp() } else { x.exp().log1p() }
+    (a*soft).exp()
+}
+
+// GGUF orders K, V, beta and their convolution channels by update,
+// then by head. Each rectangular [dv,dk] state decays once per token.
+priv fn update(c: Shape, g: Gdp, proj: [f32], mut conv: [f32], mut state: [f32], mut heads: [f32]) {
+    let q = c.heads*c.dk
+    let alpha = c.channels()+c.heads*c.dv
+    let scale = 1.0f32/c.dk.to_f32().sqrt()
+    for h in 0..c.heads {
+        unit(mut conv[h*c.dk..(h+1)*c.dk],scale)
+        let keep = decay(g.a[h], proj[alpha+h]+g.dt[h])
+        let start = h*c.dv*c.dk
+        for j in start..start+c.dv*c.dk { state[j] *= keep }
+        for p in 0..3 {
+            let index = p*c.heads+h
+            let k = q+index*c.dk
+            let v = 4*q+index*c.dv
+            unit(mut conv[k..k+c.dk],1.0)
+            let beta = 1.0f32/(1.0f32+(-proj[alpha+c.heads+index]).exp())
+            for r in 0..c.dv {
+                let off = start+r*c.dk
+                let pred = forward.dot(state[off..off+c.dk],conv[k..k+c.dk])
+                let delta = (conv[v+r]-pred)*beta
+                for j in 0..c.dk { state[off+j] += delta*conv[k+j] }
+            }
+        }
+        for r in 0..c.dv {
+            let off = start+r*c.dk
+            heads[h*c.dv+r] = forward.dot(state[off..off+c.dk],conv[h*c.dk..(h+1)*c.dk])
+        }
+    }
+}
+
+priv fn gate(c: Shape, g: Gdp, eps: f32, proj: [f32], heads: [f32], mut out: [f32]) {
+    for h in 0..c.heads {
+        let sq: f32 = 0.0
+        for i in h*c.dv..(h+1)*c.dv {
+            out[i] = heads[i]*forward.silu(proj[c.channels()+i])
+            sq += out[i]*out[i]
+        }
+        let inv = 1.0f32/(sq/c.dv.to_f32()+eps).sqrt()
+        for i in h*c.dv..(h+1)*c.dv { out[i] = out[i]*inv*g.norm[i] }
+    }
+}
+
+pub fn recurrent(g: Gdp, c: Shape, eps: f32, mut mem: Memory, mut s: Scratch,
+                  x: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    project(g,c,x,mut s.proj,workers)
+    convolve(s.proj,g.taps,mut mem.history,mut s.conv)
+    update(c,g,s.proj,mut s.conv,mut mem.state,mut s.heads)
+    gate(c,g,eps,s.proj,s.heads,mut s.gated)
+    forward.apply(g.output,s.gated,0,mut out,workers)
+}

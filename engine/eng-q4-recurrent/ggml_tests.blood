@@ -1,0 +1,72 @@
+namespace recurrent
+
+priv fn peak(a: [f32], b: [f32]) -> f32 {
+    assert a.len() == b.len()
+    let m: f32 = 0.0
+    for i in 0..a.len() {
+        assert a[i].is_finite()
+        m = std.f32.max(m, (a[i] - b[i]).abs())
+    }
+    m
+}
+
+priv fn native_slot(file: weights.Model, root: str, slot: u64, mut cache: Cache)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, quant.Error, std.sys.IoError, Error } {
+    let i = std.num.min(slot, 2u64)
+    let p = "blk.$i"
+    let taps = file.values("$p.ssm_conv1d.weight")?
+    let a = file.values("$p.ssm_a")?
+    let dt = file.values("$p.ssm_dt.bias")?
+    let norm = file.values("$p.ssm_norm.weight")?
+    let w = Weights {
+        inputs: .Fused {
+            qkvz: quant.matrix(file, "$p.attn_qkv_gate.weight")?.with_kernel(.Ggml),
+            beta_alpha: quant.matrix(file, "$p.ssm_beta_alpha.weight")?.with_kernel(.Ggml),
+        },
+        kernel: Kernel { conv: taps.view_of(), a: a.view_of(), dt: dt.view_of(), norm: norm.view_of() },
+        out: quant.matrix(file, "$p.ssm_out.weight")?.with_kernel(.Ggml),
+    }
+    let pre = "$root/prefill"
+    let y = Vec.filled(256 * 16, 0.0f32)
+    cache.eval(slot, 0, w, tap(pre, "attn_mix", slot)?, mut y)?
+    let prefill = peak(y, tap(pre, "linear_attn_out", slot)?)
+    let state = peak(cache.states[slot].matrix, tap(pre, "new_state", slot)?)
+    let final = tap(pre, "final_output", slot)?
+    let qkvz = tap(pre, "linear_attn_qkvz", slot)?
+    let ba = tap(pre, "beta_alpha", slot)?
+    let gate = Vec.filled(64, 0.0f32)
+    let one = Vec.filled(256, 0.0f32)
+    let hidden: f32 = 0.0
+    let step: f32 = 0.0
+    for t in 0..16 {
+        cache.step(slot, 1, w.kernel, qkvz.view_of()[t*192..(t+1)*192], ba.view_of()[t*8..(t+1)*8], mut gate)?
+        hidden = std.f32.max(hidden, peak(gate, final.view_of()[t*64..(t+1)*64]))
+        let dir = "$root/step/$t"
+        cache.eval(slot, 2, w, tap(dir, "attn_mix", slot)?, mut one)?
+        step = std.f32.max(step, peak(one, tap(dir, "linear_attn_out", slot)?))
+        state = std.f32.max(state, peak(cache.states[2*cache.slots+slot].matrix, tap(dir, "new_state", slot)?))
+        hidden = std.f32.max(hidden, peak(cache.gated, tap(dir, "final_output", slot)?))
+    }
+    std.sys.Stdio.eprintln("native $root slot $slot prefill $prefill step $step state $state hidden $hidden")
+    assert prefill <= 1.0e-5 && step <= 1.0e-5
+    assert state <= 1.0e-5 && hidden <= 1.0e-5
+}
+
+test "native quant recurrent taps match with GGML arithmetic" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let override = std.sys.Env.var("RECURRENT_REF")
+        let root = override ?? "../models/ref-qwen4"
+        if override.is_none() && !std.sys.Fs.exists("$root/quant/tiny.gguf")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/quant/tiny.gguf")?
+        defer { file.close() ?? () }
+        let c = Config { family: .Qwen4Exp, embed: 256, head_size: 16, key_heads: 2, value_heads: 4, norm_eps: 0.000001 }
+        for mode in ["plain", "loop2", "loop3"] {
+            let n: u64 = if mode == "plain" { 4 } else if mode == "loop2" { 6 } else { 8 }
+            let cache = Cache.new(c, n, 3, .Ggml)?
+            for slot in 0..n {
+                if slot < 3 || slot == 4 || slot == 6 { native_slot(file, "$root/quant/$mode", slot, mut cache)? }
+            }
+        }
+    }
+}

@@ -1,0 +1,31 @@
+/// Token ids from the command line and from a chat message.
+namespace engine
+
+@derive(Show)
+pub struct BadIds { pub text: str }
+
+/// Token ids from text such as `1,2,3`.
+pub fn parse_ids(text: str) -> Vec<u32> fails { BadIds } {
+    let out: Vec<u32> = []
+    for part in text.split(",") {
+        let n = std.num.parse_u64(part.trim()) catch { _ => fail BadIds { text: text.clone() } }
+        if n > std.u32.MAX.to_u64() { fail BadIds { text: text.clone() } }
+        out.push(n.to_u32())
+    }
+    out
+}
+
+/// The token ids of one user message in the model's own chat template, ending where the reply
+/// starts. `bytes` is the GGUF file `t` was read from.
+pub fn chat_ids(t: eng_tokens.Tokenizer, bytes: [u8], text: str) -> Vec<u32> fails { Error } {
+    let bos = if gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id") is .Some(id) { t.decode([id]) } else { "" }
+    let eos = if gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id") is .Some(id) { t.decode([id]) } else { "" }
+    let messages = [eng_tokens.Message { role: "user", content: text.clone() }]
+    let rendered = t.render_chat(messages, eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: bos, eos_token: eos }) catch { _ => fail .Tokenizer }
+    let ids = t.encode(rendered, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    // A template that writes BOS itself, on a tokenizer that also adds one: keep one, as llama.cpp does.
+    if ids.len() >= 2 && ids[0] == ids[1] && gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id") == .Some(ids[0]) {
+        return ids.view_of()[1..ids.len()].to_vec()
+    }
+    ids
+}

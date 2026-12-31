@@ -1,0 +1,105 @@
+namespace safetensors
+
+/// The scalar transformer fields use the same names and units as weights.Metadata.
+/// head_count_kv defaults to head_count for standard multi-head attention.
+pub struct Metadata {
+    pub architecture: str,
+    pub block_count: u32,
+    pub context_length: u32,
+    pub embedding_length: u32,
+    pub feed_forward_length: Option<u32>,
+    pub head_count: u32,
+    pub head_count_kv: u32,
+    pub key_length: Option<u32>,
+    pub value_length: Option<u32>,
+    pub rope_dimension_count: Option<u32>,
+    pub rope_freq_base: Option<f32>,
+    pub rope_scaling_type: Option<str>,
+    pub rope_scaling_factor: Option<f32>,
+    pub rope_original_context_length: Option<u32>,
+    pub layer_norm_epsilon: Option<f32>,
+    pub layer_norm_rms_epsilon: Option<f32>,
+    pub vocab_size: Option<u32>,
+}
+
+/// Reads config.json next to the mapped file on each call.
+pub fn Model.metadata(model: Model) -> Metadata needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.sys.Fs.read_regular_bounded(model.config_path, 16_777_216)?
+    parse_config(bytes)?
+}
+
+priv fn check_object(node: std.json.DocNode) fails { Error } {
+    if !node.is_object() { fail .InvalidConfig }
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let fields = node.fields()
+    while fields.next(node) is .Some(field) {
+        if !keys.insert(field.key_str()) { fail .InvalidConfig }
+    }
+}
+
+priv fn integer(node: std.json.DocNode, key: str) -> Option<u32> fails { Error } {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(n) = field.as_u64() else { fail .MetadataKey { key: key.clone() } }
+    if n > std.u32.MAX.to_u64() { fail .MetadataKey { key: key.clone() } }
+    .Some(n.to_u32())
+}
+
+priv fn required(node: std.json.DocNode, key: str) -> u32 fails { Error } {
+    let .Some(n) = integer(node, key)? else { fail .MetadataKey { key: key.clone() } }
+    n
+}
+
+priv fn real(node: std.json.DocNode, key: str) -> Option<f32> fails { Error } {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(n) = field.as_f64() else { fail .MetadataKey { key: key.clone() } }
+    if !n.to_f32().is_finite() { fail .MetadataKey { key: key.clone() } }
+    .Some(n.to_f32())
+}
+
+priv fn text(node: std.json.DocNode, key: str) -> Option<str> fails { Error } {
+    let .Some(field) = node.get(key) else { return .None }
+    if field.is_null() { return .None }
+    let .Some(value) = field.as_str() else { fail .MetadataKey { key: key.clone() } }
+    .Some(move value)
+}
+
+priv fn parse_config(bytes: [u8]) -> Metadata fails { Error } {
+    let options = std.json.ParseOptions { surrogates: .Reject }
+    let doc = std.json.Doc.parse_bytes_with(bytes, options) catch { _ => fail .InvalidConfig }
+    let root = doc.root()
+    check_object(root)?
+    let .Some(architecture) = text(root, "model_type")? else { fail .MetadataKey { key: "model_type" } }
+    let heads = required(root, "num_attention_heads")?
+    let head_dim = integer(root, "head_dim")?
+    let scaling: Option<str> = .None
+    let factor: Option<f32> = .None
+    let original: Option<u32> = .None
+    if root.get("rope_scaling") is .Some(rope) && !rope.is_null() {
+        check_object(rope)?
+        scaling = text(rope, "rope_type")?
+        if scaling.is_none() { scaling = text(rope, "type")? }
+        factor = real(rope, "factor")?
+        original = integer(rope, "original_max_position_embeddings")?
+    }
+    Metadata {
+        architecture: move architecture,
+        block_count: required(root, "num_hidden_layers")?,
+        context_length: required(root, "max_position_embeddings")?,
+        embedding_length: required(root, "hidden_size")?,
+        feed_forward_length: integer(root, "intermediate_size")?,
+        head_count: heads,
+        head_count_kv: integer(root, "num_key_value_heads")? ?? heads,
+        key_length: head_dim,
+        value_length: head_dim,
+        rope_dimension_count: integer(root, "rotary_dim")?,
+        rope_freq_base: real(root, "rope_theta")?,
+        rope_scaling_type: move scaling,
+        rope_scaling_factor: factor,
+        rope_original_context_length: original,
+        layer_norm_epsilon: real(root, "layer_norm_eps")?,
+        layer_norm_rms_epsilon: real(root, "rms_norm_eps")?,
+        vocab_size: integer(root, "vocab_size")?,
+    }
+}

@@ -1,0 +1,730 @@
+/// One generation task per model. The reactor never waits for inference.
+namespace server
+
+priv const ROUTE_HEALTH: u32 = 1
+priv const ROUTE_MODELS: u32 = 2
+priv const ROUTE_CHAT: u32 = 3
+priv const ROUTE_TEXT: u32 = 4
+
+priv const ROUTE_STATUS: u32 = 5
+
+priv const MAX_BODY: u64 = 16_777_216
+priv const WORKERS: u64 = 2
+/// Requests that may wait for the model. One more is refused with 503.
+pub const MAX_QUEUE: u64 = 64
+/// Tokens between the spaces that lead a reply sent whole.
+priv const BEAT: u64 = 4
+/// Most tokens of context when generating on the graphics card.
+pub const GPU_CONTEXT: u64 = 512
+/// How often to retry a blocked GPU reservation.
+priv const POLL_MS: i64 = 5
+
+priv struct Job {
+    started: u64,
+    id: u64,
+    reply: Reply,
+    stream: bool,
+    rules: Vec<grammar.Session>,
+    prompt: Vec<u32>,
+    options: engine.Options,
+    stop: Vec<str>,
+}
+
+/// Each HTTP worker can wait for one decision. A worker gives back its
+/// channel only after receiving that decision or when the server closes.
+priv enum Decision { Ready(eng_api.Device), Refused(str), Gone }
+@derive(Copy)
+priv enum Enqueue { Accepted(Option<u64>), Full, Gone }
+
+/// One request's reply bytes, between the generating task and the reactor.
+priv struct Flight {
+    model: u64,
+    waiter: Option<u64> = .None,
+    out: Vec<u8> = [],
+    done: bool = false,
+}
+
+@derive(std.Json)
+priv struct Stats {
+    model: str,
+    cpu_requests: u64 = 0,
+    gpu_requests: u64 = 0,
+    cancelled: u64 = 0,
+    last_device: str = "",
+    first_token_ms: u64 = 0,
+}
+
+priv struct Board {
+    stats: Vec<Stats>,
+    available: Vec<u64>,
+    prefilled: Vec<u64>,
+    generated: Vec<u64>,
+    /// Requests whose client is still there, by request id.
+    flights: Map<u64, Flight> = Map.new(),
+    /// Ids whose client left before a worker queued them, so the worker must not.
+    gone: Set<u64> = Set.new(),
+}
+
+/// What the workers, the reactor and the generating task share.
+@derive(Copy, Eq)
+pub enum Backend { Cpu, Gpu, PreferGpu }
+
+pub struct Context {
+    priv gpu: bool,
+    priv fallback: bool,
+    priv names: Vec<str>,
+    priv text: Vec<eng_model.Text>,
+    priv limits: Vec<u64>,
+    priv vocab: Vec<grammar.Vocab>,
+    priv board: std.sync.Mutex<Board>,
+    priv queues: Vec<std.sync.Channel<Job>>,
+    priv answers: Vec<std.sync.Channel<Decision>>,
+    priv stopping: std.sync.Atomic<bool>,
+}
+
+/// Bind a name and a prompt limit to each open model.
+pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backend: Backend = .Cpu) -> Context fails { Bad } {
+    if models.len() != names.len() || names.is_empty() { fail Bad { message: "each model needs a name" } }
+    let text: Vec<eng_model.Text> = []
+    let limits: Vec<u64> = []
+    let vocab: Vec<grammar.Vocab> = []
+    let stats: Vec<Stats> = []
+    for i in 0..models.len() {
+        if names[i].is_empty() || (names[0..i].any { n => n == names[i] }) { fail Bad { message: "empty or duplicate model name" } }
+        text.push(models[i].text.clone())
+        let trained = models[i].context
+        limits.push(if context == 0 { trained } else { std.num.min(context, trained) })
+        let pieces: Vec<Vec<u8>> = []
+        for t in 0..models[i].vocab { pieces.push(text[i].words.decode_bytes([t.to_u32()])) }
+        vocab.push(grammar.Vocab.new(pieces, text[i].stop))
+        stats.push(Stats { model: names[i].clone() })
+    }
+    let queues = Vec.new_linear<std.sync.Channel<Job>>()
+    for _ in 0..models.len() { queues.push_linear(std.sync.Channel.new<Job>(MAX_QUEUE)) }
+    let answers = Vec.new_linear<std.sync.Channel<Decision>>()
+    let available: Vec<u64> = []
+    for i in 0..WORKERS {
+        available.push(i)
+        answers.push_linear(std.sync.Channel.new<Decision>(1))
+    }
+    let board = Board { stats, available, prefilled: Vec.filled(models.len(), 0), generated: Vec.filled(models.len(), 0) }
+    Context {
+        gpu: backend != .Cpu, fallback: backend == .PreferGpu, names: names.to_vec(), text, limits, vocab,
+        board: std.sync.Mutex.new<Board>(move board), queues: move queues, answers: move answers,
+        stopping: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+pub fn Context.close(move ctx: Context) {
+    let Context { gpu: _, fallback: _, names: _, text: _, limits: _, vocab: _, board, queues, answers, stopping: _ } = move ctx
+    queues.drain_with { move q => q.release() }
+    answers.drain_with { move a => a.release() }
+    let _ = std.sync.Mutex.into_inner(move board)
+}
+
+/// Tells the generating task to finish, after the reply it is on.
+pub fn Context.stop(ctx: Context) {
+    ctx.stopping.store(true, std.sync.Ordering.Release)
+    for q in ctx.queues.view_linear() { q.close() }
+    for a in ctx.answers.view_linear() { a.close() }
+}
+
+priv fn refuse(status: u16, message: str) -> http.Outcome {
+    let kind = if status == 400 { "invalid_request_error" } else { "server_error" }
+    http.Outcome.Reply(http.Response.json(status, refusal(message, kind)))
+}
+
+/// The prompt's token ids, or why the request cannot be served.
+priv fn Context.prompt(ctx: Context, i: u64, r: eng_api.Request) -> Vec<u32> fails { Bad } {
+    let ids = if r.messages.len() > 0 {
+        ctx.text[i].chat(r.messages, r.tools) catch { eng_model.Error { message } => fail Bad { message } }
+    } else {
+        ctx.text[i].words.encode(r.prompt, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    }
+    if ids.len() == 0 { fail Bad { message: "the prompt is empty" } }
+    if ids.len() >= ctx.limits[i] { fail Bad { message: "the prompt is ${ids.len()} tokens, and the context holds ${ctx.limits[i]} with the reply" } }
+    ids
+}
+
+/// Decodes one request and queues it. Runs on a worker.
+priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u64) -> http.Outcome needs { std.sys.Clock } {
+    let started = std.sys.Clock.now()
+    let r = decode(body, chat) catch { Bad { message } => return refuse(400u16, message) }
+    let i: u64 = 0
+    if !r.model.is_empty() {
+        while i < ctx.names.len() && ctx.names[i] != r.model { i += 1 }
+        if i == ctx.names.len() { return refuse(404u16, "unknown model") }
+    }
+    let prompt = ctx.prompt(i, r) catch { Bad { message } => return refuse(400u16, message) }
+    let rules = constraints(r) catch { grammar.Bad { why } => return refuse(400u16, why) }
+    let room = ctx.limits[i] - prompt.len()
+    let stop = ctx.text[i].stop.clone()
+    let stream = r.stream
+    let job = Job {
+        id, started,
+        stream, rules,
+        prompt,
+        options: engine.Options { sampling: sampling(r), max_tokens: std.num.min(r.max_tokens ?? room, room), stop, seed: r.seed ?? 0 },
+        stop: r.stop.clone(),
+        reply: Reply { chat, id: if chat { "chatcmpl-$id" } else { "cmpl-$id" }, model: ctx.names[i].clone(), created, asked: move r },
+    }
+    let verdict: Enqueue = ctx.board.with { mut b =>
+        if b.gone.remove(id) { return .Gone }
+        if ctx.gpu && b.available.is_empty() { return .Full }
+        match ctx.queues.view_linear()[i].try_send(move job) {
+            .Ok(_) => {
+                let waiter: Option<u64> = if ctx.gpu { try b.available.remove(0) } else { .None }
+                b.flights.insert(id, Flight { model: i, waiter })
+                .Accepted(waiter)
+            },
+            .Err(.Full { .. }) => .Full,
+            .Err(.Closed { .. }) => .Gone,
+        }
+    }
+    let device = false
+    match verdict {
+        .Gone => return http.Outcome.Abort,
+        .Full => return refuse(503u16, "the queue is full"),
+        .Accepted(.None) => (),
+        .Accepted(.Some(slot)) => {
+            let reply = try ctx.answers.view_linear()[slot].recv()
+            ctx.board.with { mut b => b.available.push(slot) }
+            match move reply {
+                .Ok(.Ready(d)) => { device = d == .Gpu },
+                .Ok(.Refused(message)) => return refuse(503u16, message),
+                _ => return http.Outcome.Abort,
+            }
+        },
+    }
+    let head = if stream { http.ResponseHead.sse() } else { http.ResponseHead.ok().with_content_type("application/json") ?? http.ResponseHead.ok() }
+    let head = head.with_header("X-Engine-Device", if device { "gpu" } else { "cpu" }) ?? return http.Outcome.Abort
+    http.Outcome.Pull { head: move head, flight: http.FlightId.new(id) }
+}
+
+/// Called under the board lock. Only the first of prefill, refusal or a
+/// disconnect can own the worker's reply slot. Never block the reactor.
+priv fn Context.notify(ctx: Context, mut f: Flight, move decision: Decision) {
+    if f.waiter is .Some(slot) {
+        f.waiter = .None
+        let _ = ctx.answers.view_linear()[slot].try_send(move decision)
+    }
+}
+
+/// Mark a failed admission while the worker can still return a 503.
+priv fn Context.reject(ctx: Context, id: u64, message: str) {
+    ctx.board.with { mut b =>
+        let _ = b.flights.modify(id) { mut f =>
+            ctx.notify(mut f, .Refused(message.clone()))
+            f.done = true
+        }
+    }
+}
+
+priv fn Context.unavailable(ctx: Context, job: Job, message: str) -> bool {
+    if ctx.fallback { return false }
+    ctx.reject(job.id, "GPU unavailable for ${job.reply.model}: $message")
+    true
+}
+
+/// Adds bytes to a request's reply. `false` when its client has left.
+priv fn Context.send(ctx: Context, id: u64, bytes: [u8], done: bool) -> bool {
+    ctx.board.with { mut b =>
+        b.flights.modify(id) { mut f =>
+            for byte in bytes { f.out.push(byte) }
+            f.done = done
+        }
+    }
+}
+
+priv fn elapsed_us(ns: u64) -> u32 { std.num.min(ns / 1000, std.u32.MAX.to_u64()).to_u32() }
+
+priv fn rate(count: u64, ns: u64) -> f32 {
+    if ns == 0 { 0.0 } else { count.to_f32() * 1.0e9 / ns.to_f32() }
+}
+
+test "token rates count evaluated tokens and handle an empty decode" {
+    assert elapsed_us(std.u64.MAX) == std.u32.MAX
+    assert rate(3, 1500000000) == 2.0
+    assert rate(0, 0) == 0.0 && rate(1, 0) == 0.0
+}
+
+/// Consume only the tokens for which the client is still listening.
+priv fn Context.answer(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32]| -> Result<Vec<f32>, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+    let fed = a.fed
+    let device = a.gpu
+    let prompt_ns: u64 = 0
+    let decode_ns: u64 = 0
+    let steps: u64 = 0
+    let prefilled_at: u64 = 0
+    let sampled_at: u64 = 0
+    let first_decode_us: u32 = 0
+    let rules = job.rules.clone()
+    let failure: Option<Bad> = .None
+    let prefill = true
+    let seen: Vec<u32> = []
+    let text = ""
+    let sent: u64 = 0
+    let hit = false
+    let first = true
+    let live = true
+    let made = engine.drive(job.prompt, fed, job.options, |ids: [u32]| -> Option<Vec<f32>> {
+        if !ctx.live(job.id) { return .None }
+        let start = std.sys.Clock.now()
+        let logits = match feed(ids) {
+            .Ok(scores) => scores,
+            .Err(e) => { failure = .Some(move e); return .None },
+        }
+        let end = std.sys.Clock.now()
+        if prefill {
+            prompt_ns = end - start
+            prefilled_at = end
+        } else {
+            if steps == 0 { first_decode_us = elapsed_us(end - start) }
+            steps += ids.len()
+            decode_ns += end - start
+        }
+        ctx.board.with { mut b =>
+            if prefill {
+                b.prefilled[i] += ids.len()
+                if device { b.stats[i].gpu_requests += 1 } else { b.stats[i].cpu_requests += 1 }
+                b.stats[i].last_device = if device { "gpu" } else { "cpu" }
+                let _ = b.flights.modify(job.id) { mut f =>
+                    ctx.notify(mut f, .Ready(if device { .Gpu } else { .Cpu }))
+                }
+            } else { b.generated[i] += ids.len() }
+        }
+        if !rules.is_empty() {
+            if !prefill && (try rules[0].accept(ctx.vocab[i], ids[0])).is_err() { failure = .Some(Bad { message: "grammar rejected a generated token" }); return .None }
+            rules[0].constrain(ctx.vocab[i], mut logits)
+        }
+        prefill = false
+        .Some(move logits)
+    }) { t =>
+        if seen.is_empty() {
+            let now = std.sys.Clock.now()
+            sampled_at = now
+            let ms = (now - job.started) / 1000000
+            ctx.board.with { mut b => b.stats[i].first_token_ms = ms }
+        }
+        seen.push(t)
+        // ponytail: decodes the whole reply again for each token; decode the tail if replies get long.
+        let raw = ctx.text[i].words.decode_bytes(seen)
+        let stable = std.bytes.utf8_safe_prefix_len(raw, raw.len())
+        text = std.text.from_utf8_lossy(raw.view_of()[0..stable])
+        let (cut, stopped) = settled(text, job.stop)
+        hit = stopped
+        if cut > sent && job.stream {
+            live = ctx.send(job.id, std.bytes.of_str(job.reply.chunk(first, text[sent..cut], .None, .None)).view_of(), false)
+            first = false
+            sent = cut
+            wake()
+        } else if !job.stream && seen.len() % BEAT == 0 {
+            // ponytail: the reactor only learns a client left when a write fails, so a whole
+            // reply is led by spaces, which JSON allows. Drop this if pkg/http reports hangups.
+            live = ctx.send(job.id, [32u8], false)
+            wake()
+        } else {
+            live = ctx.board.with { mut b => b.flights.contains(job.id) }
+        }
+        live && !hit
+    }
+    if failure is .Some(why) {
+        std.sys.Stdio.eprintln("server: ${ctx.names[i]} evaluation failed (${why.message})")
+        if ctx.gpu && prefill {
+            ctx.reject(job.id, why.message)
+        } else {
+            ctx.board.with { mut b => let _ = b.flights.remove(job.id) }
+        }
+        return false
+    }
+    if !live || !ctx.live(job.id) { return true }
+    text = ctx.text[i].words.decode(seen)
+    let count = made.len()
+    let (cut, _) = settled(text, job.stop)
+    let end = if hit { cut } else { text.len() }
+    let reason: eng_api.FinishReason = if hit || count < job.options.max_tokens { .Stop } else { .Length }
+    let timing = eng_api.Timings {
+        device: if device { .Gpu } else { .Cpu }, resident_hit: a.resident_hit, load_us: a.load_us,
+        prompt_us: elapsed_us(prompt_ns), first_sample_us: if sampled_at == 0 { 0 } else { elapsed_us(sampled_at - prefilled_at) }, first_decode_us,
+        prompt_tokens_per_second: rate(job.prompt.len() - fed, prompt_ns),
+        decode_tokens_per_second: rate(steps, decode_ns),
+    }
+    let usage = eng_api.Usage { timings: .Some(timing), prompt_tokens: job.prompt.len(), completion_tokens: count, total_tokens: job.prompt.len() + count, prompt_tokens_details: eng_api.Cached { cached_tokens: fed } }
+    let last = if job.stream {
+        "${job.reply.chunk(first, text[std.num.min(sent, end)..end], .Some(reason), .Some(usage))}${eng_api.sse_done()}"
+    } else {
+        job.reply.whole(text[0..end], reason, usage)
+    }
+    let _ = ctx.send(job.id, std.bytes.of_str(last).view_of(), true)
+    true
+}
+
+/// The next queued job, waiting while there is none. `.None` once the server is stopping.
+priv fn Context.next(ctx: Context, i: u64) -> Option<Job> {
+    if ctx.stopping.load(std.sync.Ordering.Acquire) { return .None }
+    try ctx.queues.view_linear()[i].recv()
+}
+
+priv fn Context.live(ctx: Context, id: u64) -> bool {
+    ctx.board.with { mut b => b.flights.contains(id) }
+}
+
+priv layer Exchange.Front(ctx: Context): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/health/models", ROUTE_STATUS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
+        b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Post, "/v1/completions", ROUTE_TEXT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+    }
+
+    /// Answers on the reactor thread, so nothing here may wait.
+    fn handle(meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == ROUTE_HEALTH { return http.Outcome.Reply(http.Response.text(200u16, "ok")) }
+        if meta.route_id == ROUTE_STATUS {
+            let stats = ctx.board.with { mut b => b.stats.clone() }
+            return http.Outcome.Reply(http.Response.json(200u16, stats))
+        }
+        if meta.route_id == ROUTE_MODELS {
+            let data: Vec<ModelEntry> = []
+            for name in ctx.names { data.push(ModelEntry { id: name.clone(), object: "model", owned_by: "hemogoblin" }) }
+            return http.Outcome.Reply(http.Response.json(200u16, ModelList { object: "list", data }))
+        }
+        http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let step = http.PullStep.Abort
+        ctx.board.with { mut b =>
+            let _ = b.flights.modify(meta.request_id) { mut f =>
+                step = if f.out.len() > 0 { http.PullStep.More } else if f.done { http.PullStep.Done } else { http.PullStep.Wait }
+                out.push_bytes(f.out)
+                f.out.truncate(0)
+            }
+        }
+        step
+    }
+
+    /// The request ended, however it ended. Dropping its flight is what cancels its generation.
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        if meta.route_id != ROUTE_CHAT && meta.route_id != ROUTE_TEXT { return }
+        ctx.board.with { mut b =>
+            if b.flights.remove(meta.request_id) is .Some(f) {
+                ctx.notify(mut f, .Gone)
+                if !f.done { b.stats[f.model].cancelled += 1 }
+            } else {
+                // ponytail: ids of requests refused before queueing land here too; dropped in bulk.
+                if b.gone.len() >= 1024 { b.gone = Set.new() }
+                let _ = b.gone.insert(meta.request_id)
+            }
+        }
+    }
+}
+
+priv layer WorkerHandler.Front(ctx: Context): http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        ctx.accept(meta.request_id, req.body_bytes(), meta.route_id == ROUTE_CHAT, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+    }
+}
+
+/// A listener on `127.0.0.1:port`; port 0 takes a free one, which `handle.port()` names.
+pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
+    http.BoundServer.bind(http.ServerConfig { addr: 0x7f000001, port, config: http.Config { max_body: MAX_BODY }, max_conns: MAX_QUEUE + 64, tick_ms: .Some(500) })?
+}
+
+/// Serves `ctx` on `srv` until `handle.shutdown()` or the caller's `http.Ticker` says stop.
+pub fn serve(ctx: Context, models: [eng_model.Model], policy: Policy, move srv: http.BoundServer, handle: http.ServerHandle)
+    needs { http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { Bad } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_QUEUE + 8 }, workers: WORKERS }) catch {
+        http.WorkerLimitExceeded { .. } => {
+            srv.close()
+            fail Bad { message: "this host cannot run $WORKERS request workers" }
+        },
+    }
+    defer pool.release()
+    provide { http.SseHub.None, WorkerHandler.Front(ctx) } {
+        scope {
+            let talker = fork { ctx.generate(models, policy, handle) }
+            let workers = fork { pool.run() }
+            let ended: Result<(), Bad> = provide { http.WorkerLane.FromPool(pool) } {
+                provide { tls.Disabled, Exchange.Front(ctx), http.PipeLane.None } {
+                    try {
+                        srv.run()?
+                        .Ok(())
+                    } catch {
+                        std.sys.IoError { kind, .. } => .Err(Bad { message: "$kind" }),
+                        e => .Err(Bad { message: "$e" }),
+                    }
+                }
+            }
+            ctx.stop()
+            pool.close()
+            workers.join_ok()
+            talker.join_ok()
+            for i in 0..ctx.names.len() {
+                let (prompt, steps) = ctx.counts(i)
+                std.sys.Stdio.eprintln("server: ${ctx.names[i]} evaluated $prompt prompt tokens and $steps decode steps")
+            }
+            ended?
+        }
+    }
+}
+
+priv fn cache(m: eng_model.Model) -> slots.Manager<eng_model.State> fails { eng_model.Error, slots.Error } {
+    let checkpoints = if m.family() == .Llama { 0u64 } else { 3u64 }
+    slots.Manager.new([m.new_state()?], slots.Config { min_similarity: 0.0, checkpoint_interval: 0, max_checkpoints: checkpoints })?
+}
+
+priv fn append(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, ids: [u32]) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { eng_model.Error, slots.Error } {
+    let got: Result<Vec<f32>, eng_model.Error> = manager.with_state(0, { s => try m.eval(mut s, ids) })?
+    let logits = got?
+    manager.advance(0, ids)?
+    logits
+}
+
+/// Recurrent models cannot truncate in place. Save both the prompt and its
+/// penultimate position so either a continuation or an exact retry can resume.
+priv fn prefill(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, ids: [u32]) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { eng_model.Error, slots.Error } {
+    if m.family() == .Llama { return append(m, mut manager, ids)? }
+    let last = ids.len() - 1
+    if last > 0 {
+        let _ = append(m, mut manager, ids[0..last])?
+        manager.checkpoint(0)?
+    }
+    let logits = append(m, mut manager, ids[last..ids.len()])?
+    manager.checkpoint(0)?
+    logits
+}
+
+@inline
+priv fn Context.run_queue(ctx: Context, m: eng_model.Model, i: u64, handle: http.ServerHandle, on_card: |Job| -> bool)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { eng_model.Error, slots.Error } {
+    let caches: Vec<slots.Manager<eng_model.State>> = []
+    while ctx.next(i) is .Some(job) {
+        if !ctx.live(job.id) { continue }
+        if on_card(job) { continue }
+        if caches.is_empty() { caches.push(cache(m)?) }
+        let n = job.prompt.len()
+        let fed: u64 = 0
+        if n == 1 { caches[0] = cache(m)? } else {
+            fed = caches[0].prepare(job.prompt.view_of()[0..n - 1])?.keep
+        }
+        let first = true
+        let ok = ctx.answer(i, job, Admission { fed }, |ids: [u32]| -> Result<Vec<f32>, Bad> {
+            try {
+                if first {
+                    first = false
+                    .Ok(prefill(m, mut caches[0], ids)?)
+                } else {
+                    .Ok(append(m, mut caches[0], ids)?)
+                }
+            } catch {
+                eng_model.Error { message } => .Err(Bad { message }),
+                e => .Err(Bad { message: "cache error: $e" }),
+            }
+        }) { => handle.wake() }
+        handle.wake()
+        if !ok { caches[0] = cache(m)? }
+    }
+}
+
+priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, m: eng_model.Model, i: u64, job: Job, handle: http.ServerHandle) -> bool
+    needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.Unsafe, eng_gpu.Driver } {
+    let started = job.started / 1000000000
+    while ctx.live(job.id) {
+        let attempt: Result<Option<Admission>, eng_gpu.Error> = pool.with { mut c => try c.acquire(i, m, ctx.limits[i], job.prompt, started) }
+        let ready = match move attempt {
+            .Ok(out) => out,
+            .Err(eng_gpu.Error { message }) => {
+                std.sys.Stdio.eprintln("server: ${ctx.names[i]} GPU unavailable ($message)")
+                return ctx.unavailable(job, message)
+            },
+        }
+        if ready is .Some(admission) {
+            let valid = ctx.answer(i, job, admission, |ids: [u32]| -> Result<Vec<f32>, Bad> {
+                pool.with { mut c =>
+                    try { .Ok(c.eval(i, m, ids)?) } catch {
+                        eng_gpu.Error { message } => .Err(Bad { message }),
+                    }
+                }
+            }) { => handle.wake() }
+            handle.wake()
+            pool.with { mut c => c.finish(i, valid) catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) } }
+            return true
+        }
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(POLL_MS))
+        if slept.is_none() { break }
+    }
+    true
+}
+
+/// Fork one owner per queue. Device services are scoped to these tasks.
+priv fn Context.owners(ctx: Context, models: [eng_model.Model], pool: Option<view std.sync.Mutex<Card>>, why: str, handle: http.ServerHandle, lo: u64, hi: u64)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver } {
+    if hi - lo == 1 {
+        let ok: Option<()> = try ctx.run_queue(models[lo], lo, handle, |job: Job| -> bool {
+            if pool is .Some(card) { ctx.on_card(card, models[lo], lo, job, handle) } else { ctx.gpu && ctx.unavailable(job, why) }
+        })
+        if ok.is_none() {
+            std.sys.Stdio.eprintln("server: cannot maintain state for ${ctx.names[lo]}")
+            handle.shutdown()
+        }
+        return
+    }
+    let mid = lo + (hi - lo) / 2
+    scope {
+        let left = fork { ctx.owners(models, pool, why, handle, lo, mid) }
+        ctx.owners(models, pool, why, handle, mid, hi)
+        left.join_ok()
+    }
+}
+
+priv fn Context.generate(ctx: Context, models: [eng_model.Model], policy: Policy, handle: http.ServerHandle)
+    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver } {
+    let gpu = ctx.gpu
+    let why = ""
+    if gpu {
+        let opened: Result<Card, eng_gpu.Error> = try Card.open(models, ctx.limits, policy)
+        match move opened {
+            .Ok(card) => {
+                let pool = std.sync.Mutex.new<Card>(move card)
+                scope {
+                    let work = fork { ctx.owners(models, .Some(pool), "", handle, 0, models.len()) }
+                    while !ctx.stopping.load(std.sync.Ordering.Acquire) {
+                        pool.with { mut c => c.idle(models, ctx.limits) catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) } }
+                        let slept: Option<()> = try std.tasks.sleep(std.time.millis(250))
+                        if slept.is_none() { break }
+                    }
+                    work.join_ok()
+                }
+                let card = std.sync.Mutex.into_inner(move pool)
+                card.close() catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) }
+                return
+            },
+            .Err(e) => {
+                why = e.message.clone()
+                std.sys.Stdio.eprintln("server: GPU unavailable ($why)")
+            },
+        }
+    }
+    ctx.owners(models, .None, why, handle, 0, models.len())
+}
+
+/// Tokens actually submitted for evaluation, excluding cache hits.
+pub fn Context.counts(ctx: Context, i: u64) -> (u64, u64) requires i < ctx.names.len() {
+    ctx.board.with { mut b => (b.prefilled[i], b.generated[i]) }
+}
+
+/// True, with the test marked skipped, when a model fixture is absent. `models/` is not in the
+/// repository.
+priv fn no_models() -> bool needs { std.sys.Fs, std.test.Asserts } {
+    let root = if std.sys.Fs.exists("workspace.blood") ?? false { "models" } else { "../models" }
+    for name in ["SmolLM2-135M-Instruct-Q8_0.gguf", "ref-qwen4/tiny.gguf", "ref-qwen4/loop.gguf", "ref-qwen35/tiny.gguf", "ref-nano/chat.gguf", "ref-nano/tiny.gguf"] {
+        if !(std.sys.Fs.exists("$root/$name") ?? false) {
+            std.test.skip("models/$name is absent")
+            return true
+        }
+    }
+    false
+}
+
+/// Simulate a failed reservation before any HTTP head is sent. Never open a driver.
+test "GPU refusal reaches the worker as 503 and only an explicit fallback admits CPU" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            for backend in [Backend.Gpu, Backend.PreferGpu] {
+                let ctx = Context.new(models, ["test"], 64, backend) catch { Bad { .. } => return false }
+                scope {
+                    let asking = fork {
+                        let result = ctx.accept(1, std.bytes.of_str(r#"{"prompt":"go","max_tokens":1,"temperature":0}"#), false, 1)
+                        match result {
+                            .Reply(r) => { assert backend == .Gpu && r.status == 503 },
+                            .Pull { head, .. } => { assert backend == .PreferGpu && head.header("X-Engine-Device") == .Some("cpu") },
+                            _ => { assert false },
+                        }
+                    }
+                    if ctx.next(0) is .Some(job) {
+                        if !ctx.unavailable(job, "test device is busy") {
+                            assert ctx.answer(0, job, Admission { fed: 0 }, |_ids: [u32]| -> Result<Vec<f32>, Bad> { .Ok([1.0f32]) }) { => () }
+                        }
+                    }
+                    asking.join_ok()
+                }
+                ctx.close()
+            }
+            true
+        }?
+        assert success
+    }
+}
+
+test "bounded model queues return 503, drain in order and wake on shutdown" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["test"], 64) catch { Bad { .. } => return false }
+            let prompt = std.bytes.of_str(r#"{"prompt":"hi","max_tokens":1}"#)
+            for i in 0..MAX_QUEUE {
+                assert ctx.accept(i, prompt, false, 1) is .Pull { .. }
+            }
+            let full = ctx.accept(MAX_QUEUE, prompt, false, 1)
+            assert full is .Reply(r) && r.status == 503
+            assert ctx.next(0) is .Some(first) && first.id == 0
+            assert ctx.accept(MAX_QUEUE + 1, prompt, false, 1) is .Pull { .. }
+            for i in 1..MAX_QUEUE {
+                assert ctx.next(0) is .Some(job) && job.id == i
+            }
+            assert ctx.next(0) is .Some(last) && last.id == MAX_QUEUE + 1
+            scope {
+                let consumer = fork { ctx.next(0).is_none() }
+                ctx.stop()
+                assert consumer.join_ok()
+            }
+            assert ctx.accept(MAX_QUEUE + 2, prompt, false, 1) is .Abort
+            ctx.close()
+            true
+        }?
+        assert success
+    }
+}
+
+test "a failed prefill wakes the waiting request before any success header" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["test"], 64, .Gpu) catch { Bad { .. } => return false }
+            scope {
+                let asking = fork {
+                    let response = ctx.accept(42, std.bytes.of_str(r#"{"prompt":"go"}"#), false, 1)
+                    assert response is .Reply(r) && r.status == 503
+                }
+                if ctx.next(0) is .Some(job) {
+                    let ok = ctx.answer(0, job, Admission { fed: 0, gpu: true }, |_ids: [u32]| -> Result<Vec<f32>, Bad> {
+                        .Err(Bad { message: "test projection failed" })
+                    }) { => () }
+                    assert !ok
+                }
+                asking.join_ok()
+            }
+            assert ctx.board.with { mut b => b.available.len() == WORKERS }
+            ctx.close()
+            true
+        }?
+        assert success
+    }
+}

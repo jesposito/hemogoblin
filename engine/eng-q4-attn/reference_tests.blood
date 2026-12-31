@@ -1,0 +1,136 @@
+namespace attention
+
+priv fn tap(dir: str, name: str, slot: u64) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read("$dir/$name-$slot.f32")?
+    assert bytes.len() % 4 == 0
+    let values: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { values.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, 4 * i))) }
+    values
+}
+
+priv fn compare(actual: [f32], expected: [f32]) -> f32 {
+    assert actual.len() == expected.len()
+    let peak: f32 = 0.0
+    for i in 0..actual.len() {
+        let delta = (actual[i] - expected[i]).abs()
+        assert delta <= 1.0e-4
+        peak = std.f32.max(peak, delta)
+    }
+    peak
+}
+
+priv fn layer_weights(model: weights.Model, layer: u64) -> Vec<Vec<f32>> fails { weights.Error } {
+    let prefix = "blk.$layer"
+    let tensors: Vec<Vec<f32>> = []
+    for name in ["attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "attn_q_norm.weight", "attn_k_norm.weight",
+        "indexer.q_proj.weight", "indexer.k_proj.weight", "indexer.q_norm.weight", "indexer.k_norm.weight"] {
+        tensors.push(model.values("$prefix.$name")?)
+    }
+    tensors
+}
+
+priv fn dense(w: [f32], inputs: u64) -> forward.Dense from { w } {
+    forward.Dense { w, inputs }
+}
+
+priv fn borrowed_weights(tensors: [Vec<f32>]) -> Weights<forward.Dense> from { tensors } {
+    Weights {
+        q: dense(tensors[0], 64), k: dense(tensors[1], 64), v: dense(tensors[2], 64),
+        output: dense(tensors[3], 64), q_norm: tensors[4], k_norm: tensors[5],
+        indexer: .Some(IndexerWeights {
+            q: dense(tensors[6], 64), k: dense(tensors[7], 64), q_norm: tensors[8], k_norm: tensors[9],
+            config: Indexer { heads: 4, head_size: 16, top_k: 8 },
+        }),
+    }
+}
+
+priv fn verify_slot(model: weights.Model, dir: str, slot: u64, mut cache: Cache)
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { weights.Error, quant.Error, std.sys.IoError, Error } {
+    let tensors = layer_weights(model, 3)?
+    let w = borrowed_weights(tensors)
+    let mapped_w = Weights {
+        q: quant.matrix(model, "blk.3.attn_q.weight")?,
+        k: quant.matrix(model, "blk.3.attn_k.weight")?,
+        v: quant.matrix(model, "blk.3.attn_v.weight")?,
+        output: quant.matrix(model, "blk.3.attn_output.weight")?,
+        q_norm: tensors[4], k_norm: tensors[5],
+        indexer: .Some(IndexerWeights {
+            q: quant.matrix(model, "blk.3.indexer.q_proj.weight")?,
+            k: quant.matrix(model, "blk.3.indexer.k_proj.weight")?,
+            q_norm: tensors[8], k_norm: tensors[9],
+            config: Indexer { heads: 4, head_size: 16, top_k: 8 },
+        }),
+    }
+    let prefill = "$dir/prefill"
+    let x = tap(prefill, "attn_mix", slot)?
+    let y: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    cache.eval(slot, 0, w, x, mut y, 4)?
+    let batch_error = compare(y, tap(prefill, "attn_output", slot)?)
+    let mapped_y: Vec<f32> = Vec.filled(x.len(), 0.0f32)
+    cache.eval(slot, 2, mapped_w, x, mut mapped_y, 4)?
+    assert mapped_y == y
+    let step_error: f32 = 0.0
+    let one: Vec<f32> = Vec.filled(64, 0.0f32)
+    let mapped_one: Vec<f32> = Vec.filled(64, 0.0f32)
+    for t in 0..16 {
+        let step = "$dir/step/$t"
+        let input = tap(step, "attn_mix", slot)?
+        cache.eval(slot, 1, w, input, mut one, 4)?
+        cache.eval(slot, 3, mapped_w, input, mut mapped_one, 4)?
+        assert mapped_one == one
+        step_error = std.f32.max(step_error, compare(one, tap(step, "attn_output", slot)?))
+    }
+    std.sys.Stdio.eprintln("$dir slot $slot max abs prefill $batch_error step $step_error; mapped matrices exact")
+}
+
+priv fn verify_reference() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, quant.Error, std.sys.IoError, Error } {
+    let given = std.sys.Env.var("QWEN4_REF")
+    let root = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+    if given.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+        std.test.skip("Skipping llama.cpp parity, set QWEN4_REF to the fabricated fixture directory")
+        return
+    }
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let cache = Cache.new(Config {
+        embed: 64, heads: 4, kv_heads: 2, head_size: 16, rope_dim: 8, rope_base: 10000000.0, norm_eps: 1.0e-6,
+    }, 8, 4)?
+    verify_slot(model, "$root/plain", 3, mut cache)?
+    verify_slot(model, "$root/loop2", 5, mut cache)?
+    verify_slot(model, "$root/loop3", 7, mut cache)?
+}
+
+test "llama.cpp tiny Qwen4Exp indexed attention matches prefill and decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { verify_reference()? }
+}
+
+/// llama.cpp's scores for the last token of a run on the real-geometry fixture and the
+/// pools it then kept. Every dropped pool scores exactly zero, as do some that stay.
+priv fn picked(run: str, visible: u64) needs { std.test.Asserts, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let given = std.sys.Env.var("QWEN4_REF")
+    let root = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+    let dir = "$root/geom/$run"
+    if !std.sys.Fs.exists("$dir/indexer_score-3.f32")? {
+        std.test.skip("Skipping llama.cpp pool choice, no dumps in $dir")
+        return
+    }
+    let score = tap(dir, "indexer_score", 3)?
+    let bytes = std.sys.Fs.read("$dir/indexer_top_k-3.i32")?
+    let want: Vec<u64> = []
+    for i in 0..bytes.len() / 4 { want.push(std.bytes.load_u32_le(bytes, 4 * i).to_u64()) }
+    want.sort()
+    assert score.len() >= visible && score[visible - 1].is_finite() && (score.len() == visible || !score[visible].is_finite())
+    let got = top_pools(score[0..visible], want.len())
+    got.sort()
+    assert want.len() == 512 && got == want
+}
+
+test "the pools kept among tied scores are the ones llama.cpp kept at 2052, 2056, 2105 and 4200 tokens" {
+    provide { std.sys.Host } {
+        picked("long2/prefill/2052", 513)?
+        picked("long2/prefill/2056", 514)?
+        picked("long/prefill", 526)?
+        picked("long2/prefill", 1050)?
+    }
+}

@@ -1,0 +1,75 @@
+namespace eng_gpu
+
+/// CPU-only C ABI stand-ins. These tests never load libcuda.
+priv extern service Fixture {
+    @c_symbol("test_release") fn release() -> std.ffi.CFn<fn(u64) -> i32>;
+    @c_symbol("test_init") fn init() -> std.ffi.CFn<fn(u32) -> i32>;
+    @c_symbol("test_bad_init") fn bad_init() -> std.ffi.CFn<fn(u32) -> i32>;
+    @c_symbol("test_count") fn count() -> std.ffi.CFn<fn(mut i32) -> i32>;
+    @c_symbol("test_bad_count") fn bad_count() -> std.ffi.CFn<fn(mut i32) -> i32>;
+}
+
+@c_fn("test_init")
+priv fn test_init(flags: u32) -> i32 { if flags == 0 { 0 } else { 1 } }
+
+@c_fn("test_bad_init")
+priv fn test_bad_init(_flags: u32) -> i32 { 100 }
+
+@c_fn("test_count")
+priv fn test_count(mut count: i32) -> i32 {
+    count = 3
+    0
+}
+
+@c_fn("test_bad_count")
+priv fn test_bad_count(mut count: i32) -> i32 {
+    count = 9
+    999
+}
+
+test "driver passes zero flags and reads the int out-parameter" {
+    provide { std.Unsafe, Driver, Fixture } {
+        assert enumerate(Fixture.init().raw(), Fixture.count().raw())? == 3
+    }
+}
+
+test "driver names the failing call and ignores a failed count" {
+    provide { std.Unsafe, Driver, Fixture } {
+        let a = try enumerate(Fixture.bad_init().raw(), Fixture.count().raw())
+        assert a is .Err(Error { message: "cuInit returned 100" })
+        let b = try enumerate(Fixture.init().raw(), Fixture.bad_count().raw())
+        assert b is .Err(Error { message: "cuDeviceGetCount returned 999" })
+    }
+}
+
+test "missing driver and missing exports fail before calling a pointer" {
+    provide { std.Unsafe, Driver, Fixture } {
+        assert (try probe(c"/dev/null")) is .Err(Error { message: "could not open libcuda.so.1" })
+        assert (try probe(c"libc.so.6")) is .Err(Error { message: "missing cuInit" })
+        assert (try enumerate(Fixture.init().raw(), 0)) is .Err(Error { message: "missing cuDeviceGetCount" })
+    }
+}
+
+/// Return the fake handle as an error code to make every cleanup call visible.
+@c_fn("test_release")
+priv fn test_release(handle: u64) -> i32 { handle.to_i32() }
+
+test "cleanup attempts all acquired handles in reverse order after failures" {
+    provide { std.Unsafe, Driver, Fixture } {
+        let fp = Fixture.release().raw()
+        let partial = Resources { context: 1, module: 2, a: 3 }
+        assert cleanup(move partial, fp, fp, fp) == " cuMemFree(A) returned 3 cuModuleUnload returned 2 cuCtxDestroy returned 1"
+        let full = Resources { context: 1, module: 2, a: 3, b: 4, c: 5, pinned: 6, unpin: fp }
+        let faults = cleanup(move full, fp, fp, fp)
+        assert faults == " cuMemFreeHost returned 6 cuMemFree(C) returned 5 cuMemFree(B) returned 4 cuMemFree(A) returned 3 cuModuleUnload returned 2 cuCtxDestroy returned 1"
+    }
+}
+
+test "resolver rejects a library without CUDA exports" {
+    provide { std.Unsafe, Driver } {
+        let lib = Driver.open(c"libc.so.6", RTLD_NOW)
+        assert lib != 0
+        defer { let _ = Driver.close(lib) }
+        assert (try resolve(lib)) is .Err(Error { message: "missing cuInit" })
+    }
+}

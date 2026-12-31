@@ -1,0 +1,66 @@
+namespace eng_tokens
+
+priv fn check_smollm(model: str) needs { std.sys.Fs, std.sys.Stdio, std.test.Asserts } fails { Error, TemplateError, std.sys.IoError, std.Malformed } {
+    let .Some(path) = model_file(model) else { return }
+    let bytes = std.sys.Fs.read(path)?
+    let tokenizer = Tokenizer.from_gguf(bytes.view_of())?
+    let messages = [
+        Message { role: "user", content: "Hello, how are you?" },
+        Message { role: "assistant", content: "I am fine, thank you!" },
+    ]
+    let rendered = tokenizer.render_chat(messages, ChatOptions { add_generation_prompt: true })?
+    let reference = std.sys.Fs.read_text(here("smollm_prompt.txt"))?
+    if rendered != reference {
+        std.sys.Stdio.eprintln("rendered: $rendered")
+        std.sys.Stdio.eprintln("reference: $reference")
+    }
+    assert rendered == reference
+    let got = tokenizer.encode(rendered, EncodeOptions { add_special: true, parse_special: true })
+    let want: Vec<u32> = [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 19556, 28, 638, 359, 346, 47, 2, 198, 1, 520, 9531, 198, 57, 744, 4979, 28, 9984, 346, 17, 2, 198, 1, 520, 9531, 198]
+    if got != want {
+        std.sys.Stdio.eprintln("want: $want")
+        std.sys.Stdio.eprintln(" got: $got")
+    }
+    assert got == want
+}
+
+test "SmolLM2 Q4_K_M chat prompt and tokens match llama.cpp" {
+    provide { std.sys.Host } {
+        check_smollm("SmolLM2-135M-Instruct-Q4_K_M.gguf")?
+    }
+}
+
+test "SmolLM2 Q8_0 chat prompt and tokens match llama.cpp" {
+    provide { std.sys.Host } {
+        check_smollm("SmolLM2-135M-Instruct-Q8_0.gguf")?
+    }
+}
+
+test "SmolLM2 add_special follows the GGUF BOS setting" {
+    provide { std.sys.Host } {
+        let .Some(path) = model_file("SmolLM2-135M-Instruct-Q4_K_M.gguf") else {
+            std.test.skip("models/SmolLM2-135M-Instruct-Q4_K_M.gguf is absent")
+            return
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let tokenizer = Tokenizer.from_gguf(bytes.view_of())?
+        assert tokenizer.encode("", EncodeOptions { add_special: true }) == []
+    }
+}
+
+
+test "SmolLM2 single-user template matches the engine llama.cpp reference" {
+    provide { std.sys.Host } {
+        let .Some(path) = model_file("SmolLM2-135M-Instruct-Q8_0.gguf") else {
+            std.test.skip("models/SmolLM2-135M-Instruct-Q8_0.gguf is absent")
+            return
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let tokenizer = Tokenizer.from_gguf(bytes.view_of())?
+        let messages = [Message { role: "user", content: "What is the capital of France?" }]
+        let prompt = tokenizer.render_chat(messages, ChatOptions { add_generation_prompt: true })?
+        let got = tokenizer.encode(prompt, EncodeOptions { add_special: true, parse_special: true })
+        let want: Vec<u32> = [1, 9690, 198, 2683, 359, 253, 5356, 5646, 11173, 3365, 3511, 308, 34519, 28, 7018, 411, 407, 19712, 8182, 2, 198, 1, 4093, 198, 1780, 314, 260, 3575, 282, 4649, 47, 2, 198, 1, 520, 9531, 198]
+        assert got == want
+    }
+}

@@ -1,0 +1,162 @@
+namespace quant
+
+@inline
+priv fn half(b: [u8], at: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(b, at)).to_f32()
+}
+
+/// Each K4/K5 group of 32 has a scale and a minimum. The second four
+/// groups store the upper two bits in the first four groups' spare bits.
+@inline
+priv fn coefficients(b: [u8], group: u64) -> (f32, f32) {
+    let s = if group < 4 { b[4 + group] & 63 } else {
+        (b[8 + group] & 15) | ((b[group] >> 6) << 4)
+    }
+    let m = if group < 4 { b[8 + group] & 63 } else {
+        (b[8 + group] >> 4) | ((b[4 + group] >> 6) << 4)
+    }
+    (half(b, 0) * s.to_f32(), half(b, 2) * m.to_f32())
+}
+
+/// Scalar reference order, one f32 addition per column.
+priv fn scalar(row: [u8], kind: u32, x: [f32]) -> f32 {
+    let empty: [f32; 0] = []
+    unpack(row, kind, x, mut empty)
+}
+
+/// An empty input selects row decoding. For dot products the destination is empty.
+@inline
+priv fn emit(mut sum: f32, x: [f32], mut out: [f32], i: u64, v: f32) {
+    if x.is_empty() { out[i] = v }
+    else { sum += v * x[i] }
+}
+
+priv fn unpack(row: [u8], kind: u32, x: [f32], mut out: [f32]) -> f32 {
+    let n = if x.is_empty() { out.len() } else { x.len() }
+    let sum: f32 = 0.0
+    match kind {
+        0 => for i in 0..n {
+            emit(mut sum, x, mut out, i, std.f32.from_bits(std.bytes.load_u32_le(row, i * 4)))
+        },
+        1 => for i in 0..n { emit(mut sum, x, mut out, i, half(row, i * 2)) },
+        30 => for i in 0..n { emit(mut sum, x, mut out, i, bf16(row, 2 * i)) },
+        16 | 17 | 18 | 22 => {
+            let stride = row.len() / (n/256)
+            for i in 0..n/256 {
+                let b = row[i*stride..(i+1)*stride]
+                let d = half(b, 0)*low_factor(kind)
+                for j in 0..32 {
+                    let (word, signs) = low_group(b, kind, j)
+                    let scale = d * low_multiplier(b, kind, j/2).to_f32()
+                    for k in 0..8 {
+                        let mag = ((word >> (8*k)) & 255).to_f32()
+                        let v = if (signs >> k.to_u8()) & 1 == 1 { -mag } else { mag }
+                        emit(mut sum, x, mut out, i*256 + j*8 + k, v*scale)
+                    }
+                }
+            }
+        },
+        20 | 23 => {
+            let size: u64 = if kind == 20 { 18 } else { 136 }
+            let groups: u64 = if kind == 20 { 1 } else { 8 }
+            for i in 0..row.len() / size {
+                let b = row[i * size..(i + 1) * size]
+                for g in 0..groups {
+                    let scale = if kind == 20 { half(b, 0) } else { iq4_scale(b, g) }
+                    let at = size - (groups - g) * 16
+                    for j in 0..32 {
+                        let pair = b[at + j % 16]
+                        let idx = if j < 16 { pair & 15 } else { pair >> 4 }
+                        let v = scale * (IQ4_LEVELS[idx.to_u64()].to_f32() - 128.0)
+                        emit(mut sum, x, mut out, (i * groups + g) * 32 + j, v)
+                    }
+                }
+            }
+        },
+        21 => for i in 0..n / 256 {
+            let b = row[i * 110..(i + 1) * 110]
+            for g in 0..8 {
+                let scale = iq3_scale(b, g)
+                for j in 0..8 {
+                    let word = grid(b, g * 8 + j)
+                    let signs = b[74 + g * 4 + j / 2] >> (4 * (j % 2)).to_u8()
+                    for k in 0..4 {
+                        let mag = ((word >> (8 * k).to_u32()) & 255).to_f32()
+                        let v = if (signs >> k.to_u8()) & 1 == 1 { -mag } else { mag }
+                        emit(mut sum, x, mut out, i * 256 + g * 32 + j * 4 + k, scale * v)
+                    }
+                }
+            }
+        },
+        8 => for block in 0..n / 32 {
+            let d = half(row, block * 34)
+            for i in 0..32 {
+                emit(mut sum, x, mut out, block * 32 + i, d * row[block * 34 + 2 + i].to_i8().to_f32())
+            }
+        },
+        2 | 3 | 6 | 7 => {
+            let five = kind >= 6
+            let affine = kind == 3 || kind == 7
+            let start: u64 = if affine { 4 } else { 2 }
+            let size: u64 = start + if five { 20 } else { 16 }
+            let center: f32 = if affine { 0.0 } else if five { 16.0 } else { 8.0 }
+            for block in 0..n / 32 {
+                let at = block * size
+                let d = half(row, at)
+                let m: f32 = if affine { half(row, at + 2) } else { 0.0 }
+                for i in 0..32 {
+                    let pair = row[at + size - 16 + i % 16]
+                    let code = if i < 16 { pair & 15 } else { pair >> 4 }
+                    if five {
+                        code |= ((row[at + start + i / 8] >> (i % 8).to_u8()) & 1) << 4
+                    }
+                    let v = d * (code.to_f32() - center)
+                    emit(mut sum, x, mut out, block * 32 + i, if affine { v + m } else { v })
+                }
+            }
+        },
+        10 | 11 | 34 | 35 | 41 | 42 => {
+            let width: u64 = if kind == 41 { 128 } else if kind == 42 { 64 } else { 256 }
+            let stride = row.len() / (n/width)
+            for i in 0..n/width {
+                let b = row[i*stride..(i+1)*stride]
+                for g in 0..width/16 {
+                    let (d,m) = packed_scale(b,kind,g)
+                    for k in 0..16 {
+                        let j = 16*g+k
+                        let v = d*packed_code(b,kind,j).to_f32()
+                        emit(mut sum,x,mut out,i*width+j,if kind == 10 { v-m } else { v })
+                    }
+                }
+            }
+        },
+        12 | 13 => {
+            let size: u64 = if kind == 13 { 176 } else { 144 }
+            for block in 0..n / 256 {
+                let b = row[block * size..(block + 1) * size]
+                for g in 0..8 {
+                    let (scale, minimum) = coefficients(b, g)
+                    for j in 0..32 {
+                        let pair = b[size - 128 + g / 2 * 32 + j]
+                        let code = if g % 2 == 0 { pair & 15 } else { pair >> 4 }
+                        if kind == 13 { code |= ((b[16 + j] >> g.to_u8()) & 1) << 4 }
+                        emit(mut sum, x, mut out, block * 256 + g * 32 + j, scale * code.to_f32() - minimum)
+                    }
+                }
+            }
+        },
+        _ => for block in 0..n / 256 {
+            let b = row[block * 210..(block + 1) * 210]
+            for g in 0..8 {
+                for j in 0..32 {
+                    let lo = b[g / 4 * 64 + g % 2 * 32 + j] >> (g / 2 % 2 * 4).to_u8()
+                    let hi = b[128 + g / 4 * 32 + j] >> (g % 4 * 2).to_u8()
+                    let code = ((lo & 15) | ((hi & 3) << 4)).to_f32() - 32.0
+                    let scale = half(b, 208) * b[192 + 2 * g + j / 16].to_i8().to_f32()
+                    emit(mut sum, x, mut out, block * 256 + g * 32 + j, scale * code)
+                }
+            }
+        },
+    }
+    sum
+}

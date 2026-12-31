@@ -1,0 +1,69 @@
+namespace gpu_switch
+
+priv fn feed(mut s: eng_gpu.Session, l: load.Loader) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, load.Error } {
+    while true {
+        let .Some(chunk) = l.next()? else { break }
+        let copied = try {
+            for p in chunk.pieces { s.upload_staged(chunk.slot, p.src_offset, p.dst_offset, p.len)? }
+            let _ = s.staging_address(chunk.slot)?
+        }
+        if copied is .Err(e) {
+            chunk.discard()
+            fail e
+        }
+        l.recycle(move chunk)
+    }
+}
+
+priv fn send_file(mut s: eng_gpu.Session, p: Plan, slots: [u64], direct: bool)
+    needs { std.Unsafe, eng_gpu.Driver, load.Disk, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let reads = load.plan(p.spans, SLOT) catch { _ => fail eng_gpu.Error { message: "bad I/O plan" } }
+    let cfg = load.Config { mode: if direct { .Direct } else { .Buffered }, readers: 2 }
+
+    let result: Result<(), load.Error> = try {
+        load.with_loader(p.path, move reads, slots, SLOT, cfg) { l =>
+            feed(mut s, l) catch {
+                eng_gpu.Error { message } => fail load.Error { message },
+                _ => ?,
+            }
+        }?
+    }
+    if result is .Err(e) { fail eng_gpu.Error { message: e.message.clone() } }
+
+    s.sync()?
+}
+
+priv shareable extern service Buffer {
+    fn alloc(align: u64, bytes: u64) -> u64 = "aligned_alloc";
+    fn free(address: u64) = "free";
+    fn compare(@ptr src: [u8], dst: u64, len: u64) -> i32 = "memcmp";
+}
+
+/// Exercise the same file plans and both reader modes on tiny fixtures.
+priv fn dry(p: Plan, file: [u8]) needs { std.Unsafe, load.Disk, std.tasks.Tasks, Buffer } fails { eng_gpu.Error } {
+    let buf = Buffer.alloc(4096, SLOT * 2)
+    if buf == 0 { fail eng_gpu.Error { message: "failed to allocate dry-run buffer" } }
+    defer { Buffer.free(buf) }
+    for mode in [load.Mode.Direct, load.Mode.Buffered] {
+        let reads = load.plan(p.spans, SLOT) catch { _ => fail eng_gpu.Error { message: "bad dry-run plan" } }
+        let cfg = load.Config { mode, readers: 2 }
+        let result: Result<u64, load.Error> = try {
+            load.with_loader(p.path, move reads, [buf, buf + SLOT], SLOT, cfg) { l =>
+                let count: u64 = 0
+                while true {
+                    let .Some(chunk) = l.next()? else { break }
+                    for q in chunk.pieces {
+                        let pos = chunk.file_offset + q.src_offset
+                        if Buffer.compare(file[pos..pos + q.len], chunk.address + q.src_offset, q.len) == 0 {
+                            count += q.len
+                        }
+                    }
+                    l.recycle(move chunk)
+                }
+                count
+            }?
+        }
+        if result is .Err(e) { fail eng_gpu.Error { message: e.message.clone() } }
+        if result is .Ok(n) && n != p.bytes { fail eng_gpu.Error { message: "CPU ring data mismatch" } }
+    }
+}

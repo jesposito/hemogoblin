@@ -1,0 +1,190 @@
+namespace eng_tokens
+
+/// llama.cpp's `models/ggml-vocab-<name>.gguf` with its `.inp` and `.out` files, in the
+/// directory `LLAMA_CPP_MODELS` names. Skips the test when the variable is unset.
+priv fn vocab_base(name: str) -> Option<str> needs { std.sys.Env, std.test.Asserts } {
+    let .Some(dir) = std.sys.Env.var("LLAMA_CPP_MODELS") else {
+        std.test.skip("LLAMA_CPP_MODELS is not set")
+        return .None
+    }
+    .Some("$dir/ggml-vocab-$name.gguf")
+}
+
+priv fn parse_ids(line: str) -> Vec<u32> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u32> = []
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return out }
+    for part in trimmed.split(" ") {
+        out.push(std.num.parse_u64(part)?.to_u32())
+    }
+    out
+}
+
+priv fn load_vocab(name: str) -> Option<Tokenizer> needs { std.sys.Fs, std.sys.Env, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let .Some(base) = vocab_base(name) else { return .None }
+    let bytes = std.sys.Fs.read(base)?
+    .Some(Tokenizer.from_gguf(bytes.view_of())?)
+}
+
+priv fn check_reference(name: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.test.Asserts } fails { Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let .Some(base) = vocab_base(name) else { return }
+    let .Some(tokenizer) = load_vocab(name)? else { return }
+    let inputs = std.sys.Fs.read_text("$base.inp")?.split("\n__ggml_vocab_test__\n")
+    let expected = std.sys.Fs.read_text("$base.out")?.lines()
+    if inputs.len() == expected.len() + 1 && inputs[inputs.len() - 1].is_empty() { inputs = inputs.slice(0, inputs.len() - 1) }
+    if inputs.len() != expected.len() { std.sys.Stdio.eprintln("$name inputs ${inputs.len()} outputs ${expected.len()}") }
+    assert inputs.len() == expected.len()
+    for i in 0..inputs.len() {
+        let want = parse_ids(expected[i])?
+        let got = tokenizer.encode(inputs[i])
+        if got != want {
+            std.sys.Stdio.eprintln("$name case $i: ${inputs[i]}")
+            std.sys.Stdio.eprintln("want: $want")
+            std.sys.Stdio.eprintln(" got: $got")
+        }
+        assert got == want
+    }
+}
+
+test "GPT-2 token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("gpt-2")? }
+}
+
+test "Qwen2 token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("qwen2")? }
+}
+
+test "Llama BPE token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("llama-bpe")? }
+}
+
+test "SentencePiece token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("llama-spm")? }
+}
+
+test "StarCoder token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("starcoder")? }
+}
+
+test "Refact token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("refact")? }
+}
+
+test "Command R token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("command-r")? }
+}
+
+test "Qwen3.5 token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("qwen35")? }
+}
+
+test "Phi 3 token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("phi-3")? }
+}
+
+test "MPT token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("mpt")? }
+}
+
+test "Falcon token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("falcon")? }
+}
+
+test "DeepSeek LLM token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("deepseek-llm")? }
+}
+
+test "DeepSeek Coder token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("deepseek-coder")? }
+}
+
+test "Gemma 4 token ids match every llama.cpp reference case" {
+    provide { std.sys.Host } { check_reference("gemma-4")? }
+}
+
+
+test "GPT-2 decoding reverses byte encoding and cleans punctuation spaces" {
+    provide { std.sys.Host } {
+        let .Some(tokenizer) = load_vocab("gpt-2")? else { return }
+        assert tokenizer.decode([18435, 11, 995, 0]) == " Hello, world!"
+        assert tokenizer.decode([220, 30]) == "?"
+    }
+}
+
+test "SentencePiece decoding follows prefix metadata and preserves interior spaces" {
+    provide { std.sys.Host } {
+        let .Some(tokenizer) = load_vocab("llama-spm")? else { return }
+        assert tokenizer.decode([29871, 15043, 29892, 3186, 29991]) == " Hello, world!"
+        assert tokenizer.decode([15043, 29871, 29892, 3186]) == "Hello , world"
+    }
+}
+
+test "SentencePiece control tokens are parsed only when requested" {
+    provide { std.sys.Host } {
+        let .Some(tokenizer) = load_vocab("llama-spm")? else { return }
+        assert tokenizer.encode("<s>", EncodeOptions { parse_special: true }) == [1]
+        assert tokenizer.encode("</s>", EncodeOptions { parse_special: true }) == [2]
+        assert tokenizer.encode("<s>") != [1]
+    }
+}
+
+priv fn fixture_str(mut out: Vec<u8>, text: str) {
+    out.push_u64_le(text.len())
+    out.push_bytes(text)
+}
+
+priv fn fixture_head(mut out: Vec<u8>, key: str, ty: gguf.ValueType) {
+    fixture_str(mut out, key)
+    out.push_u32_le(ty.to_u32())
+}
+
+priv fn special_fixture() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(gguf.MAGIC_LE)
+    out.push_u32_le(3)
+    out.push_u64_le(0)
+    out.push_u64_le(11)
+    fixture_head(mut out, "tokenizer.ggml.model", .String)
+    fixture_str(mut out, "gpt2")
+    fixture_head(mut out, "tokenizer.ggml.pre", .String)
+    fixture_str(mut out, "gpt-2")
+    fixture_head(mut out, "tokenizer.ggml.tokens", .Array)
+    out.push_u32_le(gguf.ValueType.String.to_u32())
+    out.push_u64_le(6)
+    for token in ["<unk>", "<s>", "</s>", "<added>", "a", "Ġ"] { fixture_str(mut out, token) }
+    fixture_head(mut out, "tokenizer.ggml.scores", .Array)
+    out.push_u32_le(gguf.ValueType.Float32.to_u32())
+    out.push_u64_le(6)
+    for _ in 0..6 { out.push_u32_le(0) }
+    fixture_head(mut out, "tokenizer.ggml.token_type", .Array)
+    out.push_u32_le(gguf.ValueType.Int32.to_u32())
+    out.push_u64_le(6)
+    for ty in [2u32, 3, 3, 4, 1, 1] { out.push_u32_le(ty) }
+    fixture_head(mut out, "tokenizer.ggml.merges", .Array)
+    out.push_u32_le(gguf.ValueType.String.to_u32())
+    out.push_u64_le(0)
+    fixture_head(mut out, "tokenizer.ggml.bos_token_id", .Uint32)
+    out.push_u32_le(1)
+    fixture_head(mut out, "tokenizer.ggml.eos_token_id", .Uint32)
+    out.push_u32_le(2)
+    fixture_head(mut out, "tokenizer.ggml.add_bos_token", .Bool)
+    out.push(1)
+    fixture_head(mut out, "tokenizer.ggml.add_eos_token", .Bool)
+    out.push(1)
+    fixture_head(mut out, "tokenizer.chat_template", .String)
+    fixture_str(mut out, "{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}")
+    out
+}
+
+test "added tokens split input without enabling control tokens" {
+    let tokenizer = Tokenizer.from_gguf(special_fixture().view_of())?
+    assert tokenizer.encode("a<added></s>") == [4, 3]
+    assert tokenizer.encode("a<added></s>", EncodeOptions { parse_special: true }) == [4, 3, 2]
+}
+
+test "BOS and EOS options and special-token decoding follow token types" {
+    let tokenizer = Tokenizer.from_gguf(special_fixture().view_of())?
+    assert tokenizer.encode("", EncodeOptions { add_special: true }) == [1, 2]
+    assert tokenizer.decode([1, 4, 3, 2]) == "<s>a<added></s>"
+    assert tokenizer.decode([1, 4, 3, 2], DecodeOptions { special: false }) == "a<added>"
+}

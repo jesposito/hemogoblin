@@ -1,0 +1,971 @@
+/// JSON Schema to GBNF, ported from llama.cpp `common/json-schema-to-grammar.cpp` (MIT, see
+/// NOTICE): the same rules under the same names, so a schema constrains output as it does there.
+namespace grammar
+
+priv struct Converter {
+    rules: Map<str, str>,
+    refs: Map<str, std.json.Value>,
+    resolving: Set<str>,
+    errors: Vec<str>,
+    /// Set apart the `$ref` rules of one schema from another's in the same grammar.
+    ref_tag: str,
+}
+
+/// One piece of a pattern being translated: literal text, or grammar text.
+priv struct Piece {
+    text: str,
+    lit: bool,
+}
+
+priv struct Pattern {
+    pat: Vec<u8>,
+    i: u64,
+    ids: Map<str, str>,
+    name: str,
+}
+
+priv fn space_rule() -> str { r#"| " " | "\n"{1,2} [ \t]{0,20}"# }
+
+priv fn primitive(name: str) -> Option<str> {
+    match name {
+        "boolean" => .Some(r#"("true" | "false")"#),
+        "decimal-part" => .Some("[0-9]{1,16}"),
+        "integral-part" => .Some("[0] | [1-9] [0-9]{0,15}"),
+        "number" => .Some(r#"("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?"#),
+        "integer" => .Some(r#"("-"? integral-part)"#),
+        "value" => .Some("object | array | string | number | boolean | null"),
+        "object" => .Some(r#""{" space ( string ":" space value ("," space string ":" space value)* )? space "}""#),
+        "array" => .Some(r#""[" space ( value ("," space value)* )? space "]""#),
+        "uuid" => .Some(r#""\"" [0-9a-fA-F]{8} "-" [0-9a-fA-F]{4} "-" [0-9a-fA-F]{4} "-" [0-9a-fA-F]{4} "-" [0-9a-fA-F]{12} "\"""#),
+        "char" => .Some(r#"[^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})"#),
+        "string" => .Some(r#""\"" char* "\"""#),
+        "null" => .Some(r#""null""#),
+        _ => .None,
+    }
+}
+
+priv fn string_format(name: str) -> Option<str> {
+    match name {
+        "date" => .Some(r#"[0-9]{4} "-" ( "0" [1-9] | "1" [0-2] ) "-" ( "0" [1-9] | [1-2] [0-9] | "3" [0-1] )"#),
+        "time" => .Some(r#"([01] [0-9] | "2" [0-3]) ":" [0-5] [0-9] ":" [0-5] [0-9] ( "." [0-9]{3} )? ( "Z" | ( "+" | "-" ) ( [01] [0-9] | "2" [0-3] ) ":" [0-5] [0-9] )"#),
+        "date-time" => .Some(r#"date "T" time"#),
+        "date-string" => .Some(r#""\"" date "\"""#),
+        "time-string" => .Some(r#""\"" time "\"""#),
+        "date-time-string" => .Some(r#""\"" date-time "\"""#),
+        _ => .None,
+    }
+}
+
+priv fn builtin(name: str) -> Option<str> {
+    if primitive(name) is .Some(r) { return .Some(r) }
+    string_format(name)
+}
+
+/// The rules a builtin rule refers to.
+priv fn builtin_deps(name: str) -> Vec<str> {
+    match name {
+        "number" => ["integral-part", "decimal-part"],
+        "integer" => ["integral-part"],
+        "value" => ["object", "array", "string", "number", "boolean", "null"],
+        "object" => ["string", "value"],
+        "array" => ["value"],
+        "string" => ["char"],
+        "date-time" => ["date", "time"],
+        "date-string" => ["date"],
+        "time-string" => ["time"],
+        "date-time-string" => ["date-time"],
+        _ => [],
+    }
+}
+
+priv fn reserved(name: str) -> bool { name == "root" || builtin(name) is .Some(_) }
+
+priv fn jget(v: std.json.Value, key: str) -> Option<std.json.Value> { (try v.get(key)).ok() }
+
+priv fn jhas(v: std.json.Value, key: str) -> bool { jget(v, key) is .Some(_) }
+
+/// The elements of an array, or nothing for any other value.
+priv fn jitems(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() {
+        if (try v.at(i)).ok() is .Some(x) { out.push(move x) }
+    }
+    out
+}
+
+priv struct Member {
+    key: str,
+    value: std.json.Value,
+}
+
+/// The members of an object in the order written, or nothing for any other value.
+priv fn jmembers(v: std.json.Value) -> Vec<Member> {
+    let out: Vec<Member> = []
+    match v {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { out.push(Member { key: keys[i].clone(), value: values[i].clone() }) }
+        },
+        _ => {},
+    }
+    out
+}
+
+priv fn jempty(v: std.json.Value) -> bool { v.is_null() || ((v.is_object() || v.is_array()) && v.len() == 0) }
+
+priv fn push_b(mut out: str, b: u8) {
+    if b < 128 { std.text.push_byte(mut out, b) }
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_slice(bytes) ?? "" }
+
+/// `name` with each run of characters a rule name cannot hold turned into one `-`.
+priv fn rule_name_of(name: str) -> str {
+    let out = ""
+    let dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if is_word(b) {
+            push_b(mut out, b)
+            dash = false
+        } else if !dash {
+            out.push("-")
+            dash = true
+        }
+    }
+    out
+}
+
+/// `s` as a quoted GBNF literal.
+priv fn literal(s: str) -> str {
+    let esc = s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\r", "\\r").replace("\n", "\\n")
+    "\"$esc\""
+}
+
+priv fn sub_name(name: str, part: str) -> str { if name.is_empty() { part.clone() } else { "$name-$part" } }
+
+/// `item` repeated `min` to `max` times (`u64.MAX` for no limit), `sep` between when given.
+priv fn repetition(item: str, min: u64, max: u64, sep: str) -> str {
+    let has_max = max != std.u64.MAX
+    if max == 0 { return "" }
+    if min == 0 && max == 1 { return "$item?" }
+    if sep.is_empty() {
+        if min == 1 && !has_max { return "$item+" }
+        if min == 0 && !has_max { return "$item*" }
+        if has_max { return "$item{${min},${max}}" }
+        return "$item{${min},}"
+    }
+    let rest = repetition("($sep $item)", if min == 0 { 0 } else { min - 1 }, if has_max { max - 1 } else { max }, "")
+    if min == 0 { "($item $rest)?" } else { "$item $rest" }
+}
+
+priv fn digit_range(mut out: str, from: u8, to: u8) {
+    out.push("[")
+    push_b(mut out, from)
+    if from != to {
+        out.push("-")
+        push_b(mut out, to)
+    }
+    out.push("]")
+}
+
+priv fn more_digits(mut out: str, min: u64, max: u64) {
+    out.push("[0-9]")
+    if min == max && min == 1 { return }
+    out.push("{$min")
+    if max != min {
+        out.push(",")
+        if max != std.u64.MAX { out.push("$max") }
+    }
+    out.push("}")
+}
+
+priv fn all_are(digits: [u8], d: u8) -> bool {
+    for x in digits {
+        if x != d { return false }
+    }
+    true
+}
+
+/// Decimal strings of one length between `from` and `to`, both ends included.
+priv fn uniform_range(mut out: str, from: [u8], to: [u8]) {
+    let i: u64 = 0
+    while i < from.len() && i < to.len() && from[i] == to[i] { i += 1 }
+    if i > 0 {
+        out.push("\"")
+        out.push(text_of(from[0..i]))
+        out.push("\"")
+    }
+    if i >= from.len() || i >= to.len() { return }
+    if i > 0 { out.push(" ") }
+    let sub_len = from.len() - i - 1
+    if sub_len == 0 {
+        digit_range(mut out, from[i], to[i])
+        return
+    }
+    let from_sub = from[i + 1..from.len()]
+    let to_sub = to[i + 1..to.len()]
+    let zeros: Vec<u8> = Vec.filled(sub_len, '0')
+    let nines: Vec<u8> = Vec.filled(sub_len, '9')
+    let to_reached = false
+    out.push("(")
+    if all_are(from_sub, '0') {
+        digit_range(mut out, from[i], to[i] - 1)
+        out.push(" ")
+        more_digits(mut out, sub_len, sub_len)
+    } else {
+        out.push("[")
+        push_b(mut out, from[i])
+        out.push("] (")
+        uniform_range(mut out, from_sub, nines)
+        out.push(")")
+        if from[i] < to[i] - 1 {
+            out.push(" | ")
+            if all_are(to_sub, '9') {
+                digit_range(mut out, from[i] + 1, to[i])
+                to_reached = true
+            } else {
+                digit_range(mut out, from[i] + 1, to[i] - 1)
+            }
+            out.push(" ")
+            more_digits(mut out, sub_len, sub_len)
+        }
+    }
+    if !to_reached {
+        out.push(" | ")
+        digit_range(mut out, to[i], to[i])
+        out.push(" ")
+        uniform_range(mut out, zeros, to_sub)
+    }
+    out.push(")")
+}
+
+priv fn digits_value(digits: [u8]) -> i64 {
+    let v: i64 = 0
+    for d in digits { v = v * 10 + (d - '0').to_i64() }
+    v
+}
+
+/// Integers from `min` to `max`; `i64.MIN` and `i64.MAX` leave that side open.
+priv fn min_max_int(min: i64, max: i64, mut out: str, decimals_left: u64, top_level: bool) {
+    let has_min = min != std.i64.MIN
+    let has_max = max != std.i64.MAX
+    let zero: u8 = '0'
+    if has_min && has_max {
+        if min < 0 && max < 0 {
+            out.push("\"-\" (")
+            min_max_int(-max, -min, mut out, decimals_left, true)
+            out.push(")")
+            return
+        }
+        let low = min
+        if min < 0 {
+            out.push("\"-\" (")
+            min_max_int(0, -min, mut out, decimals_left, true)
+            out.push(") | ")
+            low = 0
+        }
+        let min_s = std.bytes.of_str("$low")
+        let max_s = std.bytes.of_str("$max")
+        for digits in min_s.len()..max_s.len() {
+            let nines: Vec<u8> = Vec.filled(digits, '9')
+            uniform_range(mut out, min_s, nines)
+            min_s = Vec.filled(digits + 1, '0')
+            min_s[0] = '1'
+            out.push(" | ")
+        }
+        uniform_range(mut out, min_s, max_s)
+        return
+    }
+    let less: u64 = if decimals_left > 2 { decimals_left - 1 } else { 1 }
+    if has_min {
+        if min < 0 {
+            out.push("\"-\" (")
+            min_max_int(std.i64.MIN, -min, mut out, decimals_left, false)
+            out.push(") | [0] | [1-9] ")
+            more_digits(mut out, 0, decimals_left - 1)
+        } else if min == 0 {
+            if top_level {
+                out.push("[0] | [1-9] ")
+                more_digits(mut out, 0, less)
+            } else {
+                more_digits(mut out, 1, decimals_left)
+            }
+        } else if min <= 9 {
+            let c = zero + min.to_u8()
+            let range_start: u8 = if top_level { '1' } else { '0' }
+            if c > range_start {
+                digit_range(mut out, range_start, c - 1)
+                out.push(" ")
+                more_digits(mut out, 1, less)
+                out.push(" | ")
+            }
+            digit_range(mut out, c, '9')
+            out.push(" ")
+            more_digits(mut out, 0, less)
+        } else {
+            let min_s = std.bytes.of_str("$min")
+            let len = min_s.len()
+            let c = min_s[0]
+            if c > '1' {
+                digit_range(mut out, if top_level { '1' } else { '0' }, c - 1)
+                out.push(" ")
+                more_digits(mut out, len, less)
+                out.push(" | ")
+            }
+            digit_range(mut out, c, c)
+            out.push(" (")
+            min_max_int(digits_value(min_s.view_of()[1..len]), std.i64.MAX, mut out, less, false)
+            out.push(")")
+            if c < '9' {
+                out.push(" | ")
+                digit_range(mut out, c + 1, '9')
+                out.push(" ")
+                more_digits(mut out, len - 1, less)
+            }
+        }
+        return
+    }
+    if max >= 0 {
+        if top_level {
+            out.push("\"-\" [1-9] ")
+            more_digits(mut out, 0, less)
+            out.push(" | ")
+        }
+        min_max_int(0, max, mut out, decimals_left, true)
+    } else {
+        out.push("\"-\" (")
+        min_max_int(-max, std.i64.MAX, mut out, decimals_left, false)
+        out.push(")")
+    }
+}
+
+priv fn Converter.new() -> Converter {
+    let c = Converter { rules: Map.new(), refs: Map.new(), resolving: Set.new(), errors: [], ref_tag: "" }
+    c.rules.insert("space", space_rule())
+    c
+}
+
+/// The finished grammar, rules in name order as llama.cpp writes them.
+priv fn Converter.finish(c: Converter) -> str fails { Bad } {
+    if c.errors.len() > 0 { fail Bad { why: "JSON schema conversion failed:\n${std.text.join(c.errors, "\n")}" } }
+    let names = c.rules.keys()
+    names.sort()
+    let out = ""
+    for name in names { out.push("$name ::= ${c.rules.lookup_str(name) ?? ""}\n") }
+    out
+}
+
+priv fn Converter.differs(c: Converter, name: str, rule: str) -> bool {
+    if c.rules.lookup_str(name) is .Some(old) { return old != rule }
+    false
+}
+
+/// Stores `rule` under `name`, or under `name` plus a number when that name holds another rule.
+priv fn Converter.add_rule(mut c: Converter, name: str, rule: str) -> str {
+    let esc = rule_name_of(name)
+    if !c.differs(esc, rule) {
+        c.rules.insert(esc.clone(), rule.clone())
+        return esc
+    }
+    let i: u64 = 0
+    while c.differs("$esc$i", rule) { i += 1 }
+    let key = "$esc$i"
+    c.rules.insert(key.clone(), rule.clone())
+    key
+}
+
+/// Stores builtin rule `prim` under `name`, and the builtin rules it refers to.
+priv fn Converter.add_primitive(mut c: Converter, name: str, prim: str) -> str {
+    let n = c.add_rule(name, builtin(prim) ?? "")
+    for dep in builtin_deps(prim) {
+        if !c.rules.contains_str(dep) {
+            let _ = c.add_primitive(dep, dep)
+        }
+    }
+    n
+}
+
+priv fn Converter.union_rule(mut c: Converter, name: str, alts: [std.json.Value]) -> str {
+    let rules: Vec<str> = []
+    for i in 0..alts.len() {
+        let alt = if name.is_empty() { "alternative-$i" } else { "$name-$i" }
+        rules.push(c.visit(alts[i], alt, .None))
+    }
+    std.text.join(rules, " | ")
+}
+
+priv fn to_rule(p: Piece) -> str { if p.lit { "\"${p.text}\"" } else { p.text.clone() } }
+
+/// `seq` as one grammar piece, neighbouring literals merged.
+priv fn join_seq(seq: [Piece]) -> Piece {
+    let parts: Vec<str> = []
+    let lit = ""
+    for p in seq {
+        if p.lit {
+            lit.push(p.text)
+        } else {
+            if !lit.is_empty() { parts.push("\"$lit\"") }
+            lit = ""
+            parts.push(p.text.clone())
+        }
+    }
+    if !lit.is_empty() { parts.push("\"$lit\"") }
+    Piece { text: std.text.join(parts, " "), lit: false }
+}
+
+priv fn non_literal(b: u8) -> bool {
+    b == '|' || b == '.' || b == '(' || b == ')' || b == '[' || b == ']' || b == '{' || b == '}' || b == '*' || b == '+' || b == '?'
+}
+
+priv fn digits_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t.is_empty() || t.len() > 9 { return .None }
+    let v: u64 = 0
+    for i in 0..t.len() {
+        if !is_digit(t.byte(i)) { return .None }
+        v = v * 10 + (t.byte(i) - '0').to_u64()
+    }
+    .Some(v)
+}
+
+/// Translates the pattern from `p.i` to the end of its group.
+priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
+    let start = p.i
+    let seq: Vec<Piece> = []
+    let n = p.pat.len()
+    while p.i < n {
+        let ch = p.pat[p.i]
+        if ch == '.' {
+            seq.push(Piece { text: c.add_rule("dot", r#"[^\x0A\x0D]"#), lit: false })
+            p.i += 1
+        } else if ch == '(' {
+            p.i += 1
+            if p.i < n && p.pat[p.i] == '?' {
+                if p.i + 1 < n && p.pat[p.i + 1] == ':' {
+                    p.i += 2
+                } else {
+                    // Lookaround has no grammar form: llama.cpp skips the group, and so do we.
+                    let depth: u64 = 1
+                    while p.i < n && depth > 0 {
+                        if p.pat[p.i] == '\\' && p.i + 1 < n {
+                            p.i += 2
+                        } else {
+                            if p.pat[p.i] == '(' { depth += 1 } else if p.pat[p.i] == ')' { depth -= 1 }
+                            p.i += 1
+                        }
+                    }
+                    continue
+                }
+            }
+            let inner = c.transform(mut p)
+            seq.push(Piece { text: "(${to_rule(inner)})", lit: false })
+        } else if ch == ')' {
+            p.i += 1
+            if start > 0 && p.pat[start - 1] != '(' && (start < 2 || p.pat[start - 2] != '?' || p.pat[start - 1] != ':') {
+                c.errors.push("Unbalanced parentheses")
+            }
+            return join_seq(seq)
+        } else if ch == '[' {
+            let from = p.i
+            p.i += 1
+            while p.i < n && p.pat[p.i] != ']' { p.i += if p.pat[p.i] == '\\' { 2 } else { 1 } }
+            if p.i >= n { c.errors.push("Unbalanced square brackets") }
+            let class = text_of(p.pat.view_of()[from..std.num.min(p.i, n)])
+            p.i += 1
+            seq.push(Piece { text: "$class]", lit: false })
+        } else if ch == '|' {
+            seq.push(Piece { text: "|", lit: false })
+            p.i += 1
+        } else if ch == '*' || ch == '+' || ch == '?' {
+            p.i += 1
+            let .Some(last) = (try seq.pop()).ok() else {
+                c.errors.push("Pattern repeats nothing")
+                continue
+            }
+            let text = to_rule(last)
+            push_b(mut text, ch)
+            seq.push(Piece { text: move text, lit: false })
+        } else if ch == '{' {
+            let from = p.i + 1
+            while p.i < n && p.pat[p.i] != '}' { p.i += 1 }
+            if p.i >= n { c.errors.push("Unbalanced curly brackets") }
+            let nums = text_of(p.pat.view_of()[std.num.min(from, n)..std.num.min(p.i, n)]).split(",")
+            p.i += 1
+            let min: u64 = 0
+            let max = std.u64.MAX
+            let ok = nums.len() == 1 || nums.len() == 2
+            if nums.len() == 1 {
+                ok = digits_u64(nums[0]) is .Some(_)
+                min = digits_u64(nums[0]) ?? 0
+                max = min
+            } else if nums.len() == 2 {
+                if !nums[0].is_empty() {
+                    ok = digits_u64(nums[0]) is .Some(_)
+                    min = digits_u64(nums[0]) ?? 0
+                }
+                if !nums[1].is_empty() {
+                    ok = ok && digits_u64(nums[1]) is .Some(_)
+                    max = digits_u64(nums[1]) ?? 0
+                }
+            }
+            if !ok {
+                c.errors.push("Invalid number in curly brackets")
+                return Piece { text: "", lit: false }
+            }
+            let .Some(last) = (try seq.pop()).ok() else {
+                c.errors.push("Pattern repeats nothing")
+                continue
+            }
+            let item = "\"${last.text}\""
+            if !last.lit {
+                if p.ids.lookup_str(last.text) is .Some(id) {
+                    item = id
+                } else {
+                    item = c.add_rule("${p.name}-${p.ids.len() + 1}", last.text)
+                    p.ids.insert(last.text.clone(), item.clone())
+                }
+            }
+            seq.push(Piece { text: repetition(item, min, max, ""), lit: false })
+        } else {
+            let lit: Vec<u8> = []
+            while p.i < n {
+                let x = p.pat[p.i]
+                if x == '\\' && p.i + 1 < n {
+                    let next = p.pat[p.i + 1]
+                    if !(next == '^' || next == '$' || non_literal(next)) { lit.push(x) }
+                    lit.push(next)
+                    p.i += 2
+                } else if x == '"' {
+                    lit.push('\\')
+                    lit.push('"')
+                    p.i += 1
+                } else if !non_literal(x) && (p.i == n - 1 || lit.len() == 0 || p.pat[p.i + 1] == '.' || !non_literal(p.pat[p.i + 1])) {
+                    lit.push(x)
+                    p.i += 1
+                } else {
+                    break
+                }
+            }
+            if lit.len() > 0 {
+                seq.push(Piece { text: text_of(lit), lit: true })
+            } else {
+                c.errors.push("Unsupported pattern syntax")
+                p.i += 1
+            }
+        }
+    }
+    join_seq(seq)
+}
+
+/// A rule for a JSON string matching `pattern`, which must run from `^` to `$`.
+priv fn Converter.visit_pattern(mut c: Converter, pattern: str, name: str) -> str {
+    if pattern.len() < 2 || !pattern.starts_with("^") || !pattern.ends_with(r#"$"#) {
+        c.errors.push(r#"Pattern must start with '^' and end with '$'"#)
+        return ""
+    }
+    let bytes = std.bytes.of_str(pattern)
+    let p = Pattern { pat: bytes.slice(1, bytes.len() - 1), i: 0, ids: Map.new(), name: name.clone() }
+    let body = to_rule(c.transform(mut p))
+    c.add_rule(name, "\"\\\"\" ($body) \"\\\"\"")
+}
+
+/// The alternatives of a trie node: the strings in `strs`, which agree up to byte `d`.
+priv fn not_strings_node(mut out: str, strs: [str], d: u64, char_rule: str) {
+    let heads: Vec<u8> = []
+    for s in strs {
+        if s.len() > d && !heads.contains(s.byte(d)) { heads.push(s.byte(d)) }
+    }
+    heads.sort()
+    let rejects = ""
+    for i in 0..heads.len() {
+        let b = heads[i]
+        push_b(mut rejects, b)
+        if i > 0 { out.push(" | ") }
+        out.push("[")
+        push_b(mut out, b)
+        out.push("]")
+        let child: Vec<str> = []
+        let deeper = false
+        let ends = false
+        for s in strs {
+            if s.len() > d && s.byte(d) == b {
+                child.push(s.clone())
+                deeper = deeper || s.len() > d + 1
+                ends = ends || s.len() == d + 1
+            }
+        }
+        if deeper {
+            out.push(" (")
+            not_strings_node(mut out, child, d + 1, char_rule)
+            out.push(")")
+        } else if ends {
+            out.push(" $char_rule+")
+        }
+    }
+    if heads.len() > 0 { out.push(" | [^\"$rejects] $char_rule*") }
+}
+
+/// A rule for a JSON string that is none of `strings`.
+priv fn Converter.not_strings(mut c: Converter, strings: [str]) -> str {
+    let char_rule = c.add_primitive("char", "char")
+    let has_empty = false
+    for s in strings {
+        has_empty = has_empty || s.is_empty()
+        for i in 0..s.len() {
+            if s.byte(i) >= 128 {
+                c.errors.push("additionalProperties beside the non-ASCII property name '$s' is not supported")
+                return ""
+            }
+        }
+    }
+    let out = "[\"] ( "
+    not_strings_node(mut out, strings, 0, char_rule)
+    out.push(" )")
+    if !has_empty { out.push("?") }
+    out.push(" [\"]")
+    out
+}
+
+priv fn Converter.resolve_ref(mut c: Converter, target: str) -> str {
+    let frag = target.clone()
+    if (try target.find("#")).ok() is .Some(at_hash) { frag = text_of(std.bytes.of_str(target).view_of()[at_hash + 1..target.len()]) }
+    let name = "ref${c.ref_tag}${rule_name_of(frag)}"
+    if !c.rules.contains_str(name) && !c.resolving.contains_str(target) {
+        let _ = c.resolving.insert(target.clone())
+        let resolved = c.refs.lookup_str(target) ?? std.json.Value.Null
+        name = c.visit(resolved, name, .None)
+        let _ = c.resolving.remove(target)
+    }
+    name
+}
+
+priv fn Converter.optional_refs(mut c: Converter, ks: [str], from: u64, first_is_optional: bool, kv: Map<str, str>, name: str) -> str {
+    if from >= ks.len() { return "" }
+    let k = ks[from]
+    let kv_name = kv.lookup_str(k) ?? ""
+    let comma_ref = "( \",\" space $kv_name )"
+    let res = if first_is_optional {
+        if k == "*" { "$comma_ref*" } else { "$comma_ref?" }
+    } else if k == "*" {
+        "$kv_name $comma_ref*"
+    } else {
+        kv_name.clone()
+    }
+    if ks.len() - from > 1 {
+        let rest = c.optional_refs(ks, from + 1, true, kv, name)
+        let rest_name = c.add_rule("${sub_name(name, k)}-rest", rest)
+        res.push(" $rest_name")
+    }
+    res
+}
+
+priv fn Converter.object_rule(mut c: Converter, props: [Member], required: Set<str>, name: str, additional: Option<std.json.Value>) -> str {
+    let required_props: Vec<str> = []
+    let optional_props: Vec<str> = []
+    let kv: Map<str, str> = Map.new()
+    let prop_names: Vec<str> = []
+    for p in props {
+        let prop_rule = c.visit(p.value, sub_name(name, p.key), .None)
+        let key_lit = literal(std.json.encode(p.key))
+        let kv_name = c.add_rule("${sub_name(name, p.key)}-kv", "$key_lit space \":\" space $prop_rule")
+        kv.insert(p.key.clone(), move kv_name)
+        if required.contains_str(p.key) { required_props.push(p.key.clone()) } else { optional_props.push(p.key.clone()) }
+        prop_names.push(p.key.clone())
+    }
+    if additional is .Some(a) {
+        if a.is_object() || a.as_bool() == .Some(true) {
+            let sub = sub_name(name, "additional")
+            let value_rule = if a.is_object() { c.visit(a, "$sub-value", .None) } else { c.add_primitive("value", "value") }
+            let key_rule = ""
+            if prop_names.len() == 0 {
+                key_rule = c.add_primitive("string", "string")
+            } else {
+                let not_keys = c.not_strings(prop_names)
+                key_rule = c.add_rule("$sub-k", not_keys)
+            }
+            let kv_rule = c.add_rule("$sub-kv", "$key_rule \":\" space $value_rule")
+            kv.insert("*", move kv_rule)
+            optional_props.push("*")
+        }
+    }
+    let rule = "\"{\" space "
+    for i in 0..required_props.len() {
+        if i > 0 { rule.push(" \",\" space ") }
+        rule.push(kv.lookup_str(required_props[i]) ?? "")
+    }
+    if optional_props.len() > 0 {
+        rule.push(" (")
+        if required_props.len() > 0 { rule.push(" \",\" space ( ") }
+        for i in 0..optional_props.len() {
+            if i > 0 { rule.push(" | ") }
+            rule.push(c.optional_refs(optional_props, i, false, kv, name))
+        }
+        if required_props.len() > 0 { rule.push(" )") }
+        rule.push(" )?")
+    }
+    rule.push(" space \"}\"")
+    rule
+}
+
+/// Records every `$ref` under `n` with the schema it points to inside `root`.
+priv fn Converter.resolve_refs(mut c: Converter, n: std.json.Value, root: std.json.Value) {
+    if n.is_array() {
+        for x in jitems(n) { c.resolve_refs(x, root) }
+        return
+    }
+    if !n.is_object() { return }
+    let .Some(r) = jget(n, r#"$ref"#) else {
+        for m in jmembers(n) { c.resolve_refs(m.value, root) }
+        return
+    }
+    let target = r.as_str() ?? ""
+    if c.refs.contains_str(target) { return }
+    if !target.starts_with("#/") {
+        // ponytail: local refs only. Fetching a remote schema needs an HTTP client passed in.
+        c.errors.push("Unsupported ref: $target")
+        return
+    }
+    let found = root.clone()
+    let tokens = target.split("/")
+    for i in 1..tokens.len() {
+        let sel = tokens[i]
+        if found.is_object() && jhas(found, sel) {
+            found = jget(found, sel) ?? std.json.Value.Null
+        } else if found.is_array() && (digits_u64(sel) ?? found.len()) < found.len() {
+            found = (try found.at(digits_u64(sel) ?? 0)).ok() ?? std.json.Value.Null
+        } else {
+            c.errors.push("Error resolving ref $target: $sel not in ${found.encode()}")
+            return
+        }
+    }
+    c.refs.insert(target, move found)
+}
+
+priv fn Converter.all_of_part(mut c: Converter, comp: std.json.Value, is_required: bool, mut props: Vec<Member>, mut required: Set<str>, mut enums: Map<str, u64>) {
+    if jget(comp, r#"$ref"#) is .Some(r) {
+        let target = c.refs.lookup_str(r.as_str() ?? "") ?? std.json.Value.Null
+        c.all_of_part(target, is_required, mut props, mut required, mut enums)
+    } else if jget(comp, "properties") is .Some(ps) {
+        for m in jmembers(ps) {
+            if is_required { let _ = required.insert(m.key.clone()) }
+            props.push(Member { key: m.key.clone(), value: m.value.clone() })
+        }
+    } else if jget(comp, "enum") is .Some(vs) {
+        for v in jitems(vs) {
+            let rule = literal(v.encode())
+            let seen = enums.lookup_str(rule) ?? 0
+            enums.insert(move rule, seen + 1)
+        }
+    }
+}
+
+priv fn bound(c: std.json.Value, key: str, fallback: u64) -> u64 {
+    if jget(c, key) is .Some(v) { return v.as_u64() ?? fallback }
+    fallback
+}
+
+/// Adds the rule for `schema` as `name` (the root when empty) and returns the name it got.
+/// `forced` stands in for the schema's `type`, for one member of a `type` list.
+priv fn Converter.visit(mut c: Converter, schema: std.json.Value, name: str, forced: Option<str>) -> str {
+    let rule_name = if reserved(name) { "$name-" } else if name.is_empty() { "root" } else { name.clone() }
+    if jget(schema, r#"$ref"#) is .Some(r) {
+        let target = c.resolve_ref(r.as_str() ?? "")
+        return c.add_rule(rule_name, target)
+    }
+    let alts = jget(schema, "oneOf")
+    if alts is .None { alts = jget(schema, "anyOf") }
+    if alts is .Some(a) {
+        let rule = c.union_rule(name, jitems(a))
+        return c.add_rule(rule_name, rule)
+    }
+    let ty = ""
+    let ty_bad = false
+    if forced is .Some(f) {
+        ty = f.clone()
+    } else if jget(schema, "type") is .Some(t) {
+        if t.is_array() {
+            let rules: Vec<str> = []
+            let types = jitems(t)
+            for i in 0..types.len() {
+                let alt = if name.is_empty() { "alternative-$i" } else { "$name-$i" }
+                rules.push(c.visit(schema, alt, .Some(types[i].as_str() ?? "?")))
+            }
+            return c.add_rule(rule_name, std.text.join(rules, " | "))
+        }
+        if t.as_str() is .Some(s) { ty = s } else if !t.is_null() { ty_bad = true }
+    }
+    let untyped = ty.is_empty() && !ty_bad
+    if jget(schema, "const") is .Some(v) { return c.add_rule(rule_name, literal(v.encode())) }
+    if jget(schema, "enum") is .Some(vs) {
+        let values: Vec<str> = []
+        for v in jitems(vs) { values.push(literal(v.encode())) }
+        return c.add_rule(rule_name, "(${std.text.join(values, " | ")})")
+    }
+    let additional = jget(schema, "additionalProperties")
+    let closed = false
+    if additional is .Some(a) { closed = a.as_bool() != .Some(true) }
+    if (untyped || ty == "object") && (jhas(schema, "properties") || closed) {
+        let required: Set<str> = Set.new()
+        for item in jitems(jget(schema, "required") ?? std.json.Value.Null) {
+            if item.as_str() is .Some(s) { let _ = required.insert(s) }
+        }
+        let props = jmembers(jget(schema, "properties") ?? std.json.Value.Null)
+        let rule = c.object_rule(props, required, name, additional)
+        return c.add_rule(rule_name, rule)
+    }
+    if (untyped || ty == "object" || ty == "string") && jhas(schema, "allOf") {
+        let required: Set<str> = Set.new()
+        let props: Vec<Member> = []
+        let enums: Map<str, u64> = Map.new()
+        let parts = jitems(jget(schema, "allOf") ?? std.json.Value.Null)
+        for t in parts {
+            if jget(t, "anyOf") is .Some(any) {
+                for tt in jitems(any) { c.all_of_part(tt, false, mut props, mut required, mut enums) }
+            } else {
+                c.all_of_part(t, true, mut props, mut required, mut enums)
+            }
+        }
+        let shared: Vec<str> = []
+        for k in enums.keys() {
+            if enums.lookup_str(k) == .Some(parts.len()) { shared.push(k.clone()) }
+        }
+        shared.sort()
+        if shared.len() > 0 { return c.add_rule(rule_name, "(${std.text.join(shared, " | ")})") }
+        let rule = c.object_rule(props, required, name, .None)
+        return c.add_rule(rule_name, rule)
+    }
+    if (untyped || ty == "array") && (jhas(schema, "items") || jhas(schema, "prefixItems")) {
+        let items = jget(schema, "items") ?? (jget(schema, "prefixItems") ?? std.json.Value.Null)
+        if items.is_array() {
+            let rule = "\"[\" space "
+            let each = jitems(items)
+            for i in 0..each.len() {
+                if i > 0 { rule.push(" \",\" space ") }
+                rule.push(c.visit(each[i], sub_name(name, "tuple-$i"), .None))
+            }
+            rule.push(" space \"]\"")
+            return c.add_rule(rule_name, rule)
+        }
+        let item_rule = c.visit(items, sub_name(name, "item"), .None)
+        let list = repetition(item_rule, bound(schema, "minItems", 0), bound(schema, "maxItems", std.u64.MAX), "\",\" space")
+        return c.add_rule(rule_name, "\"[\" space $list space \"]\"")
+    }
+    if (untyped || ty == "string") && jhas(schema, "pattern") {
+        let pattern = (jget(schema, "pattern") ?? std.json.Value.Null).as_str() ?? ""
+        return c.visit_pattern(pattern, rule_name)
+    }
+    let format = (jget(schema, "format") ?? std.json.Value.Null).as_str() ?? ""
+    if untyped || ty == "string" {
+        let numbered = format.len() == 5 && format.starts_with("uuid") && format.byte(4) >= '1' && format.byte(4) <= '5'
+        if format == "uuid" || numbered { return c.add_primitive(if rule_name == "root" { "root" } else { format }, "uuid") }
+        let prim = "$format-string"
+        if string_format(prim) is .Some(_) {
+            let rule = c.add_primitive(prim, prim)
+            return c.add_rule(rule_name, rule)
+        }
+    }
+    if ty == "string" && (jhas(schema, "minLength") || jhas(schema, "maxLength")) {
+        let char_rule = c.add_primitive("char", "char")
+        let chars = repetition(char_rule, bound(schema, "minLength", 0), bound(schema, "maxLength", std.u64.MAX), "")
+        return c.add_rule(rule_name, "\"\\\"\" $chars \"\\\"\"")
+    }
+    if ty == "integer" && (jhas(schema, "minimum") || jhas(schema, "exclusiveMinimum") || jhas(schema, "maximum") || jhas(schema, "exclusiveMaximum")) {
+        let min = std.i64.MIN
+        let max = std.i64.MAX
+        if jget(schema, "minimum") is .Some(v) {
+            min = v.as_i64() ?? min
+        } else if jget(schema, "exclusiveMinimum") is .Some(v) {
+            min = (v.as_i64() ?? min - 1) + 1
+        }
+        if jget(schema, "maximum") is .Some(v) {
+            max = v.as_i64() ?? max
+        } else if jget(schema, "exclusiveMaximum") is .Some(v) {
+            max = (v.as_i64() ?? max) - 1
+        }
+        if min == std.i64.MIN && max == std.i64.MAX {
+            c.errors.push("integer bounds must be whole numbers")
+            return ""
+        }
+        let out = "("
+        min_max_int(min, max, mut out, 16, true)
+        out.push(")")
+        return c.add_rule(rule_name, out)
+    }
+    if jempty(schema) || ty == "object" {
+        let rule = c.add_primitive("object", "object")
+        return c.add_rule(rule_name, rule)
+    }
+    if untyped && schema.is_object() {
+        let rule = c.add_primitive("value", "value")
+        return c.add_rule(rule_name, rule)
+    }
+    if ty_bad || primitive(ty) is .None {
+        c.errors.push("Unrecognized schema: ${schema.encode()}")
+        return ""
+    }
+    c.add_primitive(if rule_name == "root" { "root" } else { ty }, ty)
+}
+
+/// The GBNF grammar for JSON that satisfies `schema_json`, as llama.cpp writes it: what OpenAI's
+/// `response_format` `json_schema` and tool `parameters` carry. Refs must be local (`#/...`).
+pub fn schema_to_gbnf(schema_json: str) -> str fails { Bad } {
+    let .Some(schema) = (try std.json.Value.parse(schema_json)).ok() else { fail Bad { why: "schema is not valid JSON" } }
+    let c = Converter.new()
+    c.resolve_refs(schema, schema)
+    let _ = c.visit(schema, "", .None)
+    c.finish()?
+}
+
+/// How a model writes tool calls. Each is a form `eng_api.StreamParser` reads back.
+@derive(Copy, Eq)
+pub enum ToolFormat {
+    /// Qwen: `<tool_call>{"name": N, "arguments": A}</tool_call>`, a newline between calls.
+    Hermes,
+    /// Llama 3: `<|python_tag|>{"name": N, "parameters": A}`, one call.
+    Llama,
+    /// Mistral: `[TOOL_CALLS][{"name": N, "arguments": A}, ...]`.
+    Mistral,
+    /// Nano: `[TOOL_CALLS]N[ARGS]A`, repeated for more calls.
+    Nano,
+}
+
+/// The GBNF grammar for one or more tool calls written as `format`, where the name is one of
+/// `tools` and the arguments satisfy that tool's `parameters` (any object when it has none).
+/// `tools` is the OpenAI request's list: `{"type":"function","function":{"name":..,
+/// "parameters":..}}`, or the function object alone. Start it with `Session.lazy` and the
+/// format's opening tag as the trigger to let the model answer in prose.
+pub fn tools_gbnf(tools: [std.json.Value], format: ToolFormat) -> str fails { Bad } {
+    if tools.len() == 0 { fail Bad { why: "no tools to build a grammar from" } }
+    let c = Converter.new()
+    let calls: Vec<str> = []
+    let args_key = if format == .Llama { "parameters" } else { "arguments" }
+    for i in 0..tools.len() {
+        let f = jget(tools[i], "function") ?? tools[i].clone()
+        let .Some(name) = (jget(f, "name") ?? std.json.Value.Null).as_str() else { fail Bad { why: "tool $i has no name" } }
+        let params = jget(f, "parameters") ?? std.json.Value.parse("{\"type\":\"object\"}") ?? std.json.Value.Null
+        c.refs = Map.new()
+        c.ref_tag = "-t$i"
+        c.resolve_refs(params, params)
+        let args = c.visit(params, "tool-$i-args", .None)
+        let name_lit = literal(std.json.encode(name))
+        let key_lit = literal(std.json.encode(args_key))
+        let body = if format == .Nano { "\"[TOOL_CALLS]\" ${literal(name)} \"[ARGS]\" $args" } else { "\"{\" space \"\\\"name\\\"\" space \":\" space $name_lit space \",\" space $key_lit space \":\" space $args space \"}\"" }
+        calls.push(c.add_rule("tool-$i", body))
+    }
+    let call = c.add_rule("call", std.text.join(calls, " | "))
+    let root = match format {
+        .Hermes => "tool-call (\"\\n\" tool-call)*",
+        .Llama => "\"<|python_tag|>\" $call",
+        .Mistral => "\"[TOOL_CALLS]\" \"[\" space $call (\",\" space $call)* \"]\" space",
+        .Nano => "$call+",
+    }
+    if format == .Hermes {
+        let _ = c.add_rule("tool-call", "\"<tool_call>\" space $call space \"</tool_call>\"")
+    }
+    let _ = c.add_rule("root", root)
+    c.finish()?
+}
+
+/// `tools_gbnf` for the Hermes form.
+pub fn hermes_tools_gbnf(tools: [std.json.Value]) -> str fails { Bad } { tools_gbnf(tools, .Hermes)? }

@@ -1,0 +1,15 @@
+/// `nanomoe_gpu`: Nano's latent mixture-of-experts feed-forward on an `eng_gpu.Session`, the
+/// expert banks held as a pool of resident slots. The CPU reference is `nanomoe`.
+Package {
+    name: "nanomoe_gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "eng_gpu", allow_ffi: true }]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    test_deps: [
+        Dep { name: "nanomoe" }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "weights", caps: [.Fs] }
+    ]
+}

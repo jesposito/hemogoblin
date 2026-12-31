@@ -1,0 +1,138 @@
+namespace eng_gpu
+
+priv fn enabled() -> bool needs { std.sys.Env, std.test.Asserts } {
+    if (std.os.env("HEMO_GPU_TEST") ?? "") == "1" { return true }
+    std.test.skip("HEMO_GPU_TEST is not 1")
+    false
+}
+
+/// Ignore other processes. Sum rows for the test PID if multiple devices appear.
+priv fn process_mib(csv: str, pid: u32) -> Option<u64> {
+    let total: u64 = 0
+    let found = false
+    for line in csv.lines() {
+        let parts = line.split(",")
+        if parts.len() != 2 || parts[0].trim() != "$pid" { continue }
+        let mib: Option<u64> = try std.num.parse_u64(parts[1].trim())
+        let .Some(value) = mib else { return .None }
+        if value > std.u64.MAX - total { return .None }
+        total += value
+        found = true
+    }
+    if found { .Some(total) } else { .None }
+}
+
+priv fn memory_sample() -> Option<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"]
+    cmd.timeout_ns = 5_000_000_000
+    let result: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    let .Some(out) = result else { return .None }
+    process_mib(out.stdout, std.os.current_pid())
+}
+
+priv fn inputs(len: u64, seed: u64) -> Vec<f32> {
+    let data: Vec<f32> = []
+    for i in 0..len {
+        let x = ((i * seed + i / 5 + 3) % 37).to_i32() - 18
+        data.push(x.to_f32() / 16.0)
+    }
+    data
+}
+
+priv fn cpu_product(a: [f32], b: [f32], m: u64, k: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for row in 0..m {
+        for col in 0..n {
+            let sum: f32 = 0.0
+            for j in 0..k { sum += a[row * k + j] * b[j * n + col] }
+            out.push(sum)
+        }
+    }
+    out
+}
+
+priv fn compare(op: Op, a: [f32], b: [f32], want: [f32])
+    needs { std.Unsafe, Driver, std.sys.Process, std.sys.Stdio, std.r#test.Asserts } fails { Error } {
+    let name = entry(op).to_str() ?? "kernel"
+    let actual = run(op, a, b, |bytes: u64| {
+        match memory_sample() {
+            .Some(mib) => std.sys.Stdio.eprintln("$name: $bytes device buffer bytes, test process $mib MiB"),
+            .None => std.sys.Stdio.eprintln("$name: $bytes device buffer bytes, test process MiB unavailable"),
+        }
+    })?
+    assert actual.len() == want.len()
+    for i in 0..want.len() {
+        assert std.f32.abs(actual[i] - want[i]) <= 0.0001
+    }
+}
+
+test "gpu scale 1024 floats" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.Unsafe, Driver } {
+        let a = inputs(1024, 11)
+        let factor: f32 = -2.5
+        let want: Vec<f32> = []
+        for value in a { want.push(value * factor) }
+        assert want.len() == 1024 && want[0] == 2.34375
+        if enabled() { compare(.Scale { factor }, a, [], want)? }
+    }
+}
+
+test "gpu matmul row major 17x13 times 13x19" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.Unsafe, Driver } {
+        let a = inputs(17 * 13, 7)
+        let b = inputs(13 * 19, 17)
+        assert output_len(.Matmul { m: 17, k: 13, n: 19 }, a.len(), b.len())? == 323
+        if enabled() { compare(.Matmul { m: 17, k: 13, n: 19 }, a, b, cpu_product(a, b, 17, 13, 19))? }
+    }
+}
+
+test "gpu matvec plain f32 131x23" {
+    provide { std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.Unsafe, Driver } {
+        let a = inputs(131 * 23, 5)
+        let x = inputs(23, 13)
+        assert output_len(.Matvec { m: 131, k: 23 }, a.len(), x.len())? == 131
+        if enabled() { compare(.Matvec { m: 131, k: 23 }, a, x, cpu_product(a, x, 131, 23, 1))? }
+    }
+}
+
+test "process memory belongs to this PID only" {
+    assert process_mib("501, 22221\n50, 188\n50, 11\n", 50) == .Some(199)
+    assert process_mib("501, 20", 50) is .None
+    assert process_mib("50, [N/A]", 50) is .None
+}
+
+test "CPU reference handles rectangular matrices and vectors" {
+    let a: Vec<f32> = [1.0, 2.0, 3.0, -4.0, 5.0, 6.0]
+    let b: Vec<f32> = [2.0, 1.0, 0.0, 3.0, -1.0, 4.0]
+    let x: Vec<f32> = [2.0, 0.0, -1.0]
+    assert cpu_product(a, b, 2, 3, 2) == [-1.0, 19.0, -14.0, 35.0]
+    assert cpu_product(a, x, 2, 3, 1) == [-1.0, -14.0]
+}
+
+test "validate every matrix shape before loading CUDA" {
+    assert output_len(.Scale { factor: 1.0 }, 1024, 0)? == 1024
+    assert output_len(.Matmul { m: 17, k: 13, n: 19 }, 221, 247)? == 323
+    assert output_len(.Matvec { m: 131, k: 23 }, 3013, 23)? == 131
+    assert (try output_len(.Scale { factor: 1.0 }, 0, 0)) is .Err(_)
+    assert (try output_len(.Scale { factor: 1.0 }, 1, 1)) is .Err(_)
+    assert (try output_len(.Matvec { m: 2, k: 3 }, 6, 2)) is .Err(_)
+    assert (try output_len(.Matmul { m: 2, k: 3, n: 2 }, 5, 6)) is .Err(_)
+    assert (try output_len(.Matmul { m: 65536, k: 1, n: 65536 }, 65536, 65536)) is .Err(_)
+}
+
+test "kernel names and arguments match embedded PTX" {
+    let text = kernels().to_str()?
+    let scale = Op.Scale { factor: -2.5 }
+    let matrix = Op.Matmul { m: 17, k: 13, n: 19 }
+    let vector = Op.Matvec { m: 131, k: 23 }
+    for op in [scale, matrix, vector] {
+        let name = entry(op).to_str()?
+        assert text.contains(".visible .entry $name(")
+    }
+    let buffers = Resources { a: 0x123456789, b: 22, c: 33 }
+    assert arguments(scale, buffers, 1024) == [0x123456789, 1024, 0xc0200000]
+    assert arguments(matrix, buffers, 323) == [0x123456789, 22, 33, 17, 13, 19]
+    assert arguments(vector, buffers, 131) == [0x123456789, 22, 33, 131, 23]
+    let Resources { .. } = move buffers
+}

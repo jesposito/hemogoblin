@@ -1,0 +1,362 @@
+/// Qwen4Exp's hyper-connection mixer, output head and mixture-of-experts feed-forward on a GPU
+/// session. Every buffer is a slice of the session arena holding one token after another, laid
+/// out as `q4moe`'s batch forms lay them out. Matrix products are the session's; the rest are
+/// the kernels in `kernels/q4moe.cu`.
+namespace q4moe_gpu
+
+/// Copies `values` into a new arena buffer.
+pub fn floats(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let p = s.alloc_f32(values.len())?
+    s.upload(p.offset(), values)?
+    p
+}
+
+/// One mixer: `hc_attn_*`, `hc_ffn_*` or the head's `output_hc_*`. `down` is `*_down_inject`
+/// (rank rows, then one a stream), or the head's `*_down`.
+pub struct Mixer {
+    pub norm: eng_gpu.DevicePtr<f32>,
+    pub down: eng_gpu.Matrix,
+    pub up: eng_gpu.Matrix,
+}
+
+/// One block's feed-forward. `gate`, `up` and `down` are the whole `*_exps` tensors, the expert
+/// dimension folded into the rows.
+pub struct Moe {
+    pub router: eng_gpu.Matrix,
+    pub gate: eng_gpu.Matrix,
+    pub up: eng_gpu.Matrix,
+    pub down: eng_gpu.Matrix,
+    /// `ffn_gate_inp_shexp` as a one-row matrix.
+    pub shared_router: eng_gpu.Matrix,
+    pub shared_gate: eng_gpu.Matrix,
+    pub shared_up: eng_gpu.Matrix,
+    pub shared_down: eng_gpu.Matrix,
+}
+
+/// The sizes the working buffers depend on.
+@derive(Copy)
+pub struct Shape {
+    /// Width of one stream.
+    pub d: u64,
+    pub streams: u64,
+    /// Rows of a mixer's `up` input (`hyper_connection.low_rank`).
+    pub rank: u64,
+    pub experts: u64,
+    /// Experts run per token.
+    pub used: u64,
+    /// Hidden width of one expert, and of the shared one.
+    pub ff: u64,
+    pub shared_ff: u64,
+    /// The most tokens one call may carry.
+    pub tokens: u64,
+}
+
+/// The kernels and the working buffers, made once per session and shape.
+pub struct Work {
+    pub shape: Shape,
+    priv norm: eng_gpu.Kernel,
+    priv low: eng_gpu.Kernel,
+    priv mean: eng_gpu.Kernel,
+    priv inject: eng_gpu.Kernel,
+    priv route: eng_gpu.Kernel,
+    priv gather: eng_gpu.Kernel,
+    priv swiglu: eng_gpu.Kernel,
+    priv sum: eng_gpu.Kernel,
+    priv down: eng_gpu.Kernel,
+    priv up: eng_gpu.Kernel,
+    priv first: eng_gpu.Kernel,
+    priv hidden: eng_gpu.Kernel,
+    priv out: eng_gpu.Kernel,
+    priv tiles: Option<eng_gpu.DevicePtr<u32>>,
+    priv group_sum: eng_gpu.Kernel,
+    priv pick: eng_gpu.Kernel,
+    priv scales: eng_gpu.DevicePtr<f32>,
+    priv u: eng_gpu.DevicePtr<f32>,
+    priv lo: eng_gpu.DevicePtr<f32>,
+    priv lows: eng_gpu.DevicePtr<f32>,
+    priv gates: eng_gpu.DevicePtr<f32>,
+    priv probs: eng_gpu.DevicePtr<f32>,
+    priv a: eng_gpu.DevicePtr<f32>,
+    priv b: eng_gpu.DevicePtr<f32>,
+    priv y: eng_gpu.DevicePtr<f32>,
+    priv shared_a: eng_gpu.DevicePtr<f32>,
+    priv shared_b: eng_gpu.DevicePtr<f32>,
+    priv shared_y: eng_gpu.DevicePtr<f32>,
+    priv shared_gate: eng_gpu.DevicePtr<f32>,
+    /// After `moe`: the experts each token ran, likeliest first, `shape.used` a token.
+    pub ids: eng_gpu.DevicePtr<u32>,
+    /// After `moe`: their routing weights.
+    pub weights: eng_gpu.DevicePtr<f32>,
+}
+
+/// An upper bound on the arena bytes `Work.new(shape)` takes, without a session.
+pub fn work_bytes(c: Shape) -> u64 {
+    let floats = 2 * c.streams + 2 * c.streams * c.d + 2 * c.rank + c.experts + 2 * c.used * c.ff + c.used * c.d + 2 * c.shared_ff + c.d + 1 + 2 * c.used
+    let routes: u64 = if group_shape(c) {
+        // route_words is at most ten words for each first tile and
+        // ten more for every complete group of eight selections.
+        40 * (c.experts + std.num.min(c.tokens, 512u64)*c.used/8) + 15
+    } else { 0 }
+    4 * c.tokens * floats + 15 * 15 + routes
+}
+
+pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = shape
+    if c.d == 0 || c.streams == 0 || c.streams > 8 || c.rank == 0 || c.used == 0 || c.used > c.experts || c.ff == 0 || c.shared_ff == 0 || c.tokens == 0 {
+        fail eng_gpu.Error { message: "empty q4moe shape" }
+    }
+    let module = s.load_module(q4moe_ptx())?
+    let t = c.tokens
+    Work {
+        shape,
+        norm: s.lookup(module, c"hc_norm")?,
+        low: s.lookup(module, c"hc_low")?,
+        mean: s.lookup(module, c"hc_mean")?,
+        inject: s.lookup(module, c"hc_inject")?,
+        route: s.lookup(module, c"moe_route")?,
+        gather: s.lookup(module, c"moe_gather")?,
+        swiglu: s.lookup(module, c"moe_swiglu")?,
+        sum: s.lookup(module, c"moe_sum")?,
+        down: s.lookup(module, c"hc_down")?,
+        up: s.lookup(module, c"hc_up")?,
+        first: s.lookup(module, c"moe_first")?,
+        hidden: s.lookup(module, c"moe_hidden")?,
+        out: s.lookup(module, c"moe_out")?,
+        tiles: if group_shape(c) {
+            .Some(s.alloc_u32(eng_gpu.route_words(std.num.min(t, 512u64) * c.used, c.experts)?)?)
+        } else { .None },
+        group_sum: s.lookup(module, c"group_sum")?,
+        pick: s.lookup(module, c"moe_pick")?,
+        scales: s.alloc_f32(t * c.streams)?,
+        u: s.alloc_f32(t * c.streams * c.d)?,
+        lo: s.alloc_f32(t * (c.rank + c.streams))?,
+        lows: s.alloc_f32(t * c.rank)?,
+        gates: s.alloc_f32(t * c.streams * c.d)?,
+        probs: s.alloc_f32(t * c.experts)?,
+        a: s.alloc_f32(t * c.used * c.ff)?,
+        b: s.alloc_f32(t * c.used * c.ff)?,
+        y: s.alloc_f32(t * c.used * c.d)?,
+        shared_a: s.alloc_f32(t * c.shared_ff)?,
+        shared_b: s.alloc_f32(t * c.shared_ff)?,
+        shared_y: s.alloc_f32(t * c.d)?,
+        shared_gate: s.alloc_f32(t)?,
+        ids: s.alloc_u32(t * c.used)?,
+        weights: s.alloc_f32(t * c.used)?,
+    }
+}
+
+priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
+
+priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
+
+priv fn product(mut s: eng_gpu.Session, w: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.project_into(w.kind, w.data, x, y, w.rows, w.k, tokens)?
+}
+
+/// The mixer's read side with `extra` injection rows (0 for a head).
+priv fn mixed(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, extra: u64, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let wide = c.streams * c.d
+    if tokens == 0 || tokens > c.tokens || m.down.k != wide || m.down.rows != c.rank + extra || m.up.k != c.rank || m.up.rows != wide
+        || m.norm.len() < wide || x.len() < tokens * wide || out.len() < tokens * c.d || logits.len() < tokens * extra {
+        fail eng_gpu.Error { message: "mixer does not match the q4moe shape" }
+    }
+    let share = 1.0f32 / c.streams.to_f32()
+    s.dispatch(w.norm, [x.arg(), m.norm.arg(), w.u.arg(), value(c.d), value(c.streams), value(tokens * c.streams), real(EPS)], tokens * c.streams * 128)?
+    product(mut s, m.down, w.u, w.lo, tokens)?
+    s.dispatch(w.low, [w.lo.arg(), w.lows.arg(), logits.arg(), value(c.rank), value(extra), value(tokens), real(share)], tokens * (c.rank + extra))?
+    product(mut s, m.up, w.lows, w.gates, tokens)?
+    s.dispatch(w.mean, [w.u.arg(), w.gates.arg(), out.arg(), value(c.d), value(c.streams), value(tokens), real(share)], tokens * c.d)?
+}
+
+/// `attention.layer_norm_rms_epsilon` of every Qwen4Exp file seen so far.
+pub const EPS: f32 = 1.0e-6
+
+/// The least the chosen experts' probabilities are divided by.
+pub const MIN_SUM: f32 = 6.103515625e-5
+
+/// `mix` through the session's batched projections, five launches.
+pub fn mix_tiled(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    mixed(mut s, w, m, x, out, logits, w.shape.streams, tokens)?
+}
+
+/// `q4moe.inject_all`: every stream of `x` gains `2 * sigmoid(logit) * branch`, in place.
+pub fn inject(mut s: eng_gpu.Session, w: Work, x: eng_gpu.DevicePtr<f32>, branch: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let wide = c.streams * c.d
+    if tokens == 0 || x.len() < tokens * wide || branch.len() < tokens * c.d || logits.len() < tokens * c.streams {
+        fail eng_gpu.Error { message: "inject buffers do not match the q4moe shape" }
+    }
+    s.dispatch(w.inject, [x.arg(), branch.arg(), logits.arg(), value(c.d), value(c.streams), value(tokens)], tokens * wide)?
+}
+
+/// `q4moe.head_all`: the head mixer's gated mean, then `output`; `logits` gets `output.rows`
+/// floats a token.
+pub fn head_tiled(mut s: eng_gpu.Session, w: Work, m: Mixer, output: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if output.k != w.shape.d || logits.len() < tokens * output.rows { fail eng_gpu.Error { message: "output head does not match the q4moe shape" } }
+    // A head mixer has no injection rows, so the logits pointer is never written.
+    mixed(mut s, w, m, x, w.shared_y, w.lo, 0, tokens)?
+    product(mut s, output, w.shared_y, logits, tokens)?
+}
+
+/// `q4moe.moe_all`, routed on the device: the router's softmax and top `used` run in one
+/// kernel, and the expert products read only the chosen experts' rows. `x` and `out` hold `d`
+/// floats a token and may not overlap. `w.ids` and `w.weights` keep the routes.
+pub fn moe_tiled(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let bad = m.router.rows != c.experts || m.router.k != c.d || m.gate.rows != c.experts * c.ff || m.gate.k != c.d
+        || m.up.rows != m.gate.rows || m.up.k != c.d || m.up.kind != m.gate.kind || m.down.rows != c.experts * c.d || m.down.k != c.ff
+        || m.shared_router.rows != 1 || m.shared_router.k != c.d || m.shared_gate.rows != c.shared_ff || m.shared_gate.k != c.d
+        || m.shared_up.rows != c.shared_ff || m.shared_up.k != c.d || m.shared_down.rows != c.d || m.shared_down.k != c.shared_ff
+    if bad || tokens == 0 || tokens > c.tokens || x.len() < tokens * c.d || out.len() < tokens * c.d {
+        fail eng_gpu.Error { message: "experts do not match the q4moe shape" }
+    }
+    let groups = tokens * c.used
+    product(mut s, m.router, x, w.probs, tokens)?
+    s.dispatch(w.route, [w.probs.arg(), w.ids.arg(), w.weights.arg(), value(c.experts), value(c.used), value(tokens), real(MIN_SUM)], tokens)?
+    // One warp a row, so 32 threads for each of the chosen experts' rows.
+    s.dispatch(w.gather, [m.gate.data.arg(), x.arg(), w.a.arg(), w.ids.arg(), value(groups), value(c.ff), value(c.d), value(c.used), value(m.gate.kind)], groups * c.ff * 32)?
+    s.dispatch(w.gather, [m.up.data.arg(), x.arg(), w.b.arg(), w.ids.arg(), value(groups), value(c.ff), value(c.d), value(c.used), value(m.up.kind)], groups * c.ff * 32)?
+    s.dispatch(w.swiglu, [w.a.arg(), w.b.arg(), value(groups * c.ff)], groups * c.ff)?
+    s.dispatch(w.gather, [m.down.data.arg(), w.a.arg(), w.y.arg(), w.ids.arg(), value(groups), value(c.d), value(c.ff), value(1), value(m.down.kind)], groups * c.d * 32)?
+    product(mut s, m.shared_gate, x, w.shared_a, tokens)?
+    product(mut s, m.shared_up, x, w.shared_b, tokens)?
+    s.dispatch(w.swiglu, [w.shared_a.arg(), w.shared_b.arg(), value(tokens * c.shared_ff)], tokens * c.shared_ff)?
+    product(mut s, m.shared_down, w.shared_a, w.shared_y, tokens)?
+    product(mut s, m.shared_router, x, w.shared_gate, tokens)?
+    s.dispatch(w.sum, [w.y.arg(), w.weights.arg(), w.shared_y.arg(), w.shared_gate.arg(), out.arg(), value(c.d), value(c.used), value(tokens)], tokens * c.d)?
+}
+
+/// How many pieces a row of `k` values is cut into, one a warp: four when a quarter row is a
+/// whole number of stored blocks in every one of `kinds`, else one.
+priv fn split(k: u64, kinds: [u64]) -> u64 {
+    for kind in kinds {
+        let block: u64 = match kind {
+            0 | 1 | 30 => 1,
+            2 | 3 | 6 | 7 | 8 | 20 => 32,
+            _ => 256,
+        }
+        if k % (4 * block) != 0 { return 1 }
+    }
+    4
+}
+
+/// The mixer's read side in two launches, with `extra` injection rows (0 for a head).
+priv fn fused(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, extra: u64, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let wide = c.streams * c.d
+    if tokens == 0 || tokens > c.tokens || m.down.k != wide || m.down.rows != c.rank + extra || m.up.k != c.rank || m.up.rows != wide
+        || m.norm.len() < wide || x.len() < tokens * wide || out.len() < tokens * c.d || logits.len() < tokens * extra {
+        fail eng_gpu.Error { message: "mixer does not match the q4moe shape" }
+    }
+    let share = 1.0f32 / c.streams.to_f32()
+    s.dispatch(w.down, [x.arg(), m.norm.arg(), m.down.data.arg(), w.lows.arg(), logits.arg(), w.scales.arg(), value(c.d), value(c.streams), value(c.rank), value(extra),
+        value(tokens), real(EPS), real(share), value(m.down.kind)], tokens * (c.rank + extra) * 128)?
+    s.dispatch(w.up, [x.arg(), m.norm.arg(), m.up.data.arg(), w.lows.arg(), w.scales.arg(), out.arg(), value(c.d), value(c.streams), value(c.rank), value(tokens),
+        real(share), value(m.up.kind)], tokens * c.d * 32)?
+}
+
+/// `q4moe.mix_all` in two launches: `x` is `tokens` residuals of `streams * d`; `out` gets `d`
+/// floats a token and `logits` one injection logit a stream.
+pub fn mix(mut s: eng_gpu.Session, w: Work, m: Mixer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    fused(mut s, w, m, x, out, logits, w.shape.streams, tokens)?
+}
+
+/// `q4moe.head_all`: the head mixer's gated mean, then `output`; `logits` gets `output.rows`
+/// floats a token.
+pub fn head(mut s: eng_gpu.Session, w: Work, m: Mixer, output: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, logits: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if output.k != w.shape.d || logits.len() < tokens * output.rows { fail eng_gpu.Error { message: "output head does not match the q4moe shape" } }
+    // A head mixer has no injection rows, so the logits pointer is never written.
+    fused(mut s, w, m, x, w.shared_y, w.lo, 0, tokens)?
+    s.project_matrix(output, w.shared_y, logits, tokens)?
+}
+
+/// `moe`, first launch: router logits, the shared expert's hidden layer and its gate.
+priv fn routed(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, tokens: u64, router_only: bool = false) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let sff = if router_only { 0u64 } else { c.shared_ff }
+    s.dispatch(w.first, [m.router.data.arg(), m.shared_gate.data.arg(), m.shared_up.data.arg(), m.shared_router.data.arg(), x.arg(), w.probs.arg(), w.shared_a.arg(), w.shared_gate.arg(),
+        value(c.d), value(c.experts), value(sff), value(tokens), value(split(c.d, [m.router.kind, m.shared_gate.kind, m.shared_up.kind, m.shared_router.kind])), value(m.router.kind), value(m.shared_gate.kind), value(m.shared_up.kind), value(m.shared_router.kind)],
+        tokens * (c.experts + sff + 1) * 128)?
+}
+
+/// `moe`, second launch: softmax and the top `used`.
+priv fn picked(mut s: eng_gpu.Session, w: Work, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    s.dispatch(w.pick, [w.probs.arg(), w.ids.arg(), w.weights.arg(), value(c.experts), value(c.used), value(tokens), real(MIN_SUM)], tokens * 128)?
+}
+
+/// `moe`, third launch: the chosen experts' hidden layers.
+priv fn hidden(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    s.dispatch(w.hidden, [m.gate.data.arg(), m.up.data.arg(), x.arg(), w.ids.arg(), w.a.arg(), value(c.d), value(c.ff), value(c.used), value(tokens), value(split(c.d, [m.gate.kind, m.up.kind])), value(m.gate.kind), value(m.up.kind)],
+        tokens * c.used * c.ff * 128)?
+}
+
+/// `moe`, last launch: every down row and the weighted sum.
+priv fn summed(mut s: eng_gpu.Session, w: Work, m: Moe, out: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    s.dispatch(w.out, [m.down.data.arg(), m.shared_down.data.arg(), w.a.arg(), w.shared_a.arg(), w.shared_gate.arg(), w.ids.arg(), w.weights.arg(), out.arg(),
+        value(c.d), value(c.ff), value(c.shared_ff), value(c.used), value(tokens), value(m.down.kind), value(m.shared_down.kind)], tokens * c.d * 128)?
+}
+
+priv fn group_shape(c: Shape) -> bool {
+    // A quarter must hold complete quant blocks for every format.
+    c.d % 1024 == 0 && c.tokens >= 8 && c.experts <= 512
+}
+
+/// The gate and up rows use four quarter-row dots as in moe_hidden.
+/// The down rows use one warp per dot as in moe_out. Use the same
+/// route tiles for all three matrices. Shared matrices use dense tiles.
+priv fn grouped(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>,
+    n: u64, scratch: eng_gpu.DevicePtr<u32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    routed(mut s, w, m, x, n, true)?
+    picked(mut s, w, n)?
+    let c = w.shape
+    let slots = n * c.used
+    let route = s.route_tiles(w.ids.slice(0, slots)?, c.experts, c.used, scratch)?
+    let down = route.per_route()
+    let selected = Option.Some(move route)
+    s.batched_rows(m.gate, x, w.a, 0, c.ff, slots, 0, 0, selected, .Four)?
+    s.batched_rows(m.up, x, w.b, 0, c.ff, slots, 0, 0, selected, .Four)?
+    s.dispatch(w.swiglu, [w.a.arg(), w.b.arg(), value(slots * c.ff)], slots * c.ff)?
+    s.batched_rows(m.down, w.a, w.y, 0, c.d, slots, 0, 0, .Some(move down))?
+    s.batched_rows(m.shared_gate, x, w.shared_a, 0, c.shared_ff, n, 0, 0, .None, .Four)?
+    s.batched_rows(m.shared_up, x, w.shared_b, 0, c.shared_ff, n, 0, 0, .None, .Four)?
+    s.dispatch(w.swiglu, [w.shared_a.arg(), w.shared_b.arg(), value(n * c.shared_ff)], n * c.shared_ff)?
+    s.batched_rows(m.shared_down, w.shared_a, w.shared_y, 0, c.d, n)?
+    s.dispatch(w.group_sum, [w.y.arg(), w.shared_y.arg(), w.weights.arg(), w.shared_gate.arg(), out.arg(), value(c.d), value(c.used), value(n)], n * c.d)?
+}
+
+/// `q4moe.moe_all`, routed on the device: router and shared hidden layer,
+/// softmax and top `used`, the chosen experts' hidden layers, then every down row with the
+/// weighted sum. Only the chosen experts' rows are read. `x` and `out` hold `d` floats a token
+/// and may not overlap. `w.ids` and `w.weights` keep the routes.
+pub fn moe(mut s: eng_gpu.Session, w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let bad = m.router.rows != c.experts || m.router.k != c.d || m.gate.rows != c.experts * c.ff || m.gate.k != c.d
+        || m.up.rows != m.gate.rows || m.up.k != c.d || m.down.rows != c.experts * c.d || m.down.k != c.ff
+        || m.shared_router.rows != 1 || m.shared_router.k != c.d || m.shared_gate.rows != c.shared_ff || m.shared_gate.k != c.d
+        || m.shared_up.rows != c.shared_ff || m.shared_up.k != c.d || m.shared_down.rows != c.d || m.shared_down.k != c.shared_ff
+    if bad || tokens == 0 || tokens > c.tokens || x.len() < tokens * c.d || out.len() < tokens * c.d {
+        fail eng_gpu.Error { message: "experts do not match the q4moe shape" }
+    }
+    if w.tiles is .Some(scratch) && tokens >= 8 && tokens <= 512 && tokens * c.used >= c.experts {
+        return grouped(mut s, w, m, x, out, tokens, scratch)?
+    }
+    routed(mut s, w, m, x, tokens)?
+    picked(mut s, w, tokens)?
+    hidden(mut s, w, m, x, tokens)?
+    summed(mut s, w, m, out, tokens)?
+}

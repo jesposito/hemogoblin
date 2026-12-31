@@ -1,0 +1,39 @@
+namespace eng_gpu
+
+/// Project one input vector through up to five resident matrices. Each
+/// matrix can have its own encoding and row count. Results are contiguous
+/// in matrix order and use the same dot product as project_matrix.
+pub fn Session.project_many(mut s: Session, matrices: [Matrix], x: DevicePtr<f32>, y: DevicePtr<f32>)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if matrices.len() == 0 || matrices.len() > 5 { fail Error { message: "expected one to five matrices" } }
+    let k = matrices[0].k
+    let rows: u64 = 0
+    for m in matrices {
+        check_dims(m.rows, m.k, 1)?
+        if m.k != k || m.rows >= 16777216 - rows { fail Error { message: "invalid combined projection shape" } }
+        rows += m.rows
+    }
+    if !fits(s,x,k*4) || !fits(s,y,rows*4) || overlaps(x.start,k*4,y.start,rows*4) {
+        fail Error { message: "invalid combined projection buffers" }
+    }
+    let args = Vec.filled(13,0u64)
+    args[0] = s.base+x.start
+    args[1] = s.base+y.start
+    args[2] = k
+    let pos: u64 = 3
+    let first: u64 = 0
+    for m in matrices {
+        let bytes = row_bytes(m.kind,k)? * m.rows
+        if !fits(s,m.data,bytes) || overlaps(m.data.start,bytes,y.start,rows*4) {
+            fail Error { message: "foreign, short or overlapping combined projection matrix" }
+        }
+        check_range(s.bytes,m.data.start,bytes,if m.kind == 0 { 4 } else { 2 })?
+        first += m.rows
+        args[pos] = s.base+m.data.start
+        args[pos+1] = first*256+m.kind
+        pos += 2
+    }
+    enter(s)?
+    leave(s, try enqueue(s.api,s.projections.many,args,rows*32))?
+    s.counts.launches += 1
+}

@@ -1,0 +1,319 @@
+namespace eng_tokens
+
+@derive(Eq)
+pub enum Error {
+    BadGguf,
+    MissingVocab,
+    BadVocab,
+    UnsupportedTokenizer(str),
+    UnsupportedPreTokenizer(str),
+    InvalidPreTokenizer,
+}
+
+@derive(Copy)
+pub struct EncodeOptions {
+    pub add_special: bool = false,
+    pub parse_special: bool = false,
+}
+
+@derive(Copy)
+pub struct DecodeOptions {
+    pub special: bool = true,
+}
+
+@derive(Copy, Eq)
+priv enum ModelKind {
+    Spm,
+    Bpe,
+}
+
+@derive(Copy, Eq)
+priv enum PreKind {
+    Default,
+    Gpt2,
+    Qwen2,
+    Qwen35,
+    Llama3,
+    SingleNumbers,
+    Falcon,
+    DeepseekLlm,
+    DeepseekCoder,
+    Gemma4,
+    Nano,
+}
+
+pub struct Tokenizer {
+    priv kind: ModelKind,
+    priv pre: PreKind,
+    priv tokens: Vec<str>,
+    priv scores: Vec<f32>,
+    priv token_types: Vec<i32>,
+    priv token_to_id: Map<str, u32>,
+    priv merges: Map<str, u32>,
+    priv regex_patterns: Vec<regex.PcreMatcher>,
+    priv letters: buf<regex.Chars>,
+    priv numbers: buf<regex.Chars>,
+    priv punctuation: buf<regex.Chars>,
+    priv marks: buf<regex.Chars>,
+    priv spaces: buf<regex.Chars>,
+    priv add_space_prefix: bool,
+    priv escape_whitespaces: bool,
+    priv clean_spaces: bool,
+    priv ignore_merges: bool,
+    priv add_bos: bool,
+    priv add_eos: bool,
+    priv bos: Option<u32>,
+    priv eos: Option<u32>,
+    priv unk: Option<u32>,
+    priv chat_template: Option<str>,
+}
+
+priv enum Fragment {
+    Raw(str),
+    Token(u32),
+}
+
+priv fn optional_id(buf: [u8], key: str, fallback: Option<u32>, size: u64) -> Option<u32> {
+    let .Some(id) = gguf.get_u32(buf, key) else { return fallback }
+    if id.to_u64() >= size { fallback } else { .Some(id) }
+}
+
+priv fn pre_kind(name: str) -> PreKind fails { Error } {
+    match name {
+        "" | "default" => .Default,
+        "gpt-2" | "phi-2" | "jina-es" | "jina-de" | "gigachat" | "jina-v2-es" | "jina-v2-de" | "a.x-4.0" | "mellum" | "modern-bert" | "mpt" | "olmo" | "jais" | "trillion" | "granite-docling" | "exaone4" => .Gpt2,
+        "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "megrez" => .Qwen2,
+        "qwen35" | "qwen4" => .Qwen35,
+        "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "falcon-h1" | "pixtral" | "midm-2.0" | "lfm2" | "jina-v5-nano" => .Llama3,
+        "starcoder" | "refact" | "command-r" | "smollm" | "codeshell" | "exaone" | "minerva-7b" | "mellum2" => .SingleNumbers,
+        "falcon" => .Falcon,
+        "deepseek-llm" => .DeepseekLlm,
+        "deepseek-coder" => .DeepseekCoder,
+        "gemma4" | "granite-embed-multi-311m" | "sarvam-moe" => .Gemma4,
+        "tekken-num3" | "nemochonk" => .Nano,
+        _ => fail .UnsupportedPreTokenizer(name.clone()),
+    }
+}
+
+priv fn read_tokens(buf: [u8], mut out: Vec<str>) fails { Error } {
+    let .Some(array) = gguf.get_array_info(buf, "tokenizer.ggml.tokens") else { fail .MissingVocab }
+    if array.elem_type != .String { fail .BadVocab }
+    let at = array.data_offset
+    for _ in 0..array.count {
+        let .Some(read) = gguf.read_str_span(buf, at, gguf.MAX_STR_LEN) else { fail .BadVocab }
+        let .Some(token) = read.span.to_str(buf) else { fail .BadVocab }
+        out.push(token)
+        at = read.next
+    }
+}
+
+priv fn read_scores(buf: [u8], count: u64) -> Vec<f32> fails { Error } {
+    let out: Vec<f32> = Vec.filled(count, 0.0)
+    let .Some(array) = gguf.get_array_info(buf, "tokenizer.ggml.scores") else { return out }
+    if (array.elem_type != .Float32 && array.elem_type != .Int32) || array.count < count { fail .BadVocab }
+    for i in 0..count {
+        let at = array.data_offset + i * 4
+        if at > buf.len() || buf.len() - at < 4 { fail .BadVocab }
+        let raw = std.bytes.load_u32_le(buf, at)
+        out[i] = if array.elem_type == .Float32 { std.f32.from_bits(raw) } else { raw.to_i32().to_f32() }
+    }
+    out
+}
+
+priv fn read_token_types(buf: [u8], count: u64) -> Vec<i32> fails { Error } {
+    let out: Vec<i32> = Vec.filled(count, 1)
+    let .Some(array) = gguf.get_array_info(buf, "tokenizer.ggml.token_type") else { return out }
+    if array.elem_type != .Int32 || array.count < count { fail .BadVocab }
+    for i in 0..count {
+        let at = array.data_offset + i * 4
+        if at > buf.len() || buf.len() - at < 4 { fail .BadVocab }
+        out[i] = std.bytes.load_u32_le(buf, at).to_i32()
+    }
+    out
+}
+
+priv fn read_merges(buf: [u8]) -> Map<str, u32> fails { Error } {
+    let out = Map.new<str, u32>()
+    let .Some(array) = gguf.get_array_info(buf, "tokenizer.ggml.merges") else { return out }
+    if array.elem_type != .String { fail .BadVocab }
+    let at = array.data_offset
+    for i in 0..array.count {
+        let .Some(read) = gguf.read_str_span(buf, at, gguf.MAX_STR_LEN) else { fail .BadVocab }
+        let .Some(merge) = read.span.to_str(buf) else { fail .BadVocab }
+        out.insert(merge, i.to_u32())
+        at = read.next
+    }
+    out
+}
+
+pub fn Tokenizer.from_gguf(buf: [u8]) -> Tokenizer fails { Error } {
+    if !gguf.inspect(buf, 0).is_ok() { fail .BadGguf }
+    let .Some(model) = gguf.get_str(buf, "tokenizer.ggml.model") else { fail .MissingVocab }
+    let kind = match model {
+        "llama" => ModelKind.Spm,
+        "gpt2" | "gemma4" => ModelKind.Bpe,
+        _ => fail .UnsupportedTokenizer(model),
+    }
+    let pre_name = gguf.get_str(buf, "tokenizer.ggml.pre") ?? ""
+    let pre = if model == "gemma4" { PreKind.Gemma4 } else { pre_kind(pre_name)? }
+    let tokens: Vec<str> = []
+    read_tokens(buf, mut tokens)?
+    if tokens.is_empty() { fail .BadVocab }
+    let scores = read_scores(buf, tokens.len())?
+    let token_types = read_token_types(buf, tokens.len())?
+    let token_to_id = Map.new<str, u32>()
+    for i in 0..tokens.len() {
+        if token_to_id.contains(tokens[i]) { fail .BadVocab }
+        token_to_id.insert(tokens[i].clone(), i.to_u32())
+    }
+    let merges = if kind == .Bpe { read_merges(buf)? } else { Map.new<str, u32>() }
+    let is_spm = kind == .Spm
+    let bos_default = if is_spm { Option<u32>.Some(1) } else { Option<u32>.Some(11) }
+    let eos_default = if is_spm { Option<u32>.Some(2) } else { Option<u32>.Some(11) }
+    let unk_default = if is_spm { Option<u32>.Some(0) } else { Option<u32>.None }
+    let bos = optional_id(buf, "tokenizer.ggml.bos_token_id", bos_default, tokens.len())
+    let eos = optional_id(buf, "tokenizer.ggml.eos_token_id", eos_default, tokens.len())
+    let unk = optional_id(buf, "tokenizer.ggml.unknown_token_id", unk_default, tokens.len())
+    let add_space_prefix = gguf.get_bool(buf, "tokenizer.ggml.add_space_prefix") ?? is_spm
+    let add_bos = gguf.get_bool(buf, "tokenizer.ggml.add_bos_token") ?? (is_spm || pre == .Llama3)
+    Tokenizer {
+        kind,
+        pre,
+        tokens,
+        scores,
+        token_types,
+        token_to_id,
+        merges,
+        regex_patterns: compile_pre_patterns(pre)?,
+        letters: regex.ucd.general_ranges("L"),
+        numbers: regex.ucd.general_ranges("N"),
+        punctuation: regex.ucd.general_ranges("P"),
+        marks: regex.ucd.general_ranges("M"),
+        spaces: regex.ucd.space_ranges(),
+        add_space_prefix,
+        escape_whitespaces: pre == .Gemma4,
+        clean_spaces: kind == .Bpe && pre != .Nano && pre != .Qwen2 && pre != .Qwen35 && pre != .DeepseekLlm && pre != .DeepseekCoder && pre_name != "command-r" && pre_name != "smollm" && pre_name != "sarvam-moe",
+        ignore_merges: pre == .Llama3 || pre_name == "qwen4",
+        add_bos,
+        add_eos: gguf.get_bool(buf, "tokenizer.ggml.add_eos_token") ?? false,
+        bos,
+        eos,
+        unk,
+        chat_template: gguf.get_str(buf, "tokenizer.chat_template"),
+    }
+}
+
+priv fn is_special(t: Tokenizer, id: u32, parse_special: bool) -> bool {
+    let ty = t.token_types[id]
+    ty == 4 || (parse_special && (ty == 2 || ty == 3))
+}
+
+priv fn special_ids(t: Tokenizer, parse_special: bool) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..t.tokens.len() {
+        let id = i.to_u32()
+        if !t.tokens[i].is_empty() && is_special(t, id, parse_special) { out.push(id) }
+    }
+    for i in 1..out.len() {
+        let id = out[i]
+        let j = i
+        while j > 0 && t.tokens[out[j - 1]].len() < t.tokens[id].len() {
+            out[j] = out[j - 1]
+            j -= 1
+        }
+        out[j] = id
+    }
+    out
+}
+
+priv fn partition_raw(raw: str, token: str, id: u32, mut out: Vec<Fragment>) {
+    let at: u64 = 0
+    while at < raw.len() {
+        let found: Option<u64> = try raw.find_from(token, at)
+        let .Some(hit) = found else { break }
+        if hit > at { out.push(.Raw(raw[at..hit].clone())) }
+        out.push(.Token(id))
+        at = hit + token.len()
+    }
+    if at < raw.len() { out.push(.Raw(raw[at..raw.len()].clone())) }
+}
+
+priv fn special_fragments(t: Tokenizer, text: str, parse_special: bool) -> Vec<Fragment> {
+    if text.is_empty() { return [] }
+    let fragments: Vec<Fragment> = [.Raw(text.clone())]
+    for id in special_ids(t, parse_special) {
+        let next: Vec<Fragment> = []
+        for fragment in fragments {
+            match fragment {
+                .Token(token) => next.push(.Token(token)),
+                .Raw(raw) => partition_raw(raw, t.tokens[id], id, mut next),
+            }
+        }
+        fragments = next
+    }
+    fragments
+}
+
+pub fn Tokenizer.chat_template(t: Tokenizer) -> Option<str> {
+    t.chat_template.clone()
+}
+
+pub fn Tokenizer.render_chat(t: Tokenizer, messages: [Message], options: ChatOptions = ChatOptions {}) -> str fails { TemplateError } {
+    let .Some(template) = t.chat_template else { fail .Invalid("GGUF has no tokenizer.chat_template") }
+    render_chat(template, messages, options)?
+}
+
+pub fn Tokenizer.encode(t: Tokenizer, text: str, options: EncodeOptions = EncodeOptions {}) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if options.add_special && t.add_bos && t.bos is .Some(id) { out.push(id) }
+    match t.kind {
+        .Spm => encode_spm(t, text, options, mut out),
+        .Bpe => encode_bpe(t, text, options, mut out),
+    }
+    if options.add_special && t.add_eos && t.eos is .Some(id) { out.push(id) }
+    out
+}
+
+priv fn push_byte_token(t: Tokenizer, byte: u8, mut out: Vec<u32>) {
+    let hex = "0123456789ABCDEF"
+    let hi = (byte >> 4).to_u64()
+    let lo = (byte & 15).to_u64()
+    let text = "<0x"
+    text.push(hex[hi..hi + 1])
+    text.push(hex[lo..lo + 1])
+    text.push(">")
+    if t.token_to_id.lookup(text) is .Some(id) { out.push(id) }
+}
+
+pub fn Tokenizer.decode(t: Tokenizer, ids: [u32], options: DecodeOptions = DecodeOptions {}) -> str {
+    std.text.from_utf8_lossy(t.decode_bytes(ids, options).view_of())
+}
+
+pub fn Tokenizer.decode_bytes(t: Tokenizer, ids: [u32], options: DecodeOptions = DecodeOptions {}) -> Vec<u8> {
+    let bytes = Vec.new<u8>()
+    for id in ids {
+        if id.to_u64() >= t.tokens.len() { continue }
+        let ty = t.token_types[id]
+        if (ty == 2 || ty == 3) && !options.special { continue }
+        let token = t.tokens[id]
+        if ty == 6 {
+            if token.len() == 6 && token.starts_with("<0x") && token.ends_with(">") {
+                let hi = hex_value(token.byte(3))
+                let lo = hex_value(token.byte(4))
+                if hi is .Some(h) && lo is .Some(l) { bytes.push(h * 16 + l) }
+            }
+        } else if ty == 1 {
+            if t.kind == .Spm || t.escape_whitespaces {
+                bytes.push_bytes(token.replace("▁", " "))
+            } else {
+                push_decoded_gpt2(token, mut bytes)
+            }
+        } else {
+            bytes.push_bytes(token)
+        }
+    }
+    let start: u64 = 0
+    if t.add_space_prefix && bytes.len() > 0 && bytes[0] == ' ' { start = 1 }
+    let cleaned = if t.clean_spaces { clean_decoded_spaces(bytes.view_of()[start..bytes.len()]) } else { bytes.view_of()[start..bytes.len()].to_vec() }
+    cleaned
+}

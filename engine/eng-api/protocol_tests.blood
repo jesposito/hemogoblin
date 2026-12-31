@@ -1,0 +1,206 @@
+namespace eng_api
+
+priv fn fixture_text(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let local = "fixtures/$name"
+    std.sys.Fs.read_text(if std.sys.Fs.exists(local)? { local } else { "eng-api/$local" })?
+}
+
+priv fn fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let local = "fixtures/$name"
+    std.sys.Fs.read(if std.sys.Fs.exists(local)? { local } else { "eng-api/$local" })?
+}
+
+test "OpenAI chat request decodes messages tools sampling and JSON mode" {
+    provide { std.sys.Host } {
+        let request = chat_request(fixture("chat_request.json").view_of())?
+        assert request.model == "qwen"
+        assert request.messages.len() == 4
+        assert request.messages[0].role == "system"
+        assert request.messages[1].content == "Weather?"
+        assert request.messages[2].content == ""
+        assert request.messages[2].tool_calls is .Some(calls) && calls.len() == 1
+        assert request.messages[2].reasoning_content is .Some(value) && value.as_str() == .Some("Use weather.")
+        assert request.messages[3].role == "tool" && request.messages[3].tool_call_id == .Some("call1")
+        assert request.tools.len() == 1
+        assert request.stream
+        assert request.max_tokens == .Some(128)
+        assert request.temperature == .Some(0.25)
+        assert request.top_p == .Some(0.9)
+        assert request.min_p == .Some(0.05)
+        assert request.repeat_penalty == .Some(1.1)
+        assert request.top_k == .Some(40)
+        assert request.seed == .Some(7)
+        assert request.stop == ["<|im_end|>", "DONE"]
+        assert request.thinking_budget == .Some(64)
+        assert request.response_format == .Json
+    }
+}
+
+test "OpenAI completion request decodes prompt and scalar stop" {
+    provide { std.sys.Host } {
+        let request = completion_request(fixture("completion_request.json").view_of())?
+        assert request.model == "smollm"
+        assert request.prompt == "Once upon a time"
+        assert request.messages.is_empty()
+        assert request.stream
+        assert request.max_tokens == .Some(32)
+        assert request.temperature == .Some(0.7)
+        assert request.top_p == .Some(0.8)
+        assert request.min_p == .Some(0.1)
+        assert request.repeat_penalty == .Some(1.2)
+        assert request.top_k == .Some(20)
+        assert request.seed == .Some(42)
+        assert request.stop == ["\n"]
+        assert request.response_format == .Text
+    }
+}
+
+test "Anthropic request decodes system content parts tools and thinking budget" {
+    provide { std.sys.Host } {
+        let request = anthropic_request(fixture("anthropic_request.json").view_of())?
+        assert request.model == "claude-test"
+        assert request.messages.len() == 4
+        assert request.messages[0].role == "system" && request.messages[0].content == "You are concise."
+        assert request.messages[1].content == "Hello"
+        assert request.messages[2].content == "Hi."
+        assert request.tools.len() == 1
+        assert request.stream
+        assert request.max_tokens == .Some(256)
+        assert request.temperature == .Some(0.5)
+        assert request.top_p == .Some(0.85)
+        assert request.top_k == .Some(30)
+        assert request.stop == ["STOP"]
+        assert request.thinking_budget == .Some(96)
+    }
+}
+
+test "voice requests map extra body thinking budget and model effort" {
+    provide { std.sys.Host } {
+        let request = chat_request(fixture("voice_request.json").view_of())?
+        assert request.thinking_budget == .Some(200)
+        assert request.reasoning_effort == .Some("minimal")
+        assert request.max_tokens == .Some(512)
+    }
+}
+
+test "nonpositive reasoning budgets clear the explicit limit" {
+    let request = completion_request(b"{\"prompt\":\"x\",\"reasoning_budget_tokens\":0}")?
+    assert request.thinking_budget == .None
+    let positive = completion_request(b"{\"prompt\":\"x\",\"reasoning_budget_tokens\":200}")?
+    assert positive.thinking_budget == .Some(200)
+}
+
+test "request errors carry a client-facing message" {
+    let result = try chat_request(b"{")
+    assert result is .Err(error) && !error.message.is_empty()
+}
+
+
+priv fn sample_usage() -> Usage { Usage { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 } }
+
+priv fn sample_response() -> Response {
+    Response { id: "chatcmpl-1", model: "qwen", created: 1700000000, content: "Hello", finish_reason: .Stop, usage: sample_usage() }
+}
+
+priv fn weather_call() -> ToolCall fails { std.json.Bad } {
+    ToolCall { id: "call1", name: "weather", arguments: std.json.Value.parse("{\"city\":\"Paris\"}")? }
+}
+
+test "OpenAI chat response matches its golden JSON" {
+    provide { std.sys.Host } {
+        let request = chat_request(fixture("chat_request.json").view_of())?
+        assert chat_response(request, sample_response()) == fixture_text("chat_response.json")?.trim()
+    }
+}
+
+test "OpenAI completion response matches its golden JSON" {
+    provide { std.sys.Host } {
+        let request = completion_request(fixture("completion_request.json").view_of())?
+        let response = Response { id: "cmpl-1", model: "smollm", created: 1700000000, content: "Hello", finish_reason: .Length, usage: Usage { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 } }
+        assert completion_response(request, response) == fixture_text("completion_response.json")?.trim()
+    }
+}
+
+test "Anthropic response encodes thinking text tool use usage and finish reason" {
+    provide { std.sys.Host } {
+        let request = anthropic_request(fixture("anthropic_request.json").view_of())?
+        let response = Response { id: "msg_1", model: "claude-test", content: "I will check.", reasoning: "I should call weather", tool_calls: [weather_call()?], finish_reason: .ToolCalls, usage: Usage { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 } }
+        assert anthropic_response(request, response) == fixture_text("anthropic_response.json")?.trim()
+    }
+}
+
+test "OpenAI tool calls use function names and JSON string arguments" {
+    provide { std.sys.Host } {
+        let request = chat_request(fixture("chat_request.json").view_of())?
+        let response = Response { id: "chatcmpl-1", model: "qwen", tool_calls: [weather_call()?], finish_reason: .ToolCalls, usage: sample_usage() }
+        let got = chat_response(request, response)
+        assert got.contains("\"tool_calls\":[{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"}}]")
+        assert got.contains("\"finish_reason\":\"tool_calls\"")
+    }
+}
+
+test "OpenAI SSE chunks and terminator match golden text" {
+    provide { std.sys.Host } {
+    assert chat_sse("chatcmpl-1", "qwen", 5, "Hel", .None, .None, true) == fixture_text("chat_sse.txt")?
+    assert completion_sse("cmpl-1", "smollm", 5, "Hel", .None) == fixture_text("completion_sse.txt")?
+    assert sse_done() == "data: [DONE]\n\n"
+    assert chat_sse("chatcmpl-1", "qwen", 5, "", .Some(.Stop), .Some(sample_usage())).contains("\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":0}}")
+    assert completion_sse("cmpl-1", "smollm", 5, "", .Some(.Length), .Some(sample_usage())).contains("\"finish_reason\":\"length\"")
+    }
+}
+
+test "Anthropic SSE starts blocks and closes with usage" {
+    let stream = AnthropicStream.new(10)
+    let got = anthropic_sse("msg_1", "claude-test", .Content("Hel"), mut stream)
+    let want_start = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-test\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hel\"}}\n\n"
+    assert got == want_start
+    let finish = anthropic_sse("msg_1", "claude-test", .Done { finish_reason: .Stop, usage: sample_usage() }, mut stream)
+    assert finish == "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+}
+
+test "Anthropic tool-call SSE emits start JSON delta and stop" {
+    let stream = AnthropicStream.new(10)
+    let got = anthropic_sse("msg_1", "claude-test", .ToolCall(weather_call()?), mut stream)
+    assert got.contains("\"content_block\":{\"type\":\"tool_use\",\"id\":\"call1\",\"name\":\"weather\",\"input\":{}}")
+    assert got.contains("\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"city\\\":\\\"Paris\\\"}\"}")
+    assert got.contains("event: content_block_stop")
+}
+
+test "OpenAI event SSE encodes reasoning tool calls and terminal usage" {
+    let reasoning = chat_event_sse("chatcmpl-1", "qwen", 5, .Reasoning("think"))
+    assert reasoning.contains("\"reasoning_content\":\"think\"")
+    let tool = chat_event_sse("chatcmpl-1", "qwen", 5, .ToolCall(weather_call()?))
+    assert tool.contains("\"tool_calls\":[{\"index\":0,\"id\":\"call1\"")
+    assert tool.contains("\"arguments\":\"{\\\"city\\\":\\\"Paris\\\"}\"")
+    let done = chat_event_sse("chatcmpl-1", "qwen", 5, .Done { finish_reason: .ToolCalls, usage: sample_usage() })
+    assert done.contains("\"finish_reason\":\"tool_calls\"")
+    assert done.contains("\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":0}}")
+}
+
+test "usage cached tokens and SSE created and role semantics match the server" {
+    let usage = Usage { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12, prompt_tokens_details: Cached { cached_tokens: 7 } }
+    assert std.json.encode(usage) == "{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12,\"prompt_tokens_details\":{\"cached_tokens\":7}}"
+    let next = chat_sse("chatcmpl-1", "qwen", 5, "x", .None)
+    assert next.contains("\"created\":5") && next.contains("\"delta\":{\"content\":\"x\"}")
+    assert !next.contains("\"role\"")
+    let final = chat_sse("chatcmpl-1", "qwen", 5, "", .Some(.Stop), .Some(usage))
+    assert final.contains("\"delta\":{}")
+    assert final.contains("\"prompt_tokens_details\":{\"cached_tokens\":7}")
+}
+
+test "error bodies use the OpenAI error envelope" {
+    assert error_body("bad input", "invalid_request_error") == "{\"error\":{\"message\":\"bad input\",\"type\":\"invalid_request_error\"}}"
+}
+
+test "timings are opt-in for whole replies and final OpenAI stream events" {
+    let u = sample_usage()
+    assert !std.json.encode(u).contains("timings")
+    u.timings = .Some(Timings { device: .Gpu, resident_hit: true, load_us: 12, prompt_us: 300, first_sample_us: 15, first_decode_us: 20, prompt_tokens_per_second: 40.5, decode_tokens_per_second: 12.5 })
+    let encoded = std.json.encode(u)
+    assert encoded.contains("\"timings\":{\"device\":\"gpu\",\"resident_hit\":true,\"load_us\":12")
+    assert encoded.contains("\"prompt_tokens_per_second\":40.5") && encoded.contains("\"decode_tokens_per_second\":12.5")
+    assert chat_sse("a", "b", 0, "", .Some(.Stop), .Some(u)).contains(encoded)
+    assert completion_sse("a", "b", 0, "", .Some(.Stop), .Some(u)).contains(encoded)
+    assert std.json.decode<Usage>(encoded)? == u
+    assert (try std.json.decode<Device>("\"disk\"")).is_err()
+}

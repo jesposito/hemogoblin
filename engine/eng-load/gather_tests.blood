@@ -1,0 +1,32 @@
+namespace load
+
+test "gather copies every move to its place, up then down per expert, with one worker and with several" {
+    provide { std.sys.Host, std.Unsafe, Mem, Memory, std.tasks.PoolTasks } {
+        let up_stride: u64 = 4099
+        let down_stride: u64 = 3001
+        let up: Vec<u8> = Vec.filled(up_stride * 64, 0u8)
+        let down: Vec<u8> = Vec.filled(down_stride * 64, 0u8)
+        for i in 0..up.len() { up[i] = ((i * 31 + i / up_stride) % 251).to_u8() }
+        for i in 0..down.len() { down[i] = ((i * 17 + i / down_stride) % 241).to_u8() }
+        let picked: [u64] = [9, 2, 40, 17, 5, 33, 63]
+        let pair = up_stride + down_stride
+        let staged = Mem.alloc(BLOCK, (picked.len() * pair / BLOCK + 1) * BLOCK)
+        defer { Mem.free(staged) }
+        let moves: Vec<Move> = []
+        let want: Vec<u8> = []
+        for k in 0..picked.len() {
+            let e = picked[k]
+            moves.push(Move { bank: 0, from: e * up_stride, to: staged + k * pair, len: up_stride })
+            moves.push(Move { bank: 1, from: e * down_stride, to: staged + k * pair + up_stride, len: down_stride })
+            for i in e * up_stride..(e + 1) * up_stride { want.push(up[i]) }
+            for i in e * down_stride..(e + 1) * down_stride { want.push(down[i]) }
+        }
+        for workers in [1u64, 2, 3, 64] {
+            let _ = Memory.copy(staged, Vec.filled(want.len(), 0u8), want.len())
+            assert Mem.differs(want, staged, want.len()) != 0
+            gather([up, down], moves, workers)
+            assert Mem.differs(want, staged, want.len()) == 0
+        }
+        gather([up, down], [], 4)
+    }
+}

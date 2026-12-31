@@ -1,0 +1,110 @@
+namespace eng_tokens
+
+priv fn conversation() -> Vec<Message> {
+    [
+        Message { role: "system", content: "You are helpful." },
+        Message { role: "user", content: "  Hello  " },
+    ]
+}
+
+test "ChatML renders messages and a generation prompt" {
+    let template = "{% for message in messages %}<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    let got = render_chat(template, conversation().view_of(), ChatOptions { add_generation_prompt: true })?
+    assert got == "<|im_start|>system\nYou are helpful.<|im_end|>\n<|im_start|>user\n  Hello  <|im_end|>\n<|im_start|>assistant\n"
+}
+
+test "Llama style renders BOS and trims message content" {
+    let template = "{{ bos_token }}{% for message in messages %}<|start_header_id|>{{ message.role }}<|end_header_id|>\n\n{{ message.content | trim }}<|eot_id|>{% endfor %}{% if add_generation_prompt %}<|start_header_id|>assistant<|end_header_id|>\n\n{% endif %}"
+    let got = render_chat(template, conversation().view_of(), ChatOptions { bos_token: "<|begin_of_text|>", add_generation_prompt: true })?
+    assert got == "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are helpful.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+}
+
+test "Qwen style uses set indexing branches and whitespace control" {
+    let template = "{%- if messages[0]['role'] == 'system' -%}\n  {%- set system = messages[0]['content'] | trim -%}\n  {{ system }}\n{%- else -%}\n  You are Qwen.\n{%- endif -%}\n{%- for message in messages -%}\n  {%- if message.role != 'system' -%}\n    <|user|>{{ message.content | trim }}\n  {%- endif -%}\n{%- endfor -%}"
+    let got = render_chat(template, conversation().view_of())?
+    assert got == "You are helpful.<|user|>Hello"
+}
+
+test "expressions support loop fields filters concatenation and boolean operators" {
+    let template = "{% for message in messages %}{{ loop.index0 }}:{{ message.role | upper }}:{{ loop.first }}:{{ loop.last }};{% endfor %}{{ ['a', 'b'] | join('-') }} {{ 'x' ~ 'y' }} {% if not false and messages | length == 2 %}ok{% endif %}"
+    let got = render_chat(template, conversation().view_of())?
+    assert got == "0:SYSTEM:true:false;1:USER:false:true;a-b xy ok"
+}
+
+test "elif else and inline if choose the expected text" {
+    let template = "{% for message in messages %}{% if message.role == 'assistant' %}a{% elif message.role == 'user' %}{{ 'user' if loop.last else 'not-last' }}{% else %}other{% endif %}{% endfor %}"
+    assert render_chat(template, conversation().view_of())? == "otheruser"
+}
+
+test "comments disappear and malformed templates report an error" {
+    assert render_chat("a{# ignored #}b", conversation().view_of())? == "ab"
+    assert (try render_chat("{% for message in messages %}missing end", conversation().view_of())) is .Err(_)
+}
+
+
+test "additional filters indexing arithmetic and membership render literally" {
+    let template = "{{ 'ABC' | lower }} {{ ['a', 'b'] | join }} {{ ['a', 'b'] | first }}{{ ['a', 'b'] | last }} {{ 'abc'[1] }} {{ 'xy' | first }}{{ 'xy' | last }} {{ 'a\"b' | tojson }} {{ 'x' | safe }} {{ 1 + 2 }} {{ 5 - 3 }} {{ 2 >= 2 }} {{ 1 < 2 }} {{ 'ell' in 'Hello' }} {{ 'b' in ['a', 'b'] }} {{ none }}!"
+    let got = render_chat(template, conversation().view_of())?
+    assert got == "abc ab ab b xy \"a\\\"b\" x 3 2 true true true true !"
+}
+
+test "loop index and length and EOS values are available" {
+    let template = "{% for message in messages %}{{ loop.index }}/{{ loop.length }}:{{ message.role }};{% endfor %}{{ eos_token }}"
+    let got = render_chat(template, conversation().view_of(), ChatOptions { eos_token: "<eos>" })?
+    assert got == "1/2:system;2/2:user;<eos>"
+}
+
+test "raise_exception and unsupported constructs return errors" {
+    assert (try render_chat("{{ raise_exception('bad input') }}", conversation().view_of())) is .Err(_)
+    assert (try render_chat("{{ 'x' | unknown_filter }}", conversation().view_of())) is .Err(_)
+    assert (try render_chat("{{ unknown_function() }}", conversation().view_of())) is .Err(_)
+}
+
+test "Unicode string literals render without splitting UTF-8" {
+    assert render_chat("{{ '你好' }}", conversation().view_of())? == "你好"
+}
+
+test "GGUF chat templates render through the tokenizer" {
+    let tokenizer = Tokenizer.from_gguf(special_fixture().view_of())?
+    assert tokenizer.chat_template() == .Some("{% for message in messages %}{{ message.role }}:{{ message.content }};{% endfor %}")
+    let messages = [Message { role: "user", content: "Hello" }]
+    assert tokenizer.render_chat(messages, ChatOptions {})? == "user:Hello;"
+}
+
+
+test "tool calls tools and optional message fields use nested JSON values" {
+    let call = std.json.Value.parse("{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\"}}}")?
+    let tool = std.json.Value.parse("{\"type\":\"function\",\"function\":{\"name\":\"weather\",\"parameters\":{\"type\":\"object\"}}}")?
+    let tool_result = std.json.Value.parse("{\"temperature\":20}")?
+    let messages = [
+        Message { role: "assistant", content: "", tool_calls: .Some([call]) },
+        Message { role: "tool", content: "", content_value: .Some(tool_result) },
+        Message { role: "user", content: "plain" },
+    ]
+    let template = "{{ tools[0].function.name }}|{{ messages[0].tool_calls[0].function.arguments.city }}|{{ 'tool_calls' in messages[0] }}|{{ 'tool_calls' in messages[2] }}|{{ messages[2].missing is defined }}|{{ messages[1].content is mapping }}|{{ messages[1].content is iterable }}"
+    let got = render_chat(template, messages, ChatOptions { tools: [tool] })?
+    assert got == "weather|Paris|true|false|false|true|true"
+}
+
+test "namespace mutation dict items and tuple unpacking render in insertion order" {
+    let template = "{% set ns = namespace(found=false) %}{% set ns.found = true %}{% for key, value in dict(b=2, a=1).items() %}{{ key }}={{ value }};{% endfor %}{{ ns.found }}"
+    assert render_chat(template, conversation().view_of())? == "b=2;a=1;true"
+}
+
+test "string methods message slicing and indented tojson match JSON formatting" {
+    let tool = std.json.Value.parse("{\"name\":\"weather\",\"arguments\":{\"days\":[1,2]}}")?
+    let template = "{{ '  a,b  '.strip().split(',') | join('-') }} {{ 'abc'.startswith('a') }} {{ messages[1:] | length }} {{ tools[0] | tojson(indent=2) }}"
+    let got = render_chat(template, conversation().view_of(), ChatOptions { tools: [tool] })?
+    assert got == "a-b true 1 {\n  \"name\": \"weather\",\n  \"arguments\": {\n    \"days\": [\n      1,\n      2\n    ]\n  }\n}"
+}
+
+test "none mapping and iterable tests distinguish JSON values" {
+    let template = "{{ none is none }} {{ none is not none }} {{ tools is mapping }} {{ tools is iterable }} {{ messages[0].content is iterable }}"
+    assert render_chat(template, conversation().view_of(), ChatOptions { tools: [std.json.Value.parse("null")?] })? == "true false false true true"
+}
+
+test "modulo and multiply, as the Gemma template's role alternation check uses them" {
+    let template = "{{ 7 % 2 }} {{ 3 * 4 + 1 }} {{ 1 + 2 * 3 }}{% for m in messages %} {{ (m['role'] == 'user') != (loop.index0 % 2 == 0) }}{% endfor %}"
+    assert render_chat(template, conversation().view_of())?.starts_with("1 13 7 ")
+    assert (try render_chat("{{ 1 % 0 }}", conversation().view_of())).ok().is_none()
+}

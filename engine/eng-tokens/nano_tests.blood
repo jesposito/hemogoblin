@@ -1,0 +1,169 @@
+namespace eng_tokens
+
+/// The Nano reference directory and its tokenizer, or a skip when `models/` is absent.
+priv fn nano_reference() -> Option<(str, Tokenizer)> needs { std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let .Some(dir) = model_file("ref-build-eng-tokens-nano") else { return .None }
+    let bytes = std.sys.Fs.read("$dir/vocab.gguf")?
+    .Some((dir, Tokenizer.from_gguf(bytes.view_of())?))
+}
+
+priv fn nano_field(value: std.json.Value, name: str) -> std.json.Value fails { NotFound } { value.get(name)? }
+
+priv fn nano_list(value: std.json.Value) -> Vec<std.json.Value> {
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn nano_text(value: std.json.Value) -> str { value.as_str() ?? "" }
+
+priv fn nano_messages(value: std.json.Value) -> Vec<Message> {
+    let out: Vec<Message> = []
+    for message in nano_list(value) {
+        let content_value = message.get_view("content")
+        let (content, structured) = match content_value {
+            .Some(content_part) if content_part.is_str() => (content_part.as_str().unwrap_or(""), Option<std.json.Value>.None),
+            .Some(content_part) => ("", Option<std.json.Value>.Some(content_part.to_owned())),
+            .None => ("", Option<std.json.Value>.None),
+        }
+        let tool_calls: Option<Vec<std.json.Value>> = match message.get_view("tool_calls") {
+            .Some(calls_value) => .Some(nano_list(calls_value.to_owned())),
+            .None => .None,
+        }
+        out.push(Message {
+            role: message.get_view("role").map { move value => value.as_str() ?? "" } ?? "",
+            content,
+            content_value: structured,
+            reasoning_content: match message.get_view("reasoning_content") {
+                .Some(reasoning) => .Some(reasoning.to_owned()),
+                .None => .None,
+            },
+            tool_calls,
+            tool_call_id: match message.get_view("tool_call_id") {
+                .Some(id_value) => id_value.as_str(),
+                .None => .None,
+            },
+        })
+    }
+    out
+}
+
+priv fn nano_options(case: std.json.Value) -> ChatOptions {
+    let effort = case.get_view("effort")
+    let variables: Vec<TemplateVariable> = []
+    if effort is .Some(value) && !value.is_null() {
+        variables.push(TemplateVariable { name: "reasoning_effort", value: value.to_owned() })
+    }
+    ChatOptions {
+        bos_token: "<s>",
+        eos_token: "</s>",
+        tools: match case.get_view("tools") {
+            .Some(value) if !value.is_null() => nano_list(value.to_owned()),
+            _ => [],
+        },
+        variables,
+    }
+}
+
+test "Nano token ids and decode bytes match all Strata oracle cases" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = nano_reference()? else { return }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("$ref_dir/nano_tokens.json")?)?
+        for case in nano_list(cases) {
+            let text = nano_text(nano_field(case, "text")?)
+            let special = nano_field(case, "special")?.as_bool() ?? false
+            let want: Vec<u32> = []
+            for id in nano_list(nano_field(case, "ids")?) { want.push(id.as_u64().unwrap_or(0).to_u32()) }
+            let got = tokenizer.encode(text, EncodeOptions { parse_special: special })
+            assert got == want
+            assert tokenizer.decode(got) == text
+            assert std.enc.hex_str(tokenizer.decode_bytes(got)) == nano_text(nano_field(case, "decoded_hex")?)
+        }
+    }
+}
+
+test "Nano chat text and token ids match all mistral_common cases" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = nano_reference()? else { return }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("$ref_dir/nano_prompts.json")?)?
+        for case in nano_list(cases) {
+            let rendered = try tokenizer.render_chat(nano_messages(nano_field(case, "messages")?), nano_options(case))
+            if rendered is .Err(error) {
+                match error { .Invalid(message) | .Unsupported(message) | .Exception(message) => std.sys.Stdio.eprintln(message) }
+            }
+            let got = rendered?
+            let want = nano_text(nano_field(case, "expected")?)
+            if got != want {
+                std.sys.Stdio.eprintln("got: $got")
+                std.sys.Stdio.eprintln("want: $want")
+            }
+            assert got == want
+            let want_ids: Vec<u32> = []
+            for id in nano_list(nano_field(case, "ids")?) { want_ids.push(id.as_u64().unwrap_or(0).to_u32()) }
+            assert tokenizer.encode(got, EncodeOptions { parse_special: true }) == want_ids
+        }
+    }
+}
+
+priv fn nano_extra_options(case: std.json.Value) -> ChatOptions {
+    let variables: Vec<TemplateVariable> = []
+    if case.get_view("variables") is .Some(given) {
+        // The only two variables the template reads besides messages, tools and the two tokens.
+        for name in ["json_schema", "reasoning_effort"] {
+            if given.get_view(name) is .Some(value) { variables.push(TemplateVariable { name: name.clone(), value: value.to_owned() }) }
+        }
+    }
+    ChatOptions {
+        bos_token: "<s>",
+        eos_token: "</s>",
+        tools: match case.get_view("tools") {
+            .Some(value) if !value.is_null() => nano_list(value.to_owned()),
+            _ => [],
+        },
+        variables,
+    }
+}
+
+test "Nano content parts, schema, merged turns and template errors match the Strata codec" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = nano_reference()? else { return }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("$ref_dir/nano_extra.json")?)?
+        let errors: u64 = 0
+        for case in nano_list(cases) {
+            let name = nano_text(nano_field(case, "name")?)
+            let rendered = try tokenizer.render_chat(nano_messages(nano_field(case, "messages")?), nano_extra_options(case))
+            if case.get_view("error") is .Some(wanted) {
+                let message = match rendered {
+                    .Err(.Exception(text)) => text,
+                    .Err(.Invalid(text)) => "invalid: $text",
+                    .Err(.Unsupported(text)) => "unsupported: $text",
+                    .Ok(text) => "rendered: $text",
+                }
+                if message != (wanted.as_str() ?? "") { std.sys.Stdio.eprintln("$name: $message") }
+                assert message == (wanted.as_str() ?? "")
+                errors += 1
+                continue
+            }
+            if rendered is .Err(error) {
+                match error { .Invalid(message) | .Unsupported(message) | .Exception(message) => std.sys.Stdio.eprintln("$name: $message") }
+            }
+            let got = rendered?
+            let want = nano_text(nano_field(case, "expected")?)
+            if got != want {
+                std.sys.Stdio.eprintln("$name got:  $got")
+                std.sys.Stdio.eprintln("$name want: $want")
+            }
+            assert got == want
+            let want_ids: Vec<u32> = []
+            for id in nano_list(nano_field(case, "ids")?) { want_ids.push(id.as_u64().unwrap_or(0).to_u32()) }
+            assert tokenizer.encode(got, EncodeOptions { parse_special: true }) == want_ids
+        }
+        // Negative control: the error cases are really in the file.
+        assert errors == 4
+    }
+}

@@ -1,0 +1,54 @@
+namespace eng_gpu
+
+/// A visible CUDA ordinal or the full GPU UUID reported by nvidia-smi.
+pub enum Adapter { Index { index: u32 }, Uuid { uuid: str } }
+
+priv fn uuid_bytes(uuid: str) -> Vec<u8> fails { Error } {
+    let text = std.text.strip_prefix(uuid, "GPU-") ?? uuid.clone()
+    let raw = text.replace("-", "")
+    let bytes = std.text.from_hex(raw) ?? fail Error { message: "invalid device UUID" }
+    if bytes.len() != 16 { fail Error { message: "expected full GPU UUID" } }
+    bytes
+}
+
+priv fn select_device(api: Api, adapter: Adapter) -> i32 needs { Driver, std.Unsafe } fails { Error } {
+    let count = enumerate(api.init, api.count)?
+    let device: i32 = 0
+    match adapter {
+        .Index { index } => {
+            if index >= count.to_u32() { fail Error { message: "device index $index is not visible" } }
+            check_status("cuDeviceGet", Driver.device(api.device, mut device, index.to_i32()))?
+            device
+        },
+        .Uuid { uuid } => {
+            let wanted = uuid_bytes(uuid)?
+            let actual: Vec<u8> = Vec.filled(16, 0)
+            for i in 0..count.to_u64() {
+                check_status("cuDeviceGet", Driver.device(api.device, mut device, i.to_i32()))?
+                check_status("cuDeviceGetUuid", Driver.uuid(api.uuid, mut actual, device))?
+                if actual == wanted { return device }
+            }
+            fail Error { message: "device UUID is not visible" }
+        },
+    }
+}
+
+/// Room for code loaded later and for other users of the adapter.
+pub const DEFAULT_HEADROOM: u64 = 512 * 1024 * 1024
+
+/// With fit enabled, shrink the requested arena to available space. Otherwise
+/// require the exact size. Leave headroom for runtime and other users.
+priv fn arena_bytes(requested: u64, free: u64, fit: bool, headroom: u64 = DEFAULT_HEADROOM) -> u64 fails { Error } {
+    let budget = (free - std.num.min(headroom, free)) / 4 * 4
+    if requested == 0 || budget == 0 || (!fit && requested > budget) {
+        fail Error { message: "arena request $requested bytes exceeds usable memory ($budget bytes)" }
+    }
+    if requested < budget { requested } else { budget }
+}
+
+priv fn size_arena(api: Api, requested: u64, fit: bool, headroom: u64 = DEFAULT_HEADROOM) -> u64 needs { Driver, std.Unsafe } fails { Error } {
+    let free: u64 = 0
+    let total: u64 = 0
+    check_status("cuMemGetInfo", Driver.memory(api.memory, mut free, mut total))?
+    arena_bytes(requested, free, fit, headroom)?
+}

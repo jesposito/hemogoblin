@@ -1,0 +1,47 @@
+namespace quant
+
+/// Borrow contiguous expert planes of a GGML [inputs, outputs, experts] tensor.
+/// Copying the bank or selecting a matrix copies only the view.
+@derive(Copy)
+pub struct Experts {
+    priv flat: Matrix,
+    priv count: u64,
+}
+
+pub fn experts(model: weights.Model, name: str) -> Experts from { model } fails { weights.Error, Error } {
+    let t = model.tensor(name)?
+    if t.n_dims != 3 { fail .Shape }
+    Experts.from_bytes(model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, t.dims[0], t.dims[1], t.dims[2])?
+}
+
+pub fn expert(model: weights.Model, name: str, id: u64) -> Matrix from { model } fails { weights.Error, Error } {
+    let t = model.tensor(name)?
+    if t.n_dims != 3 || t.dims[2] == 0 { fail .Shape }
+    if id >= t.dims[2] { fail Error.RowRange }
+    let size = t.byte_len / t.dims[2]
+    let at = t.offset + id * size
+    Matrix.from_bytes(model.bytes()[at..at + size], t.elem_type, t.dims[0], t.dims[1])?
+}
+
+pub fn Experts.from_bytes(data: [u8], kind: u32, inputs: u64, outputs: u64, count: u64)
+    -> Experts from { data } fails { Error } {
+    let rows = outputs.checked_mul(count) catch { _ => fail .Shape }
+    Experts { flat: Matrix.from_bytes(data, kind, inputs, rows)?, count }
+}
+
+pub fn Experts.count(bank: Experts) -> u64 { bank.count }
+
+/// The constructor validated every row, including the full byte length.
+@budget(max_heap_allocs: 0)
+pub fn Experts.expert(bank: Experts, id: u64) -> Matrix from { bank } fails { Error } {
+    if id >= bank.count { fail Error.RowRange }
+    let w = bank.flat
+    let size = w.data.len() / bank.count
+    Matrix {
+        data: w.data[id * size..(id + 1) * size], kind: w.kind, stride: w.stride,
+        inputs: w.inputs, outputs: w.outputs / bank.count,
+    }
+}
+
+/// Borrow [inputs, outputs * count] with expert e starting at row e * outputs.
+pub fn Experts.folded(bank: Experts) -> Matrix from { bank } { bank.flat }

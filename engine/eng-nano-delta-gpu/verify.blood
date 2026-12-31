@@ -1,0 +1,24 @@
+namespace nano_delta_gpu
+
+pub fn Cache.reset(mut cache: Cache, slot: u64, sequence: u64) fails { eng_gpu.Error } {
+    cache.history.reset(slot, sequence)?
+}
+
+pub fn Cache.reset_sequence(mut cache: Cache, sequence: u64) fails { eng_gpu.Error } {
+    cache.history.reset_sequence(sequence)?
+}
+
+pub fn Cache.reserve_verify(mut cache: Cache, mut s: eng_gpu.Session, max_rows: u64) fails { eng_gpu.Error } {
+    cache.history.reserve_verify(mut s, max_rows)?
+}
+
+pub fn Cache.begin_verify(mut cache: Cache, sequence: u64, n: u64) fails { eng_gpu.Error } {
+    cache.history.begin_verify(sequence, n)?
+}
+
+pub fn Cache.finish_verify(mut cache: Cache, mut s: eng_gpu.Session, kept: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    cache.history.finish_verify(mut s, kept)?
+}
+
+pub fn Cache.verify_bytes(cache: Cache) -> u64 { cache.history.verify_bytes() }

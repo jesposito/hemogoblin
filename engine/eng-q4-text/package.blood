@@ -1,0 +1,7 @@
+Package {
+    name: "q4_text"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio]
+    test_deps: [Dep { name: "eng_tokens", source: .Path { path: "../eng-tokens" }, caps: [] }]
+}

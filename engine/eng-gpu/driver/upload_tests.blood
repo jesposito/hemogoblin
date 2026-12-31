@@ -1,0 +1,198 @@
+namespace eng_gpu
+
+priv fn transfer_rate(label: str, n: u64, start: u64) needs { std.sys.Stdio } {
+    let dt = std.perf.now_ns() - start
+    let gb = n.to_f64() / dt.to_f64()
+    std.sys.Stdio.eprintln("$label $n bytes ${dt / 1000} us $gb GB/s")
+}
+
+priv fn upload_round(s: Session, r: Ring, data: [u8], label: str)
+    needs { Driver, std.Unsafe, std.sys.Stdio } fails { Error } {
+    let n = data.len()
+    let start = std.perf.now_ns()
+    check_status("pageable", Driver.upload_bytes(s.api.upload, s.base, data, n))?
+    transfer_rate("$label pageable", n, start)
+    let count = (n + r.slot - 1) / r.slot
+    start = std.perf.now_ns()
+    for i in 0..count {
+        let offset = i * r.slot
+        let bytes = std.num.min(r.slot, n - offset)
+        check_status("pinned", Driver.transfer(s.api.upload, s.base + offset, r.pin, bytes))?
+    }
+    transfer_rate("$label pinned-only", n, start)
+    start = std.perf.now_ns()
+    for i in 0..count {
+        let offset = i * r.slot
+        let bytes = std.num.min(r.slot, n - offset)
+        check_status("pinned read", Driver.transfer(s.api.download, r.pin, s.base + offset, bytes))?
+    }
+    transfer_rate("$label pinned-D2H", n, start)
+    start = std.perf.now_ns()
+    for i in 0..count {
+        let offset = i * r.slot
+        let bytes = std.num.min(r.slot, n - offset)
+        let _ = Driver.stage(r.pin, data[offset..offset + bytes], bytes)
+    }
+    transfer_rate("$label host-copy-only", n, start)
+    start = std.perf.now_ns()
+    for i in 0..count {
+        let offset = i * r.slot
+        let bytes = std.num.min(r.slot, n - offset)
+        let _ = Driver.stage(r.pin, data[offset..offset + bytes], bytes)
+        check_status("staged", Driver.transfer(s.api.upload, s.base + offset, r.pin, bytes))?
+    }
+    transfer_rate("$label staged-sync", n, start)
+    for chunk in [1048576u64, 4194304u64, 16777216u64] {
+        start = std.perf.now_ns()
+        stream_copy(r, s.base, data, chunk)?
+        transfer_rate("$label async-$chunk", n, start)
+    }
+    for chunk in [65536u64, 1048576u64] {
+        start = std.perf.now_ns()
+        for i in 0..((n + chunk - 1) / chunk) {
+            let a = chunk * i
+            let b = std.num.min(a + chunk, n)
+            check_status("pageable range", Driver.upload_bytes(s.api.upload, s.base + a, data[a..b], b - a))?
+        }
+        transfer_rate("$label pageable-$chunk", n, start)
+    }
+}
+
+priv fn measure_transfers(mut s: Session, data: [u8], label: str, trials: u64)
+    needs { Driver, std.Unsafe, std.sys.Stdio, std.r#test.Asserts } fails { Error } {
+    assert data.len() <= s.capacity()
+    enter(s)?
+    let result = try {
+        let r = new_ring(s.lib, s.api, 16777216)?
+        defer { assert free_ring(r) == "" }
+        for i in 0..trials { upload_round(s, r, data, "$label $i")? }
+        stream_copy(r, s.base, data, 4194304)?
+    }
+    leave(s, move result)?
+    for at in [0u64, 4194300u64, data.len() - 64] {
+        assert s.download_bytes(at, 64)? == data[at..at + 64].to_vec()
+    }
+}
+
+priv fn faults() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text("/proc/self/stat")?
+    let fields = text.split_whitespace()
+    if fields.len() > 12 {
+        std.sys.Stdio.eprintln("process faults minor ${fields[9]} major ${fields[11]}")
+    }
+}
+
+test "gpu transfer study" {
+    assert (try check_range(1024, 0, 1025, 1)) is .Err(_)
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.Unsafe, Driver } {
+        if enabled() {
+            let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+            let probe = new_session(4)?
+            let free: u64 = 0
+            let total: u64 = 0
+            let result = try {
+                enter(probe)?
+                leave(probe, try check_status("memory", Driver.memory(probe.api.memory, mut free, mut total)))?
+            }
+            probe.close()?
+            assert result is .Ok(_)
+            std.sys.Stdio.eprintln("cuMemGetInfo after context + core + 4-byte arena free $free total $total bytes")
+            let s = new_session(1100 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let buffer: Vec<u8> = Vec.filled(128 * 1024 * 1024 + 13, 117)
+            measure_transfers(mut s, buffer, "synthetic", 2)?
+            for size in ["135M", "1.7B"] {
+                let file = weights.open("$root/models/SmolLM2-$size-Instruct-Q4_K_M.gguf")?
+                defer { file.close() ?? () }
+                faults()?
+                measure_transfers(mut s, file.bytes(), size, 3)?
+                faults()?
+                let data = file.bytes()
+                let start = std.perf.now_ns()
+                let n: u64 = 0
+                for t in file.tensors() {
+                    s.upload_bytes(t.offset, data[t.offset..t.offset + t.byte_len])?
+                    n += t.byte_len
+                }
+                transfer_rate("$size per tensor ${file.tensors().len()}", n, start)
+            }
+            if memory_sample() is .Some(mib) { std.sys.Stdio.eprintln("GPU process $mib MiB") }
+        }
+    }
+}
+
+test "upload plan orders file ranges and joins only contiguous destinations" {
+    let pieces: Vec<Part> = [Part { src: 4, dst: 24, len: 8 }, Part { src: 0, dst: 20, len: 4 }, Part { src: 12, dst: 0, len: 4 }]
+    let joined = coalesce(mut pieces)
+    assert joined.len() == 2
+    assert joined[0].src == 0 && joined[0].dst == 20 && joined[0].len == 12
+    assert joined[1].src == 12 && joined[1].dst == 0 && joined[1].len == 4
+    let t = Transfers { parts: joined }
+    assert (try check_destination(t, 16, 5)) is .Err(_)
+    check_destination(t, 4, 16)?
+}
+
+test "gpu ring staging and file upload round trip" {
+    assert SLOT_BYTES % 4096 == 0
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if enabled() {
+            let s = new_session(2 * SLOT_BYTES + 4096)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let _ = s.reserve(7, s.capacity())?
+            let bytes: Vec<u8> = Vec.filled(2 * SLOT_BYTES + 24, 51)
+            bytes[0] = 1
+            bytes[SLOT_BYTES] = 2
+            bytes[2 * SLOT_BYTES] = 3
+            s.begin_upload(bytes)?
+            s.upload_bytes(32, bytes.view_of()[16..])?
+            s.upload_bytes(16, bytes.view_of()[0..16])?
+            assert (try s.upload(16, [0.0])) is .Err(_)
+            assert (try s.sync()) is .Err(_)
+            assert (try s.finish_upload(bytes.view_of()[1..])) is .Err(_)
+            s.finish_upload(bytes)?
+            assert s.download_bytes(16, bytes.len())? == bytes
+            s.begin_upload(bytes)?
+            s.upload_bytes(16, bytes.view_of()[3..4099])?
+            let plan = s.upload_plan(bytes)?
+            assert plan.len() == 1 && plan[0].file_offset == 3 && plan[0].dst_offset == 16 && plan[0].len == 4096
+            assert (try s.prepare_staging(1, 4095)) is .Err(_)
+            s.prepare_staging(2, 4096)?
+            assert (try s.prepare_staging(3, 4096)) is .Err(_)
+            assert (try s.staging_address(2)) is .Err(_)
+            for j in 0..8 {
+                let i = j % 2
+                let ptr = s.staging_address(i)?
+                assert ptr % 4096 == 0 && s.staging_idle(i)?
+                let part: Vec<u8> = Vec.filled(4096, j.to_u8())
+                let _ = Driver.stage(ptr, part, 4096)
+                s.upload_staged(i, 100, j * 128, 64)?
+                s.upload_staged(i, 128, j * 128 + 64, 64)?
+            }
+            assert (try s.upload_staged(1, 4095, 0, 2)) is .Err(_)
+            s.sync()?
+            for j in 0..8 { assert s.download_bytes(j * 128, 128)? == Vec.filled(128, j.to_u8()) }
+            let q = s.alloc_bytes(272)?
+            let x = s.alloc_f32(256)?
+            let y = s.alloc_f32(1)?
+            let packed: Vec<u8> = Vec.filled(272, 1)
+            for b in 0..8 {
+                packed[b * 34] = 0
+                packed[b * 34 + 1] = 60
+                packed[b * 34 + 2] = b.to_u8()
+            }
+            s.upload_bytes(q.offset(), packed)?
+            s.upload(x.offset(), Vec.filled(256, 1.0f32))?
+            s.project_into(8, q, x, y, 1, 256, 1)?
+            assert s.download(y.offset(), 1)? == [276.0]
+        }
+    }
+}
+
+test "mapping identity follows byte slices without inspecting the payload" {
+    provide { std.Unsafe, Driver } {
+        let data: Vec<u8> = [4, 3, 2, 1, 0, 4]
+        let base = identity(data)
+        assert base != 0 && identity([]) == 0
+        for i in 0..data.len() { assert identity(data.view_of()[i..i+1]) == base + i }
+    }
+}

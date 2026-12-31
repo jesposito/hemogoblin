@@ -1,0 +1,23 @@
+namespace arch
+
+test "Nano CPU oracle exercises each mixer and FFN branch" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCH_NANO_TINY").is_none() { std.test.skip("ARCH_NANO_TINY is not set"); return }
+        let model = weights.open(path("ARCH_NANO_TINY")?)?
+        defer { model.close() ?? () }
+        let a = describe(model.metadata()?, model.tensors())?
+        let .NemoChonk { config, draft_only } = a.family else { fail Error.Unsupported }
+        assert !draft_only && a.vocab == 256 && !a.tied_head
+        assert a.layers.len() == 4 && a.main_layers == 4 && a.names.len() == 100
+        assert config.heads == 2 && config.key_dim == 32 && config.value_dim == 16
+        assert config.experts == 8 && config.top_k == 2 && config.latent == 32
+        assert config.index_top_k == 4 && config.index_dim == 16
+        assert a.layers[0].ffn is .Dense { width: 128 }
+        assert a.layers[1].ffn == .None
+        for i in 0..4 {
+            assert a.layers[i].present && !a.layers[i].nextn
+            assert (a.layers[i].attention == .Sparse) == (i == 2)
+            if i >= 2 { assert a.layers[i].ffn is .Experts { width: 64 } }
+        }
+    }
+}

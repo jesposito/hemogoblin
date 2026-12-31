@@ -1,0 +1,7 @@
+{
+  "model": "nano",
+  "messages": [{"role":"user","content":"Hello"}],
+  "extra_body": {"thinking_budget_tokens":200},
+  "model_options": {"reasoning_effort":"minimal"},
+  "max_tokens": 512
+}

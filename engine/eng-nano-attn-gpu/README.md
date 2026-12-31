@@ -1,0 +1,114 @@
+# eng-nano-attn-gpu
+
+Package `nanoattn_gpu`: Nano's sparse multi-query attention on an `eng_gpu.Session`. The CPU
+reference, with the maths written out, is `eng-nano-attn` (`nanoattn`).
+
+One key head and one value head are shared by all query heads. Each cached cell holds a key and
+a value as BF16 and a small indexer key as FP8 E4M3. A token that sees at most `top_k` cells
+attends all of them; past that an indexer scores every cell and the token attends the `top_k`
+best, equal scores going to the lower cell. The newest cell competes like any other.
+
+## API
+
+```blood
+pub struct Shape { embed, heads, head_size, index_heads, index_size, top_k: u64, ln_eps: f32,
+                   tokens: u64,   // most tokens in one call
+                   cells: u64 }   // most cells a cache used with this work area may hold
+pub struct Weights { q, k, v, output, index_q, index_k, index_proj: eng_gpu.Matrix,
+                     index_q_norm, index_q_bias, index_k_norm, index_k_bias: eng_gpu.DevicePtr<f32> }
+pub fn Work.new(mut s, shape) -> Work              // kernels and scratch, once per session and shape
+pub fn Cache.new(mut s, shape, cells) -> Cache     // one sequence of one block
+pub fn Cache.len(c) -> u64
+pub fn Cache.reset(mut c)                          // new prompt
+pub fn Cache.truncate(mut c, len)                  // forget cells from len on
+pub fn Cache.snapshot(c, mut s) -> Snapshot        // host copy of the filled cells
+pub fn Cache.restore(mut c, mut s, snapshot)
+pub fn eval(mut s, w, m, mut cache, x, out, tokens)
+pub fn selected(mut s, w, t) -> Vec<u32>           // cells token t of the last eval attended
+pub fn Cache.codes(c, mut s) -> Codes              // stored BF16 keys/values and FP8 indexer codes
+pub fn Cache.flips(c, mut s, keys, values, index) -> Flips   // codes that differ from encoding these f32 rows
+pub fn work_bytes(shape) -> u64                    // arena bytes of Work.new, no session needed
+pub fn cache_bytes(shape, cells) -> u64            // arena bytes of Cache.new
+```
+
+Every failure is an `eng_gpu.Error`. One call takes 1 to `Shape.tokens` tokens, in order, and
+the cache must have room for them (`cache.len() + tokens <= cells`); more is refused, not split.
+
+`eval` is `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` join the cache and `out` gets
+one `attn_output` row a token. A cell costs `4 * head_size + index_size` bytes (1,152 at the
+real shape). One call is six launches and one matrix product:
+
+1. `nattn_xnorm`: LayerNorm of `x` for the indexer's query.
+2. `nattn_project`: all six projections, one block a row. Keys and values go straight into the
+   cache as BF16.
+3. `nattn_key`: LayerNorm of the indexer key, stored as FP8.
+4. `nattn_score`: for tokens that see more than `top_k` cells, a score for each cell. Skipped
+   when no token of the call does.
+5. `nattn_select`: finds the `top_k`-th best score a bit at a time (32 counting passes), then
+   lists the chosen cells lowest first.
+6. `nattn_attend`: per token and query head, softmax over the chosen cells and the weighted sum
+   of values.
+7. `attn_output` through the session's matrix product.
+
+Scratch per token of a call: `4 * cells` bytes of scores and `4 * heads * top_k` of
+probabilities dominate, about 0.4 MB a token at 16 heads, `top_k` 2,048 and 65,536 cells. Keep
+`Shape.tokens` small for long caches, or lower `Shape.cells` to the context actually served.
+
+## Where it can differ from the CPU
+
+The key and value rows are rounded to BF16 for the cache, so a projection that lands a hair on
+the other side of a rounding boundary stores the neighbouring code, and one such code moves
+`u_mix` by about 5e-5 at the real widths. The oracle adds a row's products left to right; the
+kernels therefore do the same for the K and V rows (products in parallel, one thread adding),
+and keep the faster regrouped sum for the query and the indexer. `quant.Matrix` on the CPU
+needs `.with_kernel(.Ordered)` to agree to the same level. `Shape.ordered: true` asks for
+this; the default is the faster regrouped sum, under which a stored code can land one step
+away. Measured on an RTX 3090 (31 December 2026, one block at the real widths, one token a
+call, two runs each): 341 and 382 microseconds a token ordered, 324 and 336 regrouped.
+
+The indexer key is not covered by that: its LayerNorm sums in parallel, so a key that lands
+exactly on an FP8 rounding boundary can round the other way, and two cells whose indexer scores
+are equal to the last bit can swap places at the `top_k` cut. That changes which cells are
+chosen, never a stored value. The fixtures do not show it (selected cells are identical on all
+four); real weights over a long context may, rarely.
+
+## Tests
+
+`nanoattn_gpu_tests.blood`, both gated on `HEMO_GPU_TEST=1`:
+
+- Block 2 of `models/ref-nano` (F32) and `models/ref-nano-quant` (Q4_K, Q8_0, IQ4_XS, IQ3_S and
+  BF16 matrices, varying LayerNorm weights and biases): prefill against the CPU package on the
+  same mapped weights and the oracle's `u_mix`, tolerance 1e-4; selected cells equal to the
+  oracle's for every token; one token at a time equals prefill bit for bit; a snapshot after 7
+  tokens restored into another cache, a truncate to 7 and a reset all replay bit for bit; a
+  full cache refuses another token; `top_k` one smaller misses the oracle (negative control).
+- The selector at the real width: 2,060 tokens at `top_k` 2,048 on the boundary fixture
+  (`models/ref-build-eng-nano-sparse/boundary`), 64 tokens a call, the last 24 tokens' `u_mix`
+  and selected cells against the oracle.
+
+Every scratch, output and cache buffer sits between guards (NaN floats, 0xa5 bytes) that are
+checked afterwards.
+
+- With `HEMO_GPU_GEOM=1` as well, block 1 of `models/ref-nano/geom`: Nano's real widths on
+  synthetic weights (16 heads of 256, a 4 x 128 indexer, `top_k` 2,048) over 12 tokens. Observed,
+  one run: 1.8e-6 from the oracle, selected cells identical; 354 MiB peak for the process. The
+  CPU package under its default fused row sum is 5.4e-5 from both: see below.
+
+Observed on an RTX 3090, one run, 31 December 2026: all pass; largest difference 2.3e-9 from the
+CPU package and 9.3e-9 from the oracle on the two fixtures, 1.6e-9 on the boundary fixture;
+selected cells identical everywhere; guards intact; 266 MiB peak for the process.
+
+Regenerate the embedded PTX with `make ptx` (needs `nvcc`; compile only).
+
+## Not tested
+
+- Real Nano weights, more than 2,060 cells, and speed of any kind.
+- `nattn_select` lists the chosen cells on one thread and `nattn_attend` walks the cells once
+  per value channel; both are plain on purpose and are the first places to look in a profile.
+- Several sequences or blocks sharing one work area (it should work: the cache is a parameter).
+
+## Int8 mode
+
+`Shape.fast` (default false) sends the query and output projections through `eng_gpu`'s int8
+rows where they take the matrix's kind. Keys, values and the indexer stay exact, because their
+results are stored as rounded codes. Not yet run on a card.

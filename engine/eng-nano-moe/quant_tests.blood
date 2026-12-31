@@ -1,0 +1,89 @@
+/// The same oracle on `models/ref-nano-quant`: 256 wide with a 256-wide latent, expert banks
+/// stored as IQ2_XXS and IQ2_XS (block 2) and IQ3_XXS and IQ2_S (block 3), the other matrices
+/// as BF16, Q4_K, Q8_0, IQ3_S and IQ4_XS, and `ffn_routed_norm` alternating 0.5 and 2.
+/// Weights are read as mapped `quant.Matrix` views. Set `NANO_QUANT_REF` to the fixture
+/// folder to require the test.
+namespace nanomoe
+
+priv fn quant_block(model: weights.Model, root: str, b: u64) -> f32 needs { std.tasks.Tasks, std.sys.Fs }
+    fails { weights.Error, quant.Error, std.sys.IoError } {
+    let d: u64 = 256
+    let bias = model.values("blk.$b.exp_probs_b.bias")?
+    let norm = model.values("blk.$b.ffn_routed_norm.weight")?
+    let m = Moe {
+        router: quant.matrix(model, "blk.$b.ffn_gate_inp.weight")?, bias,
+        latent_down: quant.matrix(model, "blk.$b.ffn_latent_down.weight")?, latent_up: quant.matrix(model, "blk.$b.ffn_latent_up.weight")?,
+        routed_norm: norm,
+        up: quant.experts(model, "blk.$b.ffn_up_exps.weight")?.folded(), down: quant.experts(model, "blk.$b.ffn_down_exps.weight")?.folded(),
+        shared_up: quant.matrix(model, "blk.$b.ffn_up_shexp.weight")?, shared_down: quant.matrix(model, "blk.$b.ffn_down_shexp.weight")?,
+    }
+    let c = tiny()
+    let dir = "$root/taps/blk.$b"
+    let x_sc = floats("$dir.x_sc.f32")?
+    let x_sh = floats("$dir.x_sh.f32")?
+    let ids = floats("$dir.expert_ids.f32")?
+    let gains = floats("$dir.expert_weights.f32")?
+    let z_in = floats("$dir.z_in.f32")?
+    let z_routed = floats("$dir.z_routed.f32")?
+    let z_norm = floats("$dir.z_norm.f32")?
+    let u_routed = floats("$dir.u_routed.f32")?
+    let u_shared = floats("$dir.u_shared.f32")?
+    assert x_sc.len() == TOKENS * d
+    let want: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    for i in 0..want.len() { want[i] = u_routed[i] + u_shared[i] }
+
+    let s = Scratch.new()
+    let steps: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    let most: f32 = 0.0
+    for i in 0..TOKENS {
+        moe(m, c, x_sc[i * d..(i + 1) * d], x_sh[i * d..(i + 1) * d], mut s, mut steps[i * d..(i + 1) * d], 1)
+        for r in 0..2 { assert s.order[r] == ids[i * 2 + r].to_u32() }
+        most = std.f32.max(most, worst(s.weights, gains[i * 2..(i + 1) * 2]))
+        most = std.f32.max(most, worst(s.z, z_in[i * d..(i + 1) * d]))
+        most = std.f32.max(most, worst(s.sum, z_routed[i * d..(i + 1) * d]))
+        // After the routed branch `s.o` holds the normed latent, norm weights included.
+        most = std.f32.max(most, worst(s.o, z_norm[i * d..(i + 1) * d]))
+        most = std.f32.max(most, worst(s.y, u_shared[i * d..(i + 1) * d]))
+    }
+    most = std.f32.max(most, worst(steps, want))
+    assert most <= TOL
+    let whole: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    moe_all(m, c, x_sc, x_sh, mut s, mut whole, 4)
+    assert whole == steps
+
+    // Negative control: unit routed-norm weights miss the oracle.
+    let ones: Vec<f32> = Vec.filled(d, 1.0f32)
+    let flat = Moe {
+        router: m.router, bias, latent_down: m.latent_down, latent_up: m.latent_up, routed_norm: ones,
+        up: m.up, down: m.down, shared_up: m.shared_up, shared_down: m.shared_down,
+    }
+    moe_all(flat, c, x_sc, x_sh, mut s, mut whole, 1)
+    assert worst(whole, want) > TOL
+    // Negative control: the banks swapped for each other's kind and role miss it too.
+    let crossed = Moe {
+        router: m.router, bias, latent_down: m.latent_down, latent_up: m.latent_up, routed_norm: norm,
+        up: m.down, down: m.up, shared_up: m.shared_up, shared_down: m.shared_down,
+    }
+    moe_all(crossed, c, x_sc, x_sh, mut s, mut whole, 1)
+    assert worst(whole, want) > TOL
+    most
+}
+
+priv fn quantised() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { weights.Error, quant.Error, std.sys.IoError } {
+    let given = std.sys.Env.var("NANO_QUANT_REF")
+    let root: str = if given is .Some(dir) { dir.clone() } else if std.sys.Fs.exists("models")? { "models/ref-nano-quant" } else { "../models/ref-nano-quant" }
+    if given.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+        std.test.skip("Skipping quantised Strata oracle parity, set NANO_QUANT_REF to the fixture directory")
+        return
+    }
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let two = quant_block(model, root, 2)?
+    let three = quant_block(model, root, 3)?
+    std.sys.Stdio.eprintln("nanomoe quantised banks max abs over taps: blk.2 (IQ2_XXS, IQ2_XS) $two, blk.3 (IQ3_XXS, IQ2_S) $three; expert ids identical")
+}
+
+test "quantised expert banks and a non-unit routed norm match the Strata oracle" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { quantised()? }
+}

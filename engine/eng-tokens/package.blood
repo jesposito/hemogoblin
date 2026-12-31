@@ -1,0 +1,11 @@
+Package {
+    name: "eng_tokens"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_caps: [.Fs, .Stdio, .Env]
+    deps: [
+        Dep { name: "gguf", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+    ]
+}

@@ -1,0 +1,245 @@
+namespace eng_api
+
+@derive(Copy, Eq)
+priv enum ParseMode {
+    Content,
+    Reasoning,
+    BracketReasoning,
+    Hermes,
+    JsonCall,
+    NanoName,
+    NanoArgs,
+}
+
+pub struct StreamParser {
+    priv buffer: str,
+    priv mode: ParseMode,
+    priv name: str,
+}
+
+pub fn StreamParser.new() -> StreamParser {
+    StreamParser { buffer: "", mode: .Content, name: "" }
+}
+
+priv fn push_text(mut out: Vec<StreamEvent>, text: str, reasoning: bool) {
+    if text.is_empty() { return }
+    if !out.is_empty() {
+        let last = out.len() - 1
+        match out[last] {
+            .Reasoning(previous) if reasoning => {
+                let updated = previous.clone()
+                updated.push(text)
+                out[last] = .Reasoning(updated)
+                return
+            },
+            .Content(previous) if !reasoning => {
+                let updated = previous.clone()
+                updated.push(text)
+                out[last] = .Content(updated)
+                return
+            },
+            _ => {},
+        }
+    }
+    if reasoning { out.push(.Reasoning(text.clone())) } else { out.push(.Content(text.clone())) }
+}
+
+priv fn take_prefix(mut parser: StreamParser, len: u64) -> str {
+    let out = parser.buffer[0..len].clone()
+    parser.buffer = parser.buffer[len..parser.buffer.len()].clone()
+    out
+}
+
+priv fn partial_suffix(text: str, tags: [str]) -> u64 {
+    let longest: u64 = 0
+    for tag in tags {
+        let limit = std.num.min<u64>(text.len(), tag.len())
+        for len in 1..=limit {
+            if text.ends_with(tag[0..len]) { longest = std.num.max(longest, len) }
+        }
+    }
+    longest
+}
+
+priv fn next_tag(text: str, tags: [str]) -> Option<(u64, str)> {
+    let best: Option<(u64, str)> = .None
+    for tag in tags {
+        let found: Option<u64> = try text.find(tag)
+        if found is .Some(at) {
+            let replace = match best {
+                .None => true,
+                .Some((current, _)) => at < current,
+            }
+            if replace { best = .Some((at, tag.clone())) }
+        }
+    }
+    best
+}
+
+priv fn complete_json(text: str) -> Option<u64> {
+    for end in 1..=text.len() {
+        if !text.is_char_boundary(end) || (text.byte(end - 1) != '}' && text.byte(end - 1) != ']') { continue }
+        let parsed = try std.json.Value.parse(text[0..end])
+        if parsed.is_ok() { return .Some(end) }
+    }
+    .None
+}
+
+priv fn call_from_json(json: std.json.Value, fallback_name: str) -> ToolCall {
+    let name = json.get_view("name")
+    let id = json.get_view("id")
+    let raw_arguments: std.json.Value = match json.get_view("arguments") {
+        .Some(argument) => argument.to_owned(),
+        .None => match json.get_view("parameters") {
+            .Some(argument) => argument.to_owned(),
+            .None => .Null,
+        },
+    }
+    let arguments = match raw_arguments {
+        .Str { value: text } => std.json.Value.parse(text) ?? .Str { value: text.clone() },
+        _ => raw_arguments.clone(),
+    }
+    let id_text = match id { .Some(id_value) => id_value.as_str() ?? "", .None => "" }
+    let name_text = match name { .Some(name_value) => name_value.as_str() ?? "", .None => fallback_name.clone() }
+    ToolCall { id: id_text, name: name_text, arguments }
+}
+
+priv fn tool_call(text: str) -> ToolCall fails { Error } {
+    let parsed = std.json.Value.parse(text) catch {
+        _ => fail Error { message: "tool_call content is not valid JSON" },
+    }
+    call_from_json(parsed, "")
+}
+
+priv fn append_json_calls(mut out: Vec<StreamEvent>, value: std.json.Value) {
+    match value {
+        .List { items } => {
+            for i in 0..items.len() { out.push(.ToolCall(call_from_json(items[i], ""))) }
+        },
+        _ => out.push(.ToolCall(call_from_json(value, ""))),
+    }
+}
+
+priv fn drain(mut parser: StreamParser, eof: bool) -> Vec<StreamEvent> fails { Error } {
+    let out: Vec<StreamEvent> = []
+    loop {
+        let before = parser.buffer.len()
+        match parser.mode {
+            .Content => {
+                let tags = ["<think>", "<tool_call>", "<|python_tag|>", "[TOOL_CALLS]", "[THINK]", "[/THINK]", "</s>", "<|eot_id|>"]
+                match next_tag(parser.buffer, tags) {
+                    .Some((at, tag)) => {
+                        let text = take_prefix(mut parser, at)
+                        push_text(mut out, text, false)
+                        let _ = take_prefix(mut parser, tag.len())
+                        match tag {
+                            "<think>" => parser.mode = .Reasoning,
+                            "[THINK]" => parser.mode = .BracketReasoning,
+                            "<tool_call>" => parser.mode = .Hermes,
+                            "<|python_tag|>" => parser.mode = .JsonCall,
+                            "[TOOL_CALLS]" => parser.mode = .NanoName,
+                            _ => {},
+                        }
+                    },
+                    .None => {
+                        let hold = if eof { 0 } else { partial_suffix(parser.buffer, tags) }
+                        let len = parser.buffer.len() - hold
+                        let text = take_prefix(mut parser, len)
+                        push_text(mut out, text, false)
+                    },
+                }
+            },
+            .Reasoning | .BracketReasoning => {
+                let close_tag = if parser.mode == .Reasoning { "</think>" } else { "[/THINK]" }
+                let close: Option<u64> = try parser.buffer.find(close_tag)
+                if close is .Some(at) {
+                    let text = take_prefix(mut parser, at)
+                    push_text(mut out, text, true)
+                    let _ = take_prefix(mut parser, close_tag.len())
+                    parser.mode = .Content
+                } else {
+                    let hold = if eof { 0 } else { partial_suffix(parser.buffer, [close_tag]) }
+                    let len = parser.buffer.len() - hold
+                    let text = take_prefix(mut parser, len)
+                    push_text(mut out, text, true)
+                }
+            },
+            .Hermes => {
+                let .Some(end) = complete_json(parser.buffer) else {
+                    if eof { fail Error { message: "unclosed tool_call" } }
+                    return out
+                }
+                let rest = end
+                while rest < parser.buffer.len() && (parser.buffer.byte(rest) == ' ' || parser.buffer.byte(rest) == '\t' || parser.buffer.byte(rest) == '\r' || parser.buffer.byte(rest) == '\n') { rest += 1 }
+                let remaining = parser.buffer.len() - rest
+                if remaining < 12 {
+                    if "</tool_call>".starts_with(parser.buffer[rest..parser.buffer.len()]) && !eof { return out }
+                    if eof { fail Error { message: "unclosed tool_call" } }
+                }
+                if parser.buffer[rest..rest + 12] != "</tool_call>" { fail Error { message: "tool_call needs a closing tag" } }
+                let call = tool_call(take_prefix(mut parser, end))?
+                let _ = take_prefix(mut parser, rest - end + 12)
+                out.push(.ToolCall(call))
+                parser.mode = .Content
+            },
+            .JsonCall => {
+                let .Some(end) = complete_json(parser.buffer) else {
+                    if eof { fail Error { message: "unclosed JSON tool call" } }
+                    return out
+                }
+                let value = std.json.Value.parse(take_prefix(mut parser, end)) catch {
+                    _ => fail Error { message: "invalid JSON tool call" },
+                }
+                append_json_calls(mut out, value)
+                parser.mode = .Content
+            },
+            .NanoName => {
+                let trimmed = parser.buffer.trim()
+                if trimmed.starts_with("[") || trimmed.starts_with("{") {
+                    parser.mode = .JsonCall
+                    continue
+                }
+                let separator: Option<u64> = try parser.buffer.find("[ARGS]")
+                let .Some(at) = separator else {
+                    if eof { fail Error { message: "Nano tool call has no [ARGS]" } }
+                    return out
+                }
+                parser.name = take_prefix(mut parser, at).trim().clone()
+                let _ = take_prefix(mut parser, 6)
+                parser.mode = .NanoArgs
+                // Go on even with nothing buffered: at the end, empty arguments are still a call.
+                continue
+            },
+            .NanoArgs => {
+                // Empty arguments: the next thing is another call, the end token, or nothing.
+                let next = parser.buffer.trim()
+                if next.starts_with("[TOOL_CALLS]") || next.starts_with("</s>") || (eof && next.is_empty()) {
+                    out.push(.ToolCall(ToolCall { id: "", name: parser.name.clone(), arguments: std.json.Value.parse("{}") ?? .Null }))
+                    parser.mode = .Content
+                    if parser.buffer.is_empty() { return out }
+                    continue
+                }
+                let .Some(end) = complete_json(parser.buffer) else {
+                    if eof { fail Error { message: "unclosed Nano tool arguments" } }
+                    return out
+                }
+                let value = std.json.Value.parse(take_prefix(mut parser, end)) catch {
+                    _ => fail Error { message: "invalid Nano tool arguments" },
+                }
+                out.push(.ToolCall(ToolCall { id: "", name: parser.name.clone(), arguments: value }))
+                parser.mode = .Content
+            },
+        }
+        if parser.buffer.is_empty() || parser.buffer.len() == before { return out }
+        if out.is_empty() && !eof { return out }
+    }
+}
+
+pub fn StreamParser.push(mut parser: StreamParser, delta: str) -> Vec<StreamEvent> fails { Error } {
+    parser.buffer.push(delta)
+    drain(mut parser, false)?
+}
+
+pub fn StreamParser.finish(mut parser: StreamParser) -> Vec<StreamEvent> fails { Error } {
+    drain(mut parser, true)?
+}

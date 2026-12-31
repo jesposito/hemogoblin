@@ -1,0 +1,121 @@
+namespace safetensors
+
+@derive(Copy, Eq, Show)
+pub enum DType { F32, F16, BF16, I8, U8, I32, I64 }
+
+/// dims is the file shape reversed into GGML order and padded to at least
+/// four axes with ones. n_dims is the original rank, including zero for scalars.
+/// offset is the absolute file position.
+pub struct Tensor {
+    pub name: str,
+    pub dtype: DType,
+    pub n_dims: u32,
+    pub dims: Vec<u64>,
+    pub offset: u64,
+    pub byte_len: u64,
+    priv row_count: u64,
+}
+
+priv fn dtype(move label: str) -> DType fails { Error } {
+    match label {
+        "F32" => .F32,
+        "F16" => .F16,
+        "BF16" => .BF16,
+        "I8" => .I8,
+        "U8" => .U8,
+        "I32" => .I32,
+        "I64" => .I64,
+        _ => fail .UnsupportedType { label: move label },
+    }
+}
+
+priv fn width(kind: DType) -> u64 {
+    match kind {
+        .I8 | .U8 => 1,
+        .F16 | .BF16 => 2,
+        .F32 | .I32 => 4,
+        .I64 => 8,
+    }
+}
+
+priv fn next_key(mut p: std.json.Pull) -> Option<str> fails { std.json.Bad, Error } {
+    let scratch = std.bytes.Bytes.new()
+    let .Some(raw) = p.next_field_key_bytes(mut scratch)? else { return .None }
+    .Some(std.text.from_utf8_slice(raw) catch { _ => fail .InvalidHeader })
+}
+
+priv fn metadata_map(mut p: std.json.Pull) fails { std.json.Bad, Error } {
+    p.enter_object()?
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    while next_key(mut p)? is .Some(key) {
+        if !keys.insert(move key) { fail .InvalidHeader }
+        if p.peek_kind()? != .Str { fail .InvalidHeader }
+        p.skip_value()?
+    }
+}
+
+priv fn descriptor(mut p: std.json.Pull, move name: str, base: u64, size: u64)
+    -> Tensor fails { std.json.Bad, Error } {
+    p.enter_object()?
+    let kind: Option<DType> = .None
+    let shape: Option<Vec<u64>> = .None
+    let offsets: Option<Vec<u64>> = .None
+    while next_key(mut p)? is .Some(key) {
+        match key {
+            "dtype" if kind.is_none() => { kind = .Some(dtype(p.read_str()?)?) },
+            "shape" if shape.is_none() => { shape = .Some(p.decode<Vec<u64>>()?) },
+            "data_offsets" if offsets.is_none() => { offsets = .Some(p.decode<Vec<u64>>()?) },
+            _ => fail .InvalidHeader,
+        }
+    }
+    let .Some(tag) = kind else { fail .InvalidHeader }
+    let .Some(dims) = move shape else { fail .InvalidHeader }
+    let .Some(span) = move offsets else { fail .InvalidHeader }
+    if span.len() != 2 || span[1] < span[0] || span[1] > size { fail .InvalidLayout }
+    let rank = dims.len().to_u32()
+    dims.reverse()
+    for _ in dims.len()..4 { dims.push(1) }
+    let rows: u64 = 1
+    for i in 1..dims.len() {
+        rows = rows.checked_mul(dims[i]) catch { _ => fail .InvalidLayout }
+    }
+    let elements = rows.checked_mul(dims[0]) catch { _ => fail .InvalidLayout }
+    let length = elements.checked_mul(width(tag)) catch { _ => fail .InvalidLayout }
+    if length != span[1] - span[0] { fail .InvalidLayout }
+    Tensor {
+        name: move name, dtype: tag, n_dims: rank, dims: move dims,
+        offset: base + span[0], byte_len: length, row_count: rows,
+    }
+}
+
+priv fn read_table(bytes: [u8]) -> Vec<Tensor> fails { Error, std.json.Bad } {
+    if bytes.len() < 9 { fail .InvalidHeader }
+    let n = std.bytes.load_u64_le(bytes, 0)
+    if n == 0 || n > 100_000_000 || n > bytes.len() - 8 || bytes[8] != 123 {
+        fail .InvalidHeader
+    }
+    let base = 8 + n
+    let p = std.json.Pull.with_surrogates(bytes[8..base], .Reject)
+    p.enter_object()?
+    let names: std.BTreeSet<str> = std.BTreeSet.new()
+    let table: Vec<Tensor> = []
+    while next_key(mut p)? is .Some(name) {
+        if !names.insert(name.clone()) { fail .InvalidHeader }
+        if name == "__metadata__" {
+            metadata_map(mut p)?
+        } else {
+            table.push(descriptor(mut p, move name, base, bytes.len() - base)?)
+        }
+    }
+    if !p.at_end() { fail .InvalidHeader }
+    // The object can list tensors in any order. Empty tensors at a boundary
+    // must sort before the nonempty tensor starting at the same position.
+    table.sort_by { a, b => a.offset.cmp(b.offset).then(a.byte_len.cmp(b.byte_len)) }
+    let expected = base
+    for t in table {
+        if t.offset != expected { fail .InvalidLayout }
+        expected += t.byte_len
+    }
+    if expected != bytes.len() { fail .InvalidLayout }
+    table
+}

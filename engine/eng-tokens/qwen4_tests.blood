@@ -1,0 +1,127 @@
+namespace eng_tokens
+
+/// The Qwen4 reference directory and its tokenizer, or a skip when `models/` is absent.
+priv fn qwen4_reference() -> Option<(str, Tokenizer)> needs { std.sys.Fs, std.test.Asserts } fails { Error, std.sys.IoError } {
+    let .Some(dir) = model_file("ref-build-eng-q4-ple") else { return .None }
+    let bytes = std.sys.Fs.read("$dir/vocab.gguf")?
+    .Some((dir, Tokenizer.from_gguf(bytes.view_of())?))
+}
+
+priv fn field(value: std.json.Value, name: str) -> std.json.Value fails { NotFound } {
+    value.get(name)?
+}
+
+priv fn string_field(value: std.json.Value, name: str) -> str fails { NotFound } {
+    field(value, name)?.as_str().unwrap_or("")
+}
+
+priv fn bool_field(value: std.json.Value, name: str) -> bool fails { NotFound } {
+    field(value, name)?.as_bool() ?? false
+}
+
+priv fn list_value(value: std.json.Value) -> Vec<std.json.Value> {
+    match value {
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for i in 0..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        _ => [],
+    }
+}
+
+priv fn qwen4_messages(value: std.json.Value) -> Vec<Message> fails { NotFound } {
+    let out: Vec<Message> = []
+    for message in list_value(value.get("messages")?) {
+        out.push(Message { role: string_field(message, "role")?, content: string_field(message, "content")? })
+    }
+    out
+}
+
+priv fn qwen4_tools(value: std.json.Value) -> Vec<std.json.Value> fails { NotFound } {
+    let out: Vec<std.json.Value> = []
+    for tool in list_value(value.get("tools")?) { out.push(tool.clone()) }
+    out
+}
+
+test "Qwen4 token ids match every supplied llama.cpp case" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = qwen4_reference()? else { return }
+        let input = std.sys.Fs.read_text("$ref_dir/tokens.json")?
+        let cases = std.json.Value.parse(input)?
+        for case in list_value(cases) {
+            let text = string_field(case, "text")?
+            let special = bool_field(case, "special")?
+            let want: Vec<u32> = []
+            for id in list_value(field(case, "ids")?) { want.push(id.as_u64().unwrap_or(0).to_u32()) }
+            let got = tokenizer.encode(text, EncodeOptions { parse_special: special })
+            assert got == want
+        }
+    }
+}
+
+test "Qwen4 general variables set reasoning effort" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = qwen4_reference()? else { return }
+        let messages = [Message { role: "user", content: "Hi" }]
+        let result = try tokenizer.render_chat(messages, ChatOptions {
+            variables: [TemplateVariable { name: "reasoning_effort", value: .Str { value: "low" } }],
+        })
+        if result is .Err(error) {
+            match error { .Invalid(message) | .Unsupported(message) | .Exception(message) => std.sys.Stdio.eprintln(message) }
+        }
+        let got = result?
+        assert got.starts_with("<|im_start|>system\nReasoning effort is set to low.<|im_end|>\n")
+    }
+}
+
+test "Qwen4 real template matches all supplied prompts" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = qwen4_reference()? else { return }
+        let cases = std.json.Value.parse(std.sys.Fs.read_text("$ref_dir/cases.json")?)?
+        let messages = qwen4_messages(cases)?
+        let tools = qwen4_tools(cases)?
+        let prompts = std.json.Value.parse(std.sys.Fs.read_text("$ref_dir/prompts.json")?)?
+        for prompt in list_value(prompts) {
+            let thinking = bool_field(prompt, "thinking")?
+            let with_tools = bool_field(prompt, "tools")?
+            let got = tokenizer.render_chat(messages, ChatOptions {
+                add_generation_prompt: bool_field(prompt, "generate")?,
+                enable_thinking: .Some(thinking),
+                tools: if with_tools { tools.clone() } else { [] },
+            })?
+            let want = string_field(prompt, "expected")?
+            if got != want {
+                std.sys.Stdio.eprintln("got: $got")
+                std.sys.Stdio.eprintln("want: $want")
+            }
+            assert got == want
+        }
+    }
+}
+
+
+test "Qwen4 reasoning tool calls and ordered tool results match llama.cpp" {
+    provide { std.sys.Host } {
+        let .Some((ref_dir, tokenizer)) = qwen4_reference()? else { return }
+        let call1 = std.json.Value.parse("{\"id\":\"call1\",\"type\":\"function\",\"function\":{\"name\":\"weather\",\"arguments\":{\"city\":\"Paris\",\"units\":\"c\"}}}")?
+        let call2 = std.json.Value.parse("{\"id\":\"call2\",\"type\":\"function\",\"function\":{\"name\":\"local_time\",\"arguments\":{}}}")?
+        let reasoning = std.json.Value.Str { value: "Use both tools." }
+        let messages = [
+            Message { role: "system", content: "Answer briefly." },
+            Message { role: "user", content: "Weather in Paris and local time?" },
+            Message { role: "assistant", content: "I will check.", reasoning_content: .Some(reasoning), tool_calls: .Some([call1, call2]) },
+            Message { role: "tool", content: "{\"temperature\":20}", tool_call_id: .Some("call1") },
+            Message { role: "tool", content: "{\"time\":\"noon\"}", tool_call_id: .Some("call2") },
+            Message { role: "user", content: "Summarize." },
+        ]
+        let input = std.json.Value.parse(std.sys.Fs.read_text("$ref_dir/real_cases/qwen4_tool_history.json")?)?
+        let got = tokenizer.render_chat(messages, ChatOptions { add_generation_prompt: true, enable_thinking: .Some(true), tools: qwen4_tools(input)? })?
+        let want = std.sys.Fs.read_text("$ref_dir/real_cases/qwen4_tool_history.txt")?
+        if got != want {
+            std.sys.Stdio.eprintln("got: $got")
+            std.sys.Stdio.eprintln("want: $want")
+        }
+        assert got == want
+    }
+}

@@ -1,0 +1,56 @@
+namespace eng_gpu
+
+/// A packed resident matrix. Fold expert banks into rows, in expert order.
+@derive(Copy)
+pub struct Matrix {
+    pub data: DevicePtr<u8>,
+    pub kind: u64,
+    pub rows: u64,
+    pub k: u64,
+}
+
+pub fn matrix(mut s: Session, bytes: [u8], kind: u64, rows: u64, k: u64) -> Matrix
+    needs { Driver, std.Unsafe } fails { Error } {
+    let stride = row_bytes(kind, k)?
+    if rows == 0 || bytes.len() % stride != 0 || bytes.len() / stride != rows {
+        fail Error { message: "matrix payload does not match shape" }
+    }
+    let data = s.alloc_bytes(bytes.len())?
+    s.upload_bytes(data.offset(), bytes)?
+    Matrix { data, kind, rows, k }
+}
+
+pub fn Session.project_matrix(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, batch: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    s.project_into(m.kind, m.data, x, y, m.rows, m.k, batch)?
+}
+
+pub fn Session.gather_matrix(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>,
+    ids: DevicePtr<u32>, banks: u64, per_group: bool) needs { Driver, std.Unsafe } fails { Error } {
+    if banks == 0 || m.rows % banks != 0 { fail Error { message: "invalid folded expert rows" } }
+    s.gather(m.kind, m.data, x, y, ids, banks, m.rows / banks, m.k, per_group)?
+}
+
+/// Decode one row per device-side ID. Rows with invalid IDs become zero.
+pub fn Session.lookup_rows<T>(mut s: Session, kind: u64, w: DevicePtr<T>, ids: DevicePtr<u32>,
+    y: DevicePtr<f32>, rows: u64, k: u64) needs { Driver, std.Unsafe } fails { Error } {
+    let n = ids.len()
+    let limit = std.u32.MAX.to_u64()
+    if k == 0 || rows == 0 || rows > limit || n > limit / k {
+        fail Error { message: "invalid lookup dimensions" }
+    }
+    let stride = row_bytes(kind, k)?
+    if rows > w.len() * w.stride / stride { fail Error { message: "lookup table outside buffer" } }
+    let weights = rows * stride
+    let output = n * k * 4
+    if !s.owns(ids) || !fits(s, w, weights) || !fits(s, y, output) ||
+        overlaps(y.offset(), output, w.offset(), weights) || overlaps(y.offset(), output, ids.offset(), n * 4) {
+        fail Error { message: "invalid lookup buffers" }
+    }
+    check_range(s.bytes, w.offset(), weights, if kind == 0 { 4 } else { 2 })?
+    let b = s.base
+    let args: Vec<u64> = [b + w.offset(), b + ids.offset(), b + y.offset(), rows, k, n, kind, stride]
+    enter(s)?
+    leave(s, try enqueue(s.api, s.projections.lookup, args, n * k))?
+    s.counts.launches += 1
+}

@@ -1,0 +1,462 @@
+/// GBNF grammars as llama.cpp reads them: the parser, ported from `src/llama-grammar.cpp`
+/// (MIT, see NOTICE). Rules come out as the same element lists with the same rule ids.
+namespace grammar
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// End of a rule.
+    End,
+    /// Start of the next alternative of a rule.
+    Alt,
+    /// A reference to rule `value`.
+    RuleRef,
+    /// The code point `value`, or the first of a `[...]` class.
+    Char,
+    /// The first code point of a `[^...]` class.
+    CharNot,
+    /// Turns the element before it into the range up to `value`.
+    CharRngUpper,
+    /// One more code point of the class before it.
+    CharAlt,
+    /// `.`: any code point.
+    CharAny,
+    /// `<[id]>`: the token with id `value`.
+    Token,
+    /// `!<[id]>`: any token but `value`.
+    TokenNot,
+}
+
+@derive(Copy, Eq)
+pub struct Element {
+    pub kind: Kind,
+    pub value: u32,
+}
+
+/// Why a grammar or schema was refused.
+pub struct Bad {
+    pub why: str,
+}
+
+/// A parsed grammar: `rules[id]` is one rule, alternatives split by `Alt` and closed by `End`.
+pub struct Grammar {
+    pub rules: Vec<Vec<Element>>,
+    /// Rule names by id, generated ones included.
+    pub names: Vec<str>,
+    pub root: u32,
+}
+
+/// llama.cpp's cap on the rules one repetition may expand to.
+priv const MAX_REPETITION: u64 = 2000
+
+priv struct Parser {
+    src: Vec<u8>,
+    ids: Map<str, u32>,
+    names: Vec<str>,
+    rules: Vec<Vec<Element>>,
+    /// Ids of the tokens a grammar may name by their text, such as `<think>`.
+    tokens: Map<str, u32>,
+}
+
+priv fn el(kind: Kind, value: u32) -> Element { Element { kind: kind, value: value } }
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+priv fn is_word(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || is_digit(c)
+}
+
+/// The byte at `i`, or `0` past the end, as the C source reads its terminator.
+priv fn Parser.at(p: Parser, i: u64) -> u8 { if i < p.src.len() { p.src[i] } else { 0 } }
+
+priv fn Parser.text(p: Parser, from: u64, to: u64) -> str {
+    std.text.from_utf8_slice(p.src.view_of()[from..to]) ?? ""
+}
+
+priv fn Parser.bad(p: Parser, what: str, at: u64) -> Bad {
+    let end = std.num.min(p.src.len(), at + 40)
+    let near = std.text.from_utf8_slice(p.src.view_of()[std.num.min(at, p.src.len())..end]) ?? ""
+    Bad { why: "$what at byte $at: $near" }
+}
+
+priv fn Parser.symbol(mut p: Parser, name: str) -> u32 {
+    if p.ids.lookup(name) is .Some(id) { return id }
+    let id = p.names.len().to_u32()
+    p.ids.insert(name.clone(), id)
+    p.names.push(name.clone())
+    id
+}
+
+priv fn Parser.generate(mut p: Parser, base: str) -> u32 {
+    let id = p.names.len().to_u32()
+    let name = "${base}_$id"
+    p.ids.insert(name.clone(), id)
+    p.names.push(move name)
+    id
+}
+
+priv fn Parser.add_rule(mut p: Parser, id: u32, move rule: Vec<Element>) {
+    while p.rules.len() <= id.to_u64() { p.rules.push([]) }
+    p.rules[id.to_u64()] = move rule
+}
+
+priv fn Parser.space(p: Parser, from: u64, newline_ok: bool) -> u64 {
+    let pos = from
+    loop {
+        let c = p.at(pos)
+        if c == '#' {
+            while p.at(pos) != 0 && p.at(pos) != '\r' && p.at(pos) != '\n' { pos += 1 }
+        } else if c == ' ' || c == '\t' || (newline_ok && (c == '\r' || c == '\n')) {
+            pos += 1
+        } else {
+            return pos
+        }
+    }
+}
+
+priv fn Parser.name_end(p: Parser, from: u64) -> u64 fails { Bad } {
+    let pos = from
+    while is_word(p.at(pos)) { pos += 1 }
+    if pos == from { fail p.bad("expecting name", from) }
+    pos
+}
+
+priv fn Parser.int_end(p: Parser, from: u64) -> u64 fails { Bad } {
+    let pos = from
+    while is_digit(p.at(pos)) { pos += 1 }
+    if pos == from { fail p.bad("expecting integer", from) }
+    pos
+}
+
+priv fn Parser.int(p: Parser, from: u64, to: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    for i in from..to {
+        if v > 100_000_000_000 { fail p.bad("integer too large", from) }
+        v = v * 10 + (p.at(i) - '0').to_u64()
+    }
+    v
+}
+
+priv fn Parser.hex(p: Parser, from: u64, size: u64) -> (u32, u64) fails { Bad } {
+    let value: u32 = 0
+    for i in from..from + size {
+        let c = p.at(i)
+        let d: u8 = if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else if is_digit(c) { c - '0' }
+            else { fail p.bad("expecting $size hex chars", from) }
+        value = (value << 4) + d.to_u32()
+    }
+    (value, from + size)
+}
+
+/// One code point of a literal or class, escapes resolved, and the position after it.
+priv fn Parser.char(p: Parser, from: u64) -> (u32, u64) fails { Bad } {
+    let c = p.at(from)
+    if c == 0 { fail p.bad("unexpected end of input", from) }
+    if c == '\\' {
+        let e = p.at(from + 1)
+        if e == 'x' { return p.hex(from + 2, 2)? }
+        if e == 'u' { return p.hex(from + 2, 4)? }
+        if e == 'U' { return p.hex(from + 2, 8)? }
+        if e == 't' { return (9, from + 2) }
+        if e == 'r' { return (13, from + 2) }
+        if e == 'n' { return (10, from + 2) }
+        if e == '\\' || e == '"' || e == '[' || e == ']' { return (e.to_u32(), from + 2) }
+        fail p.bad("unknown escape", from)
+    }
+    let len: u64 = if c < 0xC0 { 1 } else if c < 0xE0 { 2 } else if c < 0xF0 { 3 } else { 4 }
+    let mask: u8 = if len == 1 { 0x7F } else if len == 2 { 0x3F } else if len == 3 { 0x1F } else { 0x0F }
+    let value: u32 = (c & mask).to_u32()
+    let pos = from + 1
+    while pos < from + len && p.at(pos) != 0 {
+        value = (value << 6) + (p.at(pos) & 0x3F).to_u32()
+        pos += 1
+    }
+    (value, pos)
+}
+
+/// `<[id]>` or a token named by its text, such as `<think>`, at `from`.
+priv fn Parser.token(p: Parser, from: u64) -> (u32, u64) fails { Bad } {
+    if p.at(from) != '<' { fail p.bad("expecting '<'", from) }
+    if p.at(from + 1) != '[' {
+        let end = from + 1
+        while p.at(end) != 0 && p.at(end) != '>' { end += 1 }
+        if p.at(end) != '>' { fail p.bad("expecting '>'", end) }
+        let name = p.text(from, end + 1)
+        let .Some(id) = p.tokens.lookup_str(name) else { fail Bad { why: "invalid token '$name'" } }
+        return (id, end + 1)
+    }
+    let end = p.int_end(from + 2)?
+    let id = p.int(from + 2, end)?
+    if id > std.u32.MAX.to_u64() { fail p.bad("token id too large", from) }
+    if p.at(end) != ']' { fail p.bad("expecting ']'", end) }
+    if p.at(end + 1) != '>' { fail p.bad("expecting '>'", end + 1) }
+    (id.to_u32(), end + 2)
+}
+
+priv fn Parser.alternates(mut p: Parser, from: u64, name: str, id: u32, nested: bool) -> u64 fails { Bad } {
+    let rule: Vec<Element> = []
+    let pos = p.sequence(from, name, mut rule, nested)?
+    while p.at(pos) == '|' {
+        rule.push(el(.Alt, 0))
+        pos = p.space(pos + 1, true)
+        pos = p.sequence(pos, name, mut rule, nested)?
+    }
+    rule.push(el(.End, 0))
+    p.add_rule(id, move rule)
+    pos
+}
+
+/// Rewrites the last symbol of `rule` (from `start`) to repeat `min` to `max` times; `max` of
+/// `u64.MAX` means no limit. Returns the rule count it multiplies `prev_rules` by.
+priv fn Parser.repeat(mut p: Parser, mut rule: Vec<Element>, start: u64, name: str, min: u64, max: u64, prev_rules: u64, at: u64) -> u64 fails { Bad } {
+    let no_max = max == std.u64.MAX
+    if start == rule.len() { fail p.bad("expecting preceding item to */+/?/{", at) }
+    let prev = rule.slice(start, rule.len())
+    let total: u64 = if !no_max && max > 0 { max } else if min > 0 { min } else { 1 }
+    if prev_rules * total >= MAX_REPETITION {
+        fail Bad { why: "number of rules that are going to be repeated multiplied by the new repetition exceeds sane defaults, please reduce the number of repetitions or rule complexity" }
+    }
+    if min == 0 {
+        rule.truncate(start)
+    } else {
+        for _ in 1..min {
+            for e in prev { rule.push(e) }
+        }
+    }
+    let last: u32 = 0
+    let n_opt: u64 = if no_max { 1 } else if max > min { max - min } else { 0 }
+    for i in 0..n_opt {
+        let rec = prev.clone()
+        let rec_id = p.generate(name)
+        if i > 0 || no_max { rec.push(el(.RuleRef, if no_max { rec_id } else { last })) }
+        rec.push(el(.Alt, 0))
+        rec.push(el(.End, 0))
+        p.add_rule(rec_id, move rec)
+        last = rec_id
+    }
+    if n_opt > 0 { rule.push(el(.RuleRef, last)) }
+    prev_rules * total
+}
+
+priv fn Parser.sequence(mut p: Parser, from: u64, name: str, mut rule: Vec<Element>, nested: bool) -> u64 fails { Bad } {
+    let last = rule.len()
+    let pos = from
+    let prev_rules: u64 = 1
+    loop {
+        let c = p.at(pos)
+        if c == '"' {
+            pos += 1
+            last = rule.len()
+            prev_rules = 1
+            while p.at(pos) != '"' {
+                let (cp, next) = p.char(pos)?
+                pos = next
+                rule.push(el(.Char, cp))
+            }
+            pos = p.space(pos + 1, nested)
+        } else if c == '[' {
+            pos += 1
+            let first: Kind = .Char
+            if p.at(pos) == '^' {
+                pos += 1
+                first = .CharNot
+            }
+            last = rule.len()
+            prev_rules = 1
+            while p.at(pos) != ']' {
+                let (cp, next) = p.char(pos)?
+                pos = next
+                rule.push(el(if last < rule.len() { Kind.CharAlt } else { first }, cp))
+                if p.at(pos) == '-' && p.at(pos + 1) != ']' {
+                    let (hi, after) = p.char(pos + 1)?
+                    pos = after
+                    rule.push(el(.CharRngUpper, hi))
+                }
+            }
+            pos = p.space(pos + 1, nested)
+        } else if c == '<' || c == '!' {
+            let kind: Kind = .Token
+            if c == '!' {
+                kind = .TokenNot
+                pos += 1
+            }
+            let (id, end) = p.token(pos)?
+            last = rule.len()
+            prev_rules = 1
+            rule.push(el(kind, id))
+            pos = p.space(end, nested)
+        } else if is_word(c) {
+            let end = p.name_end(pos)?
+            let id = p.symbol(p.text(pos, end))
+            pos = p.space(end, nested)
+            last = rule.len()
+            prev_rules = 1
+            rule.push(el(.RuleRef, id))
+        } else if c == '(' {
+            pos = p.space(pos + 1, true)
+            let before = p.names.len()
+            let sub = p.generate(name)
+            pos = p.alternates(pos, name, sub, true)?
+            prev_rules = std.num.max(1, p.names.len() - before)
+            last = rule.len()
+            rule.push(el(.RuleRef, sub))
+            if p.at(pos) != ')' { fail p.bad("expecting ')'", pos) }
+            pos = p.space(pos + 1, nested)
+        } else if c == '.' {
+            last = rule.len()
+            prev_rules = 1
+            rule.push(el(.CharAny, 0))
+            pos = p.space(pos + 1, nested)
+        } else if c == '*' {
+            pos = p.space(pos + 1, nested)
+            prev_rules = p.repeat(mut rule, last, name, 0, std.u64.MAX, prev_rules, pos)?
+        } else if c == '+' {
+            pos = p.space(pos + 1, nested)
+            prev_rules = p.repeat(mut rule, last, name, 1, std.u64.MAX, prev_rules, pos)?
+        } else if c == '?' {
+            pos = p.space(pos + 1, nested)
+            prev_rules = p.repeat(mut rule, last, name, 0, 1, prev_rules, pos)?
+        } else if c == '{' {
+            pos = p.space(pos + 1, nested)
+            if !is_digit(p.at(pos)) { fail p.bad("expecting an int", pos) }
+            let end = p.int_end(pos)?
+            let min = p.int(pos, end)?
+            pos = p.space(end, nested)
+            let max = std.u64.MAX
+            if p.at(pos) == '}' {
+                max = min
+                pos = p.space(pos + 1, nested)
+            } else if p.at(pos) == ',' {
+                pos = p.space(pos + 1, nested)
+                if is_digit(p.at(pos)) {
+                    let max_end = p.int_end(pos)?
+                    max = p.int(pos, max_end)?
+                    pos = p.space(max_end, nested)
+                }
+                if p.at(pos) != '}' { fail p.bad("expecting '}'", pos) }
+                pos = p.space(pos + 1, nested)
+            } else {
+                fail p.bad("expecting ','", pos)
+            }
+            if min > MAX_REPETITION || (max != std.u64.MAX && max > MAX_REPETITION) {
+                fail Bad { why: "number of repetitions exceeds sane defaults, please reduce the number of repetitions" }
+            }
+            prev_rules = p.repeat(mut rule, last, name, min, max, prev_rules, pos)?
+        } else {
+            return pos
+        }
+    }
+}
+
+priv fn Parser.rule(mut p: Parser, from: u64) -> u64 fails { Bad } {
+    let name_end = p.name_end(from)?
+    let pos = p.space(name_end, false)
+    let name = p.text(from, name_end)
+    let id = p.symbol(name)
+    if !(p.at(pos) == ':' && p.at(pos + 1) == ':' && p.at(pos + 2) == '=') { fail p.bad("expecting ::=", pos) }
+    pos = p.space(pos + 3, true)
+    pos = p.alternates(pos, name, id, false)?
+    if p.at(pos) == '\r' {
+        pos += if p.at(pos + 1) == '\n' { 2 } else { 1 }
+    } else if p.at(pos) == '\n' {
+        pos += 1
+    } else if p.at(pos) != 0 {
+        fail p.bad("expecting newline or end", pos)
+    }
+    p.space(pos, true)
+}
+
+priv fn is_end(e: Element) -> bool { e.kind == .End || e.kind == .Alt }
+
+/// True when rule `i` can reach itself without consuming input, which the matcher cannot run.
+priv fn left_recursive(rules: [Vec<Element>], i: u64, mut visited: Vec<bool>, mut in_progress: Vec<bool>, mut may_be_empty: Vec<bool>) -> bool {
+    if in_progress[i] { return true }
+    in_progress[i] = true
+    let at_start = true
+    for e in rules[i] {
+        if is_end(e) {
+            if at_start {
+                may_be_empty[i] = true
+                break
+            }
+            at_start = true
+        } else {
+            at_start = false
+        }
+    }
+    let leftmost = true
+    for e in rules[i] {
+        if e.kind == .RuleRef && leftmost {
+            let r = e.value.to_u64()
+            if left_recursive(rules, r, mut visited, mut in_progress, mut may_be_empty) { return true }
+            if !may_be_empty[r] { leftmost = false }
+        } else if is_end(e) {
+            leftmost = true
+        } else {
+            leftmost = false
+        }
+    }
+    in_progress[i] = false
+    visited[i] = true
+    false
+}
+
+/// The grammar in `gbnf`, starting from its `root` rule.
+pub fn Grammar.parse(gbnf: str) -> Grammar fails { Bad } { Grammar.parse_rooted(gbnf, "root")? }
+
+/// The grammar in `gbnf`, starting from the rule called `root`.
+pub fn Grammar.parse_rooted(gbnf: str, root: str) -> Grammar fails { Bad } { Grammar.parse_with(gbnf, root, Map.new())? }
+
+/// The grammar in `gbnf`, where a token written by its text (`<think>`) takes its id from
+/// `tokens`: the tokenizer's special tokens by their exact text, angle brackets included.
+pub fn Grammar.parse_with(gbnf: str, root: str, tokens: Map<str, u32>) -> Grammar fails { Bad } {
+    let p = Parser { src: std.bytes.of_str(gbnf), ids: Map.new(), names: [], rules: [], tokens: tokens.clone() }
+    let pos = p.space(0, true)
+    while p.at(pos) != 0 { pos = p.rule(pos)? }
+    while p.rules.len() < p.names.len() { p.rules.push([]) }
+    for i in 0..p.rules.len() {
+        if p.rules[i].len() == 0 { fail Bad { why: "Undefined rule identifier '${p.names[i]}'" } }
+    }
+    if p.rules.len() == 0 { fail Bad { why: "grammar has no rules" } }
+    let .Some(start) = p.ids.lookup(root) else { fail Bad { why: "grammar does not contain a '$root' symbol" } }
+    let n = p.rules.len()
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let in_progress: Vec<bool> = Vec.filled(n, false)
+    let may_be_empty: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        if !visited[i] && left_recursive(p.rules, i, mut visited, mut in_progress, mut may_be_empty) {
+            fail Bad { why: "unsupported grammar, left recursion detected for nonterminal at index $i" }
+        }
+    }
+    Grammar { rules: std.mem.take(mut p.rules), names: std.mem.take(mut p.names), root: start }
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        Kind.End => "END",
+        Kind.Alt => "ALT",
+        Kind.RuleRef => "RULE_REF",
+        Kind.Char => "CHAR",
+        Kind.CharNot => "CHAR_NOT",
+        Kind.CharRngUpper => "CHAR_RNG_UPPER",
+        Kind.CharAlt => "CHAR_ALT",
+        Kind.CharAny => "CHAR_ANY",
+        Kind.Token => "TOKEN",
+        Kind.TokenNot => "TOKEN_NOT",
+    }
+}
+
+/// One line per rule, `name: KIND value ...`, for comparing against llama.cpp's parser output.
+pub fn Grammar.dump(g: Grammar) -> str {
+    let out = ""
+    for i in 0..g.rules.len() {
+        out.push(g.names[i])
+        out.push(":")
+        for e in g.rules[i] {
+            out.push(" ${kind_name(e.kind)} ${e.value}")
+        }
+        out.push("\n")
+    }
+    out
+}

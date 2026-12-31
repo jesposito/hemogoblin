@@ -1,0 +1,56 @@
+namespace recurrent_gpu
+
+// Sequence one never sees rejected proposals. Compare all subsequent states
+// and logits with it, including slots skipped by the verifier.
+priv fn verify_prefixes(mut s: eng_gpu.Session, weights: [Layer], x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let cache = Cache.new(mut s, tiny(), 3, 2, 4)?
+    assert (try cache.begin_verify(0, 1)).is_err()
+    assert (try cache.reserve_verify(mut s, 5)).is_err()
+    assert cache.verify_bytes() == 0
+    let before = s.used()
+    cache.reserve_verify(mut s, 4)?
+    let high = s.used()
+    assert high - before == 3 * 4 * 1600 * 4
+    assert cache.verify_bytes() == high - before
+    assert (try cache.reserve_verify(mut s, 1)).is_err()
+    assert (try cache.begin_verify(2, 1)).is_err()
+    assert (try cache.begin_verify(0, 5)).is_err()
+    let input = Vec.filled(512, 0.0f32)
+    for j in 0..input.len() { input[j] = ((j * j + j * 11) % 97).to_f32() / 48.0f32 - 1.0f32 }
+    s.upload(x.offset(), input)?
+    let proposed = x.slice(3 * 64, 4 * 64)?
+    let next = x.slice(7 * 64, 64)?
+    for kept in 0..5 {
+        for seq in 0..2 {
+            cache.reset_sequence(seq)?
+            for slot in 0..3 {
+                if slot != 2 { cache.eval(mut s, slot, seq, weights[slot], x, y, 3)? }
+            }
+        }
+        cache.begin_verify(0, 4)?
+        assert (try cache.begin_verify(0, 4)).is_err()
+        assert (try cache.reset(0, 0)).is_err()
+        assert (try cache.eval(mut s, 0, 1, weights[0], proposed, y, 4)).is_err()
+        assert (try cache.eval(mut s, 0, 0, weights[0], proposed, y, 3)).is_err()
+        for slot in 0..3 {
+            if slot != 1 || kept % 2 == 0 { cache.eval(mut s, slot, 0, weights[slot], proposed, y, 4)? }
+        }
+        assert (try cache.eval(mut s, 0, 0, weights[0], proposed, y, 4)).is_err()
+        assert (try cache.finish_verify(mut s, 5)).is_err()
+        cache.finish_verify(mut s, kept)?
+        assert (try cache.finish_verify(mut s, 0)).is_err()
+        for slot in 0..3 {
+            if kept > 0 && (slot != 1 || kept % 2 == 0) {
+                cache.eval(mut s, slot, 1, weights[slot], proposed, y, kept)?
+            }
+            cache.eval(mut s, slot, 0, weights[slot], next, y, 1)?
+            let actual = s.download(y.offset(), 64)?
+            cache.eval(mut s, slot, 1, weights[slot], next, y, 1)?
+            assert actual == s.download(y.offset(), 64)?
+        }
+        let expected = cache.history.state.slice(4800, 4800)?
+        assert s.download(cache.history.state.offset(), 4800)? == s.download(expected.offset(), 4800)?
+        assert high == s.used()
+    }
+}

@@ -1,0 +1,102 @@
+namespace eng_gpu
+
+/// Exact keeps F32 activations. Fast opts into reduced precision on Ampere
+/// and later devices. Query Device.mode for the path actually selected.
+@derive(Copy, Eq)
+pub enum Mode { Exact, Fast }
+
+priv struct FastKernels {
+    flash: u64 = 0,
+    step: u64 = 0,
+    pack: u64 = 0,
+    gemm: u64 = 0,
+    dense: u64 = 0,
+    quant: u64 = 0,
+    one: u64 = 0,
+    mv: Vec<u64> = [],
+    groups: u64 = 0,
+    bytes: u64 = 0,
+    mmq: Vec<u64> = [],
+}
+
+pub fn Device.mode(d: Device) -> Mode {
+    if d.model.fast.quant == 0 { .Exact } else { .Fast }
+}
+
+priv fn supported(mode: Mode, major: i32) -> bool { mode == .Fast && major >= 8 }
+
+priv fn load_fast(api: Api, mut r: Resources, dev: i32, mode: Mode, c: forward.Config, capacity: u64, cached: u64 = 0) -> FastKernels
+    needs { Driver, std.Unsafe } fails { Error } {
+    if mode == .Exact { return FastKernels {} }
+    let major: i32 = 0
+    // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+    check_status("cuDeviceGetAttribute", Driver.attribute(api.attribute, mut major, 75, dev))?
+    if !supported(mode, major) { return FastKernels {} }
+    let module = cached
+    if module == 0 {
+        check_status("load fast module", Driver.load(api.load, mut module, fast_ptx()))?
+        r.modules.push(module)
+    }
+    let flash = match c.embed / c.heads {
+        64 => function(api, module, c"flash64")?,
+        128 => function(api, module, c"flash128")?,
+        _ => 0,
+    }
+    let step = match c.embed / c.heads {
+        64 => function(api, module, c"step64")?,
+        128 => function(api, module, c"step128")?,
+        _ => 0,
+    }
+    let mmq: Vec<u64> = Vec.filled(31, 0)
+    mmq[2] = function(api, module, c"mmq2")?
+    mmq[6] = function(api, module, c"mmq6")?
+    mmq[8] = function(api, module, c"mmq8")?
+    mmq[12] = function(api, module, c"mmq12")?
+    mmq[13] = function(api, module, c"mmq13")?
+    mmq[14] = function(api, module, c"mmq14")?
+    mmq[16] = function(api, module, c"mmq16")?
+    mmq[17] = function(api, module, c"mmq17")?
+    mmq[18] = function(api, module, c"mmq18")?
+    mmq[20] = function(api, module, c"mmq20")?
+    mmq[21] = function(api, module, c"mmq21")?
+    mmq[22] = function(api, module, c"mmq22")?
+    mmq[23] = function(api, module, c"mmq23")?
+    let mv: Vec<u64> = Vec.filled(31, 0)
+    mv[2] = function(api, module, c"mv2")?
+    mv[6] = function(api, module, c"mv6")?
+    mv[8] = function(api, module, c"mv8")?
+    mv[12] = function(api, module, c"mv12")?
+    mv[13] = function(api, module, c"mv13")?
+    mv[14] = function(api, module, c"mv14")?
+    mv[16] = function(api, module, c"mv16")?
+    mv[17] = function(api, module, c"mv17")?
+    mv[18] = function(api, module, c"mv18")?
+    mv[20] = function(api, module, c"mv20")?
+    mv[21] = function(api, module, c"mv21")?
+    mv[22] = function(api, module, c"mv22")?
+    mv[23] = function(api, module, c"mv23")?
+    let bytes = group_bytes(c, capacity, flash != 0)
+    FastKernels {
+        dense: function(api, module, c"dense_half")?,
+        flash, step, pack: function(api, module, c"cache_half")?, gemm: function(api, module, c"half_gemm")?,
+        one: function(api, module, c"quantize_one")?, mv,
+        quant: function(api, module, c"quantize")?, mmq, bytes,
+    }
+}
+
+priv fn fused_heads(c: forward.Config, mode: Mode) -> bool {
+    if mode != .Fast || c.heads == 0 { return false }
+    let head = c.embed / c.heads
+    head == 64 || head == 128
+}
+
+/// Stream long prompts through a bounded workspace. The cache and the
+/// rotation table still cover the complete context.
+priv fn chunk_size(n: u64, flash: bool) -> u64 {
+    if flash && n > 512 { 512 } else { n }
+}
+
+priv fn group_bytes(c: forward.Config, capacity: u64, flash: bool) -> u64 {
+    let width = if c.ff > c.embed { c.ff } else { c.embed }
+    (width + 31) / 32 * chunk_size(capacity, flash) * 40
+}

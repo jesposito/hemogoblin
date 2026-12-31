@@ -1,0 +1,117 @@
+namespace q4_text
+
+@derive(std.Json)
+priv struct Encoding {
+    text: str,
+    special: bool,
+    ids: Vec<u32>,
+}
+
+@derive(std.Json)
+priv struct Turn { role: str, content: str }
+
+@derive(std.Json)
+priv struct Corpus {
+    texts: Vec<str>,
+    messages: Vec<Turn>,
+    tools: Vec<std.json.Value>,
+}
+
+@derive(std.Json)
+priv struct Prompt {
+    generate: bool,
+    thinking: bool,
+    tools: bool,
+    expected: str,
+}
+
+priv fn fixture() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if std.sys.Env.var("Q4_TEXT_REF") is .Some(dir) { return .Some(dir.clone()) }
+    let root = if std.sys.Fs.exists("models")? { "models" } else { "../models" }
+    let dir = "$root/ref-build-eng-q4-ple"
+    if std.sys.Fs.exists("$dir/vocab.gguf")? { return .Some(dir) }
+    std.sys.Stdio.eprintln("No local Qwen4 vocabulary, set Q4_TEXT_REF to run the llama.cpp comparison")
+    .None
+}
+
+priv fn load(dir: str) -> eng_tokens.Tokenizer needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, eng_tokens.Error } {
+    let bytes = std.sys.Fs.read("$dir/vocab.gguf")?
+    assert std.bytes.load_u64_le(bytes, 8) == 0
+    eng_tokens.Tokenizer.from_gguf(bytes) catch {
+        eng_tokens.Error.UnsupportedPreTokenizer(name) => {
+            std.sys.Stdio.eprintln("Unsupported pre-tokenizer $name")
+            fail .UnsupportedPreTokenizer(name.clone())
+        },
+        _ => ?,
+    }
+}
+
+test "Qwen4 IDs and reconstructed bytes match llama.cpp with control parsing on and off" {
+    provide { std.sys.Host } {
+        let .Some(dir) = fixture()? else { return }
+        let tokenizer = load(dir)?
+        let cases = std.json.decode<Vec<Encoding>>(std.sys.Fs.read_text("$dir/tokens.json")?)?
+        let input = std.json.decode<Corpus>(std.sys.Fs.read_text("$dir/cases.json")?)?
+        assert cases.len() == 2 * input.texts.len()
+        assert input.texts.len() >= 30
+        let failures: u64 = 0
+        for i in 0..cases.len() {
+            let item = cases[i]
+            assert item.text == input.texts[i / 2]
+            assert item.special == (i % 2 == 1)
+            let options = eng_tokens.EncodeOptions { add_special: true, parse_special: item.special }
+            let actual = tokenizer.encode(item.text, options)
+            if actual != item.ids {
+                std.sys.Stdio.eprintln("Qwen4 case $i, got $actual, expected ${item.ids}")
+                failures += 1
+            }
+            if tokenizer.decode(item.ids) != item.text {
+                std.sys.Stdio.eprintln("Qwen4 decode mismatch at case $i")
+                failures += 1
+            }
+        }
+        std.sys.Stdio.eprintln("Qwen4 ${cases.len()} llama.cpp encode/decode comparisons, $failures differences")
+        assert failures == 0
+    }
+}
+
+test "Qwen4 conversation bytes match llama.cpp with generation, thinking and tools toggled" {
+    provide { std.sys.Host } {
+        let .Some(dir) = fixture()? else { return }
+        let tokenizer = load(dir)?
+        let input = std.json.decode<Corpus>(std.sys.Fs.read_text("$dir/cases.json")?)?
+        let cases = std.json.decode<Vec<Prompt>>(std.sys.Fs.read_text("$dir/prompts.json")?)?
+        assert input.tools.len() == 2
+        assert cases.len() == 8
+        let messages: Vec<eng_tokens.Message> = []
+        for turn in input.messages {
+            messages.push(eng_tokens.Message { role: turn.role.clone(), content: turn.content.clone() })
+        }
+        let failures: u64 = 0
+        for i in 0..cases.len() {
+            let item = cases[i]
+            assert item.generate == (i >= 4)
+            assert item.thinking == (i / 2 % 2 == 1)
+            assert item.tools == (i % 2 == 1)
+            let options = eng_tokens.ChatOptions {
+                add_generation_prompt: item.generate,
+                enable_thinking: .Some(item.thinking),
+                tools: if item.tools { input.tools.clone() } else { [] },
+            }
+            let rendered = tokenizer.render_chat(messages, options) catch {
+                eng_tokens.TemplateError.Invalid(msg) | eng_tokens.TemplateError.Unsupported(msg) | eng_tokens.TemplateError.Exception(msg) => {
+                    std.sys.Stdio.eprintln("Qwen4 template error at case $i, $msg")
+                    ""
+                },
+            }
+            if rendered != item.expected {
+                failures += 1
+                let n: u64 = 0
+                while n < rendered.len() && n < item.expected.len() && rendered.byte(n) == item.expected.byte(n) { n += 1 }
+                std.sys.Stdio.eprintln("Qwen4 case $i first difference at byte $n, got ${rendered.len()} bytes, expected ${item.expected.len()}")
+            }
+        }
+        std.sys.Stdio.eprintln("Qwen4 ${cases.len()} llama.cpp chat comparisons, $failures differences")
+        assert failures == 0
+    }
+}

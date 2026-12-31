@@ -1,0 +1,101 @@
+namespace eng_tokens
+
+@derive(Copy)
+priv struct BpeSymbol {
+    start: u64,
+    len: u64,
+    prev: i64,
+    next: i64,
+}
+
+priv fn merge_key(word: str, left: BpeSymbol, right: BpeSymbol) -> str {
+    "${word[left.start..left.start + left.len]} ${word[right.start..right.start + right.len]}"
+}
+
+priv fn encode_bpe_word(t: Tokenizer, word: str, mut out: Vec<u32>) {
+    if t.ignore_merges && t.token_to_id.lookup(word) is .Some(id) {
+        out.push(id)
+        return
+    }
+    if t.pre == .Gemma4 && !word.is_empty() && word.replace("\n", "").is_empty() && t.token_to_id.lookup(word) is .Some(id) {
+        out.push(id)
+        return
+    }
+    let symbols: Vec<BpeSymbol> = []
+    let at: u64 = 0
+    while at < word.len() {
+        let decoded = std.text.decode_char_bounded(word, at, word.len())
+        if decoded.len == 0 { break }
+        let next_at = at + decoded.len
+        symbols.push(BpeSymbol {
+            start: at,
+            len: decoded.len,
+            prev: symbols.len().to_i64() - 1,
+            next: if next_at == word.len() { -1 } else { symbols.len().to_i64() + 1 },
+        })
+        at = next_at
+    }
+    loop {
+        let best_rank = std.u32.MAX
+        let best_left: i64 = -1
+        for i in 0..symbols.len() {
+            let right_index = symbols[i].next
+            if symbols[i].len == 0 || right_index < 0 { continue }
+            let right = symbols[right_index.to_u64()]
+            if right.len == 0 { continue }
+            let key = merge_key(word, symbols[i], right)
+            let .Some(rank) = t.merges.lookup(key) else { continue }
+            if rank < best_rank || (rank == best_rank && (best_left < 0 || i.to_i64() < best_left)) {
+                best_rank = rank
+                best_left = i.to_i64()
+            }
+        }
+        if best_left < 0 { break }
+        let left_index = best_left.to_u64()
+        let right_index = symbols[left_index].next.to_u64()
+        symbols[left_index].len += symbols[right_index].len
+        symbols[right_index].len = 0
+        symbols[left_index].next = symbols[right_index].next
+        let next = symbols[left_index].next
+        if next >= 0 { symbols[next.to_u64()].prev = best_left }
+    }
+    for symbol in symbols {
+        if symbol.len == 0 { continue }
+        let text = word[symbol.start..symbol.start + symbol.len]
+        if t.token_to_id.lookup(text) is .Some(id) {
+            out.push(id)
+            continue
+        }
+        if t.pre == .Gemma4 {
+            for byte in std.bytes.of_str(text) { push_byte_token(t, byte, mut out) }
+        } else {
+            let offset: u64 = 0
+            while offset < text.len() {
+                let decoded = std.text.decode_char_bounded(text, offset, text.len())
+                if decoded.len == 0 { break }
+                if t.token_to_id.lookup(text[offset..offset + decoded.len]) is .Some(id) { out.push(id) }
+                offset += decoded.len
+            }
+        }
+    }
+}
+
+priv fn encode_bpe_raw(t: Tokenizer, raw: str, mut out: Vec<u32>) {
+    let parts = split_text(t, raw)
+    for part in parts {
+        let word = if t.pre == .Gemma4 { part } else { byte_encode(part) }
+        encode_bpe_word(t, word, mut out)
+    }
+}
+
+priv fn encode_bpe(t: Tokenizer, text: str, options: EncodeOptions, mut out: Vec<u32>) {
+    for fragment in special_fragments(t, text, options.parse_special) {
+        match fragment {
+            .Token(id) => out.push(id),
+            .Raw(raw) => {
+                let escaped = if t.escape_whitespaces { raw.replace(" ", "▁") } else { raw }
+                encode_bpe_raw(t, escaped, mut out)
+            },
+        }
+    }
+}

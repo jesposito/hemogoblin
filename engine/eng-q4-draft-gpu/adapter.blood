@@ -1,0 +1,83 @@
+/// Plain Qwen4Exp speculative decoding with device-resident residuals.
+namespace q4_draft_gpu
+
+pub struct State {
+    pub target: q4_gpu.State,
+    pub draft: q4_gpu.DraftState,
+    priv seed: eng_gpu.DevicePtr<f32>,
+}
+
+pub fn State.new(mut s: eng_gpu.Session, g: q4_gpu.Model, model: q4.Model, history: u64) -> State
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let width = g.embed * g.streams
+    let seed = s.alloc_f32(width)?
+    s.upload(seed.offset(), Vec.filled(width, 0.0f32))?
+    State {
+        target: q4_gpu.State.new(mut s, g, model, g.slots(), history)?,
+        draft: q4_gpu.DraftState.new(mut s, model.softmax, model.indexer, history, g.capacity)?,
+        seed,
+    }
+}
+
+priv fn run(mut s: eng_gpu.Session, g: q4_gpu.Model, model: q4.Model, mut st: q4_gpu.State, ids: [u32], mut picks: [u32], workers: u64)
+    -> q4_draft.Batch<u64> needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { q4_draft.Error } {
+    if picks.len() == 1 {
+        picks[0] = g.greedy(mut s, model, mut st, ids, workers) catch {
+            e => fail .Backend { message: e.message }
+        }
+        return q4_draft.Batch { rows: [], marks: 0 }
+    }
+    let answers = g.verify_greedy(mut s, model, mut st, ids, workers) catch {
+        e => fail .Backend { message: e.message }
+    }
+    if answers.len() != picks.len() { fail .Shape }
+    for i in 0..answers.len() { picks[i] = answers[i] }
+    q4_draft.Batch { rows: [], marks: ids.len(), bytes: st.snapshot_bytes() }
+}
+
+priv fn commit(mut s: eng_gpu.Session, mut st: q4_gpu.State, count: u64, kept: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { q4_draft.Error } {
+    if kept > count { fail .Shape }
+    st.keep(mut s, kept) catch { e => fail .Backend { message: e.message } }
+}
+
+priv fn step(mut s: eng_gpu.Session, g: q4_gpu.Model, d: q4_gpu.Draft, mut st: q4_gpu.DraftState, id: u32)
+    -> u32 needs { eng_gpu.Driver, std.Unsafe } fails { q4_draft.Error } {
+    g.draft_greedy(mut s, d, mut st, id) catch { e => fail .Backend { message: e.message } }
+}
+
+// Pair the first ID with the previous seed and every later ID with the
+// preceding target row. Preserve the final accepted row for the next round.
+priv fn sync(mut s: eng_gpu.Session, g: q4_gpu.Model, d: q4_gpu.Draft, mut st: q4_gpu.DraftState,
+    seed: eng_gpu.DevicePtr<f32>, start: u64, ids: [u32])
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let width = g.embed * g.streams
+    let prefix = (ids.len() - 1) * width
+    st.truncate(start)?
+    d.duplicate(mut s, seed, d.hidden, width)?
+    if prefix > 0 { d.duplicate(mut s, g.x, d.hidden.slice(width, prefix)?, prefix)? }
+    d.duplicate(mut s, g.x.slice(prefix, width)?, seed, width)?
+    g.draft_catch_up(mut s, d, mut st, ids)?
+    d.duplicate(mut s, seed, d.hidden, width)?
+}
+
+/// Use fresh state. Capacity must cover the prompt and any verification
+/// batch, and both histories must cover all input and output positions.
+pub fn generate(mut s: eng_gpu.Session, g: q4_gpu.Model, model: q4.Model, d: q4_gpu.Draft, mut state: State,
+    prompt: [u32], options: q4_draft.Options) -> q4_draft.Output
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { q4_draft.Error } {
+    if g.capacity < prompt.len() || (options.lookahead >= g.capacity && options.limit > g.capacity) { fail .Shape }
+    if options.limit > 1 && options.lookahead > 0 {
+        // Reserve exactly one pending target ID plus the possible proposals.
+        let rows = 1 + std.num.min(options.limit - 1, options.lookahead)
+        state.target.reserve_verify(mut s, rows) catch { e => fail .Backend { message: e.message } }
+    }
+    q4_draft.drive(mut s, mut state, prompt, options, true, { => () },
+        { session, st, ids, picks, w => try run(mut session, g, model, mut st.target, ids, mut picks, w) },
+        { session, st, move count, kept => try commit(mut session, mut st.target, count, kept) },
+        { session, st, token, _row, _w => try step(mut session, g, d, mut st.draft, token) },
+        { session, st, start, ids, _rows, _w => try {
+            let seed = st.seed
+            sync(mut session, g, d, mut st.draft, seed, start, ids) catch { e => fail q4_draft.Error.Backend { message: e.message } }
+        } })?
+}

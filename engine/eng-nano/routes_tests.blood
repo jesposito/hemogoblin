@@ -1,0 +1,36 @@
+namespace nano
+
+test "the routing recorder is off by default, changes no logit and notes every expert block per token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(root) = fixture()? else { std.test.skip("missing Nano fixture"); return }
+        let ids = tokens(root)?
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = bind(arch.describe(file.metadata()?,file.tensors())?,File { bytes: file.bytes() })?
+        let expert_blocks: Vec<u64> = []
+        for j in 0..m.layers { if m.blocks[j].ffn is .Experts { .. } { expert_blocks.push(j) } }
+        assert expert_blocks.len() > 0
+        let plain = State.new(m)?
+        let want = m.prefill(mut plain,ids,2)?
+        assert !plain.routes.on && plain.routes.len() == 0
+        let st = State.new(m)?
+        st.routes.on = true
+        let got = m.prefill(mut st,ids,2)?
+        assert diff(got,want) == 0.0
+        let calls = routing.read_trace(st.routes.trace())?
+        assert calls.len() == ids.len()*expert_blocks.len()
+        for i in 0..calls.len() {
+            assert calls[i].block == expert_blocks[i%expert_blocks.len()]
+            assert calls[i].ids.len() == m.route.used
+            for a in 0..calls[i].ids.len() {
+                for b in 0..a { assert calls[i].ids[a] != calls[i].ids[b] }
+            }
+        }
+        // A step notes the same picks as the same position of the prefill.
+        let one = State.new(m)?
+        one.routes.on = true
+        let _ = m.step(mut one,ids[0])?
+        assert one.routes.trace() == routing.write_trace(calls[0..expert_blocks.len()])
+        assert st.routes.histogram().starts_with("hemo-routing 1\n")
+    }
+}

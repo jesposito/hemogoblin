@@ -1,0 +1,68 @@
+namespace eng_gpu
+
+priv fn tiny_resident(mut s: Session, c: forward.Config, m: forward.Model, storage: Storage) -> ResidentModel
+    needs { Driver, std.Unsafe } fails { Error } {
+    let size = plan(c, 72, storage, m.output is .None)?
+    if size > s.bytes { fail Error { message: "test region too small" } }
+    enter(s)?
+    let result = try {
+        let arena = Arena { next: s.base, end: s.base + size, upload: s.api.upload }
+        let scratch = make_scratch(mut arena, c, 72, false)?
+        let weights = dense_parameters(mut arena, m, storage)?
+        if s.owner.pinned == 0 {
+            let ptr: u64 = 0
+            check_status("alloc test buffer", Driver.alloc(s.api.pin, mut ptr, 4096))?
+            s.owner.pinned = ptr
+            s.owner.unpin = s.api.unpin
+        }
+        let functions = core_functions(s.api, s.owner.module)?
+        Resident { config: c, capacity: 72, weights, scratch, functions, fast: FastKernels {}, arena_bytes: size, pinned: s.owner.pinned }
+    }
+    let model = leave(s, move result)?
+    s.cursor = size
+    ResidentModel { session_id: s.id, epoch: s.epoch, model }
+}
+
+test "gpu grouped decode with uneven widths layers and cache positions" {
+    assert (try decode_group_bytes([], 1)) is .Err(_)
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if enabled() {
+            let s = new_session(4 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let models: Vec<ResidentModel> = []
+            let expected: Vec<Vec<u32>> = []
+            for i in 0..2 {
+                let c = tiny_config()
+                if i == 1 {
+                    c.layers = 3
+                    c.embed = 64
+                    c.ff = 92
+                    c.heads = 8
+                    c.vocab = 99
+                }
+                let _ = s.reserve(i, 1024 * 1024)?
+                let cpu = forward.load(random_model(c, i == 0), c)?
+                let m = tiny_resident(mut s, c, cpu, if i == 0 { .F32 } else { .F16 })?
+                if i == 1 { let _ = m.greedy(mut s, [1, 2], 1)? }
+                let input: u32 = if i == 0 { 10 } else { 17 }
+                expected.push(m.greedy(mut s, [input], 66)?)
+                m.truncate(2 * i)?
+                models.push(move m)
+            }
+            let bytes = decode_group_bytes(models, 65)?
+            let _ = s.reserve(2, bytes)?
+            let g = decode_group(mut s, models, 65)?
+            assert s.used() == bytes
+            assert (try g.greedy(mut s, mut models, [10, 100], 1)) is .Err(_)
+            let first = g.greedy(mut s, mut models, [10, 17], 1)?
+            assert first == [expected[0][0], expected[1][0]]
+            let out = g.greedy(mut s, mut models, first, 65)?
+            for j in 0..65 {
+                assert out[2 * j] == expected[0][j + 1] && out[2 * j + 1] == expected[1][j + 1]
+            }
+            assert models[0].len() == 66 && models[1].len() == 68
+            s.drop_model(1)?
+            assert (try g.greedy(mut s, mut models, [1, 1], 1)) is .Err(_)
+        }
+    }
+}

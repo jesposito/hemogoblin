@@ -1,0 +1,303 @@
+/// A model and one decoding session. The context is current only while loading,
+/// evaluating or closing. All device addresses are private to its linear owner.
+namespace eng_gpu
+
+@derive(Copy, Eq)
+pub enum Storage { F32, F16 }
+
+priv struct Block {
+    attn_norm: RawMatrix, q: RawMatrix, k: RawMatrix, v: RawMatrix, o: RawMatrix,
+    ffn_norm: RawMatrix, gate: RawMatrix, up: RawMatrix, down: RawMatrix,
+}
+
+priv struct Functions {
+    qkv: u64, gate_up: u64, residual: u64, argmax: u64,
+    projections: Projections,
+    embedding: u64, rms: u64, rotate: u64,
+    softmax_warp: u64, score_tile: u64, scores: u64, softmax: u64, attend: u64, combine: u64,
+}
+
+priv struct Scratch {
+    x: u64, h: u64, q: u64, a: u64, g: u64, u: u64, logits: u64,
+    temp_k: u64, temp_v: u64, ids: u64, scores: u64, keys: u64, values: u64, angles: u64,
+}
+
+priv struct Resident {
+    config: forward.Config,
+    capacity: u64,
+    weights: Parameters,
+    scratch: Scratch,
+    functions: Functions,
+    fast: FastKernels,
+    arena_bytes: u64,
+    pinned: u64,
+}
+
+pub linear struct Device {
+    priv lib: u64,
+    priv api: Api,
+    priv owner: Resources,
+    priv model: Resident,
+    priv pos: u64,
+    priv bytes: u64,
+}
+
+pub fn Device.len(d: Device) -> u64 { d.pos }
+pub fn Device.capacity(d: Device) -> u64 { d.model.capacity }
+
+/// Discard a KV suffix. Future appends overwrite the discarded slots.
+pub fn Device.truncate(mut d: Device, n: u64) fails { Error } {
+    if n > d.pos { fail Error { message: "cannot extend KV by truncation" } }
+    d.pos = n
+}
+
+pub fn Device.resident_bytes(d: Device) -> u64 { d.bytes }
+/// Only positions below the cursor participate in attention. Reuse all storage.
+pub fn Device.reset(mut d: Device) { d.pos = 0 }
+
+priv fn scratch_bytes(c: forward.Config, capacity: u64, flash: bool = false) -> u64 fails { Error } {
+    if c.attn_bias || c.rope_split { fail Error { message: "unsupported attention bias or split RoPE" } }
+    if c.qk_norm || c.head_size != 0 { fail Error { message: "unsupported QK normalization or explicit head size" } }
+    if c.heads == 0 || c.kv_heads == 0 || c.embed == 0 || c.vocab == 0 || c.ff == 0 ||
+        c.embed % c.heads != 0 || c.heads % c.kv_heads != 0 || c.embed / c.heads % 2 != 0 ||
+        c.layers > 1024 || c.embed > 65536 || c.ff > 262144 || c.vocab > 1048576 ||
+        capacity == 0 || capacity > 1048576 || c.norm_eps <= 0.0 || c.rope_base <= 0.0 {
+        fail Error { message: "invalid model dimensions or cache capacity" }
+    }
+    let e = c.embed
+    let head = e / c.heads
+    let kv = head * c.kv_heads
+    // Bound flattened warp indices before computing byte sizes.
+    let score_count = if flash { 0 } else { capacity * capacity * c.heads }
+    let batch = chunk_size(capacity, flash)
+    if score_count > 134217728 || batch * e > 134217728 || batch * c.ff > 134217728 ||
+        capacity * kv > std.u32.MAX.to_u64() {
+        fail Error { message: "batch outside kernel index range" }
+    }
+    let cache = if flash { c.layers * kv } else { 2 * c.layers * kv }
+    let temp = if flash { 2 * kv } else { 0 }
+    let work = capacity * (1 + cache + head) + batch * (4 * e + 2 * c.ff + temp) + c.vocab + score_count
+    work * 4
+}
+
+priv fn plan(c: forward.Config, capacity: u64, storage: Storage, tied: bool, mode: Mode = .Exact) -> u64 fails { Error } {
+    let scratch = scratch_bytes(c, capacity, fused_heads(c, mode))?
+    let e = c.embed
+    let kv = e / c.heads * c.kv_heads
+    let matrix = e * c.vocab * (if tied { 1 } else { 2 }) +
+        c.layers * e * (2 * e + 2 * kv + 3 * c.ff)
+    let norms = (2 * c.layers + 1) * e
+    let size = matrix * (if storage == .F16 { 2 } else { 4 }) + 4 * norms + scratch
+    if e * c.vocab > std.u32.MAX.to_u64() || e * c.ff > std.u32.MAX.to_u64() || e * e > std.u32.MAX.to_u64() { fail Error { message: "matrix outside kernel index range" } }
+    size
+}
+
+@derive(Copy)
+priv struct Arena {
+    next: u64,
+    end: u64,
+    upload: u64,
+}
+
+priv fn reserve_bytes(mut arena: Arena, bytes: u64) -> u64 fails { Error } {
+    if bytes > arena.end - arena.next { fail Error { message: "device arena overflow" } }
+    let address = arena.next
+    arena.next += bytes
+    address
+}
+
+priv fn Arena.put(mut arena: Arena, data: [f32], count: u64, storage: Storage) -> u64
+    needs { Driver, std.Unsafe } fails { Error } {
+    if data.len() != count { fail Error { message: "wrong tensor length" } }
+    if storage == .F16 {
+        let packed: Vec<u16> = Vec.filled(count, 0)
+        for i in 0..count { packed[i] = data[i].to_f16().to_bits() }
+        let p = reserve_bytes(mut arena, count * 2)?
+        check_status("upload f16", Driver.upload_half(arena.upload, p, packed, count * 2))?
+        return p
+    }
+    let p = reserve_bytes(mut arena, count * 4)?
+    check_status("upload f32", Driver.upload(arena.upload, p, data, count * 4))?
+    p
+}
+
+priv fn rotations(c: forward.Config, capacity: u64, factors: [f32] = []) -> Vec<f32> {
+    let head = c.embed / c.heads
+    let step = c.rope_base.pow(-2.0f32 / head.to_f32())
+    let table: Vec<f32> = []
+    for pos in 0..capacity {
+        let theta = pos.to_f32()
+        for i in 0..(head / 2) {
+            let angle = if factors.len() == 0 { theta } else { theta / factors[i] }
+            table.push(angle.cos())
+            table.push(angle.sin())
+            theta *= step
+        }
+    }
+    table
+}
+
+priv fn make_scratch(mut arena: Arena, c: forward.Config, capacity: u64, flash: bool, factors: [f32] = []) -> Scratch
+    needs { Driver, std.Unsafe } fails { Error } {
+    let head = c.embed / c.heads
+    let batch = chunk_size(capacity, flash)
+    let row = 4 * c.embed * batch
+    let cache = (if flash { 2 } else { 4 }) * capacity * c.layers * head * c.kv_heads
+    let temp = if flash { 4 * batch * head * c.kv_heads } else { 0 }
+    let scores = if flash { 0 } else { 4 * capacity * capacity * c.heads }
+    Scratch {
+        x: reserve_bytes(mut arena, row)?, h: reserve_bytes(mut arena, row)?, q: reserve_bytes(mut arena, row)?, a: reserve_bytes(mut arena, row)?,
+        g: reserve_bytes(mut arena, 4 * c.ff * batch)?, u: reserve_bytes(mut arena, 4 * c.ff * batch)?, logits: reserve_bytes(mut arena, 4 * c.vocab)?,
+        temp_k: reserve_bytes(mut arena, temp)?, temp_v: reserve_bytes(mut arena, temp)?,
+        ids: reserve_bytes(mut arena, 4 * capacity)?, scores: reserve_bytes(mut arena, scores)?, keys: reserve_bytes(mut arena, cache)?, values: reserve_bytes(mut arena, cache)?,
+        angles: arena.put(rotations(c, capacity, factors), head * capacity, .F32)?,
+    }
+}
+
+priv fn function(api: Api, module: u64, name: std.ffi.CStr) -> u64 needs { Driver, std.Unsafe } fails { Error } {
+    let f: u64 = 0
+    check_status("cuModuleGetFunction", Driver.lookup(api.lookup, mut f, module, name))?
+    f
+}
+
+priv fn Arena.matrix(mut arena: Arena, data: [f32], count: u64, storage: Storage) -> RawMatrix
+    needs { Driver, std.Unsafe } fails { Error } {
+    RawMatrix { ptr: arena.put(data, count, storage)?, kind: if storage == .F16 { 1 } else { 0 } }
+}
+
+priv fn dense_parameters(mut arena: Arena, m: forward.Model, storage: Storage) -> Parameters
+    needs { Driver, std.Unsafe } fails { Error } {
+    let c = m.config
+    let e = c.embed
+    let kv = e / c.heads * c.kv_heads
+    let embedding = arena.matrix(m.embd, e * c.vocab, storage)?
+    let norm = arena.matrix(m.out_norm, e, .F32)?
+    let output = if m.output is .Some(w) { arena.matrix(w, e * c.vocab, storage)? } else { embedding }
+    let blocks: Vec<Block> = []
+    for layer in m.layers {
+        blocks.push(Block {
+            attn_norm: arena.matrix(layer.attn_norm, e, .F32)?,
+            q: arena.matrix(layer.q, e * e, storage)?, k: arena.matrix(layer.k, e * kv, storage)?,
+            v: arena.matrix(layer.v, e * kv, storage)?, o: arena.matrix(layer.o, e * e, storage)?,
+            ffn_norm: arena.matrix(layer.ffn_norm, e, .F32)?,
+            gate: arena.matrix(layer.gate, e * c.ff, storage)?, up: arena.matrix(layer.up, e * c.ff, storage)?,
+            down: arena.matrix(layer.down, e * c.ff, storage)?,
+        })
+    }
+    Parameters { blocks, embedding, output, norm }
+}
+
+priv fn open_model(api: Api, mut r: Resources, source: Source, c: forward.Config, capacity: u64, bytes: u64, adapter: Adapter, mode: Mode) -> Resident
+    needs { Driver, std.Unsafe } fails { Error } {
+    let dev = select_device(api, adapter)?
+    let ctx: u64 = 0
+    check_status("cuCtxCreate", Driver.create(api.create, mut ctx, 0, dev))?
+    r.context = ctx
+    let module: u64 = 0
+    check_status("cuModuleLoadData", Driver.load(api.load, mut module, block_ptx()))?
+    r.module = module
+    let functions = core_functions(api, module)?
+    let fast = load_fast(api, mut r, dev, mode, c, capacity)?
+    let flash = fast.flash != 0
+    let planned = fused_heads(c, mode)
+    // An older card can fall back only when the full F32 plan also fits.
+    let arena_bytes = if planned && !flash {
+        let weights_only = bytes - scratch_bytes(c, capacity, true)?
+        let extra = scratch_bytes(c, capacity)?
+        if weights_only > std.u64.MAX - extra { fail Error { message: "fallback arena overflow" } }
+        weights_only + extra
+    } else { bytes }
+    let total = size_arena(api, arena_bytes + fast.bytes, false)?
+    r.a = allocate(api, total / 4)?
+    if fast.bytes > 0 { fast.groups = r.a + arena_bytes }
+    let arena = Arena { upload: api.upload, next: r.a, end: r.a + arena_bytes }
+    let factors = match source {
+        .Dense { model, .. } => model.rope_factors.clone(),
+        .Packed { bytes: file, info } => packed_factors(file, info, c)?,
+    }
+    let scratch = make_scratch(mut arena, c, capacity, flash, factors)?
+    let weights = match source {
+        .Dense { model, storage } => dense_parameters(mut arena, model, storage)?,
+        .Packed { bytes: file, info } => packed_parameters(mut arena, c, file, info)?,
+    }
+    if arena.next != arena.end { fail Error { message: "incomplete model upload" } }
+    // Only prompts and outputs cross the bus during inference. One page-locked
+    // staging buffer serves both directions since copies are synchronous.
+    let elements = if capacity > c.vocab { capacity } else { c.vocab }
+    let pinned: u64 = 0
+    check_status("cuMemAllocHost", Driver.alloc(api.pin, mut pinned, elements * 4))?
+    r.pinned = pinned
+    r.unpin = api.unpin
+    let popped: u64 = 0
+    check_status("cuCtxPopCurrent", Driver.pop_context(api.pop, mut popped))?
+    Resident { config: c, capacity, weights, scratch, functions, fast, arena_bytes, pinned }
+}
+
+/// Upload a validated CPU model once. Weights can be dropped by the caller afterwards.
+pub fn upload(m: forward.Model, capacity: u64, storage: Storage, adapter: Adapter = .Index { index: 0 }, mode: Mode = .Exact) -> Device needs { Driver, std.Unsafe } fails { Error } {
+    let v = m.variant
+    if v.post_attn_norm || v.post_ffn_norm || v.gelu || v.embedding_scale != 1.0 || v.query_scale != 0.0 ||
+        v.sliding_window != 0 || v.window_period != 0 || v.window_rope_base != 0.0 || v.logit_softcap != 0.0 {
+        fail Error { message: "unsupported block variant" }
+    }
+    let bytes = plan(m.config, capacity, storage, m.output is .None, mode)?
+    validate_factors(m.rope_factors, m.config)?
+    if m.layers.len() != m.config.layers { fail Error { message: "wrong layer count" } }
+    create(.Dense { model: m, storage }, m.config, capacity, bytes, adapter, mode)?
+}
+
+priv fn create(source: Source, c: forward.Config, capacity: u64, bytes: u64, adapter: Adapter, mode: Mode) -> Device
+    needs { Driver, std.Unsafe } fails { Error } {
+    let lib = Driver.open(c"libcuda.so.1", RTLD_NOW)
+    if lib == 0 { fail Error { message: "could not open libcuda.so.1" } }
+    errdefer { let _ = Driver.close(lib) }
+    let api = resolve(lib)?
+    let owner = Resources {}
+    let model = open_model(api, mut owner, source, c, capacity, bytes, adapter, mode) catch {
+        Error { message } => {
+            let faults = cleanup(move owner, api.free, api.unload, api.destroy)
+            fail Error { message: "$message$faults" }
+        },
+    }
+    let total = model.arena_bytes + model.fast.bytes
+    Device { lib, api, owner: move owner, model, pos: 0, bytes: total }
+}
+
+pub fn load<W: forward.Weights + ?Discard>(w: W, c: forward.Config, capacity: u64, storage: Storage, adapter: Adapter = .Index { index: 0 }, mode: Mode = .Exact) -> Device
+    needs { Driver, std.Unsafe } fails { Error, forward.LoadError } {
+    let _ = plan(c, capacity, storage, true, mode)?
+    upload(forward.load(w, c)?, capacity, storage, adapter, mode)?
+}
+
+pub fn Device.close(move d: Device) needs { Driver, std.Unsafe } fails { Error } {
+    let Device { lib, api, owner, .. } = move d
+    defer { let _ = Driver.close(lib) }
+    release_owner(api, move owner)?
+}
+
+priv fn release_owner(api: Api, move owner: Resources) needs { Driver, std.Unsafe } fails { Error } {
+    let code = Driver.push_context(api.push, owner.context)
+    if code != 0 {
+        // Without our context current, only destruction is safe. It frees the
+        // context's regular allocations and modules even after a device fault.
+        let Resources { context, .. } = move owner
+        let result = Driver.release(api.destroy, context)
+        fail Error { message: "cuCtxPushCurrent returned $code, cuCtxDestroy returned $result" }
+    }
+    let faults = cleanup(move owner, api.free, api.unload, api.destroy)
+    if faults.len() > 0 { fail Error { message: "cleanup failed:$faults" } }
+}
+
+priv fn core_functions(api: Api, module: u64) -> Functions needs { Driver, std.Unsafe } fails { Error } {
+    Functions {
+        qkv: function(api, module, c"qkv")?, gate_up: function(api, module, c"gate_up")?,
+        residual: function(api, module, c"residual")?, argmax: function(api, module, c"argmax")?,
+        projections: load_projections(api, module)?,
+        embedding: function(api, module, c"embedding")?,
+        rms: function(api, module, c"rms")?, rotate: function(api, module, c"rotate")?,
+        score_tile: function(api, module, c"score_tile")?,
+        softmax_warp: function(api, module, c"softmax_warp")?,
+        scores: function(api, module, c"scores")?, softmax: function(api, module, c"softmax")?,
+        attend: function(api, module, c"attend")?, combine: function(api, module, c"combine")?,
+    }
+}

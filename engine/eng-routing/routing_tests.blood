@@ -1,0 +1,66 @@
+namespace routing
+
+priv fn sample() -> Recorder {
+    let r = Recorder.new()
+    r.note(1, [5, 9])
+    r.note(4, [0, 9])
+    r.note(1, [9, 7])
+    r.note(1, [5, 9])
+    r.note(4, [9, 0])
+    r
+}
+
+test "a recorder keeps every call in order and writes it as a trace" {
+    let r = sample()
+    assert r.len() == 5
+    assert r.trace() == "hemo-trace 1\n1 5 9\n4 0 9\n1 9 7\n1 5 9\n4 9 0\n"
+    let back = try { read_trace(r.trace())? } catch { Error { .. } => [] }
+    assert back.len() == 5 && back[2].block == 1 && back[2].ids.len() == 2 && back[2].ids[0] == 9 && back[2].ids[1] == 7
+    assert write_trace(back) == r.trace()
+    let quiet = Recorder.off()
+    quiet.note(1, [5, 9])
+    assert quiet.len() == 0 && quiet.trace() == "hemo-trace 1\n"
+    quiet.on = true
+    quiet.note(2, [3])
+    assert quiet.trace() == "hemo-trace 1\n2 3\n"
+    assert (try { let _ = read_trace("1 2 3\n")?; "" } catch { Error { message } => message }) == "not a hemo-trace 1 file"
+    assert (try { let _ = read_trace("hemo-trace 1\n1 x\n")?; "" } catch { Error { message } => message }) == "line 2: not a number"
+    assert (try { let _ = read_trace("hemo-trace 1\n1 4294967296\n")?; "" } catch { Error { message } => message }) == "line 2: id too large"
+}
+
+test "the histogram counts picks per block and expert, most picked first" {
+    assert sample().histogram() == "hemo-routing 1\n1 9 3\n1 5 2\n4 0 2\n4 9 2\n1 7 1\n"
+}
+
+test "replay counts the misses of a least-recently-used pool per block" {
+    let calls = try { read_trace(sample().trace())? } catch { Error { .. } => [] }
+    // Room for everything: only first uses miss.
+    assert replay(calls, 3, false) == Misses { slots: 3, picks: 10, misses: 5, distinct: 5 }
+    // Two slots: block 1 loads 7 over 5 (9 was refreshed by the same call), then 5 over 7.
+    assert replay(calls, 2, false) == Misses { slots: 2, picks: 10, misses: 6, distinct: 5 }
+    // One slot holds only the last expert of each call, so a repeat of it is the only hit.
+    assert replay(calls, 1, false).misses == 8
+    assert replay(calls, 0, false).misses == 10
+    // Prewarmed with each block's most picked: block 1 starts with 9 and 5, block 4 with 0 and 9.
+    assert replay(calls, 2, true).misses == 2
+    assert replay(calls, 3, true).misses == 0
+}
+
+test "the table has one line per pool size with both miss rates" {
+    let calls = try { read_trace(sample().trace())? } catch { Error { .. } => [] }
+    assert table(calls, [2, 3]) == "slots picks distinct cold_misses cold_pct prewarmed_misses prewarmed_pct\n2 10 5 6 60.00 2 20.00\n3 10 5 5 50.00 0 0.00\n"
+}
+
+@tag("tool")
+test "print the miss table for ROUTING_TRACE" {
+    provide { std.sys.Host } {
+        let path = std.sys.Env.var("ROUTING_TRACE") ?? ""
+        if path == "" { std.test.skip("ROUTING_TRACE is not set"); return }
+        let calls = read_trace(std.sys.Fs.read_text(path)?)?
+        assert calls.len() > 0
+        let sizes: Vec<u64> = []
+        for x in (std.sys.Env.var("ROUTING_SIZES") ?? "10,12,16,20,24,32,48,64,96,128,192,224,256,384,512").split(",") { sizes.push(std.num.parse_u64(x)?) }
+        std.sys.Stdio.eprintln(table(calls, sizes))
+        if std.sys.Env.var("ROUTING_HISTOGRAM") is .Some(out) { std.sys.write_text(out, histogram(calls))? }
+    }
+}

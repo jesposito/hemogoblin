@@ -1,0 +1,166 @@
+namespace eng_gpu
+
+/// Dense row-major f32. Scale takes A and an empty B. Matmul takes A[m,k]
+/// and B[k,n]. Matvec takes A[m,k] and a vector B[k].
+@derive(Copy)
+pub enum Op {
+    Scale { factor: f32 },
+    Matmul { m: u32, k: u32, n: u32 },
+    Matvec { m: u32, k: u32 },
+}
+
+priv fn output_len(op: Op, a: u64, b: u64) -> u64 fails { Error } {
+    let limit = std.u32.MAX.to_u64()
+    if a == 0 || a > limit || b > limit { fail Error { message: "input outside PTX index range" } }
+    match op {
+        .Scale { .. } => {
+            if b != 0 { fail Error { message: "scale takes one input" } }
+            a
+        },
+        .Matmul { m, k, n } => {
+            let len = m.to_u64() * n.to_u64()
+            if len == 0 || len > limit || a != m.to_u64() * k.to_u64() || b != k.to_u64() * n.to_u64() {
+                fail Error { message: "matmul shape mismatch or output outside PTX index range" }
+            }
+            len
+        },
+        .Matvec { m, k } => {
+            if a != m.to_u64() * k.to_u64() || b != k.to_u64() {
+                fail Error { message: "matvec shape mismatch" }
+            }
+            m.to_u64()
+        },
+    }
+}
+
+priv fn entry(op: Op) -> std.ffi.CStr {
+    match op {
+        .Scale { .. } => c"scale",
+        .Matmul { .. } => c"matmul",
+        .Matvec { .. } => c"matvec",
+    }
+}
+
+/// Only successful acquisitions enter these slots. Scale writes A in place,
+/// so it never puts an alias in C.
+priv linear struct Resources {
+    context: u64 = 0,
+    module: u64 = 0,
+    a: u64 = 0,
+    b: u64 = 0,
+    c: u64 = 0,
+    modules: Vec<u64> = [],
+    rings: Vec<Ring> = [],
+    direct: Vec<Ring> = [],
+    pinned: u64 = 0,
+    unpin: u64 = 0,
+}
+
+priv fn release_one(fp: u64, handle: u64, name: str, mut errors: str) needs { std.Unsafe, Driver } {
+    if handle == 0 { return }
+    let code = Driver.release(fp, handle)
+    if code != 0 { errors.push(" $name returned $code") }
+}
+
+priv fn cleanup(move r: Resources, free: u64, unload: u64, destroy: u64) -> str needs { std.Unsafe, Driver } {
+    let Resources { context, module, a, b, c, modules, rings, direct, pinned, unpin } = move r
+    let errors = ""
+    for ring in direct { errors.push(free_ring(ring)) }
+    for ring in rings { errors.push(free_ring(ring)) }
+    for i in 0..modules.len() {
+        release_one(unload, modules[modules.len() - 1 - i], "cuModuleUnload(extra)", mut errors)
+    }
+    release_one(unpin, pinned, "cuMemFreeHost", mut errors)
+    release_one(free, c, "cuMemFree(C)", mut errors)
+    release_one(free, b, "cuMemFree(B)", mut errors)
+    release_one(free, a, "cuMemFree(A)", mut errors)
+    release_one(unload, module, "cuModuleUnload", mut errors)
+    release_one(destroy, context, "cuCtxDestroy", mut errors)
+    errors
+}
+
+priv fn allocate(api: Api, elements: u64) -> u64 needs { std.Unsafe, Driver } fails { Error } {
+    let ptr: u64 = 0
+    check_status("cuMemAlloc", Driver.alloc(api.alloc, mut ptr, elements * 4))?
+    ptr
+}
+
+priv fn arguments(op: Op, r: Resources, len: u64) -> Vec<u64> {
+    match op {
+        .Scale { factor } => [r.a, len, std.f32.to_bits(factor).to_u64()],
+        .Matmul { m, k, n } => [r.a, r.b, r.c, m.to_u64(), k.to_u64(), n.to_u64()],
+        .Matvec { m, k } => [r.a, r.b, r.c, m.to_u64(), k.to_u64()],
+    }
+}
+
+/// CUDA copies each argument from a host address during cuLaunchKernel.
+/// Aligned 8-byte slots keep addresses stable. On little-endian x86-64
+/// the low four bytes of a slot hold a u32 or the bits of an f32.
+priv fn enqueue(api: Api, func: u64, args: [u64], len: u64, groups: u32 = 1) needs { std.Unsafe, Driver } fails { Error } {
+    let raw = Driver.host_alloc((args.len() + 1) * 8)
+    if raw == 0 { fail Error { message: "could not allocate kernel parameter slots" } }
+    defer { Driver.host_free(raw) }
+    let slots = std.ffi.MutPtr.from_raw<u64>(raw)
+    let params: Vec<u64> = []
+    for i in 0..args.len() {
+        slots.write_at(i, args[i])
+        params.push(slots.add(i).raw())
+    }
+    let grid = ((len + 127) / 128).to_u32()
+    check_status("cuLaunchKernel", Driver.launch(api.launch, func, grid, groups, 1, 128, 1, 1, 0, 0, params, 0))?
+}
+
+priv fn execute(api: Api, mut r: Resources, op: Op, a: [f32], b: [f32], len: u64, adapter: Adapter,
+    observe: |u64| -> ()) -> Vec<f32> needs { std.Unsafe, Driver } fails { Error } {
+    let dev = select_device(api, adapter)?
+    let ctx: u64 = 0
+    check_status("cuCtxCreate", Driver.create(api.create, mut ctx, 0, dev))?
+    r.context = ctx
+    let module: u64 = 0
+    check_status("cuModuleLoadData", Driver.load(api.load, mut module, kernels()))?
+    r.module = module
+    let func: u64 = 0
+    check_status("cuModuleGetFunction", Driver.lookup(api.lookup, mut func, module, entry(op)))?
+    r.a = allocate(api, a.len())?
+    check_status("cuMemcpyHtoD(A)", Driver.upload(api.upload, r.a, a, a.len() * 4))?
+    let dest = r.a
+    let bytes = a.len() * 4
+    if b.len() > 0 {
+        r.b = allocate(api, b.len())?
+        check_status("cuMemcpyHtoD(B)", Driver.upload(api.upload, r.b, b, b.len() * 4))?
+        r.c = allocate(api, len)?
+        dest = r.c
+        bytes += (b.len() + len) * 4
+    }
+    enqueue(api, func, arguments(op, r, len), len)?
+    check_status("cuCtxSynchronize", Driver.sync(api.sync))?
+    let out: Vec<f32> = Vec.filled(len, 0.0)
+    check_status("cuMemcpyDtoH", Driver.download(api.download, mut out, dest, len * 4))?
+    observe(bytes)
+    out
+}
+
+priv fn run(op: Op, a: [f32], b: [f32], observe: |u64| -> (), adapter: Adapter = .Index { index: 0 }) -> Vec<f32>
+    needs { std.Unsafe, Driver } fails { Error } {
+    let len = output_len(op, a.len(), b.len())?
+    let lib = Driver.open(c"libcuda.so.1", RTLD_NOW)
+    if lib == 0 { fail Error { message: "could not open libcuda.so.1" } }
+    defer { let _ = Driver.close(lib) }
+    let api = resolve(lib)?
+    let resources = Resources {}
+    let outcome = try execute(api, mut resources, op, a, b, len, adapter, observe)
+    let errors = cleanup(move resources, api.free, api.unload, api.destroy)
+    match move outcome {
+        .Err(Error { message }) => fail Error { message: "$message$errors" },
+        .Ok(values) => {
+            if errors.len() > 0 { fail Error { message: "cleanup failed:$errors" } }
+            values
+        },
+    }
+}
+
+/// Run one operation on the selected device. The result is host-owned. No CUDA
+/// context, allocation, module or function handle escapes this call.
+pub fn compute(op: Op, a: [f32], b: [f32], adapter: Adapter = .Index { index: 0 }) -> Vec<f32> needs { std.Unsafe, Driver } fails { Error } {
+    run(op, a, b, |_bytes: u64| {}, adapter)?
+}

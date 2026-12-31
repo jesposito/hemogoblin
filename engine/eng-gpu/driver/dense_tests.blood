@@ -1,0 +1,38 @@
+namespace eng_gpu
+
+test "gpu dense half panels cover transposed weights and multiple stages" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let module = s.load_module(fast_ptx())?
+        let kernel = s.lookup(module, c"dense_half")?
+        let rows: u64 = 256
+        let tokens: u64 = 128
+        let k: u64 = 96
+        let x = s.alloc_f32(tokens*k)?
+        let w = s.alloc_f32(rows*k)?
+        let y = s.alloc_f32(rows*tokens)?
+        let input: Vec<f32> = []
+        for i in 0..tokens*k { input.push(((i * 17 % 13).to_f32() - 6.0) / 8.0) }
+        s.upload(x.offset(), input)?
+        let weights: Vec<f32> = []
+        let halves: Vec<u8> = Vec.filled(rows*k*2, 0)
+        for i in 0..rows*k {
+            let v = ((i * 7 % 11).to_f32() - 5.0) / 8.0
+            weights.push(v)
+            halves.put_u16_le(2*i, v.to_f16().to_bits())
+        }
+        let expected: Vec<f32> = []
+        for i in 0..tokens {
+            for j in 0..rows {
+                expected.push(forward.dot(input.view_of()[i*k..i*k+k], weights.view_of()[j*k..j*k+k]))
+            }
+        }
+        for kind in [0u64, 1u64] {
+            if kind == 0 { s.upload(w.offset(), weights)? } else { s.upload_bytes(w.offset(), halves)? }
+            s.dispatch(kernel, [w.arg(),x.arg(),y.arg(),.Value { bits: rows },.Value { bits: k },.Value { bits: kind }], rows*tokens/64)?
+            assert s.download(y.offset(), rows*tokens)? == expected
+        }
+    }
+}

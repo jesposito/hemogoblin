@@ -1,0 +1,771 @@
+/// Grammar-constrained sampling: which tokens a grammar allows next, and advancing it by the
+/// token taken. The matcher is ported from llama.cpp `src/llama-grammar.cpp` (MIT, see NOTICE).
+namespace grammar
+
+/// A token was offered that the grammar does not allow here.
+@derive(Copy)
+pub struct Rejected {
+    pub token: u32,
+}
+
+/// A tokenizer's pieces, decoded once for matching. Read-only after `Vocab.new`.
+pub struct Vocab {
+    /// Raw bytes of every piece, end to end; piece `t` is `bytes[starts[t]..starts[t + 1]]`.
+    bytes: Vec<u8>,
+    starts: Vec<u64>,
+    /// Code points of every piece, each run closed by a `0`; piece `t` begins at `cp_starts[t]`.
+    cps: Vec<u32>,
+    cp_starts: Vec<u32>,
+    /// The unfinished UTF-8 sequence each piece ends in, if any.
+    tails: Vec<Partial>,
+    eog: Vec<bool>,
+    trie: Trie,
+}
+
+/// A UTF-8 sequence cut off by the end of a token: the bits read so far and the bytes still to
+/// come. `remain` of `-1` marks bytes that cannot be UTF-8.
+@derive(Copy, Eq)
+priv struct Partial {
+    value: u32,
+    remain: i32,
+}
+
+priv const WHOLE: Partial = Partial { value: 0, remain: 0 }
+
+/// A token still in the running for a stack, read up to `at` in the code point buffer; `tail`
+/// is the unfinished UTF-8 sequence its piece ends in.
+@derive(Copy)
+priv struct Cand {
+    token: u32,
+    at: u32,
+    tail: Partial,
+}
+
+/// The grammar's position: every parse stack still alive, the UTF-8 tail of the last token, and
+/// the cached mask for it once computed.
+priv struct State {
+    stacks: Vec<Vec<u64>>,
+    partial: Partial,
+    mask: Option<u64>,
+    ended: bool,
+    /// A lazy grammar has not been switched on yet; `tail` is the end of the free text so far,
+    /// long enough to spot a trigger word that began in earlier tokens.
+    waiting: bool,
+    tail: Vec<u8>,
+}
+
+/// What switches a lazy grammar on: any of `tokens`, or any of `words` appearing in the text.
+/// The grammar then starts at the trigger itself, so its root must begin with it.
+pub struct Triggers {
+    pub tokens: Vec<u32>,
+    pub words: Vec<str>,
+}
+
+/// One generation constrained by a grammar. Cheap to create per request.
+pub struct Session {
+    g: Grammar,
+    /// Positions after each accepted token, newest last, for `rollback`.
+    steps: Vec<State>,
+    /// Token bitmasks by state, shared by states that repeat.
+    masks: Vec<Vec<u64>>,
+    /// Whether mask `i` allows nothing, a dead end the grammar cannot leave with this vocabulary.
+    dead: Vec<bool>,
+    seen: Map<Vec<u64>, u64>,
+    /// The grammar has `<[id]>` elements, which the trie walk does not handle.
+    token_rules: bool,
+    triggers: Triggers,
+    /// `Grammar.pure` per class position, kept for the session.
+    pure: Map<u64, Vec<bool>>,
+}
+
+/// How many accepted tokens `rollback` can undo.
+pub const HISTORY: u64 = 256
+
+priv fn lead_remain(b: u8) -> i32 {
+    if b < 0x80 { 0 } else if b < 0xC0 { -1 } else if b < 0xE0 { 1 } else if b < 0xF0 { 2 } else { 3 }
+}
+
+/// Appends the code points of `piece` to `out`, continuing `start`, and returns the tail left
+/// unfinished. A `0` byte ends the piece, as llama.cpp's C strings do.
+priv fn decode(piece: [u8], start: Partial, mut out: Vec<u32>) -> Partial {
+    let value = start.value
+    let remain = start.remain
+    let pos: u64 = 0
+    let n = piece.len()
+    while pos < n && piece[pos] != 0 && remain > 0 {
+        let b = piece[pos]
+        if (b >> 6) != 2 { return Partial { value: 0, remain: -1 } }
+        value = (value << 6) + (b & 0x3F).to_u32()
+        pos += 1
+        remain -= 1
+    }
+    if start.remain > 0 && remain == 0 { out.push(value) }
+    while pos < n && piece[pos] != 0 {
+        let first = piece[pos]
+        remain = lead_remain(first)
+        if remain < 0 { return Partial { value: 0, remain: -1 } }
+        let mask: u8 = if remain == 0 { 0x7F } else if remain == 1 { 0x3F } else if remain == 2 { 0x1F } else { 0x0F }
+        value = (first & mask).to_u32()
+        pos += 1
+        while pos < n && piece[pos] != 0 && remain > 0 {
+            // Stricter than llama.cpp, which takes any byte here: a piece must be real UTF-8.
+            if (piece[pos] >> 6) != 2 { return Partial { value: 0, remain: -1 } }
+            value = (value << 6) + (piece[pos] & 0x3F).to_u32()
+            pos += 1
+            remain -= 1
+        }
+        if remain == 0 { out.push(value) }
+    }
+    Partial { value: value, remain: remain }
+}
+
+/// `pieces[t]` is the raw bytes token `t` adds to the text, which may split a UTF-8 character;
+/// `eog` lists the tokens that end generation.
+pub fn Vocab.new(pieces: [Vec<u8>], eog: [u32]) -> Vocab {
+    let v = Vocab { bytes: [], starts: [0], cps: [], cp_starts: [], tails: [], eog: Vec.filled(pieces.len(), false), trie: Trie.empty() }
+    for p in pieces {
+        v.bytes.append_copy(p)
+        v.starts.push(v.bytes.len())
+        v.cp_starts.push(v.cps.len().to_u32())
+        let from = v.cps.len()
+        let tail = decode(p, WHOLE, mut v.cps)
+        if tail.remain < 0 { v.cps.truncate(from) }
+        v.cps.push(0)
+        v.tails.push(tail)
+    }
+    for t in eog {
+        if t.to_u64() < v.eog.len() { v.eog[t.to_u64()] = true }
+    }
+    v.trie = Trie.build(v)
+    v
+}
+
+/// Whether token `t` can ever be allowed: it adds text, and is not an end-of-generation token.
+priv fn Vocab.usable(v: Vocab, t: u64) -> bool { !v.eog[t] && v.starts[t + 1] > v.starts[t] && v.bytes[v.starts[t]] != 0 }
+
+/// Number of tokens.
+pub fn Vocab.len(v: Vocab) -> u64 { v.tails.len() }
+
+/// The raw bytes of token `t`.
+pub fn Vocab.piece(v: Vocab, t: u32) -> [u8] from { v } {
+    v.bytes.view_of()[v.starts[t.to_u64()]..v.starts[t.to_u64() + 1]]
+}
+
+priv fn at(rule: u64, idx: u64) -> u64 { (rule << 32) | idx }
+
+priv fn Grammar.el(g: Grammar, pos: u64) -> Element { g.rules[pos >> 32][pos & 0xFFFF_FFFF] }
+
+priv fn Grammar.ends(g: Grammar, pos: u64) -> bool { is_end(g.el(pos)) }
+
+/// Whether `chr` satisfies the char or class at `pos`, and the position after that class.
+priv fn Grammar.match_char(g: Grammar, from: u64, chr: u32) -> (bool, u64) {
+    let pos = from
+    let positive = g.el(pos).kind != .CharNot
+    let found = false
+    loop {
+        let e = g.el(pos)
+        if g.el(pos + 1).kind == .CharRngUpper {
+            found = found || (e.value <= chr && chr <= g.el(pos + 1).value)
+            pos += 2
+        } else if e.kind == .CharAny {
+            found = true
+            pos += 1
+        } else {
+            found = found || e.value == chr
+            pos += 1
+        }
+        if g.el(pos).kind != .CharAlt { return (found == positive, pos) }
+    }
+}
+
+/// Whether some completion of the unfinished sequence `p` could satisfy the class at `pos`.
+priv fn Grammar.match_partial(g: Grammar, from: u64, p: Partial) -> bool {
+    let positive = g.el(from).kind != .CharNot
+    if p.remain < 0 || (p.remain == 1 && p.value < 2) { return false }
+    let shift = (p.remain * 6).to_u32()
+    let low = p.value << shift
+    let high = low | ((1u32 << shift) - 1)
+    if low == 0 {
+        if p.remain == 2 { low = 1 << 11 } else if p.remain == 3 { low = 1 << 16 }
+    }
+    let pos = from
+    loop {
+        let e = g.el(pos)
+        if g.el(pos + 1).kind == .CharRngUpper {
+            if e.value <= high && low <= g.el(pos + 1).value { return positive }
+            pos += 2
+        } else if e.kind == .CharAny {
+            return true
+        } else {
+            if low <= e.value && e.value <= high { return positive }
+            pos += 1
+        }
+        if g.el(pos).kind != .CharAlt { return !positive }
+    }
+}
+
+priv fn match_token(e: Element, token: u32) -> bool {
+    if e.kind == .Token { e.value == token } else { e.value != token }
+}
+
+priv fn has(stacks: [Vec<u64>], s: [u64]) -> bool {
+    for x in stacks {
+        if x.view_of() == s { return true }
+    }
+    false
+}
+
+/// Expands `stack` into every stack it can reach that stops at a terminal, adding the new ones
+/// to `out`. An empty stack means the grammar may end.
+priv fn Grammar.advance(g: Grammar, move stack: Vec<u64>, mut out: Vec<Vec<u64>>) {
+    let todo: Vec<Vec<u64>> = [move stack]
+    let seen: Vec<Vec<u64>> = []
+    loop {
+        let .Some(cur) = (try todo.pop()).ok() else { return }
+        if has(seen, cur) { continue }
+        seen.push(cur.clone())
+        if cur.len() == 0 {
+            if !has(out, cur) { out.push(move cur) }
+            continue
+        }
+        let pos = cur[cur.len() - 1]
+        let e = g.el(pos)
+        if e.kind != .RuleRef {
+            if !has(out, cur) { out.push(move cur) }
+            continue
+        }
+        let rule = e.value.to_u64()
+        let sub: u64 = 0
+        loop {
+            let next = cur.slice(0, cur.len() - 1)
+            if !g.ends(pos + 1) { next.push(pos + 1) }
+            if !g.ends(at(rule, sub)) { next.push(at(rule, sub)) }
+            todo.push(move next)
+            while !g.ends(at(rule, sub)) { sub += 1 }
+            if g.el(at(rule, sub)).kind != .Alt { break }
+            sub += 1
+        }
+    }
+}
+
+/// The stacks `stack` becomes after reading code point `chr`, added to `out`.
+priv fn Grammar.accept_chr(g: Grammar, stack: [u64], chr: u32, mut out: Vec<Vec<u64>>) {
+    if stack.len() == 0 { return }
+    let pos = stack[stack.len() - 1]
+    let kind = g.el(pos).kind
+    if kind == .Token || kind == .TokenNot { return }
+    let (ok, after) = g.match_char(pos, chr)
+    if !ok { return }
+    let next = stack[0..stack.len() - 1].to_vec()
+    if !g.ends(after) { next.push(after) }
+    g.advance(move next, mut out)
+}
+
+/// The candidates no stack in `stacks` accepts.
+priv fn Grammar.reject(g: Grammar, stacks: [Vec<u64>], cps: [u32], move cands: Vec<Cand>) -> Vec<Cand> {
+    if cands.len() == 0 { return cands }
+    let rejects = cands
+    for s in stacks {
+        rejects = g.reject_for_stack(s, cps, rejects)
+        if rejects.len() == 0 { break }
+    }
+    rejects
+}
+
+/// The candidates `stack` does not accept.
+priv fn Grammar.reject_for_stack(g: Grammar, stack: [u64], cps: [u32], cands: [Cand]) -> Vec<Cand> {
+    let rejects: Vec<Cand> = []
+    if stack.len() == 0 {
+        for c in cands {
+            if cps[c.at.to_u64()] != 0 || c.tail.remain != 0 { rejects.push(c) }
+        }
+        return rejects
+    }
+    let pos = stack[stack.len() - 1]
+    let top = g.el(pos)
+    if top.kind == .Token || top.kind == .TokenNot {
+        for c in cands {
+            if cps[c.at.to_u64()] == 0 {
+                if c.tail.remain != 0 { rejects.push(c) }
+            } else if !match_token(top, c.token) {
+                rejects.push(c)
+            }
+        }
+        return rejects
+    }
+    let next: Vec<Cand> = []
+    for c in cands {
+        let cp = cps[c.at.to_u64()]
+        if cp == 0 {
+            if c.tail.remain != 0 && !g.match_partial(pos, c.tail) { rejects.push(c) }
+        } else if g.match_char(pos, cp).0 {
+            next.push(Cand { token: c.token, at: c.at + 1, tail: c.tail })
+        } else {
+            rejects.push(c)
+        }
+    }
+    if next.len() == 0 { return rejects }
+    let after = g.match_char(pos, 0).1
+    let rest = stack[0..stack.len() - 1].to_vec()
+    if !g.ends(after) { rest.push(after) }
+    let next_stacks: Vec<Vec<u64>> = []
+    g.advance(move rest, mut next_stacks)
+    for c in g.reject(next_stacks, cps, move next) {
+        rejects.push(Cand { token: c.token, at: c.at - 1, tail: c.tail })
+    }
+    rejects
+}
+
+/// The vocabulary as a trie of code points, so building a mask tests each shared prefix once
+/// instead of once per token. Node 0 is the root. `0` in `child`, `next` and `term` means none.
+priv struct Trie {
+    /// The code point on the edge into each node.
+    cp: Vec<u32>,
+    /// Each node's first child, and its next sibling.
+    child: Vec<u32>,
+    next: Vec<u32>,
+    /// One plus the first token whose whole code points end at each node.
+    term: Vec<u32>,
+    /// Per token, one plus the next token ending at the same node.
+    term_next: Vec<u32>,
+    /// A token ending at the node stops inside a UTF-8 character.
+    part: Vec<bool>,
+    /// The longest run of edges below each node.
+    height: Vec<u32>,
+    /// The tokens at or below node `n` are `order[lo[n]..hi[n]]`.
+    order: Vec<u32>,
+    lo: Vec<u32>,
+    hi: Vec<u32>,
+}
+
+priv fn Trie.empty() -> Trie { Trie { cp: [], child: [], next: [], term: [], term_next: [], part: [], height: [], order: [], lo: [], hi: [] } }
+
+/// A node list this long is worth the whole-subtree shortcut in `mark_stack`.
+priv const WIDE: u64 = 16
+
+/// The trie of every piece a grammar could allow: not end-of-generation, not empty, valid UTF-8.
+priv fn Trie.build(v: Vocab) -> Trie {
+    let n = v.len()
+    let t = Trie { cp: [0], child: [0], next: [0], term: [0], term_next: Vec.filled(n, 0), part: [false], height: [], order: [], lo: [], hi: [] }
+    let index: Map<u64, u32> = Map.new()
+    for tok in 0..n {
+        if !v.usable(tok) || v.tails[tok].remain < 0 { continue }
+        let node: u64 = 0
+        let i = v.cp_starts[tok].to_u64()
+        while v.cps[i] != 0 {
+            let key = (node << 32) | v.cps[i].to_u64()
+            if index.lookup(key) is .Some(found) {
+                node = found.to_u64()
+            } else {
+                let made = t.cp.len().to_u32()
+                t.cp.push(v.cps[i])
+                t.child.push(0)
+                t.next.push(t.child[node])
+                t.term.push(0)
+                t.part.push(false)
+                t.child[node] = made
+                index.insert(key, made)
+                node = made.to_u64()
+            }
+            i += 1
+        }
+        t.term_next[tok] = t.term[node]
+        t.term[node] = tok.to_u32() + 1
+        if v.tails[tok].remain != 0 { t.part[node] = true }
+    }
+    // Children always have higher numbers than their parent, so one pass down the numbers sees
+    // every child before its parent, and one pass up sees every parent first.
+    let nodes = t.cp.len()
+    let count: Vec<u32> = Vec.filled(nodes, 0)
+    t.height = Vec.filled(nodes, 0)
+    for back in 0..nodes {
+        let node = nodes - 1 - back
+        let term = t.term[node]
+        while term != 0 {
+            count[node] += 1
+            term = t.term_next[(term - 1).to_u64()]
+        }
+        let c = t.child[node].to_u64()
+        while c != 0 {
+            count[node] += count[c]
+            t.height[node] = std.num.max(t.height[node], t.height[c] + 1)
+            c = t.next[c].to_u64()
+        }
+    }
+    t.lo = Vec.filled(nodes, 0)
+    t.hi = Vec.filled(nodes, 0)
+    t.order = Vec.filled(count[0].to_u64(), 0)
+    for node in 0..nodes {
+        let at = t.lo[node]
+        t.hi[node] = at + count[node]
+        let term = t.term[node]
+        while term != 0 {
+            t.order[at.to_u64()] = term - 1
+            at += 1
+            term = t.term_next[(term - 1).to_u64()]
+        }
+        let c = t.child[node].to_u64()
+        while c != 0 {
+            t.lo[c] = at
+            at += count[c]
+            c = t.next[c].to_u64()
+        }
+    }
+    t
+}
+
+/// Per node: every edge below it satisfies the class at `pos`, and no token at or below it stops
+/// inside a character. Such a subtree is accepted whole by a stack that can read that many more.
+priv fn Grammar.pure(g: Grammar, v: Vocab, pos: u64) -> Vec<bool> {
+    let nodes = v.trie.cp.len()
+    let out: Vec<bool> = Vec.filled(nodes, false)
+    for back in 0..nodes {
+        let node = nodes - 1 - back
+        let ok = !v.trie.part[node]
+        let c = v.trie.child[node].to_u64()
+        while c != 0 && ok {
+            ok = out[c] && g.match_char(pos, v.trie.cp[c]).0
+            c = v.trie.next[c].to_u64()
+        }
+        out[node] = ok
+    }
+    out
+}
+
+/// How many characters of the class on top of `stack` it can read in a row, counted up to
+/// `limit`; `u64.MAX` when it loops back to itself.
+priv fn Grammar.capacity(g: Grammar, stack: [u64], limit: u64) -> u64 {
+    let pos = stack[stack.len() - 1]
+    let after = g.match_char(pos, 0).1
+    let cur = stack.to_vec()
+    let count: u64 = 1
+    while count < limit {
+        let rest = cur.slice(0, cur.len() - 1)
+        if !g.ends(after) { rest.push(after) }
+        let next_stacks: Vec<Vec<u64>> = []
+        g.advance(move rest, mut next_stacks)
+        let found = false
+        for s in next_stacks {
+            if !found && s.len() > 0 && s[s.len() - 1] == pos {
+                if s.view_of() == cur.view_of() { return std.u64.MAX }
+                cur = s.clone()
+                found = true
+            }
+        }
+        if !found { return count }
+        count += 1
+    }
+    count
+}
+
+/// Sets the bit of every token under `nodes` that some stack in `stacks` accepts. Stacks that
+/// wait on a token element accept nothing here: such grammars take the per-token scan instead.
+/// `pure` keeps `Grammar.pure` per class position between calls.
+priv fn Grammar.mark(g: Grammar, stacks: [Vec<u64>], v: Vocab, nodes: [u32], mut bits: Vec<u64>, mut pure: Map<u64, Vec<bool>>) {
+    for s in stacks { g.mark_stack(s, v, nodes, mut bits, mut pure) }
+}
+
+priv fn Grammar.mark_stack(g: Grammar, stack: [u64], v: Vocab, nodes: [u32], mut bits: Vec<u64>, mut pure: Map<u64, Vec<bool>>) {
+    let pos: u64 = if stack.len() == 0 { 0 } else { stack[stack.len() - 1] }
+    if stack.len() > 0 {
+        let kind = g.el(pos).kind
+        if kind == .Token || kind == .TokenNot { return }
+    }
+    let next: Vec<u32> = []
+    for n in nodes {
+        let term = v.trie.term[n.to_u64()]
+        while term != 0 {
+            let tok = (term - 1).to_u64()
+            let tail = v.tails[tok]
+            if tail.remain == 0 || (stack.len() > 0 && g.match_partial(pos, tail)) { bits[tok / 64] |= 1 << (tok % 64) }
+            term = v.trie.term_next[tok]
+        }
+        if stack.len() == 0 { continue }
+        let c = v.trie.child[n.to_u64()]
+        while c != 0 {
+            if g.match_char(pos, v.trie.cp[c.to_u64()]).0 { next.push(c) }
+            c = v.trie.next[c.to_u64()]
+        }
+    }
+    if next.len() == 0 { return }
+    let after = g.match_char(pos, 0).1
+    let is_class = g.el(pos).kind != .Char || g.el(pos + 1).kind == .CharAlt || g.el(pos + 1).kind == .CharRngUpper
+    if next.len() >= WIDE && is_class {
+        // A class read many times over (the inside of a string) accepts whole subtrees at once.
+        let cap = g.capacity(stack, v.trie.height[0].to_u64() + 2)
+        if cap >= 2 {
+            if !pure.contains(pos) { pure.insert(pos, g.pure(v, pos)) }
+            let kept: Vec<u32> = []
+            if pure.get_view(pos) is .Some(flags) {
+                for c in next {
+                    if flags[c.to_u64()] && v.trie.height[c.to_u64()].to_u64() + 1 <= cap {
+                        for i in v.trie.lo[c.to_u64()]..v.trie.hi[c.to_u64()] {
+                            let tok = v.trie.order[i.to_u64()].to_u64()
+                            bits[tok / 64] |= 1 << (tok % 64)
+                        }
+                    } else {
+                        kept.push(c)
+                    }
+                }
+            }
+            next = move kept
+            if next.len() == 0 { return }
+        }
+    }
+    let rest = stack[0..stack.len() - 1].to_vec()
+    if !g.ends(after) { rest.push(after) }
+    let next_stacks: Vec<Vec<u64>> = []
+    g.advance(move rest, mut next_stacks)
+    g.mark(next_stacks, v, next, mut bits, mut pure)
+}
+
+/// A session at the start of `g`. `g` is copied, so the caller's grammar can serve other sessions.
+pub fn Session.new(g: Grammar) -> Session { Session.start(g, Triggers { tokens: [], words: [] }, false) }
+
+/// A session that leaves the output free until a trigger appears, and holds it to `g` from the
+/// trigger on. This is how a model may answer in prose or call a tool.
+pub fn Session.lazy(g: Grammar, move triggers: Triggers) -> Session { Session.start(g, move triggers, true) }
+
+priv fn Session.start(g: Grammar, move triggers: Triggers, waiting: bool) -> Session {
+    let stacks: Vec<Vec<u64>> = []
+    let root = g.root.to_u64()
+    let sub: u64 = 0
+    loop {
+        let stack: Vec<u64> = []
+        if !g.ends(at(root, sub)) { stack.push(at(root, sub)) }
+        g.advance(move stack, mut stacks)
+        while !g.ends(at(root, sub)) { sub += 1 }
+        if g.el(at(root, sub)).kind != .Alt { break }
+        sub += 1
+    }
+    let token_rules = false
+    for rule in g.rules {
+        for e in rule { token_rules = token_rules || e.kind == .Token || e.kind == .TokenNot }
+    }
+    let first = State { stacks: move stacks, partial: WHOLE, mask: .None, ended: false, waiting: waiting, tail: [] }
+    Session { g: Grammar { rules: g.rules.clone(), names: g.names.clone(), root: g.root }, steps: [move first], masks: [], dead: [], seen: Map.new(), token_rules: token_rules, triggers: move triggers, pure: Map.new() }
+}
+
+priv fn Session.now(s: Session) -> u64 { s.steps.len() - 1 }
+
+/// True when the text so far is a whole sentence of the grammar, so generation may end here.
+pub fn Session.complete(s: Session) -> bool {
+    let st = s.steps[s.now()]
+    st.waiting || (st.partial.remain == 0 && has(st.stacks, []))
+}
+
+/// True while a lazy grammar is still waiting for its trigger, and every token is allowed.
+pub fn Session.waiting(s: Session) -> bool { s.steps[s.now()].waiting }
+
+/// True once an end-of-generation token has been accepted.
+pub fn Session.ended(s: Session) -> bool { s.steps[s.now()].ended }
+
+priv fn State.key(st: State) -> Vec<u64> {
+    let k: Vec<u64> = [st.partial.value.to_u64(), (st.partial.remain + 1).to_u64(), if st.ended { 1 } else { 0 }]
+    for stack in st.stacks {
+        k.push(stack.len())
+        k.append_copy(stack)
+    }
+    k
+}
+
+/// The allowed-token bitmask for the current state. `trie` picks the fast walk where it applies:
+/// the last token ended on a character boundary and the grammar has no token elements.
+priv fn session_bits(s: Session, v: Vocab, trie: bool, mut pure: Map<u64, Vec<bool>>) -> Vec<u64> {
+    let n = v.len()
+    let bits: Vec<u64> = Vec.filled((n + 63) / 64, 0)
+    let st = s.steps[s.now()]
+    if st.ended { return bits }
+    if s.complete() {
+        for t in 0..n {
+            if v.eog[t] { bits[t / 64] |= 1 << (t % 64) }
+        }
+    }
+    if trie && st.partial.remain == 0 && !s.token_rules {
+        s.g.mark(st.stacks, v, [0], mut bits, mut pure)
+        return bits
+    }
+    // ponytail: one pass over every token. Only grammars with token elements, and the step after
+    // a token that ends inside a character, come here; give them the trie if they show up hot.
+    let cands: Vec<Cand> = Vec.with_capacity(n)
+    let cps: Vec<u32> = []
+    for t in 0..n {
+        if !v.usable(t) { continue }
+        bits[t / 64] |= 1 << (t % 64)
+        if st.partial.remain == 0 {
+            cands.push(Cand { token: t.to_u32(), at: v.cp_starts[t], tail: v.tails[t] })
+        } else {
+            let from = cps.len()
+            let tail = decode(v.piece(t.to_u32()), st.partial, mut cps)
+            if tail.remain < 0 { cps.truncate(from) }
+            cps.push(0)
+            cands.push(Cand { token: t.to_u32(), at: from.to_u32(), tail: tail })
+        }
+    }
+    let rejects = if st.partial.remain == 0 { s.g.reject(st.stacks, v.cps, move cands) } else { s.g.reject(st.stacks, cps, move cands) }
+    for c in rejects {
+        let t = c.token.to_u64()
+        bits[t / 64] &= ~(1u64 << (t % 64))
+    }
+    bits
+}
+
+/// Index in `s.masks` of the allowed-token bitmask for the current state, computing it once.
+priv fn Session.mask(mut s: Session, v: Vocab) -> u64 {
+    let now = s.now()
+    if s.steps[now].mask is .Some(m) { return m }
+    let key = s.steps[now].key()
+    if s.seen.lookup(key) is .Some(m) {
+        s.steps[now].mask = .Some(m)
+        return m
+    }
+    let pure = std.mem.take(mut s.pure)
+    let bits = session_bits(s, v, true, mut pure)
+    s.pure = move pure
+    let any = false
+    for w in bits {
+        if w != 0 { any = true }
+    }
+    let m = s.masks.len()
+    s.masks.push(move bits)
+    s.dead.push(!any)
+    s.seen.insert(move key, m)
+    s.steps[now].mask = .Some(m)
+    m
+}
+
+/// Whether the grammar allows `token` next. Checks that one token only, so sampling first and
+/// calling `constrain` just when this says no skips the whole-vocabulary scan on most steps.
+pub fn Session.allows(s: Session, v: Vocab, token: u32) -> bool {
+    let t = token.to_u64()
+    if t >= v.len() { return false }
+    let st = s.steps[s.now()]
+    if st.mask is .Some(m) { return (s.masks[m][t / 64] >> (t % 64)) & 1 == 1 }
+    if st.ended { return false }
+    if st.waiting { return true }
+    if v.eog[t] { return s.complete() }
+    if v.starts[t + 1] == v.starts[t] || v.bytes[v.starts[t]] == 0 { return false }
+    if st.partial.remain == 0 {
+        return s.g.reject(st.stacks, v.cps, [Cand { token: token, at: v.cp_starts[t], tail: v.tails[t] }]).len() == 0
+    }
+    let cps: Vec<u32> = []
+    let tail = decode(v.piece(token), st.partial, mut cps)
+    if tail.remain < 0 { cps.clear() }
+    cps.push(0)
+    s.g.reject(st.stacks, cps, [Cand { token: token, at: 0, tail: tail }]).len() == 0
+}
+
+/// Sets the logit of every token the grammar does not allow next to negative infinity. When no
+/// token fits at all, the end-of-generation tokens are left alone so sampling can still stop. The
+/// mask is computed once per grammar state and reused whenever the session is in that state.
+pub fn Session.constrain(mut s: Session, v: Vocab, mut logits: [f32]) {
+    if s.waiting() && !s.ended() { return }
+    let m = s.mask(v)
+    let n = v.len()
+    let dead = s.dead[m]
+    for t in 0..logits.len() {
+        if t >= n {
+            logits[t] = std.f32.NEG_INFINITY
+        } else if (s.masks[m][t / 64] >> (t % 64)) & 1 == 0 && !(dead && v.eog[t]) {
+            logits[t] = std.f32.NEG_INFINITY
+        }
+    }
+}
+
+/// Advances past `token`, as sampled. On `Rejected` the session is unchanged.
+pub fn Session.accept(mut s: Session, v: Vocab, token: u32) fails { Rejected } {
+    if token.to_u64() >= v.len() { fail Rejected { token: token } }
+    if v.eog[token.to_u64()] {
+        if !s.complete() || s.ended() { fail Rejected { token: token } }
+        let st = s.steps[s.now()]
+        s.push(State { stacks: st.stacks.clone(), partial: st.partial, mask: .None, ended: true, waiting: st.waiting, tail: [] })
+        return
+    }
+    s.accept_piece(token, v.piece(token))?
+}
+
+/// Advances past `piece`, the bytes of `token`. For callers that hold pieces without a `Vocab`.
+pub fn Session.accept_piece(mut s: Session, token: u32, piece: [u8]) fails { Rejected } {
+    let st = s.steps[s.now()]
+    if st.ended { fail Rejected { token: token } }
+    if !st.waiting {
+        let .Some(next) = s.step(st.stacks, st.partial, token, piece) else { fail Rejected { token: token } }
+        s.push(move next)
+        return
+    }
+    if s.triggers.tokens.contains(token) {
+        let .Some(next) = s.step(st.stacks, WHOLE, token, piece) else { fail Rejected { token: token } }
+        s.push(move next)
+        return
+    }
+    let text = st.tail.clone()
+    for b in piece { text.push(b) }
+    let keep: u64 = 0
+    let found = text.len()
+    for w in s.triggers.words {
+        let word = std.bytes.of_str(w)
+        keep = std.num.max(keep, word.len())
+        let i: u64 = 0
+        while word.len() > 0 && i + word.len() <= text.len() && i < found {
+            if text.view_of()[i..i + word.len()] == word.view_of() { found = i }
+            i += 1
+        }
+    }
+    if found < text.len() {
+        // The grammar reads from the start of the trigger word, as llama.cpp replays it.
+        let .Some(next) = s.step(st.stacks, WHOLE, token, text.view_of()[found..text.len()]) else { fail Rejected { token: token } }
+        s.push(move next)
+        return
+    }
+    let from = if keep > 0 && text.len() > keep - 1 { text.len() - (keep - 1) } else { 0 }
+    s.push(State { stacks: st.stacks.clone(), partial: WHOLE, mask: .None, ended: false, waiting: true, tail: text.slice(from, text.len()) })
+}
+
+/// The state after reading `piece` from `stacks`, or nothing when no stack accepts it.
+priv fn Session.step(s: Session, stacks: [Vec<u64>], start: Partial, token: u32, piece: [u8]) -> Option<State> {
+    let cps: Vec<u32> = []
+    let partial = decode(piece, start, mut cps)
+    if partial.remain < 0 { return .None }
+    let out: Vec<Vec<u64>> = []
+    for stack in stacks {
+        if stack.len() == 0 { continue }
+        let pos = stack[stack.len() - 1]
+        let top = s.g.el(pos)
+        if top.kind == .Token || top.kind == .TokenNot {
+            if match_token(top, token) {
+                let next = stack.slice(0, stack.len() - 1)
+                if !s.g.ends(pos + 1) { next.push(pos + 1) }
+                s.g.advance(move next, mut out)
+            }
+            continue
+        }
+        let cur: Vec<Vec<u64>> = [stack.clone()]
+        for cp in cps {
+            let next: Vec<Vec<u64>> = []
+            for c in cur { s.g.accept_chr(c, cp, mut next) }
+            cur = move next
+            if cur.len() == 0 { break }
+        }
+        for c in cur {
+            if !has(out, c) { out.push(c.clone()) }
+        }
+    }
+    if out.len() == 0 { return .None }
+    .Some(State { stacks: move out, partial: partial, mask: .None, ended: false, waiting: false, tail: [] })
+}
+
+priv fn Session.push(mut s: Session, move st: State) {
+    if s.steps.len() > HISTORY {
+        let kept = s.steps.slice(1, s.steps.len())
+        s.steps = move kept
+    }
+    s.steps.push(move st)
+}
+
+/// Undoes the last `tokens` accepted tokens, for speculative decoding. Returns false, changing
+/// nothing, when fewer than that are remembered (`HISTORY` at most).
+pub fn Session.rollback(mut s: Session, tokens: u64) -> bool {
+    if tokens >= s.steps.len() { return false }
+    s.steps.truncate(s.steps.len() - tokens)
+    true
+}

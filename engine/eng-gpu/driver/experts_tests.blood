@@ -1,0 +1,114 @@
+namespace eng_gpu
+
+test "expert rounds protect every routed hit and evict only stale slots" {
+    assert (try ExpertBook.new(10, 0)) is .Err(_)
+    assert (try ExpertBook.new(2, 3)) is .Err(_)
+    let b = ExpertBook.new(9, 3)?
+    for i in 0..3 {
+        assert b.coldest() == i
+        b.place(i, i)?
+    }
+    b.touch([1, 3, 4, 1])
+    assert b.coldest() == 0
+    b.place(0, 3)?
+    assert b.coldest() == 2
+    b.place(2, 4)?
+    assert b.slot(0) is .None && b.slot(2) is .None
+    assert b.stamp[0] == b.stamp[1] && b.stamp[1] == b.stamp[2]
+    assert b.slot(3) == .Some(0) && b.slot(1) == .Some(1) && b.slot(4) == .Some(2)
+    assert (try b.place(2, 1)) is .Err(_) && (try b.place(2, 9)) is .Err(_)
+    assert b.evicted == 2 && b.fetched == 5 && b.slot(4) == .Some(2)
+    b.touch([4, 3])
+    assert b.coldest() == 1
+}
+
+test "gpu expert slots invalidate on overwrite and model replacement" {
+    assert row_bytes(8, 32)? == 34
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if enabled() {
+            let s = new_session(5 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let _ = s.reserve(1, s.capacity())?
+            assert (try expert_pool(mut s, 512, 10, 4096, 4096, 0, 0)) is .Err(_)
+            assert s.used() == 0
+            let p = expert_pool(mut s, 4, 2, 1024, 1024, 8, 8)?
+            let n = row_bytes(8, 1024)? * 1024
+            let a: Vec<u8> = Vec.filled(n, 11)
+            let b: Vec<u8> = Vec.filled(n, 17)
+            p.load(mut s, 0, 1, a, b)?
+            p.touch([1, 2])
+            p.load(mut s, 1, 2, b, a)?
+            assert (try p.load(mut s, 0, 2, a, b)) is .Err(_)
+            let base = s.stats()
+            s.profile(true)
+            let start = std.perf.now_ns()
+            p.load(mut s, 0, 3, b, a)?
+            s.sync()?
+            std.sys.Stdio.eprintln("expert miss ${n * 2} bytes ${(std.perf.now_ns() - start) / 1000} us")
+            let timed = s.stats()
+            assert timed.fetches == base.fetches + 1 && timed.bytes == base.bytes + n * 2
+            assert timed.host_ns > 0 && timed.device_ns > 0
+            assert timed.syncs == base.syncs + 3 && timed.uploads == base.uploads + 2
+            s.profile(false)
+            let table = p.device_table(mut s)?
+            assert s.download_u32(table.offset(), 4)? == [MISS, MISS, 1, 0]
+            assert s.download_bytes(p.up.data.offset(), n)? == b
+            assert s.download_bytes(p.down.data.offset(), n)? == a
+            assert p.fetched() == 3 && p.evicted() == 1
+            assert p.held(0) == .Some(3) && p.held(1) == .Some(2) && p.held(2) is .None
+            p.evict(s, 3)?
+            assert p.slot(3) is .None && p.coldest() == 0
+            assert s.reserve(2, s.capacity(), true)? == [1]
+            assert (try p.load(mut s, 0, 3, a, b)) is .Err(_)
+            let q = expert_pool(mut s, 4, 1, 32, 32, 8, 8, .Some(8))?
+            let block = a.view_of()[0..1088]
+            assert (try q.load(mut s, 0, 1, block, block)) is .Err(_)
+            q.load(mut s, 0, 1, block, block, block)?
+            assert q.slot(1) == .Some(0)
+            let hot = expert_pool(mut s, 4, 2, 32, 32, 8, 8, .Some(8))?
+            let slot = hot.admit(mut s, 2)?
+            assert hot.destination(slot, 0)? == hot.up.data.offset()
+            assert hot.destination(slot, 1)? == hot.down.data.offset()
+            assert (try hot.destination(slot, 3)) is .Err(_)
+            assert hot.slot(2) is .None
+            hot.cancel(slot)?
+            assert (try hot.commit(mut s, slot)) is .Err(_)
+            let mapped: Vec<u8> = Vec.filled(4352, 0)
+            for i in 0..4 { mapped[i * 1088] = (10 + i).to_u8() }
+            assert (try hot.prewarm(mut s, [3, 1], mapped, block, mapped)) is .Err(_)
+            assert hot.fetched() == 0 && hot.slot(3) is .None
+            hot.prewarm(mut s, [3, 3, 1], mapped, mapped, mapped)?
+            hot.prewarm(mut s, [1], mapped, mapped, mapped)?
+            assert hot.slot(3) == .Some(0) && hot.slot(1) == .Some(1)
+            assert hot.fetched() == 2 && hot.evicted() == 0
+            assert s.download_bytes(hot.up.data.offset(), 1)? == [13u8]
+            assert s.download_bytes(hot.down.data.offset() + 1088, 1)? == [11u8]
+            let assert .Some(g) = hot.gate
+            assert s.download_bytes(g.data.offset() + 1088, 1)? == [11u8]
+            assert (try hot.prewarm(mut s, [0], mapped, mapped, mapped)) is .Err(_)
+            let used = s.used()
+            assert s.trim()? == used && s.model_bytes(2) == used
+            let _ = s.reserve(3, 1024)?
+            s.activate(2)?
+            assert s.owns(q.up.data) && s.used() == used
+        }
+    }
+}
+
+test "pending expert slots are invisible and cannot evict resident experts" {
+    let b = ExpertBook.new(5, 3)?
+    b.place(0, 4)?
+    let a = reserve_expert(mut b, 1)?
+    assert a == 1 && b.slot(1) is .None && b.coldest() == 2
+    assert (try reserve_expert(mut b, 1)) is .Err(_)
+    assert (try b.place(1, 0)) is .Err(_)
+    assert (try b.place(2, 1)) is .Err(_)
+    let other = reserve_expert(mut b, 2)?
+    assert (try reserve_expert(mut b, 3)) is .Err(_)
+    finish_slot(mut b, a, false)?
+    finish_slot(mut b, other, true)?
+    assert b.slot(1) is .None && b.slot(2) == .Some(2)
+    assert b.filling == 0 && b.coldest() == 1 && b.fetched == 2 && b.evicted == 0
+    assert (try finish_slot(mut b, a, true)) is .Err(_)
+    assert b.slot(4) == .Some(0)
+}

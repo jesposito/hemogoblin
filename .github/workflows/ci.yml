@@ -20,3 +20,10 @@ jobs:
       - run: blood lint
       - run: blood test
       - run: blood build -o hemogoblin
+      - name: Check the engine
+        working-directory: engine
+        run: |
+          blood check .
+          blood lint .
+          blood build engine_cli.main -o /tmp/hemogoblin-cli
+          blood build server.main -o /tmp/hemogoblin-server

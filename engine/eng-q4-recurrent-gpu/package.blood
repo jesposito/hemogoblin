@@ -1,0 +1,13 @@
+Package {
+    name: "recurrent_gpu"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "recurrent" }
+        Dep { name: "gguf", source: .Blood }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio, .Process]
+    test_deps: [Dep { name: "forward" }, Dep { name: "weights", caps: [.Fs] }]
+}

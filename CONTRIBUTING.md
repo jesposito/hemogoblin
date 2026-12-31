@@ -1,7 +1,8 @@
 # Contributing to hemogoblin
 
-Thank you for helping. hemogoblin has one job that must never go wrong: two model servers must not
-hold the GPU at once. This guide is mostly about keeping that true.
+Thank you for helping. The repo holds two things: the manager in the top folder, and the model server
+we are writing from scratch in [`engine/`](engine). The manager has one job that must never go wrong:
+two model servers must not hold the GPU at once. The core principles below are about keeping that true.
 
 ## Core principles
 
@@ -31,6 +32,10 @@ blood build -o hemogoblin
 ```
 
 `blood lint` must report 0 findings.
+
+For a change under `engine/`, run `blood check .`, `blood lint .` and `blood test` on the packages you
+touched, from inside `engine/`. Tests that need a model file or a GPU skip and say so. If you port
+code from another project, add it to `engine/THIRD_PARTY.md` with its commit and licence.
 
 ## Testing a behaviour change
 

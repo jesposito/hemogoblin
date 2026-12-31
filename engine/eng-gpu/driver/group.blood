@@ -1,0 +1,186 @@
+namespace eng_gpu
+
+/// A separate region stores the pointer table, a position and input ID per
+/// model and one output ID per model per step. All models keep their own KV.
+pub struct DecodeGroup {
+    priv table: DevicePtr<u8>,
+    priv positions: DevicePtr<u32>,
+    priv outputs: DevicePtr<u32>,
+    priv stride: u64,
+    priv epochs: Vec<u64>,
+    priv kernels: Vec<u64>,
+    priv layers: u64,
+    priv width: u64,
+    priv ff: u64,
+    priv heads: u64,
+    priv vocab: u64,
+}
+
+priv fn group_stride(models: [ResidentModel], limit: u64) -> u64 fails { Error } {
+    if models.len() == 0 || models.len() > 65535 || limit == 0 || limit > std.u32.MAX.to_u64() / models.len() {
+        fail Error { message: "invalid decode group size" }
+    }
+    let layers: u64 = 0
+    for m in models {
+        if m.mode() != .Exact { fail Error { message: "grouped decode requires exact mode" } }
+        layers = std.num.max(layers, m.model.config.layers)
+    }
+    28 + 18 * layers
+}
+
+pub fn decode_group_bytes(models: [ResidentModel], limit: u64) -> u64 fails { Error } {
+    let n = models.len()
+    (group_stride(models, limit)? * n * 8 + 15) / 16 * 16 + (8 * n + 15) / 16 * 16 + limit * n * 4
+}
+
+priv fn descriptor(m: Resident, mut data: Vec<u64>, stride: u64) {
+    let end = data.len() + stride
+    let c = m.config
+    let head = c.embed / c.heads
+    let scale = (1.0f32 / head.to_f32().sqrt()).to_bits().to_u64()
+    let s = m.scratch
+    for value in [c.embed, head * c.kv_heads, c.heads, head, c.kv_heads, c.norm_eps.to_bits().to_u64(),
+                  scale, c.ff, c.layers, c.vocab, m.capacity, s.x, s.h, s.q, s.a, s.g, s.u, s.logits,
+                  s.scores, s.keys, s.values, s.angles] { data.push(value) }
+    for w in [m.weights.embedding, m.weights.norm, m.weights.output] {
+        data.push(w.ptr)
+        data.push(w.kind)
+    }
+    for b in m.weights.blocks {
+        for w in [b.attn_norm, b.q, b.k, b.v, b.o, b.ffn_norm, b.gate, b.up, b.down] {
+            data.push(w.ptr)
+            data.push(w.kind)
+        }
+    }
+    for _pad in data.len()..end { data.push(0) }
+}
+
+priv fn live_epoch(s: Session, id: u64) -> u64 fails { Error } {
+    for i in 0..s.pool.slots.len() {
+        if s.pool.slots[i].epoch == id { return i }
+    }
+    fail Error { message: "model no longer resident" }
+}
+
+/// Build once in a fresh, dedicated region. The models may differ in width,
+/// layer count, vocabulary, quantisation, cache length and token position.
+pub fn decode_group(mut s: Session, models: [ResidentModel], limit: u64) -> DecodeGroup
+    needs { Driver, std.Unsafe } fails { Error } {
+    let stride = group_stride(models, limit)?
+    if s.epoch == 0 || s.cursor != 0 || s.bytes < decode_group_bytes(models, limit)? {
+        fail Error { message: "reserve a fresh decode group region" }
+    }
+    let data: Vec<u64> = []
+    let epochs: Vec<u64> = []
+    let width: u64 = 0
+    let ff: u64 = 0
+    let heads: u64 = 0
+    let vocab: u64 = 0
+    for m in models {
+        if m.session_id != s.id || m.epoch == s.epoch || epochs.contains(m.epoch) {
+            fail Error { message: "duplicate or foreign model" }
+        }
+        let _ = live_epoch(s, m.epoch)?
+        epochs.push(m.epoch)
+        let c = m.model.config
+        width = std.num.max(width, c.embed)
+        ff = std.num.max(ff, c.ff)
+        heads = std.num.max(heads, c.heads)
+        vocab = std.num.max(vocab, c.vocab)
+        descriptor(m.model, mut data, stride)
+    }
+    if data.len() != stride * models.len() { fail Error { message: "descriptor size mismatch" } }
+    let table = s.alloc_bytes(data.len() * 8)?
+    let positions = s.alloc_u32(2 * models.len())?
+    let outputs = s.alloc_u32(limit * models.len())?
+    enter(s)?
+    let result = try {
+        check_status("upload descriptors", Driver.upload_longs(s.api.upload, s.base + table.offset(), data, table.len()))?
+        let kernels: Vec<u64> = []
+        for name in [c"group_embed", c"group_norm", c"group_qkv", c"group_rotate", c"group_scores", c"group_softmax",
+                     c"group_attend", c"group_o", c"group_gate", c"group_combine", c"group_down", c"group_head", c"group_pick"] {
+            kernels.push(function(s.api, s.owner.module, name)?)
+        }
+        kernels
+    }
+    let kernels = leave(s, move result)?
+    DecodeGroup { table, positions, outputs, stride, epochs, kernels, layers: (stride - 28) / 18, width, ff, heads, vocab }
+}
+
+priv fn grouped(g: DecodeGroup, api: Api, args: [u64], op: u64, threads: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    enqueue(api, g.kernels[op], args, threads, g.epochs.len().to_u32())?
+}
+
+priv fn steps(g: DecodeGroup, s: Session, inputs: [u32], seen: u64, count: u64) -> Vec<u32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    let input = s.base + g.positions.offset()
+    let output = s.base + g.outputs.offset()
+    check_status("group inputs", Driver.upload_words(s.api.upload, input, inputs, inputs.len() * 4))?
+    let args: Vec<u64> = [s.base + g.table.offset(), g.stride, input, output, 0, 0]
+    for step in 0..count {
+        args[4] = step
+        grouped(g, s.api, args, 0, g.width)?
+        for i in 0..g.layers {
+            args[5] = i * 2
+            grouped(g, s.api, args, 1, 128)?
+            args[5] = i
+            grouped(g, s.api, args, 2, 3 * g.width * 32)?
+            grouped(g, s.api, args, 3, g.width)?
+            grouped(g, s.api, args, 4, g.heads * (seen + step) * 32)?
+            grouped(g, s.api, args, 5, g.heads * 32)?
+            grouped(g, s.api, args, 6, g.width)?
+            grouped(g, s.api, args, 7, g.width * 32)?
+            args[5] = i * 2 + 1
+            grouped(g, s.api, args, 1, 128)?
+            args[5] = i
+            grouped(g, s.api, args, 8, 2 * g.ff * 32)?
+            grouped(g, s.api, args, 9, g.ff)?
+            grouped(g, s.api, args, 10, g.width * 32)?
+        }
+        args[5] = std.u32.MAX.to_u64()
+        grouped(g, s.api, args, 1, 128)?
+        grouped(g, s.api, args, 11, g.vocab * 32)?
+        grouped(g, s.api, args, 12, 128)?
+    }
+    let out: Vec<u32> = Vec.filled(g.epochs.len() * count, 0)
+    check_status("group IDs", Driver.download_words(s.api.download, mut out, output, g.epochs.len() * count * 4))?
+    out
+}
+
+/// One token per model. The result is step-major. Later steps consume the
+/// preceding argmax directly on the card. Only the final vector crosses back.
+pub fn DecodeGroup.greedy(g: DecodeGroup, mut s: Session, mut models: [ResidentModel], tokens: [u32], count: u64) -> Vec<u32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    let n = g.epochs.len()
+    if !s.owns(g.table) || models.len() != n || tokens.len() != n || count == 0 || count > g.outputs.len() / n {
+        fail Error { message: "inactive group or mismatched inputs" }
+    }
+    let inputs: Vec<u32> = []
+    let seen: u64 = 0
+    for i in 0..n {
+        let m: view ResidentModel = models[i]
+        if m.session_id != s.id || m.epoch != g.epochs[i] || count > m.capacity() - m.len() ||
+           tokens[i].to_u64() >= m.model.config.vocab { fail Error { message: "invalid group member, token or position" } }
+        let _ = live_epoch(s, m.epoch)?
+        seen = std.num.max(seen, m.len() + 1)
+        inputs.push(m.len().to_u32())
+        inputs.push(tokens[i])
+    }
+    if g.heads * (seen + count - 1) > std.u32.MAX.to_u64() / 32 {
+        fail Error { message: "group score grid exceeds index range" }
+    }
+    enter(s)?
+    let result = try steps(g, s, inputs, seen, count)
+    let out = leave(s, move result)?
+    for i in 0..n {
+        models[i].pos += count
+        let j = live_epoch(s, g.epochs[i])?
+        s.pool.clock += 1
+        s.pool.slots[j].touched = s.pool.clock
+    }
+    s.pool.clock += 1
+    let j = live_epoch(s, s.epoch)?
+    s.pool.slots[j].touched = s.pool.clock
+    out
+}

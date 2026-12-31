@@ -1,0 +1,252 @@
+/// End to end on the real Qwen4 vocabulary: whatever the tool-call grammar allows must parse
+/// back through `eng_api.StreamParser` into calls that fit the tools.
+namespace grammar_e2e
+
+priv const QWEN4: str = "ref-build-eng-q4-ple/vocab.gguf"
+priv const NANO: str = "ref-build-eng-tokens-nano/vocab.gguf"
+
+priv struct Model {
+    vocab: grammar.Vocab,
+    eos: u32,
+    call: u32,
+}
+
+/// The one id `text` encodes to.
+priv fn one(t: eng_tokens.Tokenizer, text: str) -> u32 {
+    let ids = t.encode(text, eng_tokens.EncodeOptions { parse_special: true })
+    assert ids.len() == 1
+    ids[0]
+}
+
+/// The vocabulary `name` under `models/`, with the ids of its end token `eos` and its tool-call
+/// tag `tag`. A fresh clone has no `models/`: the test is then skipped and this gives `.None`.
+priv fn model(name: str, eos: str, tag: str) -> Option<Model> needs { std.sys.Fs, std.test.Asserts } fails { eng_tokens.Error, std.sys.IoError } {
+    let found: Option<str> = .None
+    for root in ["models", "../models", "../../models"] {
+        if found.is_none() && std.sys.Fs.exists("$root/$name")? { found = .Some("$root/$name") }
+    }
+    let .Some(path) = found else {
+        std.test.skip("models/$name is absent")
+        return .None
+    }
+    let bytes = std.sys.Fs.read(path)?
+    let t = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+    let pieces: Vec<Vec<u8>> = []
+    let id: u32 = 0
+    let empty: u64 = 0
+    // ponytail: no vocabulary size on the tokenizer yet, so stop after a run of ids that decode
+    // to nothing. Switch to token_bytes and eog_ids when eng-tokens has them.
+    while empty < 64 {
+        let p = t.decode_bytes([id])
+        if p.len() == 0 { empty += 1 } else { empty = 0 }
+        pieces.push(move p)
+        id += 1
+    }
+    let end = one(t, eos)
+    .Some(Model { vocab: grammar.Vocab.new(pieces, [end]), eos: end, call: one(t, tag) })
+}
+
+priv fn tools() -> Vec<std.json.Value> fails { std.json.Bad } {
+    [
+        std.json.Value.parse(r#"{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string","maxLength":12},"unit":{"enum":["c","f"]},"days":{"type":"integer","minimum":1,"maximum":14}},"required":["city","unit"],"additionalProperties":false}}}"#)?,
+        std.json.Value.parse(r#"{"type":"function","function":{"name":"tag","parameters":{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string","maxLength":6},"maxItems":3},"done":{"type":"boolean"}},"required":["tags","done"],"additionalProperties":false}}}"#)?,
+    ]
+}
+
+priv fn is_str(v: std.json.Value, max: u64) -> bool {
+    let .Some(s) = v.as_str() else { return false }
+    let chars: u64 = 0
+    for i in 0..s.len() {
+        if (s.byte(i) >> 6) != 2 { chars += 1 }
+    }
+    chars <= max
+}
+
+/// Whether `call` names one of `tools()` with arguments its parameters allow.
+priv fn fits(call: eng_api.ToolCall) -> bool {
+    let a = call.arguments
+    if !a.is_object() { return false }
+    if call.name == "get_weather" {
+        let unit = (try a.get("unit")).ok()
+        let city = (try a.get("city")).ok()
+        let days = (try a.get("days")).ok()
+        if !(city is .Some(c) && is_str(c, 12)) { return false }
+        if !(unit is .Some(u) && (u.as_str() == .Some("c") || u.as_str() == .Some("f"))) { return false }
+        if days is .Some(d) {
+            let n = d.as_i64() ?? 0
+            return n >= 1 && n <= 14 && a.len() == 3
+        }
+        return a.len() == 2
+    }
+    if call.name == "tag" {
+        let tags = (try a.get("tags")).ok()
+        let done = (try a.get("done")).ok()
+        if !(done is .Some(d) && d.is_bool()) || a.len() != 2 { return false }
+        if tags is .Some(list) {
+            if !list.is_array() || list.len() > 3 { return false }
+            for i in 0..list.len() {
+                if !((try list.at(i)).ok() is .Some(x) && is_str(x, 6)) { return false }
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Walks `s` to the end, taking a pseudo-random allowed token at every step, and returns the
+/// bytes written. The grammar's language is finite, so every walk ends.
+priv fn walk(mut s: grammar.Session, m: Model, mut x: u64, mut logits: Vec<f32>) -> Vec<u8> fails { grammar.Rejected } {
+    let out: Vec<u8> = []
+    for _ in 0..2000 {
+        for i in 0..logits.len() { logits[i] = 0.0 }
+        s.constrain(m.vocab, mut logits)
+        let count: u64 = 0
+        for l in logits {
+            if l == 0.0 { count += 1 }
+        }
+        assert count > 0
+        x ^= x << 13
+        x ^= x >> 7
+        x ^= x << 17
+        // End as soon as the grammar allows it half the time, so walks stay short.
+        let pick = if s.complete() && x % 2 == 0 { m.eos } else {
+            let k = (x >> 8) % count
+            let chosen: u32 = 0
+            let seen: u64 = 0
+            for t in 0..logits.len() {
+                if logits[t] == 0.0 {
+                    if seen == k { chosen = t.to_u32() }
+                    seen += 1
+                }
+            }
+            chosen
+        }
+        assert s.allows(m.vocab, pick)
+        s.accept(m.vocab, pick)?
+        if s.ended() { return out }
+        for b in m.vocab.piece(pick) { out.push(b) }
+    }
+    assert s.ended()
+    out
+}
+
+/// Checks every event is a fitting call or blank text; returns the number of calls.
+priv fn check(events: [eng_api.StreamEvent]) -> u64 {
+    let calls: u64 = 0
+    for e in events {
+        match e {
+            .ToolCall(call) => {
+                assert fits(call)
+                calls += 1
+            },
+            .Content(text) => assert text.trim().is_empty(),
+            _ => assert false,
+        }
+    }
+    calls
+}
+
+/// Parses `text` as the server would and checks every call; returns how many it held.
+priv fn calls_in(text: [u8]) -> u64 fails { eng_api.Error, std.Malformed } {
+    let parser = eng_api.StreamParser.new()
+    let pushed = check(parser.push(std.text.from_utf8_slice(text)?)?)
+    pushed + check(parser.finish()?)
+}
+
+test "every random walk the Hermes grammar allows parses back to calls that fit the tools" {
+    provide { std.sys.Host } {
+        let .Some(m) = model(QWEN4, "<|im_end|>", "<tool_call>")? else { return }
+        assert m.vocab.len() > 200000
+        let g = grammar.Grammar.parse(grammar.hermes_tools_gbnf(tools()?)?)?
+        let logits: Vec<f32> = Vec.filled(m.vocab.len(), 0.0)
+        let x: u64 = 88172645463325252
+        let total: u64 = 0
+        for _ in 0..6 {
+            let s = grammar.Session.new(g)
+            let text = walk(mut s, m, mut x, mut logits)?
+            let n = calls_in(text)?
+            assert n >= 1
+            total += n
+        }
+        assert total >= 6
+    }
+}
+
+test "a lazy tool grammar lets prose through and constrains from the tool_call token" {
+    provide { std.sys.Host } {
+        let .Some(m) = model(QWEN4, "<|im_end|>", "<tool_call>")? else { return }
+        let g = grammar.Grammar.parse(grammar.hermes_tools_gbnf(tools()?)?)?
+        let s = grammar.Session.lazy(g, grammar.Triggers { tokens: [m.call], words: ["<tool_call>"] })
+        let logits: Vec<f32> = Vec.filled(m.vocab.len(), 0.0)
+        s.constrain(m.vocab, mut logits)
+        assert logits[0] == 0.0 && s.waiting()
+        s.accept_piece(0, std.bytes.of_str("Let me check. "))?
+        s.accept(m.vocab, m.call)?
+        assert !s.waiting() && !s.complete()
+        assert !s.allows(m.vocab, m.eos) && !s.allows(m.vocab, m.call)
+        let x: u64 = 2463534242
+        let text = std.bytes.of_str("<tool_call>")
+        for b in walk(mut s, m, mut x, mut logits)? { text.push(b) }
+        assert calls_in(text)? >= 1
+    }
+}
+
+test "the mask agrees with allows for every Qwen4 token along a tool call" {
+    provide { std.sys.Host } {
+        let .Some(m) = model(QWEN4, "<|im_end|>", "<tool_call>")? else { return }
+        let g = grammar.Grammar.parse(grammar.hermes_tools_gbnf(tools()?)?)?
+        let s = grammar.Session.new(g)
+        // `plain` never builds a mask, so its `allows` tests each token on its own.
+        let plain = grammar.Session.new(g)
+        let logits: Vec<f32> = Vec.filled(m.vocab.len(), 0.0)
+        let text = std.bytes.of_str("<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"city\": \"Zürich\", \"unit\": \"c\", \"days\": 3}}\n</tool_call>")
+        let open: u64 = 0
+        for i in 0..text.len() {
+            // Every eighteenth byte, and bytes 59 to 62: the start of the city string, the Z, the
+            // middle of the two-byte ü (where the mask takes the per-token scan) and after it.
+            if i % 18 == 0 || (i >= 59 && i <= 62) {
+                for t in 0..logits.len() { logits[t] = 0.0 }
+                s.constrain(m.vocab, mut logits)
+                for t in 0..logits.len() {
+                    assert (logits[t] == 0.0) == plain.allows(m.vocab, t.to_u32())
+                    if logits[t] == 0.0 { open += 1 }
+                }
+            }
+            s.accept_piece(0, [text[i]])?
+            plain.accept_piece(0, [text[i]])?
+        }
+        assert s.complete() && open > 50000
+    }
+}
+
+/// Two random walks through the grammar for `format` on `m`; every one must parse back.
+priv fn walks(m: Model, format: grammar.ToolFormat, seed: u64) fails { grammar.Bad, grammar.Rejected, eng_api.Error, std.Malformed, std.json.Bad } {
+    let g = grammar.Grammar.parse(grammar.tools_gbnf(tools()?, format)?)?
+    let logits: Vec<f32> = Vec.filled(m.vocab.len(), 0.0)
+    let x = seed
+    for _ in 0..2 {
+        let s = grammar.Session.new(g)
+        let text = walk(mut s, m, mut x, mut logits)?
+        assert calls_in(text)? >= 1
+    }
+}
+
+test "walks through the Llama grammar parse back on the Qwen4 vocabulary" {
+    provide { std.sys.Host } { if model(QWEN4, "<|im_end|>", "<tool_call>")? is .Some(m) { walks(m, .Llama, 1234567)? } }
+}
+
+test "walks through the Mistral grammar parse back on the Qwen4 vocabulary" {
+    provide { std.sys.Host } { if model(QWEN4, "<|im_end|>", "<tool_call>")? is .Some(m) { walks(m, .Mistral, 7654321)? } }
+}
+
+test "walks through the Nano grammar parse back on the Qwen4 vocabulary" {
+    provide { std.sys.Host } { if model(QWEN4, "<|im_end|>", "<tool_call>")? is .Some(m) { walks(m, .Nano, 2718281828)? } }
+}
+
+test "walks through the Nano grammar parse back on the Nano vocabulary" {
+    provide { std.sys.Host } { if model(NANO, "</s>", "[TOOL_CALLS]")? is .Some(m) { walks(m, .Nano, 31415926)? } }
+}
+
+test "walks through the Mistral grammar parse back on the Nano vocabulary" {
+    provide { std.sys.Host } { if model(NANO, "</s>", "[TOOL_CALLS]")? is .Some(m) { walks(m, .Mistral, 1618033)? } }
+}

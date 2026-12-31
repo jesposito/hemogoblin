@@ -1,0 +1,153 @@
+namespace gpu_switch
+
+/// Per-block pool index and resident strides are derived from the bank header.
+/// A block number need not be a dense pool index.
+priv struct Spec {
+    block: u64, experts: u64, ff: u64, latent: u64, up: u64, down: u64,
+    gate: Option<u64>, bytes: u64,
+}
+
+priv fn pool_index(specs: [Spec], block: u64) -> u64 fails { eng_gpu.Error } {
+    for i in 0..specs.len() { if specs[i].block == block { return i } }
+    fail eng_gpu.Error { message: "missing expert pool for block $block" }
+}
+
+priv fn banks(model: weights.Model, slots: u64) -> (stage.Layout, Vec<Spec>, u64)
+    fails { eng_gpu.Error, weights.Error } {
+    let tensors: Vec<stage.Tensor> = []
+    for t in model.tensors() {
+        if !t.name.ends_with(".ffn_up_exps.weight") && !t.name.ends_with(".ffn_down_exps.weight") &&
+           !t.name.ends_with(".ffn_gate_exps.weight") { continue }
+        if t.n_dims != 3 || t.dims[2] < slots || t.dims[2] > 65536 {
+            fail eng_gpu.Error { message: "expected expert matrices with enough experts" }
+        }
+        tensors.push(stage.Tensor { name: t.name.clone(), file_offset: t.offset, len: t.byte_len, experts: t.dims[2] })
+    }
+    let layout = stage.layout(tensors) catch { _ => fail eng_gpu.Error { message: "invalid expert layout" } }
+    let specs: Vec<Spec> = []
+    let size: u64 = 0
+    for b in layout.banks {
+        if b.role != stage.UP { continue }
+        let u = model.tensor("blk.${b.block}.ffn_up_exps.weight")?
+        let d = model.tensor("blk.${b.block}.ffn_down_exps.weight")?
+        if d.dims[0] != u.dims[1] || d.dims[1] != u.dims[0] || d.dims[2] != b.experts {
+            fail eng_gpu.Error { message: "mismatched up and down expert shapes" }
+        }
+        let gate: Option<u64> = .None
+        let stride = b.stride + d.byte_len / b.experts
+        for a in layout.banks {
+            if a.block == b.block && a.role == stage.GATE {
+                let g = model.tensor("blk.${b.block}.ffn_gate_exps.weight")?
+                if g.dims != u.dims { fail eng_gpu.Error { message: "mismatched gate shape" } }
+                gate = .Some(g.elem_type.to_u64())
+                stride += a.stride
+            }
+        }
+        specs.push(Spec { block: b.block, experts: b.experts, ff: u.dims[1], latent: u.dims[0],
+            up: u.elem_type.to_u64(), down: d.elem_type.to_u64(), gate, bytes: stride })
+        size += stride * slots + b.experts * 4 + 64
+    }
+    if specs.len() == 0 { fail eng_gpu.Error { message: "no expert matrices" } }
+    for b in layout.banks { let _ = pool_index(specs, b.block)? }
+    (move layout, move specs, size)
+}
+
+@derive(Copy)
+priv struct Assignment { pool: u64, slot: u64, roles: u64 }
+
+/// Slots are unpublished until every bank piece has arrived. A failed read
+/// drains outstanding copies before its reservations can be reused.
+priv fn stage_hot(mut s: eng_gpu.Session, mut pools: Vec<eng_gpu.ExpertPool>, specs: [Spec],
+    path: str, hot: stage.Stage, ring: [u64]) -> Plan
+    needs { eng_gpu.Driver, std.Unsafe, load.Disk, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let slots: Vec<Assignment> = []
+    let indices: Vec<Vec<u64>> = []
+    for spec in specs { indices.push(Vec.filled(spec.experts, std.u64.MAX)) }
+    let outcome = try {
+        for u in hot.units {
+            let i = pool_index(specs, u.block)?
+            let slot = pools[i].admit(mut s, u.expert)?
+            indices[i][u.expert] = slots.len()
+            slots.push(Assignment { pool: i, slot, roles: 0 })
+        }
+        let parts = hot.parts.clone()
+        let bytes: u64 = 0
+        for j in 0..parts.len() {
+            let u = parts[j].unit
+            let role = parts[j].role
+            let i = pool_index(specs, u.block)?
+            let k = indices[i][u.expert]
+            if k >= slots.len() || role > 2 { fail eng_gpu.Error { message: "unexpected staged expert" } }
+            let bit = 1u64 << role
+            let (a, b) = pools[i].strides()
+            let stride = if role == 0 { a } else if role == 1 { b } else { specs[i].bytes - a - b }
+            if parts[j].span.len != stride || (slots[k].roles & bit) != 0 {
+                fail eng_gpu.Error { message: "wrong or duplicate bank range" }
+            }
+            slots[k].roles = slots[k].roles | bit
+            parts[j].span.dst_offset = pools[i].destination(slots[k].slot, role)?
+            bytes += stride
+        }
+        for a in slots {
+            let expected: u64 = if specs[a.pool].gate is .Some(_) { 7 } else { 3 }
+            if a.roles != expected { fail eng_gpu.Error { message: "incomplete expert" } }
+        }
+        let plan = Plan { path: path.clone(), spans: stage.spans(parts), bytes, end: s.used() }
+        send_file(mut s, plan, ring, true)?
+        plan
+    }
+    match move outcome {
+        .Err(e) => {
+            s.sync()?
+            for a in slots { pools[a.pool].cancel(a.slot)? }
+            fail e
+        },
+        .Ok(plan) => {
+            for a in slots { pools[a.pool].commit(mut s, a.slot)? }
+            plan
+        },
+    }
+}
+
+priv fn warm(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Buffer, load.Disk, std.Unsafe, eng_gpu.Driver }
+    fails { std.sys.IoError, weights.Error, eng_gpu.Error } {
+    let n = std.num.parse_u64(args[2]) catch { _ => fail eng_gpu.Error { message: "expected slots per pool" } }
+    if n == 0 { fail eng_gpu.Error { message: "empty expert pool" } }
+    let model = weights.open(args[1])?
+    defer { model.close() ?? () }
+    let (layout, specs, size) = banks(model, n)?
+    let counts: Vec<stage.Count> = []
+    if args.len() == 4 {
+        let text = std.sys.Fs.read_text(args[3]) catch { _ => fail eng_gpu.Error { message: "cannot read histogram" } }
+        counts = stage.read_counts(text) catch { _ => fail eng_gpu.Error { message: "bad routing histogram" } }
+    }
+    let t = stage.Tracker.new(move layout, counts, SLOT) catch { _ => fail eng_gpu.Error { message: "expert tracker rejected the layout" } }
+    let hot = t.hot_set(n) ?? fail eng_gpu.Error { message: "empty hot set" }
+    let bytes: u64 = 0
+    for p in hot.parts { bytes += p.span.len }
+    std.sys.Stdio.eprintln("hot set ${specs.len()} blocks ${hot.units.len()} experts $bytes bytes, arena $size")
+    if args[0] == "dry-warm" {
+        dry(Plan { path: args[1].clone(), spans: stage.spans(hot.parts), bytes, end: size }, model.bytes())?
+        return
+    }
+    let s = eng_gpu.new_session(size)?
+    defer { s.close() ?? () }
+    let pools: Vec<eng_gpu.ExpertPool> = []
+    for q in specs { pools.push(eng_gpu.expert_pool(mut s, q.experts, n, q.ff, q.latent, q.up, q.down, q.gate)?) }
+    s.prepare_staging(8, SLOT)?
+    let ring: Vec<u64> = []
+    for i in 0..8 { ring.push(s.staging_address(i)?) }
+    let start = std.perf.now_ns()
+    let plan = stage_hot(mut s, mut pools, specs, args[1], hot, ring) catch {
+        e => { t.failed(hot.units); fail e },
+    }
+    t.landed(hot.units)
+    report("hot set direct", plan.bytes, start)
+    verify(mut s, plan, model)?
+    for u in hot.units {
+        let i = pool_index(specs, u.block)?
+        if pools[i].slot(u.expert) is .None || !t.is_resident(u.block, u.expert) {
+            fail eng_gpu.Error { message: "unpublished expert" }
+        }
+    }
+}

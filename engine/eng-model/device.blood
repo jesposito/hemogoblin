@@ -1,0 +1,152 @@
+/// One resident decoder in the session's active region. The session owns
+/// the allocation. Forget these handles when dropping that region.
+namespace eng_model
+
+priv enum Resident {
+    Empty,
+    Llama(eng_gpu.ResidentModel),
+    Qwen35(q35.Gpu),
+    Qwen4 { model: q4_gpu.Model, state: q4_gpu.State, plan: Option<q4_gpu.Loop> },
+    Nano { model: nano_gpu.Model, state: nano_gpu.State },
+}
+
+pub struct Device {
+    priv held: Vec<u32> = [],
+    priv decoder: Resident,
+}
+
+/// Bound prefill workspace independently of the sequence length.
+priv const BATCH: u64 = 32
+
+/// Each Nano expert block caches at least the experts used by one token.
+priv const EXPERT_SLOTS: u64 = 16
+
+pub fn Model.device_bytes(m: Model, context: u64) -> u64 fails { eng_gpu.Error } {
+    match m.decoder {
+        .Llama(host) if host.config.attn_bias || host.config.rope_split => fail eng_gpu.Error { message: "attention biases or split RoPE require CPU" },
+        .Llama(host) => eng_gpu.plan_gguf(m.bytes, host.config, context)?,
+        .Qwen35(host) => host.gpu_bytes(context, std.num.min(context, BATCH)) catch {
+            e => fail eng_gpu.Error { message: "$e" },
+        },
+        .Qwen4(host) => {
+            q4_gpu.required(m.tensors, m.addon, host.layers, 768 * 1048576)
+        },
+        .Nano(host) => {
+            let batch = std.num.min(context, BATCH)
+            nano_gpu.required(host, batch) + nano_gpu.state_bytes(host, batch, context, EXPERT_SLOTS)?
+        },
+    }
+}
+
+pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64) -> Device
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let batch = std.num.min(context, BATCH)
+    match m.decoder {
+        .Llama(host) if host.config.attn_bias || host.config.rope_split => fail eng_gpu.Error { message: "attention biases or split RoPE require CPU" },
+        .Llama(host) => Device { decoder: .Llama(eng_gpu.resident_gguf(mut s, m.bytes, host.config, context)?) },
+        .Qwen35(host) => {
+            s.begin_upload(m.bytes)?
+            let g = q35.upload_bound(mut s, host, context, batch) catch {
+                eng_gpu.Error { message } => fail eng_gpu.Error { message },
+                e => fail eng_gpu.Error { message: "$e" },
+            }
+            s.finish_upload(m.bytes)?
+            Device { decoder: .Qwen35(move g) }
+        },
+        .Qwen4(host) => {
+            s.begin_upload(m.bytes)?
+            let g = q4_gpu.upload(mut s, host, m.bytes, batch)?
+            s.finish_upload(m.bytes)?
+            let plan: Option<q4_gpu.Loop> = .None
+            let runs = g.slots()
+            if !m.loops.is_empty() {
+                let l = q4_gpu.upload_loop(mut s, g, host, m.loops[0])?
+                runs = l.runs(g.layers)
+                plan = .Some(move l)
+            }
+            let state = q4_gpu.State.new(mut s, g, host, runs, context)?
+            Device { decoder: .Qwen4 { model: move g, state: move state, plan } }
+        },
+        .Nano(host) => {
+            s.begin_upload(m.bytes)?
+            let g = nano_gpu.upload(mut s, host, batch, context)?
+            s.finish_upload(m.bytes)?
+            let st = nano_gpu.State.new(mut s, g, host, EXPERT_SLOTS)?
+            Device { decoder: .Nano { model: move g, state: move st } }
+        },
+    }
+}
+
+/// Only attention can rewind without restoring a snapshot. A recurrent
+/// sequence can extend its live history or restart from the first token.
+pub fn Device.prepare(mut d: Device, prompt: [u32]) -> u64 fails { eng_gpu.Error } requires prompt.len() > 0 {
+    let keep = std.num.min(slots.common_prefix(d.held, prompt), prompt.len() - 1)
+    if keep == d.held.len() { return keep }
+    let old = std.mem.replace(mut d.decoder, Resident.Empty)
+    d.decoder = match move old {
+        .Llama(model) => { model.truncate(keep)?; Resident.Llama(move model) },
+        .Qwen35(model) => { model.reset()?; keep = 0; Resident.Qwen35(move model) },
+        .Nano { model, state } => {
+            state.reset()?
+            keep = 0
+            Resident.Nano { model: move model, state: move state }
+        },
+        .Qwen4 { model, state, plan } => {
+            state.reset()?
+            keep = 0
+            Resident.Qwen4 { model: move model, state: move state, plan }
+        },
+        .Empty => fail eng_gpu.Error { message: "invalid device state" },
+    }
+    d.held.truncate(keep)
+    keep
+}
+
+priv fn Device.batch(mut d: Device, m: Model, mut s: eng_gpu.Session, ids: [u32]) -> Vec<f32>
+    needs { std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let old = std.mem.replace(mut d.decoder, Resident.Empty)
+    let (decoder, logits) = match move old {
+        .Llama(model) => {
+            let scores = model.eval(mut s, ids)?
+            (Resident.Llama(move model), move scores)
+        },
+        .Qwen35(model) => {
+            let scores = model.eval(mut s, ids) catch {
+                eng_gpu.Error { message } => fail eng_gpu.Error { message },
+                e => fail eng_gpu.Error { message: "$e" },
+            }
+            (Resident.Qwen35(move model), move scores)
+        },
+        .Nano { model, state } => {
+            let .Nano(host) = m.decoder else { fail eng_gpu.Error { message: "wrong decoder" } }
+            let scores = model.eval(mut s, host, mut state, ids)?
+            (Resident.Nano { model: move model, state: move state }, move scores)
+        },
+        .Qwen4 { model, state, plan } => {
+            let .Qwen4(host) = m.decoder else { fail eng_gpu.Error { message: "wrong decoder" } }
+            let scores = if plan is .Some(l) {
+                model.looped(mut s, host, l, mut state, ids, m.workers)?
+                model.logits(mut s, ids.len(), 1)?
+                s.download(model.scores.offset(), m.vocab)?
+            } else { model.eval(mut s, host, mut state, ids, m.workers)? }
+            (Resident.Qwen4 { model: move model, state: move state, plan }, move scores)
+        },
+        .Empty => fail eng_gpu.Error { message: "invalid device state" },
+    }
+    d.decoder = move decoder
+    logits
+}
+
+pub fn Device.eval(mut d: Device, m: Model, mut s: eng_gpu.Session, ids: [u32]) -> Vec<f32>
+    needs { std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if ids.is_empty() { fail eng_gpu.Error { message: "empty input" } }
+    let logits: Vec<f32> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        let end = std.num.min(ids.len(), at + BATCH)
+        logits = d.batch(m, mut s, ids[at..end])?
+        at = end
+    }
+    for id in ids { d.held.push(id) }
+    logits
+}

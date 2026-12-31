@@ -1,0 +1,15 @@
+namespace eng_tokens
+
+/// A file of this package, reached from the repository root or from the package directory.
+priv fn here(name: str) -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists(name) ?? false { name.clone() } else { "eng-tokens/$name" }
+}
+
+/// A file under `models/`, which a fresh clone does not have. Skips the test when absent.
+priv fn model_file(name: str) -> Option<str> needs { std.sys.Fs, std.test.Asserts } {
+    for root in ["models", "../models"] {
+        if std.sys.Fs.exists("$root/$name") ?? false { return .Some("$root/$name") }
+    }
+    std.test.skip("models/$name is absent")
+    .None
+}

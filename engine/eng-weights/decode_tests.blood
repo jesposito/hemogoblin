@@ -1,0 +1,52 @@
+namespace weights
+
+priv fn digest(values: [f32]) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity(values.len() * 4)
+    for v in values { bytes.push_u32_le(v.to_bits()) }
+    std.enc.hex_32(std.crypto.sha256(bytes))
+}
+
+/// The expected digest covers every little-endian f32 returned by llama.cpp
+/// 050ee92d0 gguf.dequantize on one block with this pattern and scale.
+priv fn check_block(kind: u32, expected: str) fails { Error } {
+    let .Some(layout) = gguf.block_layout(kind) else { fail .InvalidTensor }
+    let raw: Vec<u8> = []
+    for i in 0..layout.bytes { raw.push(((i * 73 + 41) % 256).to_u8()) }
+    raw.put_u16_le(if kind == 14 { 208 } else { 0 }, 0xa543)
+    if kind == 3 || kind == 7 || kind == 12 || kind == 13 {
+        raw.put_u16_le(2, 0x2761)
+    }
+    let values = decode(raw, kind)?
+    assert values.len() == layout.elements
+    assert digest(values) == expected
+}
+
+test "32-value blocks match gguf including signed bytes and the fifth bit" {
+    check_block(2, "e1092f0992c7943f6093488356ce47e30026e7476ae7e8218e536681e804b66d")?
+    check_block(3, "cd7d28fecbfe28b1b7a8cf121617911d4c1d26f84567a529813a3657584425c7")?
+    check_block(6, "41f99bfe9c9b465c68ae9e9264d0c3b24d3df2897663b64c0758a350861717d8")?
+    check_block(7, "979e531763c68e9ce23ba85e7ffc77135d2fba74af17be53a323be147b876b16")?
+    check_block(8, "9c2796dd62dbb9c010fea5f7b9a004b8cd103e789ad62909a59660b5a55474fc")?
+}
+
+test "all eight groups of Q4_K Q5_K and Q6_K match gguf" {
+    check_block(12, "b26cd3522f25aeffe9e6f95f2588d00953350fffdda987424d3ff32dd32f3760")?
+    check_block(13, "b950699178cb2ef6e6023a7434c13ff332ace02d93be5c1b07cc40edded81c83")?
+    check_block(14, "7c379356245f33a0051076867de63af3eed6374fa771b91d4a1af146352eb4e6")?
+}
+
+test "floating point weights preserve subnormals and the sign of zero" {
+    let raw: Vec<u8> = [1, 0, 0, 128, 0, 60, 0, 124]
+    let fp = decode(raw, 1)?
+    assert fp[0].to_bits() == 0x33800000
+    assert fp[1].to_bits() == 0x80000000
+    assert fp[2] == 1.0
+    assert fp[3].to_bits() == 0x7f800000
+    let bf = decode(raw, 30)?
+    assert bf[0].to_bits() == 0x00010000
+    assert bf[1].to_bits() == 0x80000000
+    assert bf[2].to_bits() == 0x3c000000
+    let full = decode(raw, 0)?
+    assert full[0].to_bits() == 0x80000001
+    assert full[1].to_bits() == 0x7c003c00
+}

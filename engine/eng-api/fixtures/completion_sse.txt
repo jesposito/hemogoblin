@@ -1,0 +1,2 @@
+data: {"id":"cmpl-1","object":"text_completion","created":5,"model":"smollm","choices":[{"index":0,"text":"Hel","logprobs":null,"finish_reason":null}],"usage":null}
+

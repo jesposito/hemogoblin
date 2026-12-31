@@ -1,0 +1,200 @@
+namespace load
+
+priv shareable extern service Mem {
+    fn alloc(align: u64, bytes: u64) -> u64 = "aligned_alloc";
+    fn free(address: u64) = "free";
+    fn copy(dst: u64, src: u64, n: u64) -> u64 = "memcpy";
+    fn differs(@ptr a: [u8], b: u64, n: u64) -> i32 = "memcmp";
+}
+
+@derive(Copy)
+priv struct Boom {}
+
+priv fn base() -> str needs { std.sys.Env } { std.os.env("ENG_LOAD_TEST_DIR") ?? "/tmp" }
+
+priv fn pattern(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0..n { v.push(((i * 31 + i / 251 + 7) % 256).to_u8()) }
+    v
+}
+
+priv fn slots_new(n: u64, slot_bytes: u64) -> Vec<u64> needs { Mem } {
+    let slots: Vec<u64> = []
+    for _ in 0..n { slots.push(Mem.alloc(BLOCK, slot_bytes)) }
+    slots
+}
+
+priv fn slots_free(slots: [u64]) needs { Mem } { for a in slots { Mem.free(a) } }
+
+/// Write an `n`-byte file, load `spans` of it and say whether the destination got those bytes.
+/// Spans must have ascending, gap-free destination offsets starting at 0.
+priv fn round_trip(n: u64, spans: [Span], slot_bytes: u64, nslots: u64, config: Config) -> bool
+    needs { std.sys.Env, std.sys.Fs, Disk, Mem, std.Unsafe, std.tasks.Tasks }
+    fails { std.sys.IoError, Error, PlanError } {
+    let dir = std.r#test.TempDir.new_in(base(), "eng-load-")?
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let path = dir.join("data.bin")?
+    let data = pattern(n)
+    std.sys.Fs.write(path, data)?
+    let want: Vec<u8> = []
+    for s in spans {
+        for i in 0..s.len { want.push(((s.file_offset + i) * 31 + (s.file_offset + i) / 251 + 7).to_u8()) }
+    }
+    let dst = Mem.alloc(BLOCK, (want.len() / BLOCK + 1) * BLOCK)
+    let slots = slots_new(nslots, slot_bytes)
+    defer {
+        Mem.free(dst)
+        slots_free(slots)
+    }
+    with_loader(path, plan(spans, slot_bytes)?, slots, slot_bytes, config) { l =>
+        while true {
+            let .Some(c) = l.next()? else { break }
+            for p in c.pieces { let _ = Mem.copy(dst + p.dst_offset, c.address + p.src_offset, p.len) }
+            if config.checksum { assert c.checksum == .Some(checksum(c.address, c.len)) }
+            l.recycle(move c)
+        }
+    }?
+    Mem.differs(want, dst, want.len()) == 0
+}
+
+test "direct readers deliver a whole file with an unaligned tail" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let n: u64 = 1048576 + 1234
+        assert round_trip(n, [Span { file_offset: 0, len: n, dst_offset: 0 }], 65536, 3, Config { readers: 2 })?
+    }
+}
+
+test "buffered single reader delivers scattered spans with checksums" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let spans = [
+            Span { file_offset: 5, len: 3000, dst_offset: 0 },
+            Span { file_offset: 9000, len: 70000, dst_offset: 3000 },
+            Span { file_offset: 200001, len: 1, dst_offset: 73000 },
+            Span { file_offset: 100, len: 4096, dst_offset: 73001 },
+        ]
+        assert round_trip(300000, spans, 16384, 2, Config { readers: 1, mode: .Buffered, checksum: true })?
+        assert round_trip(300000, spans, 16384, 2, Config { readers: 2, checksum: true })?
+    }
+}
+
+test "a span past the end of the file is a short read error" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let message = try { let _ = round_trip(10000, [Span { file_offset: 8000, len: 4000, dst_offset: 0 }], 8192, 2, Config { readers: 2 })?; "" }
+            catch { Error { message } => message, _ => ? }
+        assert message.starts_with("short read at 4096: got 5904 of 7904")
+    }
+}
+
+test "missing file and unusable slots are refused" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let slots = slots_new(1, 4096)
+        defer { slots_free(slots) }
+        let read: Vec<Read> = [Read { file_offset: 0, len: 4096, pieces: [Piece { src_offset: 0, dst_offset: 0, len: 10 }] }]
+        let missing = try { with_loader("/nonexistent/eng-load", read.clone(), slots, 4096, Config {}) { _l => () }?; "" }
+            catch { Error { message } => message }
+        assert missing.contains("ENOENT")
+        let odd = try { with_loader("/dev/null", read.clone(), [slots[0] + 1], 4096, Config {}) { _l => () }?; "" }
+            catch { Error { message } => message }
+        assert odd.contains("aligned")
+        let wide: Vec<Read> = [Read { file_offset: 0, len: 8192, pieces: [] }]
+        let big = try { with_loader("/dev/null", wide, slots, 4096, Config {}) { _l => () }?; "" }
+            catch { Error { message } => message }
+        assert big.contains("does not fit")
+    }
+}
+
+test "readers wait while every slot is held, and a failing body stops them" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new_in(base(), "eng-load-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let path = dir.join("data.bin")?
+        std.sys.Fs.write(path, pattern(65536))?
+        let slots = slots_new(2, 4096)
+        defer { slots_free(slots) }
+        let whole = [Span { file_offset: 0, len: 65536, dst_offset: 0 }]
+        let seen = with_loader(path, plan(whole, 4096)?, slots, 4096, Config { readers: 2 }) { l =>
+            let .Some(a) = l.next()? else { return 0u64 }
+            match try l.next() {
+                .Ok(.Some(b)) => {
+                    // Both slots are held here, so no reader can have claimed a third read.
+                    let held = l.claimed.load(.Relaxed) + l.free.len() + l.done.len()
+                    l.recycle(move a)
+                    l.recycle(move b)
+                    let rest: u64 = 0
+                    while true {
+                        let .Some(c) = l.next()? else { break }
+                        rest = rest + 1
+                        l.recycle(move c)
+                    }
+                    held * 100 + rest
+                },
+                .Ok(.None) => {
+                    Chunk.discard(move a)
+                    0u64
+                },
+                .Err(_) => {
+                    Chunk.discard(move a)
+                    0u64
+                },
+            }
+        }?
+        assert seen == 214
+        let stopped = try {
+            with_loader(path, plan(whole, 4096)?, slots, 4096, Config { readers: 2 }) { l =>
+                let .Some(c) = l.next()? else { return () }
+                l.recycle(move c)
+                fail Boom {}
+            }?
+            false
+        } catch { Boom {} => true, _ => ? }
+        assert stopped
+    }
+}
+
+test "a read error from the kernel names the errno and stops the load" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let slots = slots_new(2, 4096)
+        defer { slots_free(slots) }
+        // Page 0 of a process is never mapped, so reading it through /proc/self/mem gives EIO.
+        let reads = plan([Span { file_offset: 0, len: 8192, dst_offset: 0 }], 4096)?
+        let message = try {
+            with_loader("/proc/self/mem", move reads, slots, 4096, Config { readers: 2, mode: .Buffered }) { l =>
+                while true {
+                    let .Some(c) = l.next()? else { break }
+                    l.recycle(move c)
+                }
+            }?
+            ""
+        } catch { Error { message } => message }
+        assert message == "read at 0 failed: EIO" || message == "read at 4096 failed: EIO"
+    }
+}
+
+@tag("bench")
+test "throughput on ENG_LOAD_BENCH_FILE" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let path = std.os.env("ENG_LOAD_BENCH_FILE") ?? ""
+        if path == "" { std.test.skip("ENG_LOAD_BENCH_FILE is not set"); return }
+        let readers = std.num.parse_u64(std.os.env("ENG_LOAD_BENCH_READERS") ?? "8")?
+        let slot_bytes = std.num.parse_u64(std.os.env("ENG_LOAD_BENCH_SLOT_MIB") ?? "4")? * 1048576
+        let mode: Mode = if (std.os.env("ENG_LOAD_BENCH_MODE") ?? "") == "buffered" { .Buffered } else { .Direct }
+        let size = std.sys.Fs.lstat(path)?.len
+        let slots = slots_new(readers * 2, slot_bytes)
+        defer { slots_free(slots) }
+        let reads = plan([Span { file_offset: 0, len: size, dst_offset: 0 }], slot_bytes)?
+        let start = std.perf.now_ns()
+        let bytes = with_loader(path, move reads, slots, slot_bytes, Config { readers, mode }) { l =>
+            let n: u64 = 0
+            while true {
+                let .Some(c) = l.next()? else { break }
+                n = n + c.len
+                l.recycle(move c)
+            }
+            n
+        }?
+        let ns = std.perf.now_ns() - start
+        assert bytes == size
+        let mib_s = bytes / 1048576 * 1000000000 / ns
+        std.sys.Stdio.eprintln("eng-load bench: $bytes bytes, $readers readers, slot $slot_bytes, $mode: $mib_s MiB/s")
+    }
+}

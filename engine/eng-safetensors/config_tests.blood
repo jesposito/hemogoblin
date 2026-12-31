@@ -1,0 +1,68 @@
+namespace safetensors
+
+priv fn config(extra: str) -> str {
+    """
+    {"model_type":"tiny","hidden_size":64,"num_hidden_layers":3,
+     "num_attention_heads":4,"max_position_embeddings":1024,$extra}
+    """
+}
+
+test "config reads sibling settings and defaults absent KV heads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.create_dir("/tiny")?
+        std.sys.Fs.write("/tiny/model.safetensors", file("{}  ", []))?
+        let model = open("/tiny/model.safetensors")?
+        defer { model.close() ?? () }
+        assert model.tensors().is_empty()
+        let options = """
+            "num_key_value_heads":null,"head_dim":16,"rotary_dim":8,"layer_norm_eps":1e-6,
+            "rope_scaling":{"type":"linear","factor":2,"original_max_position_embeddings":512}
+            """
+        std.sys.write_text("/tiny/config.json", config(options))?
+        let meta = model.metadata()?
+        assert meta.architecture == "tiny"
+        assert meta.block_count == 3
+        assert meta.embedding_length == 64
+        assert meta.context_length == 1024
+        assert meta.head_count_kv == 4
+        assert meta.key_length == .Some(16) && meta.value_length == .Some(16)
+        assert meta.rope_dimension_count == .Some(8)
+        assert meta.layer_norm_epsilon == .Some(0.000001)
+        assert meta.rope_scaling_type == .Some("linear")
+        assert meta.rope_scaling_factor == .Some(2.0)
+        assert meta.rope_original_context_length == .Some(512)
+        assert meta.feed_forward_length.is_none()
+        assert meta.vocab_size.is_none()
+        let modern = config("\"rope_scaling\":{\"rope_type\":\"llama3\",\"type\":\"legacy\"}")
+        std.sys.write_text("/tiny/config.json", modern)?
+        assert model.metadata()?.rope_scaling_type == .Some("llama3")
+    }
+}
+
+test "a missing config is an IO error only when requested" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/model", file("{}", []))?
+        let model = open("/model")?
+        defer { model.close() ?? () }
+        let _ = model.metadata() catch {
+            std.sys.IoError { .. } => return,
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "config reports missing and invalid fields without narrowing oversized numbers" {
+    assert (try parse_config("[]")) is .Err(.InvalidConfig)
+    assert (try parse_config("{")) is .Err(.InvalidConfig)
+    assert (try parse_config("{}")) is .Err(.MetadataKey { key: "model_type" })
+    assert (try parse_config("{\"model_type\":\"a\"}")) is .Err(.MetadataKey { key: "num_attention_heads" })
+    assert (try parse_config(config("\"hidden_size\":12"))) is .Err(.InvalidConfig)
+    assert (try parse_config(config("\"vocab_size\":4294967296"))) is .Err(.MetadataKey { key: "vocab_size" })
+    assert (try parse_config(config("\"vocab_size\":-1"))) is .Err(.MetadataKey { key: "vocab_size" })
+    assert (try parse_config(config("\"rope_theta\":1e40"))) is .Err(.MetadataKey { key: "rope_theta" })
+    assert (try parse_config(config("\"rms_norm_eps\":true"))) is .Err(.MetadataKey { key: "rms_norm_eps" })
+    assert (try parse_config(config("\"rope_scaling\":false"))) is .Err(.InvalidConfig)
+    let bad = config("\"rope_scaling\":{\"type\":4}")
+    assert (try parse_config(bad)) is .Err(.MetadataKey { key: "type" })
+}

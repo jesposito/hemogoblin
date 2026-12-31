@@ -1,0 +1,33 @@
+/// Writes the CPU package's output of every real block for the residual dumps in `Q4_DUMPS`
+/// (ids 1000 .. 8000) to `Q4_CPU_REF/block-N.f32`: the reference `window_tests` reads, made
+/// ahead so no CPU pass runs while the card is held. Runs only with `Q4_GPU_PREP=1`; no GPU.
+namespace q4_gpu
+
+priv fn prep() needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, weights.Error, arch.Error, q4.Error } {
+    if (std.sys.Env.var("Q4_GPU_PREP") ?? "") != "1" { std.test.skip("Q4_GPU_PREP is not set"); return }
+    let one = weights.open(std.sys.Env.var("Q4_FIRST") ?? "")?
+    defer { one.close() ?? () }
+    let two = weights.open(std.sys.Env.var("Q4_SECOND") ?? "")?
+    defer { two.close() ?? () }
+    let m = q4.bind(arch.split(one, two)?, q4.Files { first: one.bytes(), second: two.bytes() })?
+    let dumps = std.sys.Env.var("Q4_DUMPS") ?? ""
+    let out = std.sys.Env.var("Q4_CPU_REF") ?? ""
+    let tokens: [u32] = [1000, 2000, 3000, 4000, 5000, 6000, 7000, 8000]
+    for phys in 0..m.layers {
+        let x = floats_at(if phys == 0 { "$dumps/hc_init.f32" } else { "$dumps/l_last-${phys - 1}.f32" })?
+        let st = q4.State.new(m, m.layers)?
+        m.block(mut st, phys, phys, tokens, mut x, 8)?
+        let b: Vec<u8> = Vec.with_capacity(x.len() * 4)
+        for v in x {
+            let bits = v.to_bits()
+            for k in 0u32..4u32 { b.push(((bits >> (8 * k)) & 255).to_u8()) }
+        }
+        std.sys.Fs.write("$out/block-$phys.f32", b)?
+        std.sys.Stdio.eprintln("prep block $phys written (recurrent ${m.blocks[phys].recurrent}, gate kind ${m.blocks[phys].gate.kind()})")
+    }
+}
+
+test "CPU reference for every real block, written for the GPU window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { prep()? }
+}

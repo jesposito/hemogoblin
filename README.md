@@ -2,27 +2,77 @@
 
 <img src="docs/assets/hemogoblin.svg" alt="hemogoblin" width="560">
 
-**One GPU. Many model servers. One greedy little goblin deciding who gets it.**
-
-Written in [Blood](https://blood-lang.org).
+**A local model server written from the ground up in [Blood](https://blood-lang.org).**
+**One greedy little goblin that wants to run any model on your GPU, and swap between them fast.**
 
 </div>
 
 > [!WARNING]
-> hemogoblin is new and has run on exactly one machine so far (Linux, one RTX 3090). Blood itself is
+> This is new, and so far it has run on exactly one machine (Linux, one RTX 3090). Blood itself is
 > pre-alpha. Read [Status](#status) before you trust it with anything you care about.
 
-hemogoblin sits in front of your local model servers and speaks their API. A request names a model.
-If that model is loaded, the request goes straight through. If another model holds the GPU,
-hemogoblin stops it, checks the memory really came back, starts the one you asked for and then
-sends your request. Your clients only ever talk to one address.
+Running models at home usually means one program for this model, another for that one, and a long
+wait whenever you change your mind. hemogoblin aims to be one server for all of them. The repo has
+two parts:
 
-It was built for a house with one 24 GB card and two jobs for it: a small, fast model that answers
-a voice assistant, and a big, slow one for coding agents. They cannot both fit, and the two tools
+| Part | What it is | State |
+|---|---|---|
+| **The engine**, in [`engine/`](engine) | Loads model files and runs them itself, on the CPU or an NVIDIA card. File readers, tokenizers, maths, GPU driver and HTTP server are all in this repo. | In development. It runs real models. You build it from source, and the list of supported models is short. |
+| **The manager**, in this folder | Sits in front of model servers you already have, such as llama.cpp or vLLM, and makes sure only one holds the GPU at a time. | Works today and is in daily use on one machine. |
+
+The plan is for the engine to take over the manager's job. Until then, the manager lets you use the
+servers you already trust.
+
+## The engine
+
+- **Fast switching is the point.** Every model you name stays mapped, and models share one GPU
+  session. A model that is still on the card answers without a reload, and dropping one costs
+  almost nothing.
+- **Exact by default.** A faster mode rounds the way llama.cpp's GPU code does and can change a word
+  here and there. It is off unless you ask for it.
+- **Checked against other engines.** Model packages are tested against reference output, mostly from
+  llama.cpp. On the CPU, seven of the 14 small files in [the test table](engine/ZOO.md) match
+  llama.cpp bit for bit in the mode that copies its rounding, with llama.cpp's weight repacking
+  turned off. The table lists the ones that do not.
+- **OpenAI-style HTTP,** with streaming, stop strings, JSON output through a grammar, and prompt
+  reuse between turns.
+
+What runs today:
+
+| Model family | CPU | NVIDIA GPU |
+|---|---|---|
+| LLaMA-style (SmolLM2, TinyLlama, Mistral) | yes | yes |
+| Llama 3.2 | yes | code written, not yet tested on a card |
+| Qwen 2.5, Qwen 3, Phi-3, Gemma 3 | yes | not yet |
+| Qwen3.6 | yes | yes |
+| Qwen4, with optional looped layers | yes | yes |
+| Nano hybrid mixture-of-experts | yes | yes, in tests; still being tuned |
+
+Measured on one RTX 3090. These are single runs or medians of a few, on short prompts:
+
+| | hemogoblin engine | Compared with |
+|---|---|---|
+| SmolLM2 1.7B Q4_K_M, writing | 167 tokens/s exact, 223 fast | llama.cpp 277 |
+| SmolLM2 1.7B Q4_K_M, reading a prompt | 1,705 tokens/s exact, 6,020 fast | llama.cpp 11,708 |
+| SmolLM2 1.7B, loading onto the card | 0.3 s from disk, 0.14 s from memory | not compared |
+| Nine small models loaded at once | 2,158 MiB | 4,232 MiB as separate llama.cpp processes |
+
+So on small models llama.cpp is still faster, and closing that gap is most of the current work.
+
+To build it and try it with your own GGUF file, see [`engine/README.md`](engine/README.md).
+
+## The manager
+
+A request names a model. If that model is loaded, the request goes straight through. If another
+model holds the GPU, the manager stops it, checks the memory really came back, starts the one you
+asked for and then sends your request. Your clients only ever talk to one address.
+
+It was built for a machine with one 24 GB card and two jobs for it: a small, fast model that answers
+a voice assistant, and a big, slow one for coding agents. They could not both fit, and the two tools
 that used to load them did not know about each other, so every so often both loaded at once and the
-machine fell into swap. hemogoblin exists so that cannot happen.
+machine fell into swap. The manager exists so that cannot happen.
 
-## What it does
+### What it does
 
 - **One owner for the GPU.** Every model server is started and stopped by the same process, under
   one lock, so two swaps never overlap.
@@ -41,11 +91,12 @@ machine fell into swap. hemogoblin exists so that cannot happen.
   GPU after its last request. A voice model gets a short `drain_s` and a long `linger_s`: it takes
   the card quickly and keeps it for the length of a conversation.
 - **A home model.** Name one model as `home` and it loads at start and comes back whenever the GPU
-  has sat empty, so the thing you want instantly is warm by default.
+  has sat empty, so the thing you want instantly is warm by default. Leave it empty and nothing
+  loads until it is asked for. `POST /home` changes it while hemogoblin runs.
 - **Idle unload.** `ttl_s` unloads a model nobody has used for a while.
 - **Aliases.** One model, many names, for clients with hard-coded model ids.
 
-## How a swap goes
+### How a swap goes
 
 ```
 request for "coder"                 GPU holds "voice"
@@ -65,7 +116,7 @@ request for "coder"                 GPU holds "voice"
   forward the request, stream the reply
 ```
 
-## Quick start
+### Quick start
 
 You need [Blood](https://blood-lang.org) 0.0.28 and Clang 16 or newer to build, and `nvidia-smi` on
 `PATH` at run time if you use the memory check.
@@ -119,7 +170,7 @@ Set `needs_free_mib` from what you observe. Load the model alone, read its usage
 and add a little. Real cards, drivers and desktops differ, so this is a number to tune, not one to
 calculate.
 
-## Endpoints
+### Endpoints
 
 | Route | What it does |
 |---|---|
@@ -131,6 +182,8 @@ calculate.
 | `GET /health` | `200 ok` when hemogoblin itself is up. |
 
 ## Status
+
+This section is about the manager. For the engine, the README in each folder says what was tested.
 
 What has been tested, and how:
 
@@ -170,6 +223,9 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md). Bug reports with logs are as welcome as
 The proxy core follows the `llm-gateway` example that ships with [Blood](https://github.com/anomalyco/blood)
 (MIT, Anomaly). The wordmark is set in DejaVu Sans Condensed Bold. The idea of a small router in
 front of local model servers is llama-swap's.
+
+The engine ports some code and tables from ggml and llama.cpp, exllamav3 and Arm Optimized
+Routines. [`engine/THIRD_PARTY.md`](engine/THIRD_PARTY.md) lists every file, source and licence.
 
 ## Licence
 

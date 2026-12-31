@@ -1,0 +1,307 @@
+/// `generate` on a hand-built model, then the real thing against llama.cpp.
+///
+/// The llama.cpp tests read SmolLM2-135M-Instruct in F32. `testdata/ref_tokens.txt` and
+/// `testdata/ref_logits.f32` were written by `testdata/dump.cpp` on llama.cpp commit 050ee92d0
+/// (CPU build) for the prompt "The capital of France is": the prompt ids, 32 greedy ids, and the
+/// logits rows that chose the first and the last of them.
+///
+/// The reference run has flash attention off and an F32 KV cache. llama.cpp's defaults (flash
+/// attention on, F16 KV cache) round keys and values to half precision, which moves its own
+/// logits by up to 0.0143 on this prompt; the 32 greedy tokens are the same either way.
+namespace engine
+
+priv const MODEL: str = "models/SmolLM2-135M-Instruct-F32.gguf"
+
+/// `path` under the workspace root, whether tests run from there or from this package.
+priv fn rooted(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("workspace.blood")? { path.clone() } else { "../$path" }
+}
+
+/// Tensors held in memory.
+priv struct Fixed { m: Map<str, forward.Tensor> }
+
+priv fn Fixed.put(mut w: Fixed, name: str, shape: Vec<u64>, data: Vec<f32>) {
+    w.m.insert(name.clone(), forward.Tensor { shape: shape.clone(), data: data.clone() })
+}
+
+impl forward.Weights for Fixed {
+    fn tensor(w: Fixed, name: str) -> Option<forward.Tensor> { w.m.lookup(name) }
+}
+
+/// Four tokens, one block that adds nothing, and a head that makes token `t` predict
+/// `(t + 1) % 4`: embeddings are unit vectors and head row `r` is the embedding of `r - 1`.
+priv fn cycle() -> forward.Model fails { forward.LoadError } {
+    let w = Fixed { m: Map.new() }
+    let zero: Vec<f32> = Vec.filled(16, 0.0f32)
+    w.put("token_embd.weight", [4, 4], [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    w.put("output.weight", [4, 4], [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+    w.put("output_norm.weight", [4], [1.0, 1.0, 1.0, 1.0])
+    w.put("blk.0.attn_norm.weight", [4], [1.0, 1.0, 1.0, 1.0])
+    w.put("blk.0.ffn_norm.weight", [4], [1.0, 1.0, 1.0, 1.0])
+    for name in ["attn_q", "attn_k", "attn_v", "attn_output", "ffn_gate", "ffn_up", "ffn_down"] {
+        w.put("blk.0.$name.weight", [4, 4], zero)
+    }
+    forward.load(w, forward.Config { layers: 1, heads: 1, kv_heads: 1, embed: 4, ff: 4, vocab: 4, rope_base: 10000.0, norm_eps: 1.0e-5 })?
+}
+
+priv fn greedy(max_tokens: u64, stop: Vec<u32>) -> Options {
+    let sampling = forward.Sampling.plain()
+    sampling.temperature = 0.0
+    Options { sampling, max_tokens, stop: stop.clone(), seed: 0 }
+}
+
+test "generate streams each token in order and stops at max_tokens" {
+    provide { std.tasks.PoolTasks } {
+        let m = cycle()?
+        let cache = forward.Cache.new(1)
+        let seen: Vec<u32> = []
+        let out = generate(m, mut cache, [2, 0], greedy(5, [])) { t =>
+            seen.push(t)
+            true
+        }?
+        assert out == [1, 2, 3, 0, 1]
+        assert seen == out
+        // The prompt and all but the last token have been fed.
+        assert cache.len == 6
+        let none = generate(m, mut cache, [0], greedy(0, [])) { _ => true }?
+        assert none.len() == 0
+    }
+}
+
+test "generate ends at a stop token without emitting it, or when the callback says so" {
+    provide { std.tasks.PoolTasks } {
+        let m = cycle()?
+        let seen: Vec<u32> = []
+        let out = generate(m, mut forward.Cache.new(1), [0], greedy(9, [7, 3])) { t =>
+            seen.push(t)
+            true
+        }?
+        assert out == [1, 2] && seen == out
+        let cut = generate(m, mut forward.Cache.new(1), [0], greedy(9, [])) { t => t != 2 }?
+        assert cut == [1, 2]
+    }
+}
+
+test "generate samples the same tokens for the same seed" {
+    provide { std.tasks.PoolTasks } {
+        let m = cycle()?
+        let o = greedy(40, [])
+        // Hot enough that the less likely tokens are drawn too.
+        o.sampling.temperature = 5.0
+        o.seed = 11
+        let a = generate(m, mut forward.Cache.new(1), [0], o) { _ => true }?
+        let b = generate(m, mut forward.Cache.new(1), [0], o) { _ => true }?
+        o.seed = 12
+        let c = generate(m, mut forward.Cache.new(1), [0], o) { _ => true }?
+        assert a == b && a != c && a.len() == 40
+        assert a != generate(m, mut forward.Cache.new(1), [0], greedy(40, [])) { _ => true }?
+    }
+}
+
+test "generate refuses a prompt token outside the vocabulary" {
+    provide { std.tasks.PoolTasks } {
+        let m = cycle()?
+        let got = try { let _ = generate(m, mut forward.Cache.new(1), [0, 4], greedy(4, [])) { _ => true }?; 0u32 } catch { forward.BadToken { token } => token + 100 }
+        assert got == 104
+    }
+}
+
+test "parse_ids reads comma-separated ids and refuses anything else" {
+    assert parse_ids("1,2, 30")? == [1, 2, 30]
+    assert (try { parse_ids("1,x")? } catch { BadIds { .. } => [] }).len() == 0
+    assert (try { parse_ids("4294967296")? } catch { BadIds { .. } => [] }).len() == 0
+    assert (try { parse_ids("")? } catch { BadIds { .. } => [] }).len() == 0
+}
+
+priv fn floats(bytes: [u8]) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..bytes.len() / 4 {
+        out.push(std.f32.from_bits(bytes[i * 4].to_u32() | bytes[i * 4 + 1].to_u32() << 8 | bytes[i * 4 + 2].to_u32() << 16 | bytes[i * 4 + 3].to_u32() << 24))
+    }
+    out
+}
+
+priv fn missing() -> bool needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(rooted(MODEL)?)? { return false }
+    std.test.skip("skipped: $MODEL is not there")
+    true
+}
+
+test "config comes from the file's metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        if missing()? { return }
+        let file = open(rooted(MODEL)?)?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        assert c.layers == 30 && c.heads == 9 && c.kv_heads == 3 && c.embed == 576 && c.ff == 1536 && c.vocab == 49152
+        assert c.rope_base == 100000.0 && c.norm_eps == 1.0e-5
+    }
+}
+
+test "the chat prompt's token ids equal llama.cpp's" {
+    // `testdata/ref_chat.txt` is from `testdata/chat.cpp`: llama.cpp's Jinja rendering of the
+    // model's template for this one user message, tokenised with special tokens parsed.
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        if missing()? { return }
+        let file = open(rooted(MODEL)?)?
+        defer { file.close() ?? () }
+        let t = eng_tokens.Tokenizer.from_gguf(file.bytes()) catch { _ => fail Error.Tokenizer }
+        let want = parse_ids(std.sys.Fs.read_text(rooted("engine/testdata/ref_chat.txt")?)?.trim().replace(" ", ","))?
+        assert want.len() == 37
+        let got = chat_ids(t, file.bytes(), "What is the capital of France?")?
+        assert got == want
+    }
+}
+
+test "SmolLM2-135M F32 matches llama.cpp: logits within 1e-3 and 32 greedy tokens exactly" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        if missing()? { return }
+        let file = open(rooted(MODEL)?)?
+        defer { file.close() ?? () }
+        let m = model(file)?
+        let lines = std.sys.Fs.read_text(rooted("engine/testdata/ref_tokens.txt")?)?.lines()
+        let prompt = parse_ids(lines[0].trim().replace(" ", ","))?
+        let want = parse_ids(lines[1].trim().replace(" ", ","))?
+        let ref_logits = floats(std.sys.Fs.read(rooted("engine/testdata/ref_logits.f32")?)?)
+        let vocab = m.config.vocab
+        assert want.len() == 32 && ref_logits.len() == 2 * vocab
+
+        // The prompt in one pass on 8 threads, then a token at a time.
+        let cache = forward.Cache.new(m.config.layers)
+        let logits = m.eval(mut cache, prompt)?
+        let worst: f32 = 0.0
+        for i in 0..32u64 {
+            if i == 0 || i == 31 {
+                let at = if i == 0 { 0 } else { vocab }
+                for j in 0..vocab { worst = std.f32.max(worst, (logits[j] - ref_logits[at + j]).abs()) }
+            }
+            let t = forward.greedy(logits)
+            assert t == want[i]
+            if i < 31 { logits = m.eval(mut cache, [t])? }
+        }
+        std.sys.Stdio.eprintln("max |logit - llama.cpp| = $worst over 2 rows")
+        assert worst < 1.0e-3
+
+        // The same through generate, on one thread.
+        m.workers = 1
+        assert generate(m, mut forward.Cache.new(m.config.layers), prompt, greedy(32, [])) { _ => true }? == want
+    }
+}
+
+/// Runs `name` both ways: every tensor decoded to `f32`, and multiplied straight from the
+/// mapped file. Returns the largest logit difference after the prompt, having checked that 32
+/// greedy tokens agree.
+priv fn mapped_against_decoded(name: str) -> f32 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, Error, forward.BadToken } {
+    let file = open(rooted("models/$name")?)?
+    defer { file.close() ?? () }
+    let decoded = model(file)?
+    let kept = mapped(file)?
+    let prompt: Vec<u32> = [504, 3575, 282, 4649, 314]
+    let a = decoded.eval(mut forward.Cache.new(decoded.config.layers), prompt)?
+    let b = forward.eval(kept, mut forward.Cache.new(kept.config.layers), prompt)?
+    let worst: f32 = 0.0
+    for i in 0..a.len() { worst = std.f32.max(worst, (a[i] - b[i]).abs()) }
+    let want = generate(decoded, mut forward.Cache.new(decoded.config.layers), prompt, greedy(32, [])) { _ => true }?
+    let got = generate(kept, mut forward.Cache.new(kept.config.layers), prompt, greedy(32, [])) { _ => true }?
+    assert want.len() == 32 && got == want
+    worst
+}
+
+priv fn check_mapped(name: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, Error, forward.BadToken } {
+    if !std.sys.Fs.exists(rooted("models/$name")?)? {
+        std.test.skip("skipped: models/$name is not there")
+        return
+    }
+    let worst = mapped_against_decoded(name)?
+    std.sys.Stdio.eprintln("$name: max |mapped - decoded| logit = $worst")
+    assert worst < 1.0e-3
+}
+
+test "Q8_0 weights left quantised in the mapping give the logits and tokens of the decoded ones" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { check_mapped("SmolLM2-135M-Instruct-Q8_0.gguf")? }
+}
+
+test "Q4_K_M weights left quantised in the mapping give the logits and tokens of the decoded ones" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { check_mapped("SmolLM2-135M-Instruct-Q4_K_M.gguf")? }
+}
+
+test "resuming from a cache cut back to a shared prefix gives what a fresh run gives" {
+    provide { std.tasks.PoolTasks } {
+        let m = cycle()?
+        let o = Options { sampling: forward.Sampling { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.3, repeat_last_n: 64 }, max_tokens: 6, stop: [], seed: 11 }
+        let cache = forward.Cache.new(m.config.layers)
+        let _ = generate(m, mut cache, [0, 1, 2, 3], o) { _ => true }?
+        assert cache.len == 9
+        cache.keep(2)
+        assert cache.len == 2
+        let again = resume(m, mut cache, [0, 1, 3, 2, 1], 2, o) { _ => true }?
+        let fresh = generate(m, mut forward.Cache.new(m.config.layers), [0, 1, 3, 2, 1], o) { _ => true }?
+        assert again == fresh && again.len() == 6
+    }
+}
+
+/// Qwen2.5-0.5B-Instruct with every tensor stored as F16 (`testdata/to_f16.py` on the Q2_K
+/// file), so both sides multiply the same plain weights. `testdata/qwen25_tokens.txt` and
+/// `testdata/qwen25_logits.f32` are llama.cpp's, made as for SmolLM2. llama.cpp differs from
+/// itself by 0.03 on an F16 file between one batch and single steps.
+priv const QWEN25: str = "models/zoo/f16/qwen25-f16.gguf"
+
+test "Qwen2.5 F16 matches llama.cpp: attention biases and split RoPE read from the file" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        if !std.sys.Fs.exists(rooted(QWEN25)?)? {
+            std.test.skip("skipped: $QWEN25 is not there")
+            return
+        }
+        let file = open(rooted(QWEN25)?)?
+        defer { file.close() ?? () }
+        let m = mapped(file)?
+        assert m.config.attn_bias && m.config.rope_split
+        let lines = std.sys.Fs.read_text(rooted("engine/testdata/qwen25_tokens.txt")?)?.lines()
+        let prompt = parse_ids(lines[0].trim().replace(" ", ","))?
+        let want = parse_ids(lines[1].trim().replace(" ", ","))?
+        let ref_logits = floats(std.sys.Fs.read(rooted("engine/testdata/qwen25_logits.f32")?)?)
+        let vocab = m.config.vocab
+        assert want.len() == 32 && ref_logits.len() == 2 * vocab
+        let cache = forward.Cache.new(m.config.layers)
+        let logits = forward.eval(m, mut cache, prompt)?
+        let worst: f32 = 0.0
+        for i in 0..32u64 {
+            if i == 0 || i == 31 {
+                let at = if i == 0 { 0 } else { vocab }
+                for j in 0..vocab { worst = std.f32.max(worst, (logits[j] - ref_logits[at + j]).abs()) }
+            }
+            let t = forward.greedy(logits)
+            assert t == want[i]
+            if i < 31 { logits = forward.eval(m, mut cache, [t])? }
+        }
+        std.sys.Stdio.eprintln("max |logit - llama.cpp| = $worst over 2 rows")
+        assert worst < 0.1
+    }
+}
+
+test "config leaves the LLaMA defaults alone" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        if missing()? { return }
+        let file = open(rooted(MODEL)?)?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        assert !c.attn_bias && !c.rope_split
+        assert !c.qk_norm && c.head_width()? == c.embed / c.heads
+    }
+}
+
+test "a template that writes BOS on a tokenizer that adds BOS gives one BOS, as llama.cpp does" {
+    // The template writes today's date, so only the ends are fixed: llama.cpp's ids for this
+    // message start with one BOS then the system header, and end as below.
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        let path = rooted("models/Llama-3.2-1B-Instruct-IQ3_M.gguf")?
+        if !std.sys.Fs.exists(path)? { std.test.skip("$path is not there") }
+        let file = open(path)?
+        defer { file.close() ?? () }
+        let t = eng_tokens.Tokenizer.from_gguf(file.bytes()) catch { _ => fail Error.Tokenizer }
+        let got = chat_ids(t, file.bytes(), "Why is the sky blue?")?
+        let tail: Vec<u32> = [128006, 882, 128007, 271, 10445, 374, 279, 13180, 6437, 30, 128009, 128006, 78191, 128007, 271]
+        assert got.view_of()[got.len() - tail.len()..got.len()].to_vec() == tail
+        assert got[0] == 128000 && got[1] == 128006
+    }
+}

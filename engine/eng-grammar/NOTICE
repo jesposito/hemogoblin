@@ -1,0 +1,13 @@
+eng-grammar
+
+Parts of this package are ported from llama.cpp (https://github.com/ggml-org/llama.cpp),
+commit 050ee92d04c2e1f639025786dea701c70e7d4204, MIT licence, Copyright (c) 2023-2026 The ggml
+authors. The full licence text is in LICENSE-ggml.
+
+  gbnf.blood                  from src/llama-grammar.cpp (the GBNF parser)
+  session.blood               from src/llama-grammar.cpp (the matcher and token filtering)
+  schema.blood                from common/json-schema-to-grammar.cpp
+  gbnf_tests.blood            from tests/test-grammar-parser.cpp
+  match_golden_tests.blood    from tests/test-grammar-integration.cpp
+  schema_match_tests.blood    from tests/test-grammar-integration.cpp
+  schema_golden_tests.blood   from tests/test-json-schema-to-grammar.cpp

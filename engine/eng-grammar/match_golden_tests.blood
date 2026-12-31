@@ -1,0 +1,233 @@
+/// Matching goldens ported from llama.cpp `tests/test-grammar-integration.cpp` (MIT, see NOTICE).
+namespace grammar
+
+test "llama.cpp grammar 1: simple grammar" {
+    let g = Grammar.parse(r#"
+            root ::= expr
+            expr ::= term ("+" term)*
+            term ::= number
+            number ::= [0-9]+"#)?
+    assert matches(g, r#"42"#)
+    assert matches(g, r#"1+2+3+4+5"#)
+    assert matches(g, r#"123+456"#)
+    assert !matches(g, r#"+"#)
+    assert !matches(g, r#"/ 3"#)
+    assert !matches(g, r#"1+2+3+4+5+"#)
+    assert !matches(g, r#"12a45"#)
+}
+
+test "llama.cpp grammar 2: simple grammar with tokens" {
+    let g = Grammar.parse(r#"
+            root ::= <[10]> content <[11]>
+            content ::= (!<[11]>)*"#)?
+    assert matches(g, r#"10hello world11"#)
+    assert matches(g, r#"10text with 12 other tokens 13 mixed in11"#)
+    assert matches(g, r#"1011"#)
+    assert matches(g, r#"101213141511"#)
+    assert matches(g, r#"10a11"#)
+    assert !matches(g, r#"10missing end token"#)
+    assert !matches(g, r#"10"#)
+    assert !matches(g, r#"missing start token11"#)
+    assert !matches(g, r#"101111"#)
+    assert !matches(g, r#"11wrong order10"#)
+}
+
+test "llama.cpp grammar 3: medium complexity grammar" {
+    let g = Grammar.parse(r#"
+            root ::= expression
+            expression ::= term ws (("+"|"-") ws term)*
+            term ::= factor ws (("*"|"/") ws factor)*
+            factor ::= number | variable | "(" expression ")" | function-call
+            number ::= [0-9]+
+            variable ::= [a-zA-Z_][a-zA-Z0-9_]*
+            function-call ::= variable ws "(" (expression ("," ws expression)*)? ")"
+            ws ::= [ \t\n\r]?"#)?
+    assert matches(g, r#"42"#)
+    assert matches(g, r#"1*2*3*4*5"#)
+    assert matches(g, r#"x"#)
+    assert matches(g, r#"x+10"#)
+    assert matches(g, r#"x1+y2"#)
+    assert matches(g, r#"(a+b)*(c-d)"#)
+    assert matches(g, r#"func()"#)
+    assert matches(g, r#"func(x,y+2)"#)
+    assert matches(g, r#"a*(b+c)-d/e"#)
+    assert matches(g, r#"f(g(x),h(y,z))"#)
+    assert matches(g, r#"x + 10"#)
+    assert matches(g, r#"x1 + y2"#)
+    assert matches(g, r#"(a + b) * (c - d)"#)
+    assert matches(g, r#"func()"#)
+    assert matches(g, r#"func(x, y + 2)"#)
+    assert matches(g, r#"a * (b + c) - d / e"#)
+    assert matches(g, r#"f(g(x), h(y, z))"#)
+    assert matches(g, r#"123+456"#)
+    assert matches(g, r#"123*456*789-123/456+789*123"#)
+    assert matches(g, r#"123+456*789-123/456+789*123-456/789+123*456-789/123+456*789-123/456+789*123-456"#)
+    assert !matches(g, r#"+"#)
+    assert !matches(g, r#"/ 3x"#)
+    assert !matches(g, r#"x + + y"#)
+    assert !matches(g, r#"a * / b"#)
+    assert !matches(g, r#"func(,)"#)
+    assert !matches(g, r#"func(x y)"#)
+    assert !matches(g, r#"(a + b"#)
+    assert !matches(g, r#"x + y)"#)
+    assert !matches(g, r#"a + b * (c - d"#)
+    assert !matches(g, r#"42 +"#)
+    assert !matches(g, r#"x +"#)
+    assert !matches(g, r#"x + 10 +"#)
+    assert !matches(g, r#"(a + b) * (c - d"#)
+    assert !matches(g, r#"func("#)
+    assert !matches(g, r#"func(x, y + 2"#)
+    assert !matches(g, r#"a * (b + c) - d /"#)
+    assert !matches(g, r#"f(g(x), h(y, z)"#)
+    assert !matches(g, r#"123+456*789-123/456+789*123-456/789+123*456-789/123+456*789-123/456+789*123-456/"#)
+}
+
+test "llama.cpp grammar 4: complex grammar with tokens" {
+    let g = Grammar.parse(r#"
+            root ::= reasoning+ content tool-call*
+            reasoning ::= <[10]> (!<[11]>)* <[11]>
+            content ::= <[20]> (!<[21]>)* <[21]>
+            tool-call ::= <[12]> name <[13]> args <[14]>
+            name ::= (!<[13]>)+
+            args ::= (!<[14]>)*"#)?
+    assert matches(g, r#"10I am thinking1120hello world!2112search13query=test14"#)
+    assert matches(g, r#"10reasoning 11110reasoning 211202112tool1314"#)
+    assert matches(g, r#"101120content21"#)
+    assert matches(g, r#"10think12 nested112010more content2112fn13x=1,y=21412fn21314"#)
+    assert matches(g, r#"10reasoning1110more1110even more1120text2112a13b1412c13d14"#)
+    assert !matches(g, r#"20content only21"#)
+    assert !matches(g, r#"10no closing reasoning"#)
+    assert !matches(g, r#"101120no closing content"#)
+    assert !matches(g, r#"1011202112incomplete tool"#)
+    assert !matches(g, r#"1011112021"#)
+}
+
+test "llama.cpp grammar 5: special characters" {
+    let g = Grammar.parse(r#"
+            root ::= ... "abc" ...
+            "#)?
+    assert matches(g, r#"abcabcabc"#)
+    assert matches(g, r#"aaaabcccc"#)
+    assert matches(g, r#"🔵🟠✅abc❌🟠🔵"#)
+    assert !matches(g, r#"aaabcccc"#)
+    assert !matches(g, r#"aaaaabcccc"#)
+    assert !matches(g, r#"aaaabccc"#)
+    assert !matches(g, r#"aaaabccccc"#)
+    assert !matches(g, r#"🔵🟠✅❌abc❌✅🟠🔵"#)
+    assert !matches(g, r#"🔵🟠abc🟠🔵"#)
+}
+
+test "llama.cpp grammar 6: * quantifier" {
+    let g = Grammar.parse(r#"root ::= "a"*"#)?
+    assert matches(g, r#""#)
+    assert matches(g, r#"a"#)
+    assert matches(g, r#"aaaaa"#)
+    assert matches(g, r#"aaaaaaaaaaaaaaaaaa"#)
+    assert matches(g, r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"#)
+    assert !matches(g, r#"b"#)
+    assert !matches(g, r#"ab"#)
+    assert !matches(g, r#"aab"#)
+    assert !matches(g, r#"ba"#)
+    assert !matches(g, r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"#)
+}
+
+test "llama.cpp grammar 7: + quantifier" {
+    let g = Grammar.parse(r#"root ::= "a"+"#)?
+    assert matches(g, r#"a"#)
+    assert matches(g, r#"aaaaa"#)
+    assert matches(g, r#"aaaaaaaaaaaaaaaaaa"#)
+    assert matches(g, r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"b"#)
+    assert !matches(g, r#"ab"#)
+    assert !matches(g, r#"aab"#)
+    assert !matches(g, r#"ba"#)
+    assert !matches(g, r#"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab"#)
+}
+
+test "llama.cpp grammar 8: ? quantifier" {
+    let g = Grammar.parse(r#"root ::= "a"?"#)?
+    assert matches(g, r#""#)
+    assert matches(g, r#"a"#)
+    assert !matches(g, r#"b"#)
+    assert !matches(g, r#"ab"#)
+    assert !matches(g, r#"aa"#)
+    assert !matches(g, r#"ba"#)
+}
+
+test "llama.cpp grammar 9: mixed quantifiers" {
+    let g = Grammar.parse(r#"
+            root ::= cons+ vowel* cons? (vowel cons)*
+            vowel ::= [aeiouy]
+            cons ::= [bcdfghjklmnpqrstvwxyz]
+            "#)?
+    assert matches(g, r#"yes"#)
+    assert matches(g, r#"no"#)
+    assert matches(g, r#"noyes"#)
+    assert matches(g, r#"crwth"#)
+    assert matches(g, r#"four"#)
+    assert matches(g, r#"bryyyy"#)
+    assert !matches(g, r#"yess"#)
+    assert !matches(g, r#"yesno"#)
+    assert !matches(g, r#"forty"#)
+    assert !matches(g, r#"catyyy"#)
+}
+
+test "llama.cpp grammar 10: simple exact repetition" {
+    let g = Grammar.parse(r#"
+            root ::= [ab]{4}
+        "#)?
+    assert matches(g, r#"aaaa"#)
+    assert matches(g, r#"bbbb"#)
+    assert matches(g, r#"abab"#)
+    assert !matches(g, r#"a"#)
+    assert !matches(g, r#"b"#)
+    assert !matches(g, r#"aaaaa"#)
+}
+
+test "llama.cpp grammar 11: simple min repetition" {
+    let g = Grammar.parse(r#"
+            root ::= [ab]{4,}
+        "#)?
+    assert matches(g, r#"aaaa"#)
+    assert matches(g, r#"aaaaab"#)
+    assert matches(g, r#"bbbb"#)
+    assert matches(g, r#"ababab"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"aba"#)
+}
+
+test "llama.cpp grammar 12: simple max repetition" {
+    let g = Grammar.parse(r#"
+            root ::= [ab]{0,4}
+        "#)?
+    assert matches(g, r#""#)
+    assert matches(g, r#"a"#)
+    assert matches(g, r#"aa"#)
+    assert matches(g, r#"aaa"#)
+    assert matches(g, r#"aaab"#)
+    assert !matches(g, r#"aaaaa"#)
+}
+
+test "llama.cpp grammar 13: min  max repetition" {
+    let g = Grammar.parse(r#"
+            root ::= ("0x" [A-F0-9]{2} " "?){3,5}
+        "#)?
+    assert matches(g, r#"0xFF 0x12 0xAB"#)
+    assert matches(g, r#"0xFF 0x12 0xAB 0x00 0x00"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"0xFF"#)
+    assert !matches(g, r#"0xFF 0x12"#)
+    assert !matches(g, r#"0xFF 0x12 0xAB 0x00 0x00 0x00"#)
+}
+
+test "llama.cpp grammar 14: segfault" {
+    let g = Grammar.parse(r#"
+            root ::= ( [x]* )*
+        "#)?
+    assert matches(g, r#""#)
+    assert matches(g, r#"x"#)
+    assert matches(g, r#"xx"#)
+    assert !matches(g, r#"y"#)
+    assert !matches(g, r#"yy"#)
+}

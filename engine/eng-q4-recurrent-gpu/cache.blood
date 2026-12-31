@@ -1,0 +1,186 @@
+/// Recurrent state and scratch belong to a single eng_gpu.Session. The host
+/// records which slots need zero initialization on the next launch.
+namespace recurrent_gpu
+
+pub struct Cache {
+    priv config: recurrent.Config,
+    priv dims: Dimensions,
+    priv history: History,
+    priv projected: eng_gpu.DevicePtr<f32>,
+    priv gated: eng_gpu.DevicePtr<f32>,
+    priv delta: eng_gpu.Kernel,
+    priv prepare: eng_gpu.Kernel,
+    priv chain: eng_gpu.Kernel,
+    priv finish: eng_gpu.Kernel,
+    priv capture: eng_gpu.Kernel,
+}
+
+priv fn sizes(c: recurrent.Config, slots: u64, sequences: u64, capacity: u64)
+    -> Dimensions fails { eng_gpu.Error } {
+    let dims = dimensions(c)?
+    // Match eng_gpu.project_into's maximum number of output elements.
+    if capacity == 0 || capacity > 134217728 / std.num.max(c.embed, dims.projected) ||
+        slots == 0 || sequences == 0 || slots > std.u32.MAX.to_u64() / dims.state / sequences {
+        fail eng_gpu.Error { message: "invalid recurrent slot, sequence or batch count" }
+    }
+    dims
+}
+
+/// Capacity bounds the number of tokens in one call. State persists across calls.
+pub fn Cache.new(mut s: eng_gpu.Session, c: recurrent.Config, slots: u64, sequences: u64, capacity: u64)
+    -> Cache needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let dims = sizes(c, slots, sequences, capacity)?
+    let module = s.load_module(delta_ptx())?
+    let delta = s.lookup(module, c"delta")?
+    Cache {
+        config: c, dims, delta,
+        prepare: s.lookup(module, c"delta_prepare")?,
+        chain: s.lookup(module, c"delta_chain")?,
+        finish: s.lookup(module, c"delta_finish")?,
+        capture: s.lookup(module, c"delta_verify")?,
+        history: History.new(mut s, module, slots, sequences, capacity, dims.state)?,
+        projected: s.alloc_f32(dims.projected * capacity)?,
+        gated: s.alloc_f32(dims.inner * capacity)?,
+    }
+}
+
+pub fn Cache.reset(mut cache: Cache, slot: u64, sequence: u64) fails { eng_gpu.Error } {
+    cache.history.reset(slot, sequence)?
+}
+
+pub fn Cache.reset_sequence(mut cache: Cache, sequence: u64) fails { eng_gpu.Error } {
+    cache.history.reset_sequence(sequence)?
+}
+
+pub fn Cache.reserve_verify(mut cache: Cache, mut s: eng_gpu.Session, max_rows: u64) fails { eng_gpu.Error } {
+    cache.history.reserve_verify(mut s, max_rows)?
+}
+
+pub fn Cache.begin_verify(mut cache: Cache, sequence: u64, n: u64) fails { eng_gpu.Error } {
+    cache.history.begin_verify(sequence, n)?
+}
+
+pub fn Cache.finish_verify(mut cache: Cache, mut s: eng_gpu.Session, kept: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    cache.history.finish_verify(mut s, kept)?
+}
+
+pub fn Cache.verify_bytes(cache: Cache) -> u64 { cache.history.verify_bytes() }
+
+// A merged matrix writes consecutive token rows. When encodings differ,
+// each launch writes its own batch and has its own stride.
+@derive(Copy)
+priv struct Column { start: eng_gpu.Arg, stride: eng_gpu.Arg }
+
+priv fn column(cache: Cache, w: Layer, batch: u64, row: u64) -> Column fails { eng_gpu.Error } {
+    let first: u64 = 0
+    for p in w.inputs {
+        if row < first + p.rows {
+            let start = cache.projected.slice(first * batch + row - first, 1)?
+            return Column { start: start.arg(), stride: .Value { bits: p.rows } }
+        }
+        first += p.rows
+    }
+    fail eng_gpu.Error { message: "missing projected column" }
+}
+
+priv fn compatible(a: recurrent.Config, b: recurrent.Config) -> bool {
+    a.family == b.family && a.embed == b.embed && a.head_size == b.head_size &&
+        a.key_heads == b.key_heads && a.value_heads == b.value_heads && a.norm_eps == b.norm_eps
+}
+
+/// Enqueue one contiguous batch for a single sequence. Input and output
+/// are device buffers with at least batch * embed elements. No readback.
+pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    evaluate(mut cache, mut s, slot, sequence, w, x, out, batch, true)?
+}
+
+// With the 64 beta and alpha rows appended, the 12,288-row QKVZ matrix
+// misses the driver's 128-output tile. Split the resident span at the
+// original tensor boundary only when a full tile can run.
+priv fn evaluate(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, prefill: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let c = cache.config
+    if prefill && c.family == .Qwen4Exp && batch >= 64 && batch % 64 == 0 &&
+        c.head_size == 128 && c.key_heads == 16 && c.value_heads == 32 && c.embed == 2048 &&
+        compatible(c, w.config) && w.inputs.len() == 1 && (w.inputs[0].kind == 8 || w.inputs[0].kind == 0) {
+        let p = w.inputs[0]
+        let rows = cache.dims.channels + cache.dims.inner
+        let at = rows * eng_gpu.row_bytes(p.kind, c.embed)?
+        let split = Layer {
+            config: c, params: w.params, output: w.output,
+            inputs: [
+                Projection { kind: p.kind, rows, data: p.data.slice(0, at)? },
+                Projection { kind: p.kind, rows: p.rows-rows, data: p.data.slice(at, p.data.len()-at)? },
+            ],
+        }
+        advance(mut cache, mut s, slot, sequence, split, x, out, batch, prefill)?
+    } else {
+        advance(mut cache, mut s, slot, sequence, w, x, out, batch, prefill)?
+    }
+}
+
+priv fn advance(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, prefill: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let change = cache.history.prepare(s, slot, sequence, batch)?
+    let c = cache.config
+    let dims = cache.dims
+    if !compatible(c, w.config) ||
+        x.len() < batch * c.embed || out.len() < batch * c.embed ||
+        !s.owns(w.params) || !s.owns(x) || !s.owns(out) {
+        fail eng_gpu.Error { message: "invalid recurrent layer, session, batch or buffers" }
+    }
+    let start: u64 = 0
+    for p in w.inputs {
+        let target = cache.projected.slice(start, batch * p.rows)?
+        s.project_into(p.kind, p.data, x, target, p.rows, c.embed, batch)?
+        start += batch * p.rows
+    }
+    let qkv = column(cache, w, batch, 0)?
+    let z = column(cache, w, batch, dims.channels)?
+    let beta = column(cache, w, batch, dims.channels + dims.inner)?
+    let alpha = column(cache, w, batch, dims.channels + dims.inner + c.value_heads)?
+    let state = change.state
+    let flags: u64 = if change.reset { 1 } else { 0 }
+    if c.family == .Qwen35 { flags += 2 }
+    let args: Vec<eng_gpu.Arg> = [
+        qkv.start, z.start, beta.start, alpha.start, qkv.stride, z.stride, beta.stride, alpha.stride,
+        w.params.arg(), state.arg(), cache.gated.arg(), .Value { bits: c.head_size },
+        .Value { bits: c.key_heads }, .Value { bits: c.norm_eps.to_bits().to_u64() },
+        .Value { bits: flags }, .Value { bits: batch },
+    ]
+    if change.saved is .Some(saved) {
+        args.push(saved.arg())
+        args.push(.Value { bits: change.stride })
+        s.dispatch(cache.capture, args, 128 * c.value_heads)?
+    } else if prefill && batch >= 3 && c.head_size == 128 && 2*c.key_heads <= c.value_heads {
+        let threads = 128 * c.value_heads
+        s.dispatch(cache.prepare, args, threads * batch)?
+        s.dispatch(cache.chain, args, threads * 8)?
+        let completed = try s.dispatch(cache.finish, args, threads * batch)
+        if completed.is_err() { cache.history.commit(slot, sequence, false)? }
+        completed?
+    } else {
+        s.dispatch(cache.delta, args, 128 * c.value_heads)?
+    }
+    let result = try output(mut s, w.output, cache.gated, out, dims.inner, batch, prefill)
+    cache.history.commit(slot, sequence, result.is_ok())?
+    result?
+}
+
+// At 128 tokens the 128 x 64 tile would only launch 32 blocks for
+// ssm_out. Use the shared warp product there and the larger tile at 512.
+priv fn output(mut s: eng_gpu.Session, p: Projection, gated: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, k: u64, batch: u64, prefill: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if prefill && batch >= 8 && batch <= 128 && k == 4096 && p.rows == 2048 && (p.kind == 8 || p.kind == 0) {
+        let m = eng_gpu.Matrix { data: p.data, kind: p.kind, rows: p.rows, k }
+        s.batched_rows(m, gated, out, 0, p.rows, batch)?
+    } else {
+        s.project_into(p.kind, p.data, gated, out, p.rows, k, batch)?
+    }
+}

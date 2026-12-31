@@ -1,0 +1,68 @@
+namespace eng_gpu
+
+priv fn multi_fixtures(mut s: Session, k: u64, kinds: [u32])
+    needs { Driver, std.Unsafe } fails { Error } {
+    let x = s.alloc_f32(k)?
+    let y = s.alloc_f32(64)?
+    let ref = s.alloc_f32(64)?
+    s.upload(x.offset(), inputs(k,19))?
+    let mats: Vec<Matrix> = []
+    let count: u64 = 0
+    for kind in kinds {
+        let .Some(l) = gguf.block_layout(kind) else { fail Error { message: "missing layout" } }
+        let rows = 1 + mats.len()
+        let blocks = (k/l.elements)*rows
+        let data = iq_fixture(kind,l.bytes,blocks)
+        if kind == 12 {
+            for j in 0..blocks { data.put_u16_le(j*l.bytes+2, 0x1324) }
+        }
+        let m = matrix(mut s,data,kind.to_u64(),rows,k)?
+        mats.push(m)
+        s.project_matrix(m,x,ref.slice(count,rows)?,1)?
+        count += rows
+        s.upload(y.offset(),Vec.filled(64,-12345.0f32))?
+        s.project_many(mats,x,y)?
+        let expected = s.download(ref.offset(),count)?
+        let result = s.download(y.offset(),count+1)?
+        for i in 0..count {
+            assert result[i].is_finite()
+            assert expected[i].to_bits() == result[i].to_bits()
+        }
+        assert result[count] == -12345.0
+    }
+    let a = mats[0]
+    assert (try s.project_many([],x,y)).is_err()
+    assert (try s.project_many([a,a,a,a,a,a],x,y)).is_err()
+    assert (try s.project_many(mats,x,x)).is_err()
+    assert (try s.project_many(mats,x,y.slice(0,count-1)?)).is_err()
+    assert (try s.project_many(mats,x.slice(0,k-1)?,y)).is_err()
+    let b = a
+    b.k = k+1
+    assert (try s.project_many([a,b],x,y)).is_err()
+    b = a
+    b.data = a.data.slice(0,a.data.len()-1)?
+    assert (try s.project_many([b],x,y)).is_err()
+    b = a
+    b.data.owner += 1
+    assert (try s.project_many([b],x,y)).is_err()
+    b = a
+    b.data.start = y.start
+    assert (try s.project_many([b],x,y)).is_err()
+    b = a
+    b.kind = 99
+    assert (try s.project_many([b],x,y)).is_err()
+}
+
+test "gpu combined projections match individual rows and reject invalid spans" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        multi_fixtures(mut s,3072,[23,21,12,8,30])?
+        multi_fixtures(mut s,1536,[17,18,22,23,21])?
+        multi_fixtures(mut s,96,[8,30])?
+    }
+}

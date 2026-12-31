@@ -1,0 +1,134 @@
+/// The composed GPU model against the pinned Strata host oracle under `models/ref-nano` (all
+/// F32) and `models/ref-nano-quant` (stored encodings): every stream tap, branch input and
+/// output, and the logits, for a 12-token prefill and for single steps. Runs only with
+/// `HEMO_GPU_TEST=1`; `NANO_REF` and `NANO_QUANT_REF` override the folders.
+namespace nano_gpu
+
+priv const TOL: f32 = 1.0e-4
+
+priv fn floats_at(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+/// The largest difference between `got` and `want`, which must be within `TOL`.
+priv fn near(got: [f32], want: [f32], what: str) -> f32 needs { std.sys.Stdio } {
+    assert got.len() == want.len()
+    let most: f32 = 0.0
+    let scale: f32 = 0.0
+    for i in 0..got.len() {
+        assert got[i].is_finite()
+        most = std.f32.max(most, (got[i] - want[i]).abs())
+        scale = std.f32.max(scale, want[i].abs())
+    }
+    if most > TOL / 10.0 { std.sys.Stdio.eprintln("$what: max abs diff $most, largest value $scale") }
+    assert most <= TOL
+    most
+}
+
+/// Compares `n` device floats with the tap file `name`, which holds all 12 positions.
+priv fn tap(mut s: eng_gpu.Session, root: str, name: str, p: eng_gpu.DevicePtr<f32>, n: u64, mut peak: f32)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error, std.sys.IoError } {
+    peak = std.f32.max(peak, near(s.download(p.offset(), n)?, floats_at("$root/taps/$name.f32")?, name))
+}
+
+/// One oracle folder: opens the model and a session, runs `compare`, closes the session.
+priv fn oracle(root: str) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
+    let ids: Vec<u32> = []
+    for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+    let file = weights.open("$root/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+    let s = eng_gpu.new_session(required(m, ids.len()) + state_bytes(m, ids.len(), 64, 16)? + 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try {
+        compare(mut s, m, root, ids) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+            _ => fail eng_gpu.Error { message: "a tap file is missing" },
+        }
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("GPU nano on $root failed: ${e.message}") }
+    result?
+}
+
+priv fn compare(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, std.sys.IoError } {
+    let g = upload(mut s, m, ids.len(), 64)?
+    let st = State.new(mut s, g, m, 16)?
+    assert s.used() <= required(m, ids.len()) + state_bytes(m, ids.len(), 64, 16)?
+    let n = ids.len()
+    let d = g.embed
+    let peak: f32 = 0.0
+
+    // Prefill: all twelve tokens through each block at once, every tap of the device side.
+    g.start(mut s, m, ids)?
+    for i in 0..g.layers {
+        let p = "blk.$i"
+        tap(mut s, root, "$p.streams_pre", g.x, n * 3 * d, mut peak)?
+        g.mix(mut s, m, mut st, i, n)?
+        tap(mut s, root, "$p.mixed", g.mixed, n * d, mut peak)?
+        tap(mut s, root, "$p.x_mix", g.input, n * d, mut peak)?
+        tap(mut s, root, "$p.u_mix", g.out, n * d, mut peak)?
+        tap(mut s, root, "$p.streams_mid", g.x, n * 3 * d, mut peak)?
+        g.feed(mut s, m, mut st, i, n)?
+        match g.blocks[i].ffn {
+            .None => (),
+            .Dense { up, .. } => {
+                tap(mut s, root, "$p.ffn_mixed", g.mixed, n * d, mut peak)?
+                tap(mut s, root, "$p.x_ffn", g.input, n * d, mut peak)?
+                tap(mut s, root, "$p.h_dn", g.hidden, n * up.rows, mut peak)?
+                tap(mut s, root, "$p.u_ffn", g.out, n * d, mut peak)?
+            },
+            .Experts { .. } => {
+                tap(mut s, root, "$p.x_sc", g.shortcut, n * d, mut peak)?
+                tap(mut s, root, "$p.mix_mid", g.mixed, n * d, mut peak)?
+                tap(mut s, root, "$p.x_sh", g.input, n * d, mut peak)?
+            },
+        }
+        tap(mut s, root, "$p.streams_cur", g.x, n * 3 * d, mut peak)?
+    }
+    g.logits(mut s, n, n)?
+    tap(mut s, root, "final_mix", g.mixed, n * d, mut peak)?
+    tap(mut s, root, "hidden", g.input, n * d, mut peak)?
+    tap(mut s, root, "logits", g.scores, n * g.vocab, mut peak)?
+    std.sys.Stdio.eprintln("GPU nano on $root: prefill taps and logits max abs diff $peak, ${s.used()} arena bytes")
+
+    // Steps: one token a call from a fresh sequence, against the eager reference; then the
+    // public prefill and the device argmax agree with them.
+    st.reset()?
+    let eager = "$root/step.f32"
+    let step = if std.sys.Fs.exists(eager)? { floats_at(eager)? } else { floats_at("$root/taps/logits.f32")? }
+    let worst: f32 = 0.0
+    for t in 0..n {
+        let row = g.eval(mut s, m, mut st, ids[t..t + 1])?
+        worst = std.f32.max(worst, near(row, step[t * g.vocab..(t + 1) * g.vocab], "step $t logits"))
+    }
+    std.sys.Stdio.eprintln("GPU nano on $root: step logits max abs diff $worst")
+    st.reset()?
+    let all = g.prefill(mut s, m, mut st, ids)?
+    let _ = near(all, floats_at("$root/taps/logits.f32")?, "prefill logits")
+    assert st.len() == n
+    st.reset()?
+    let pick = g.greedy(mut s, m, mut st, ids)?
+    let best: u64 = 0
+    for i in 0..g.vocab { if all[(n - 1) * g.vocab + i] > all[(n - 1) * g.vocab + best] { best = i } }
+    assert pick.to_u64() == best
+}
+
+priv fn oracles() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
+    if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+        std.test.skip("HEMO_GPU_TEST is not 1")
+        return
+    }
+    let base = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+    oracle(std.sys.Env.var("NANO_REF") ?? "$base/ref-nano")?
+    oracle(std.sys.Env.var("NANO_QUANT_REF") ?? "$base/ref-nano-quant")?
+}
+
+test "GPU Nano: stream taps, branch inputs and outputs, prefill and step logits equal the Strata host oracle to 1e-4" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { oracles()? }
+}

@@ -1,0 +1,103 @@
+namespace q4moe
+
+/// Blocks 0..3 and the head on the tiny model's prefill taps, with every matrix a borrowed
+/// `quant.Matrix` over the mapped file. Returns all the outputs in one vector.
+priv fn stored(model: weights.Model, dir: str) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, weights.Error, quant.Error } {
+    let all: Vec<f32> = []
+    let s = Scratch.new()
+    for b in 0u64..4u64 {
+        let norm = model.values("blk.$b.hc_ffn_norm.weight")?
+        let ffn = Mixer { norm, down: quant.matrix(model, "blk.$b.hc_ffn_down_inject.weight")?, up: quant.matrix(model, "blk.$b.hc_ffn_up.weight")? }
+        let shared_router = model.values("blk.$b.ffn_gate_inp_shexp.weight")?
+        let experts = Moe {
+            router: quant.matrix(model, "blk.$b.ffn_gate_inp.weight")?,
+            gate: quant.experts(model, "blk.$b.ffn_gate_exps.weight")?.folded(),
+            up: quant.experts(model, "blk.$b.ffn_up_exps.weight")?.folded(),
+            down: quant.experts(model, "blk.$b.ffn_down_exps.weight")?.folded(),
+            shared_router,
+            shared_gate: quant.matrix(model, "blk.$b.ffn_gate_shexp.weight")?,
+            shared_up: quant.matrix(model, "blk.$b.ffn_up_shexp.weight")?,
+            shared_down: quant.matrix(model, "blk.$b.ffn_down_shexp.weight")?,
+        }
+        let x = floats(dir, "hc_combine-$b")?
+        let mixed: Vec<f32> = Vec.filled(x.len() / 4, 0.0f32)
+        let logits: Vec<f32> = Vec.filled(x.len() / 64, 0.0f32)
+        let out: Vec<f32> = Vec.filled(x.len() / 4, 0.0f32)
+        mix_all(ffn, x, mut s, mut mixed, mut logits, 4)
+        moe_all(experts, 2, mixed, mut s, mut out, 4)
+        all.append_copy(mixed)
+        all.append_copy(logits)
+        all.append_copy(out)
+    }
+    let norm = model.values("output_hc_norm.weight")?
+    let top = Mixer { norm, down: quant.matrix(model, "output_hc_down.weight")?, up: quant.matrix(model, "output_hc_up.weight")? }
+    let x = floats(dir, "h_nextn")?
+    let scores: Vec<f32> = Vec.filled(x.len() / 256 * 260, 0.0f32)
+    head_all(top, quant.matrix(model, "output.weight")?, x, mut s, mut scores, 4)
+    all.append_copy(scores)
+    all
+}
+
+/// The same pass with every matrix decoded to `f32` rows first.
+priv fn decoded(model: weights.Model, dir: str) -> Vec<f32>
+    needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, weights.Error } {
+    let all: Vec<f32> = []
+    let s = Scratch.new()
+    for b in 0u64..4u64 {
+        let norm = model.values("blk.$b.hc_ffn_norm.weight")?
+        let down = model.values("blk.$b.hc_ffn_down_inject.weight")?
+        let up = model.values("blk.$b.hc_ffn_up.weight")?
+        let ffn = Mixer { norm, down: forward.Dense { w: down, inputs: 256 }, up: forward.Dense { w: up, inputs: 16 } }
+        let router = model.values("blk.$b.ffn_gate_inp.weight")?
+        let gate = model.values("blk.$b.ffn_gate_exps.weight")?
+        let lift = model.values("blk.$b.ffn_up_exps.weight")?
+        let drop = model.values("blk.$b.ffn_down_exps.weight")?
+        let shared_router = model.values("blk.$b.ffn_gate_inp_shexp.weight")?
+        let shared_gate = model.values("blk.$b.ffn_gate_shexp.weight")?
+        let shared_up = model.values("blk.$b.ffn_up_shexp.weight")?
+        let shared_down = model.values("blk.$b.ffn_down_shexp.weight")?
+        let experts = Moe {
+            router: forward.Dense { w: router, inputs: 64 }, gate: forward.Dense { w: gate, inputs: 64 }, up: forward.Dense { w: lift, inputs: 64 }, down: forward.Dense { w: drop, inputs: 32 },
+            shared_router, shared_gate: forward.Dense { w: shared_gate, inputs: 64 }, shared_up: forward.Dense { w: shared_up, inputs: 64 }, shared_down: forward.Dense { w: shared_down, inputs: 32 },
+        }
+        let x = floats(dir, "hc_combine-$b")?
+        let mixed: Vec<f32> = Vec.filled(x.len() / 4, 0.0f32)
+        let logits: Vec<f32> = Vec.filled(x.len() / 64, 0.0f32)
+        let out: Vec<f32> = Vec.filled(x.len() / 4, 0.0f32)
+        mix_all(ffn, x, mut s, mut mixed, mut logits, 1)
+        moe_all(experts, 2, mixed, mut s, mut out, 1)
+        all.append_copy(mixed)
+        all.append_copy(logits)
+        all.append_copy(out)
+    }
+    let norm = model.values("output_hc_norm.weight")?
+    let down = model.values("output_hc_down.weight")?
+    let up = model.values("output_hc_up.weight")?
+    let top = Mixer { norm, down: forward.Dense { w: down, inputs: 256 }, up: forward.Dense { w: up, inputs: 16 } }
+    let output = model.values("output.weight")?
+    let x = floats(dir, "h_nextn")?
+    let scores: Vec<f32> = Vec.filled(x.len() / 256 * 260, 0.0f32)
+    head_all(top, forward.Dense { w: output, inputs: 64 }, x, mut s, mut scores, 1)
+    all.append_copy(scores)
+    all
+}
+
+priv fn mapped() needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError, weights.Error, quant.Error } {
+    let local = if std.sys.Fs.exists("models") ?? false { "models/ref-qwen4" } else { "../models/ref-qwen4" }
+    let dir = std.sys.Env.var("Q4MOE_REF") ?? local
+    if std.sys.Env.var("Q4MOE_REF").is_none() && !(std.sys.Fs.exists("$dir/tiny.gguf") ?? false) {
+        std.test.skip("Skipping the mapped-matrix check because $dir is absent")
+        return
+    }
+    let model = weights.open("$dir/tiny.gguf")?
+    defer { model.close() ?? () }
+    let a = stored(model, "$dir/plain/prefill")?
+    let b = decoded(model, "$dir/plain/prefill")?
+    assert a.len() == 4 * 16 * (64 + 4 + 64) + 16 * 260
+    assert a == b
+}
+
+test "quant matrices and folded expert banks give the floats of decoded rows, batched on 4 threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { mapped()? }
+}

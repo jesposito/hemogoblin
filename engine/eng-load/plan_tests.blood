@@ -1,0 +1,72 @@
+namespace load
+
+priv fn must(spans: [Span], slot: u64) -> Vec<Read> {
+    try { plan(spans, slot)? } catch { PlanError { .. } => [] }
+}
+
+test "plan aligns one unaligned span" {
+    let r = must([Span { file_offset: 5000, len: 100, dst_offset: 7 }], 8192)
+    assert r.len() == 1
+    assert r[0].file_offset == 4096 && r[0].len == 4096
+    assert r[0].pieces.len() == 1
+    assert r[0].pieces[0] == Piece { src_offset: 904, dst_offset: 7, len: 100 }
+}
+
+test "plan merges neighbours and keeps the gap out of the pieces" {
+    let r = must([
+        Span { file_offset: 10, len: 20, dst_offset: 0 },
+        Span { file_offset: 100, len: 5000, dst_offset: 20 },
+    ], 16384)
+    assert r.len() == 1
+    assert r[0].file_offset == 0 && r[0].len == 8192
+    assert r[0].pieces[1] == Piece { src_offset: 100, dst_offset: 20, len: 5000 }
+}
+
+test "plan splits a span longer than a slot" {
+    let r = must([Span { file_offset: 4000, len: 10000, dst_offset: 0 }], 8192)
+    assert r.len() == 2
+    assert r[0].file_offset == 0 && r[0].len == 8192
+    assert r[0].pieces[0] == Piece { src_offset: 4000, dst_offset: 0, len: 4192 }
+    assert r[1].file_offset == 8192 && r[1].len == 8192
+    assert r[1].pieces[0] == Piece { src_offset: 0, dst_offset: 4192, len: 5808 }
+}
+
+test "plan starts a new read for a far or backward span and skips empty spans" {
+    let r = must([
+        Span { file_offset: 100000, len: 10, dst_offset: 0 },
+        Span { file_offset: 50, len: 0, dst_offset: 0 },
+        Span { file_offset: 50, len: 10, dst_offset: 10 },
+        Span { file_offset: 90000, len: 10, dst_offset: 20 },
+    ], 8192)
+    assert r.len() == 3
+    assert r[0].file_offset == 98304 && r[1].file_offset == 0 && r[2].file_offset == 86016
+}
+
+test "plan pieces cover every span byte exactly once" (seed: u64) {
+    let spans: Vec<Span> = []
+    let at: u64 = seed * 977
+    let dst: u64 = 0
+    for i in 0u64..40u64 {
+        let len = (i * 7919 + seed * 131) % 30000
+        spans.push(Span { file_offset: at, len, dst_offset: dst })
+        dst = dst + len
+        at = at + len + (i * 613 + seed) % 9000
+    }
+    let total: u64 = 0
+    let next: u64 = 0
+    for r in must(spans, 16384) {
+        assert r.file_offset % BLOCK == 0 && r.len % BLOCK == 0 && r.len > 0 && r.len <= 16384
+        for p in r.pieces {
+            assert p.dst_offset == next && p.src_offset + p.len <= r.len
+            next = next + p.len
+            total = total + p.len
+        }
+    }
+    assert total == dst
+}
+
+test "plan refuses a bad slot size and an overflowing span" {
+    assert (try plan([], 1000)).is_err()
+    assert (try plan([], 0)).is_err()
+    assert (try plan([Span { file_offset: std.u64.MAX - 10, len: 100, dst_offset: 0 }], 4096)).is_err()
+}

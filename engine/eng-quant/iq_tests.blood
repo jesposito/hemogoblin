@@ -1,0 +1,115 @@
+namespace quant
+
+/// Eight rows split across two experts. First IQ3_S row visits all 512
+/// grid entries. The first IQ4_XS row spans all 64 group scales.
+priv fn fixture(kind: u32, size: u64, blocks: u64) -> Vec<u8> {
+    let data: Vec<u8> = []
+    for i in 0..8 * blocks {
+        let start = data.len()
+        for j in 0..size { data.push(((j * 73 + i * 31 + 41) % 256).to_u8()) }
+        let bits = if kind == 30 { 0x3e01 + (71 * i) % 640 } else { 0x2043 + 7 * i }
+        data.put_u16_le(start, (bits | ((i % 2) << 15)).to_u16())
+        if kind == 21 {
+            for j in 0..64 { data[start + 2 + j] = ((64 * i + j) % 256).to_u8() }
+            for j in 0..8 {
+                let hi = if i < 8 { 255 * ((i / 4) % 2) } else { (19 * i + 31 * j) % 256 }
+                data[start + 66 + j] = hi.to_u8()
+            }
+        }
+        if kind == 23 {
+            for j in 0..4 {
+                let s = i * 8 + 2 * j
+                data[start + 4 + j] = (s % 16 + 16 * ((s + 1) % 16)).to_u8()
+            }
+            let hi = if i < 8 { (i / 2 % 4) * 0x5555 } else { (i * 5311) % 65536 }
+            data.put_u16_le(start + 2, hi.to_u16())
+        }
+    }
+    data
+}
+
+priv fn check_fixture(kind: u32, expected: str) fails { Error } {
+    let .Some(layout) = gguf.block_layout(kind) else { fail Error.Shape }
+    let blocks: u64 = if kind == 30 { 67 } else { 8 }
+    let data = fixture(kind, layout.bytes, blocks)
+    let n = blocks * layout.elements
+    let bank = Experts.from_bytes(data, kind, n, 4, 2)?
+    assert bank.count() == 2
+    let flat = bank.folded()
+    assert flat.inputs() == n && flat.outputs() == 8
+    assert (try bank.expert(2)) is .Err(.RowRange)
+    assert (try bank.expert(std.u64.MAX)) is .Err(.RowRange)
+    let x = input_vector(n)
+    let decoded: Vec<f32> = Vec.filled(n, 0.0)
+    let raw: Vec<u8> = []
+    let fast: Vec<f32> = Vec.filled(4, 0.0)
+    let ordered: Vec<f32> = Vec.filled(4, 0.0)
+    let serial: Vec<f32> = Vec.filled(4, 0.0)
+    let part: Vec<f32> = Vec.filled(2, 0.0)
+    for id in 0..bank.count() {
+        let w = bank.expert(id)?
+        assert w.inputs() == n && w.outputs() == 4
+        run(w, x, mut fast, .Fused)?
+        run(w, x, mut ordered, .Ordered)?
+        run(w, x, mut serial, .Scalar)?
+        w.rows(x, 1, 2, mut part)?
+        assert part[0] == fast[1] && part[1] == fast[2]
+        flat.rows(x, 4 * id + 1, 2, mut part)?
+        assert part[0] == fast[1] && part[1] == fast[2]
+        for r in 0..4 {
+            w.row(r, mut decoded)?
+            for v in decoded { raw.push_u32_le(v.to_bits()) }
+            assert fast[r] == forward.dot(decoded, x)
+            assert serial[r] == plain(decoded, x) && ordered[r] == serial[r]
+        }
+    }
+    assert std.enc.hex_32(std.crypto.sha256(raw)) == expected
+}
+
+test "gguf-py reference rows and dot products for nonlinear IQ blocks and BF16" {
+    check_fixture(16, "ed7523779d7f845c5e97588a19641a3b38b5f9d7f941f58354167c1706ecaf56")?
+    check_fixture(17, "446f3a62c1a38f627a284ae1a7554843799a4564a002712bf90a49e37ea98a77")?
+    check_fixture(18, "b1046a88e8ce2c29a7e90a9f90b7a035a0015f399502a2b0655c8b9277f6bca2")?
+    check_fixture(22, "c21432b1099f270a2c52b498c4a89f5e0dd295ed93abe7846bddda397e64efba")?
+    check_fixture(20, "858f74745163c6dd396bf1781918db73462a95a608d8301414938c2323deec6d")?
+    check_fixture(21, "5f1025a019bf5ba70b2f63fd7eafa5742e2d4145494e3bf644c923c30ddc4b91")?
+    check_fixture(23, "f3ffb2ab2a509fef4fdd57763e4742478623f3da926d8986118effbb798c9ed6")?
+    check_fixture(30, "02912b6b2eb6d272a7a923206de2e4f522425d63375f9af66decedab96ee674e")?
+}
+
+test "expert shape and payload length validated before slicing" {
+    let b: Vec<u8> = Vec.filled(36, 0)
+    assert (try Experts.from_bytes(b, 20, 32, 1, 0)) is .Err(.Shape)
+    assert (try Experts.from_bytes(b, 20, 32, std.u64.MAX, 2)) is .Err(.Shape)
+    assert (try Experts.from_bytes(b, 20, 31, 1, 2)) is .Err(.Shape)
+    assert (try Experts.from_bytes(b, 20, 32, 2, 2)) is .Err(.PayloadLength)
+}
+
+test "mapped rank three views select a single expert in the tiny Qwen4 fixture" {
+    provide { std.sys.Host } {
+        let dir = std.sys.Env.var("QUANT_MODELS")
+        let root = dir ?? "../models"
+        let path = "$root/ref-qwen4/tiny.gguf"
+        if !std.sys.Fs.exists(path)? { std.test.skip("reference files are absent"); return }
+        let model = weights.open(path)?
+        defer { model.close() ?? () }
+        let name = "blk.0.ffn_gate_exps.weight"
+        let bank = experts(model, name)?
+        let values = model.values(name)?
+        let row: Vec<f32> = Vec.filled(64, 0.0)
+        assert bank.count() == 8
+        for i in 0..8 {
+            let plane = expert(model, name, i)?
+            let from_bank = bank.expert(i)?
+            assert plane.inputs() == 64 && plane.outputs() == 32
+            plane.row(31, mut row)?
+            for j in 0..64 { assert row[j] == values[(32 * i + 31) * 64 + j] }
+            from_bank.row(0, mut row)?
+            for j in 0..64 { assert row[j] == values[32 * i * 64 + j] }
+        }
+        assert try { let _ = experts(model, "token_embd.weight")?; false } catch { Error.Shape => true, _ => ?, }
+        assert try { let _ = expert(model, "token_embd.weight", 0)?; false } catch { Error.Shape => true, _ => ?, }
+        assert try { let _ = expert(model, name, 8)?; false } catch { Error.RowRange => true, _ => ?, }
+        std.sys.Stdio.eprintln("Verified all eight mapped Qwen4 expert slices")
+    }
+}

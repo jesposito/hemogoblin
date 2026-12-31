@@ -1,0 +1,264 @@
+namespace eng_gpu
+
+pub const MISS: u32 = 0xffffffff
+
+/// One book per block. Touch the resident members of a routed set before
+/// loading any missing members. Every member then has the same timestamp.
+pub struct ExpertBook {
+    priv mapping: Vec<u32>,
+    priv held: Vec<u32>,
+    priv pending: Vec<u32>,
+    priv filling: u64 = 0,
+    priv stamp: Vec<u64>,
+    priv clock: u64 = 1,
+    priv fetched: u64 = 0,
+    priv evicted: u64 = 0,
+}
+
+pub fn ExpertBook.new(experts: u64, slots: u64) -> ExpertBook fails { Error } {
+    if slots == 0 || slots > experts || experts >= MISS.to_u64() {
+        fail Error { message: "invalid expert pool size" }
+    }
+    ExpertBook { mapping: Vec.filled(experts, MISS), held: Vec.filled(slots, MISS), pending: Vec.filled(slots, MISS), stamp: Vec.filled(slots, 0u64) }
+}
+
+pub fn ExpertBook.slot(b: ExpertBook, expert: u64) -> Option<u64> {
+    if expert >= b.mapping.len() || b.mapping[expert] == MISS { return .None }
+    .Some(b.mapping[expert].to_u64())
+}
+
+pub fn ExpertBook.coldest(b: ExpertBook) -> u64 {
+    let best = b.held.len()
+    for i in 0..b.held.len() {
+        if b.pending[i] != MISS { continue }
+        if b.held[i] == MISS { return i }
+        if best == b.held.len() || b.stamp[i] < b.stamp[best] { best = i }
+    }
+    best
+}
+
+pub fn ExpertBook.touch(mut b: ExpertBook, ids: [u32]) {
+    b.clock += 1
+    for id in ids {
+        if b.slot(id.to_u64()) is .Some(i) { b.stamp[i] = b.clock }
+    }
+}
+
+priv fn validate_slot(b: ExpertBook, slot: u64, expert: u64) fails { Error } {
+    if slot >= b.held.len() || expert >= b.mapping.len() { fail Error { message: "invalid expert or slot" } }
+    if b.filling > 0 {
+        if b.pending[slot] != MISS { fail Error { message: "slot is being filled" } }
+        for id in b.pending {
+            if id == expert.to_u32() { fail Error { message: "expert is being filled" } }
+        }
+    }
+    if b.mapping[expert] != MISS && b.mapping[expert].to_u64() != slot {
+        fail Error { message: "expert is already in another slot" }
+    }
+}
+
+priv fn clear_slot(mut b: ExpertBook, i: u64, replacement: u32) {
+    let id = b.held[i]
+    if id != MISS {
+        if id != replacement { b.evicted += 1 }
+        b.mapping[id.to_u64()] = MISS
+        b.held[i] = MISS
+    }
+}
+
+priv fn record_slot(mut b: ExpertBook, slot: u64, expert: u64) {
+    b.mapping[expert] = slot.to_u32()
+    b.held[slot] = expert.to_u32()
+    b.stamp[slot] = b.clock
+    b.fetched += 1
+}
+
+pub fn ExpertBook.place(mut b: ExpertBook, slot: u64, expert: u64) fails { Error } {
+    validate_slot(b, slot, expert)?
+    clear_slot(mut b, slot, expert.to_u32())
+    record_slot(mut b, slot, expert)
+}
+
+/// Packed up and down matrices keep their original GGML kinds. A gated
+/// block may also allocate a gate matrix with the same shape as up.
+pub struct ExpertPool {
+    pub up: Matrix,
+    pub down: Matrix,
+    pub gate: Option<Matrix>,
+    pub slots: u64,
+    pub routed: u64 = 0,
+    priv book: ExpertBook,
+    priv table: DevicePtr<u32>,
+    priv dirty: bool = true,
+}
+
+priv fn bank(mut s: Session, kind: u64, rows: u64, k: u64, slots: u64) -> Matrix fails { Error } {
+    let width = row_bytes(kind, k)?
+    if rows == 0 || rows > s.bytes / width / slots { fail Error { message: "expert bank exceeds region" } }
+    Matrix { data: s.alloc_bytes(width * rows * slots)?, rows: rows * slots, kind, k }
+}
+
+pub fn expert_pool(mut s: Session, experts: u64, slots: u64, ff: u64, latent: u64,
+    up_kind: u64, down_kind: u64, gate_kind: Option<u64> = .None) -> ExpertPool fails { Error } {
+    let saved = s.cursor
+    errdefer { s.cursor = saved }
+    if slots == 0 || slots > experts || experts >= MISS.to_u64() { fail Error { message: "invalid expert pool size" } }
+    let table = s.alloc_u32(experts)?
+    let up = bank(mut s, up_kind, ff, latent, slots)?
+    let down = bank(mut s, down_kind, latent, ff, slots)?
+    let gate: Option<Matrix> = .None
+    if gate_kind is .Some(kind) { gate = .Some(bank(mut s, kind, ff, latent, slots)?) }
+    ExpertPool { up, down, gate, slots, table, book: ExpertBook.new(experts, slots)? }
+}
+
+pub fn ExpertPool.experts(p: ExpertPool) -> u64 { p.book.mapping.len() }
+pub fn ExpertPool.strides(p: ExpertPool) -> (u64, u64) { (p.up.data.len() / p.slots, p.down.data.len() / p.slots) }
+pub fn ExpertPool.slot(p: ExpertPool, expert: u64) -> Option<u64> { p.book.slot(expert) }
+pub fn ExpertPool.coldest(p: ExpertPool) -> u64 { p.book.coldest() }
+pub fn ExpertPool.touch(mut p: ExpertPool, ids: [u32]) { p.book.touch(ids) }
+pub fn ExpertPool.fetched(p: ExpertPool) -> u64 { p.book.fetched }
+pub fn ExpertPool.evicted(p: ExpertPool) -> u64 { p.book.evicted }
+
+priv fn check_pool(p: ExpertPool, s: Session) fails { Error } {
+    if p.gate is .Some(g) {
+        if !s.owns(g.data) { fail Error { message: "inactive expert gate" } }
+    }
+    if !s.owns(p.table) || !s.owns(p.up.data) || !s.owns(p.down.data) || p.slots != p.book.held.len() {
+        fail Error { message: "inactive expert pool" }
+    }
+}
+
+/// Refresh the optional device lookup table only when requested. Its
+/// contents are valid until the next load or eviction.
+pub fn ExpertPool.device_table(mut p: ExpertPool, mut s: Session) -> DevicePtr<u32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_pool(p, s)?
+    if p.dirty { s.upload_u32(p.table.offset(), p.book.mapping)?; p.dirty = false }
+    p.table
+}
+
+pub fn ExpertPool.evict(mut p: ExpertPool, s: Session, expert: u64) fails { Error } {
+    check_pool(p, s)?
+    let i = p.slot(expert) ?? fail Error { message: "absent expert" }
+    clear_slot(mut p.book, i, MISS)
+    p.dirty = true
+}
+
+/// Invalidate before overwriting so an interrupted fetch cannot publish half
+/// an expert. Inference on the session uses the ordered default stream.
+pub fn ExpertPool.load(mut p: ExpertPool, mut s: Session, slot: u64, expert: u64, up: [u8], down: [u8], gate: [u8] = [])
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_pool(p, s)?
+    validate_slot(p.book, slot, expert)?
+    let (a, b) = p.strides()
+    if up.len() != a || down.len() != b { fail Error { message: "expert does not fit slot" } }
+    if p.gate is .Some(g) {
+        if !s.owns(g.data) || gate.len() != g.data.len() / p.slots { fail Error { message: "invalid expert gate" } }
+    } else if gate.len() != 0 { fail Error { message: "unexpected expert gate" } }
+    clear_slot(mut p.book, slot, expert.to_u32())
+    p.dirty = true
+    fetch_piece(mut s, p.up.data.offset() + a * slot, up)?
+    fetch_piece(mut s, p.down.data.offset() + b * slot, down)?
+    if p.gate is .Some(g) { fetch_piece(mut s, g.data.offset() + gate.len() * slot, gate)? }
+    s.counts.fetches += 1
+    s.counts.bytes += up.len() + down.len() + gate.len()
+    record_slot(mut p.book, slot, expert)
+}
+
+/// Read before replacement to retire the displaced expert from a load plan.
+pub fn ExpertPool.held(p: ExpertPool, slot: u64) -> Option<u64> {
+    if slot >= p.book.held.len() || p.book.held[slot] == MISS { return .None }
+    .Some(p.book.held[slot].to_u64())
+}
+
+priv fn reserve_expert(mut b: ExpertBook, expert: u64) -> u64 fails { Error } {
+    let slot = b.coldest()
+    validate_slot(b, slot, expert)?
+    if b.held[slot] != MISS { fail Error { message: "prewarm requires an empty slot" } }
+    b.pending[slot] = expert.to_u32()
+    b.filling += 1
+    slot
+}
+
+priv fn reserved_id(b: ExpertBook, slot: u64) -> u64 fails { Error } {
+    if slot >= b.pending.len() || b.pending[slot] == MISS { fail Error { message: "no pending expert in slot" } }
+    b.pending[slot].to_u64()
+}
+
+priv fn finish_slot(mut b: ExpertBook, slot: u64, publish: bool) fails { Error } {
+    let id = reserved_id(b, slot)?
+    b.pending[slot] = MISS
+    b.filling -= 1
+    if publish { record_slot(mut b, slot, id) }
+}
+
+/// Reserve an empty slot. No lookup can see it until commit. If all slots
+/// are pending, coldest returns p.slots and load refuses that index.
+pub fn ExpertPool.admit(mut p: ExpertPool, mut s: Session, expert: u64) -> u64 fails { Error } {
+    check_pool(p, s)?
+    reserve_expert(mut p.book, expert)?
+}
+
+/// Region-relative byte offset for a reserved slot. Bank roles match eng-stage.
+pub fn ExpertPool.destination(p: ExpertPool, slot: u64, role: u64) -> u64 fails { Error } {
+    let _ = reserved_id(p.book, slot)?
+    let data = match role {
+        0 => p.up.data,
+        1 => p.down.data,
+        2 => (p.gate ?? fail Error { message: "pool has no gate" }).data,
+        _ => fail Error { message: "unknown expert bank role" },
+    }
+    data.offset() + slot * (data.len() / p.slots)
+}
+
+/// Caller must finish all bank copies, including any asynchronous transfers,
+/// before publishing. An entire batch can share one synchronization.
+pub fn ExpertPool.commit(mut p: ExpertPool, mut s: Session, slot: u64) fails { Error } {
+    check_pool(p, s)?
+    finish_slot(mut p.book, slot, true)?
+    p.dirty = true
+}
+
+pub fn ExpertPool.cancel(mut p: ExpertPool, slot: u64) fails { Error } {
+    finish_slot(mut p.book, slot, false)?
+}
+
+priv fn warm_bank(p: ExpertPool, mut s: Session, slots: [u64], role: u64, src: [u8], stride: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if src.len() % stride != 0 || src.len() / stride != p.experts() { fail Error { message: "wrong expert bank length" } }
+    s.begin_upload(src)?
+    errdefer { s.batch = Transfers {} }
+    for slot in slots {
+        let start = reserved_id(p.book, slot)? * stride
+        s.upload_bytes(p.destination(slot, role)?, src[start..start + stride])?
+    }
+    s.finish_upload(src)?
+}
+
+/// Prewarm from complete mapped banks, sorting the selected copies by file
+/// offset in each bank. A failed batch leaves all prior residents intact.
+pub fn ExpertPool.prewarm(mut p: ExpertPool, mut s: Session, ids: [u32], up: [u8], down: [u8], gate: [u8] = [])
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_pool(p, s)?
+    if p.book.filling != 0 || s.batch.base != 0 { fail Error { message: "another upload is pending" } }
+    let slots: Vec<u64> = []
+    errdefer {
+        for slot in 0..p.slots { if p.book.pending[slot] != MISS { let _ = try p.cancel(slot) } }
+    }
+    let seen = Vec.filled(p.experts(), false)
+    for id in ids {
+        let e = id.to_u64()
+        if e >= p.experts() { fail Error { message: "invalid prewarm expert" } }
+        if seen[e] || p.slot(e) is .Some(_) { continue }
+        seen[e] = true
+        slots.push(p.admit(mut s, e)?)
+    }
+    if slots.len() == 0 { return }
+    let (a, b) = p.strides()
+    warm_bank(p, mut s, slots, 0, up, a)?
+    warm_bank(p, mut s, slots, 1, down, b)?
+    if p.gate is .Some(g) {
+        warm_bank(p, mut s, slots, 2, gate, g.data.len() / p.slots)?
+    } else if gate.len() != 0 { fail Error { message: "unexpected expert gate" } }
+    for slot in slots { p.commit(mut s, slot)? }
+}

@@ -1,0 +1,124 @@
+namespace eng_gpu
+
+test "typed offsets and kernel arguments reject stale handles and invalid bounds" {
+    let cursor: u64 = 0
+    let data = suballoc<f32>(42, 48, mut cursor, 3, 4)?
+    let bytes = suballoc<u8>(42, 48, mut cursor, 17, 1)?
+    assert bytes.offset() == 16
+    assert cursor == 33
+    assert (try suballoc<u32>(42, 48, mut cursor, std.u64.MAX, 4)) is .Err(_)
+    assert cursor == 33
+    assert data.slice(1, 2)?.offset() == 4
+    assert (try data.slice(1, 3)) is .Err(_)
+    assert (try check_range(48, 47, 4, 4)) is .Err(_)
+    assert (try check_range(48, std.u64.MAX, 1, 1)) is .Err(_)
+    assert row_bytes(8, 64)? == 68
+    assert (try row_bytes(12, 255)) is .Err(_)
+    assert (try row_bytes(100, 64)) is .Err(_)
+    assert (try check_dims(std.u64.MAX, 8, 1)) is .Err(_)
+    let k = Kernel { owner: 42, handle: 1, widths: [8, 4] }
+    let args: Vec<Arg> = [data.arg(), .Value { bits: 2 }]
+    assert resolve_args(42, 100, 48, k, args, 128)? == [100, 2]
+    assert (try resolve_args(44, 100, 48, k, args, 128)) is .Err(_)
+    assert (try resolve_args(42, 100, 48, k, [data.arg()], 128)) is .Err(_)
+    assert (try resolve_args(42, 100, 48, k, [data.arg(), bytes.arg()], 128)) is .Err(_)
+    assert (try resolve_args(42, 100, 48, k, [data.arg(), .Value { bits: std.u64.MAX }], 128)) is .Err(_)
+}
+
+test "gpu session modules and row projections" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        assert row_bytes(0, 3)? == 12
+        if enabled() {
+            let s = new_session(1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            assert s.capacity() == 1024
+            assert s.used() == 0
+            assert (try s.initial()) is .Err(_)
+            let module = s.load_module(kernels())?
+            let w = s.alloc_f32(6)?
+            let x = s.alloc_f32(3)?
+            let y = s.alloc_f32(2)?
+            assert s.owns(x)
+            assert x.len() == 3
+            s.upload(w.offset(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0])?
+            s.upload(x.offset(), [1.0, 2.0, 3.0])?
+            s.project_into(0, w, x, y, 2, 3, 1)?
+            assert s.download(y.offset(), 2)? == [14.0, 32.0]
+            s.project_rows(0, w, x, y, 1, 1, 3, 1)?
+            assert s.download(y.offset(), 1)? == [32.0]
+            assert (try s.project_rows(0, w, x, y, 2, 1, 3, 1)) is .Err(_)
+            assert (try s.project_into(0, w, x, x, 2, 3, 1)) is .Err(_)
+            assert (try s.lookup(module, c"absent")) is .Err(_)
+            let kernel = s.lookup(module, c"scale")?
+            assert (try s.dispatch(kernel, [x.arg()], 3)) is .Err(_)
+            let args: Vec<Arg> = [x.arg(), .Value { bits: 3 }, .Value { bits: 0x40000000 }]
+            s.dispatch(kernel, args, 3)?
+            s.enqueue(c"scale", args, 3)?
+            let other = s.load_module(kernels())?
+            s.launch(other, c"scale", args, 3)?
+            s.sync()?
+            assert s.download(x.offset(), 3)? == [8.0, 16.0, 24.0]
+            s.core(c"combine", [x.arg(), x.arg(), .Value { bits: 3 }, .Value { bits: 0 }], 3)?
+            assert s.download(x.offset(), 3)? == [16.0, 32.0, 48.0]
+            let ids = s.alloc_u32(3)?
+            s.upload_u32(ids.offset(), [5, 0, 7])?
+            assert s.download_u32(ids.offset(), 3)? == [5, 0, 7]
+            let packed = s.alloc_bytes(34)?
+            let block: Vec<u8> = Vec.filled(34, 1)
+            block[0] = 0
+            block[1] = 0x3c
+            s.upload_bytes(packed.offset(), block)?
+            assert s.download_bytes(packed.offset(), 34)? == block
+            let v = s.alloc_f32(32)?
+            s.upload(v.offset(), Vec.filled(32, 2.0f32))?
+            s.project_into(8, packed, v, y, 1, 32, 1)?
+            assert s.download(y.offset(), 1)? == [64.0]
+        }
+    }
+}
+
+test "adapter UUID and memory sizing" {
+    let id = uuid_bytes("GPU-01234567-89ab-cdef-0123-456789ABCDEF")?
+    assert id.len() == 16 && id[0] == 1 && id[15] == 239
+    assert (try uuid_bytes("GPU-missing")) is .Err(_)
+    assert (try uuid_bytes("GPU-010203")) is .Err(_)
+    assert arena_bytes(1001, 2000, false, 256)? == 1001
+    assert arena_bytes(2000, 1000, true, 99)? == 900
+    assert arena_bytes(22_300_000_000, 23_440_000_000, false)? == 22_300_000_000
+    assert (try arena_bytes(22_300_000_000, 22_800_000_000, false)) is .Err(_)
+    assert (try arena_bytes(1, DEFAULT_HEADROOM, true)) is .Err(_)
+    assert arena_bytes(4_000_000_000, 8_000_000_000, false)? == 4_000_000_000
+    assert (try arena_bytes(2000, 1000, false)) is .Err(_)
+    assert (try arena_bytes(32, 0, true)) is .Err(_)
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if enabled() {
+            let uuid = std.os.env("HEMO_GPU_UUID") ?? ""
+            if uuid.len() > 0 {
+                let s = new_session(4096, .Uuid { uuid: uuid.clone() }, true)?
+                assert s.capacity() == 4096
+                s.close()?
+            }
+        }
+    }
+}
+
+test "gpu tiled prefill covers all rows and columns" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, Driver } {
+        let a = inputs(128 * 64, 11)
+        let b = inputs(64 * 64, 3)
+        let expected: Vec<f32> = Vec.filled(64 * 128, 0.0)
+        forward.matmul(a, b, 64, mut expected, 1)
+        assert expected[0] == forward.dot(a.view_of()[0..64], b.view_of()[0..64])
+        if enabled() {
+            let s = new_session(128 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let w = s.alloc_f32(a.len())?
+            let x = s.alloc_f32(b.len())?
+            let y = s.alloc_f32(expected.len())?
+            s.upload(w.offset(), a)?
+            s.upload(x.offset(), b)?
+            s.project_into(0, w, x, y, 128, 64, 64)?
+            assert difference(expected, s.download(y.offset(), y.len())?) < 0.0001
+        }
+    }
+}

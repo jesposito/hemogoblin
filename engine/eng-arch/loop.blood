@@ -1,0 +1,62 @@
+namespace arch
+
+pub struct LoopPlan {
+    pub start: u32,
+    pub end: u32,
+    pub passes: u32,
+    pub slots: u32,
+    pub mixers: Vec<u32>,
+    pub names: Map<str, Location>,
+}
+
+priv fn shape(names: Map<str, Location>, name: str, dims: [u64]) fails { Error } {
+    let .Some(t) = names.lookup(name) else { fail .InvalidLoop }
+    if t.elem_type != 0 || t.n_dims.to_u64() != dims.len() { fail .InvalidLoop }
+    for i in 0..dims.len() { if dims[i] != t.dims[i] { fail .InvalidLoop } }
+}
+
+/// Inspect the add-on header only. For the supplied file the metadata defaults
+/// match loop.info. Overrides select one family for all extra passes.
+pub fn loop_plan(base: Arch, addon: weights.Model, override_passes: Option<u32> = .None)
+    -> LoopPlan fails { weights.Error, Error } {
+    let .Qwen4Exp { streams, .. } = base.family else { fail .InvalidLoop }
+    let cfg = addon.loop_settings()?
+    let passes = override_passes ?? cfg.count
+    let start = cfg.start
+    let end = cfg.end
+    if passes == 0 || passes > 8 || start == 0 || start >= end || end > base.main_layers { fail .InvalidLoop }
+    let slots = base.main_layers.to_u64() + (passes - 1).to_u64() * (end - start).to_u64()
+    if slots > 512 { fail .InvalidLoop }
+    let names = Map.new<str, Location>()
+    add(mut names, addon.tensors(), .Loop)?
+    let mixers: Vec<u32> = []
+    if passes > 1 {
+        let d = base.metadata.embedding_length.to_u64()
+        let h = streams.to_u64()
+        let width = d * h
+        let planes = passes.to_u64() - 1
+        let prefix = "loop$passes"
+        let .Some(entry) = names.lookup("$prefix.entry_a.weight") else { fail .InvalidLoop }
+        let rank = entry.dims[1]
+        if width > std.u64.MAX / 2 { fail .InvalidLoop }
+        shape(names, "$prefix.entry_a.weight", [2 * width, rank])?
+        shape(names, "$prefix.entry_b.weight", [rank, width])?
+        shape(names, "$prefix.entry_norm_a.weight", [d, h])?
+        shape(names, "$prefix.entry_norm_s.weight", [d, h])?
+        shape(names, "$prefix.entry_gs.weight", [d, h, planes])?
+        shape(names, "$prefix.entry_gm.weight", [d, h, planes])?
+        for i in 0..base.main_layers.to_u64() {
+            let mix = "blk.$i.${prefix}_mix"
+            if names.lookup("${mix}_a.weight") is .Some(a) {
+                if i < start.to_u64() || i >= end.to_u64() { fail .InvalidLoop }
+                shape(names, "${mix}_a.weight", [width, a.dims[1]])?
+                shape(names, "${mix}_b.weight", [a.dims[1], width])?
+                shape(names, "${mix}_norm.weight", [d, h])?
+                shape(names, "${mix}_gamma.weight", [d, h, planes])?
+                shape(names, "${mix}_opd.weight", [d, h, planes])?
+                mixers.push(i.to_u32())
+            }
+        }
+    }
+    LoopPlan { start, end, passes, slots: slots.to_u32(), mixers: move mixers, names: move names }
+}

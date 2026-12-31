@@ -1,0 +1,63 @@
+baseline.sqlite 196608 bytes per download, 93 downloads, 93 tokens, 411 launches per token
+embedding 1.90 us
+rms 638.90 us
+attention projections 3705.94 us
+rotate 63.37 us
+scores 54.68 us
+softmax 114.97 us
+attend 65.92 us
+combine 124.13 us
+FFN projections 12308.91 us
+logits 929.54 us
+API cuLaunchKernel 1510.63 us
+API cuCtxSynchronize 17934.52 us
+API cuMemcpyDtoH_v2 122.47 us
+active 18008.26 us
+GPU DtoH 20.24 us
+last kernel to host return 250.70 us
+GPU gaps 1087.04 us
+launch window 1641.79 us
+launch to download 19732.82 us
+final-profile.sqlite 196608 bytes per download, 93 downloads, 93 tokens, 267 launches per token
+embedding 1.83 us
+rms 645.59 us
+qkv 862.56 us
+rotate 44.30 us
+scores 60.47 us
+softmax 116.24 us
+attend 66.32 us
+output residual 341.35 us
+gate_up 1891.09 us
+combine 50.68 us
+down residual 1227.52 us
+logits 443.65 us
+API cuLaunchKernel 904.81 us
+API cuMemcpyDtoH_v2 6166.06 us
+active 5751.58 us
+GPU DtoH 18.61 us
+last kernel to host return 113.03 us
+GPU gaps 796.93 us
+launch window 991.07 us
+launch to download 7157.95 us
+final-profile.sqlite 124 bytes per download, 3 downloads, 93 tokens, 268 launches per token
+embedding 2.01 us
+rms 555.31 us
+qkv 863.04 us
+rotate 44.34 us
+scores 60.51 us
+softmax 136.35 us
+attend 74.34 us
+output residual 407.95 us
+gate_up 2346.35 us
+combine 50.88 us
+down residual 1517.84 us
+logits 202.09 us
+argmax 95.91 us
+API cuLaunchKernel 6067.67 us
+API cuMemcpyDtoH_v2 964.41 us
+active 6356.93 us
+GPU DtoH 0.07 us
+last kernel to host return 12.12 us
+GPU gaps 756.12 us
+launch window 6167.18 us
+launch to download 7131.62 us

@@ -1,0 +1,120 @@
+/// The server's side of the wire: `eng_api` decodes bodies and encodes replies; this file adds
+/// the sampling defaults, the model list, the refusal body and stop-text holding.
+namespace server
+
+/// Why a request body was refused. `message` goes back to the client with status 400.
+@derive(Show)
+pub struct Bad { pub message: str }
+
+/// The sampling a request asks for. Fields left out take llama.cpp's server defaults.
+pub fn sampling(r: eng_api.Request) -> forward.Sampling {
+    let plain = forward.Sampling.plain()
+    forward.Sampling {
+        temperature: r.temperature ?? 0.8,
+        top_k: r.top_k ?? 40,
+        top_p: r.top_p ?? 0.95,
+        min_p: r.min_p ?? 0.05,
+        repeat_penalty: r.repeat_penalty ?? plain.repeat_penalty,
+        repeat_last_n: plain.repeat_last_n,
+    }
+}
+
+/// Decodes a request body: a chat with `messages`, or a completion with `prompt`.
+pub fn decode(body: [u8], chat: bool) -> eng_api.Request fails { Bad } {
+    let r = try {
+        if chat { eng_api.chat_request(body)? } else { eng_api.completion_request(body)? }
+    } catch { eng_api.Error { message } => fail Bad { message } }
+    let s = sampling(r)
+    if s.temperature < 0.0 || s.top_p <= 0.0 || s.top_p > 1.0 || s.min_p < 0.0 || s.min_p > 1.0 || s.repeat_penalty <= 0.0 {
+        fail Bad { message: "a sampling value is out of range" }
+    }
+    r
+}
+
+/// What every piece of one reply carries.
+pub struct Reply {
+    pub chat: bool,
+    pub id: str,
+    pub model: str,
+    /// Seconds since 1970.
+    pub created: u64,
+    pub asked: eng_api.Request,
+}
+
+/// One stream chunk as a server-sent event, holding `text`. `first` opens a chat stream;
+/// `reason` is set on the last chunk.
+pub fn Reply.chunk(r: Reply, first: bool, text: str, reason: Option<eng_api.FinishReason>, usage: Option<eng_api.Usage>) -> str {
+    if r.chat { eng_api.chat_sse(r.id, r.model, r.created, text, reason, usage, first) } else { eng_api.completion_sse(r.id, r.model, r.created, text, reason, usage) }
+}
+
+/// A whole reply as JSON.
+pub fn Reply.whole(r: Reply, text: str, reason: eng_api.FinishReason, usage: eng_api.Usage) -> str {
+    let all = eng_api.Response { id: r.id.clone(), model: r.model.clone(), created: r.created, content: text.clone(), finish_reason: reason, usage }
+    if r.chat { eng_api.chat_response(r.asked, all) } else { eng_api.completion_response(r.asked, all) }
+}
+
+@derive(std.Json)
+priv struct Fault {
+    message: str,
+    @std.Json(rename: "type")
+    kind: str,
+}
+
+@derive(std.Json)
+pub struct Refusal {
+    priv error: Fault,
+}
+
+/// The body of a refused request. `kind` is OpenAI's `type`, such as `invalid_request_error`.
+pub fn refusal(message: str, kind: str) -> Refusal {
+    Refusal { error: Fault { message: message.clone(), kind: kind.clone() } }
+}
+
+@derive(std.Json)
+pub struct ModelEntry {
+    pub id: str,
+    pub object: str,
+    pub owned_by: str,
+}
+
+@derive(std.Json)
+pub struct ModelList {
+    pub object: str,
+    pub data: Vec<ModelEntry>,
+}
+
+/// How much of `text` may be sent, and whether a stop text was reached. Sending ends before
+/// the first stop text, and before a tail that could still grow into one.
+pub fn settled(text: str, stop: [str]) -> (u64, bool) {
+    let cut = text.len()
+    let hit = false
+    for s in stop {
+        if s.len() == 0 { continue }
+        let at: Option<u64> = try text.find(s)
+        if at is .Some(i) && i <= cut {
+            cut = i
+            hit = true
+        }
+    }
+    if hit { return (cut, true) }
+    for s in stop {
+        let longest = std.num.min(s.len(), text.len())
+        for n in 1..longest {
+            if text.len() - n < cut && s.is_char_boundary(n) && text.ends_with(s[0..n]) { cut = text.len() - n }
+        }
+    }
+    while !text.is_char_boundary(cut) { cut -= 1 }
+    (cut, false)
+}
+
+priv fn constraints(r: eng_api.Request) -> Vec<grammar.Session> fails { grammar.Bad } {
+    if !r.tools.is_empty() {
+        let g = grammar.Grammar.parse(grammar.hermes_tools_gbnf(r.tools)?)?
+        return [grammar.Session.lazy(g, grammar.Triggers { tokens: [], words: ["<tool_call>"] })]
+    }
+    if r.response_format == .Json {
+        let g = grammar.Grammar.parse(grammar.schema_to_gbnf(r#"{"type":"object"}"#)?)?
+        return [grammar.Session.new(g)]
+    }
+    []
+}

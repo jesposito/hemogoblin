@@ -1,0 +1,9 @@
+namespace recurrent_gpu
+
+/// Arena upper bound for Cache.new, including up to 15 bytes of alignment
+/// before each of the three buffers. Verification checkpoints are separate.
+pub fn cache_bytes(c: recurrent.Config, slots: u64, sequences: u64, capacity: u64)
+    -> u64 fails { eng_gpu.Error } {
+    let d = sizes(c, slots, sequences, capacity)?
+    4 * (slots * sequences * d.state + capacity * (d.projected + d.inner)) + 3 * 15
+}

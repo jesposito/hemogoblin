@@ -1,0 +1,177 @@
+/// Nano GDP operates on normalized input rows and returns the mixer output
+/// before its stream write. One device history per slot and sequence.
+namespace nano_delta_gpu
+
+priv fn invalid(message: str) -> eng_gpu.Error { eng_gpu.Error { message: message.clone() } }
+
+pub struct Layer {
+    priv shape: nano.Shape,
+    priv inputs: Vec<eng_gpu.Matrix>,
+    priv params: eng_gpu.DevicePtr<f32>,
+    priv output: eng_gpu.Matrix,
+}
+
+priv fn valid(c: nano.Shape) -> bool {
+    c.heads > 0 && c.heads <= 4096 && ((c.dk == 128 && c.dv == 64) || (c.dk == 32 && c.dv == 16))
+}
+
+priv fn packed(m: quant.Matrix) -> recurrent_gpu.Packed from { m } {
+    recurrent_gpu.Packed { bytes: m.bytes(), kind: m.kind().to_u64(), rows: m.outputs(), k: m.inputs() }
+}
+
+/// Upper bound for upload, including alignment for seven separate matrices
+/// and one buffer of filter taps, decay parameters and learned norms.
+pub fn layer_bytes(w: nano.Gdp) -> u64 {
+    let parameters = w.taps.len()+w.a.len()+w.dt.len()+w.norm.len()
+    w.q.bytes().len() + w.k.bytes().len() + w.v.bytes().len() + w.gate.bytes().len() +
+        w.alpha.bytes().len() + w.beta.bytes().len() + w.output.bytes().len() + 4*parameters + 8*15
+}
+
+/// Copy each matrix once. Equal encodings give one input launch per batch.
+pub fn upload(mut s: eng_gpu.Session, w: nano.Gdp) -> Layer
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let heads = w.a.len()
+    if heads == 0 { fail invalid("missing GDP heads") }
+    let c = nano.Shape { heads, dk: w.q.outputs()/heads, dv: w.gate.outputs()/heads }
+    let e = w.q.inputs()
+    let q = heads*c.dk
+    let v = heads*c.dv
+    if !valid(c) || w.q.outputs() != q || w.k.outputs() != 3*q || w.v.outputs() != 3*v ||
+        w.gate.outputs() != v || w.alpha.outputs() != heads || w.beta.outputs() != heads*3 ||
+        w.output.inputs() != v || w.output.outputs() != e || w.norm.len() != v ||
+        w.taps.len() != 4*c.channels() || w.dt.len() != heads {
+        fail invalid("invalid GDP layer geometry")
+    }
+    let pieces = [packed(w.q), packed(w.k), packed(w.v), packed(w.gate), packed(w.alpha), packed(w.beta)]
+    for piece in pieces {
+        if piece.k != e { fail invalid("invalid GDP input width") }
+    }
+    let inputs = recurrent_gpu.pack(mut s, pieces)?
+    let params = s.alloc_f32(w.taps.len()+2*heads+v)?
+    let start = params.offset()
+    s.upload(start, w.taps)?
+    start += 4*w.taps.len()
+    s.upload(start, w.a)?
+    s.upload(start+4*heads, w.dt)?
+    s.upload(start+8*heads, w.norm)?
+    let o = w.output
+    Layer { shape: c, inputs, params, output: eng_gpu.matrix(mut s, o.bytes(), o.kind().to_u64(), e, v)? }
+}
+
+pub struct Cache {
+    priv shape: nano.Shape,
+    priv eps: f32,
+    priv history: recurrent_gpu.History,
+    priv projected: eng_gpu.DevicePtr<f32>,
+    priv gated: eng_gpu.DevicePtr<f32>,
+    priv delta: eng_gpu.Kernel,
+    priv capture: eng_gpu.Kernel,
+}
+
+priv fn state_width(c: nano.Shape) -> u64 { 3*c.channels()+c.heads*c.dk*c.dv }
+priv fn projection_width(c: nano.Shape) -> u64 { c.channels()+c.heads*(c.dv+4) }
+
+/// Upper bound for the state and scratch allocations, including alignment.
+/// Optional verification storage is reserved separately.
+pub fn cache_bytes(shape: nano.Shape, slots: u64, sequences: u64, capacity: u64) -> u64 fails { eng_gpu.Error } {
+    if !valid(shape) || slots == 0 || sequences == 0 || capacity == 0 ||
+        capacity > 134217728/projection_width(shape) ||
+        slots > std.u32.MAX.to_u64()/state_width(shape)/sequences {
+        fail invalid("invalid GDP cache size")
+    }
+    let scratch = capacity*(projection_width(shape)+shape.heads*shape.dv)
+    4*(slots*sequences*state_width(shape)+scratch) + 3*15
+}
+
+/// The checkpoint budget is independent of the maximum prefill length.
+pub fn Cache.new(mut s: eng_gpu.Session, shape: nano.Shape, eps: f32, slots: u64, sequences: u64, capacity: u64)
+    -> Cache needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let bytes = cache_bytes(shape, slots, sequences, capacity)?
+    if !eps.is_finite() || eps <= 0.0 || bytes-3*15 > s.capacity()-s.used() {
+        fail invalid("invalid GDP epsilon or insufficient cache space")
+    }
+    let module = s.load_module(gdp_ptx())?
+    let big = shape.dk == 128
+    Cache {
+        shape, eps,
+        history: recurrent_gpu.History.new(mut s, module, slots, sequences, capacity, state_width(shape))?,
+        projected: s.alloc_f32(capacity*projection_width(shape))?,
+        gated: s.alloc_f32(capacity*shape.heads*shape.dv)?,
+        delta: if big { s.lookup(module, c"gdp128")? } else { s.lookup(module, c"gdp32")? },
+        capture: if big { s.lookup(module, c"gdp128_verify")? } else { s.lookup(module, c"gdp32_verify")? },
+    }
+}
+
+// GDP has no BF16 K/V cache. Apply reduced precision only to supported
+// projections. The state, convolution, gates and normalization stay F32.
+priv fn project(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if fast && eng_gpu.supports_fast_rows(m.kind, m.k, tokens) {
+        s.fast_rows(m, x, out, tokens)?
+    } else {
+        s.project_matrix(m, x, out, tokens)?
+    }
+}
+
+priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, trace: Option<eng_gpu.DevicePtr<f32>>, fast: bool = false)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let change = cache.history.prepare(s, slot, sequence, batch)?
+    let c = cache.shape
+    let e = w.output.rows
+    if c != w.shape || !s.owns(x) || !s.owns(out) || !s.owns(w.params) ||
+        x.len() < batch*e || out.len() < batch*e {
+        fail invalid("invalid GDP layer, session or buffers")
+    }
+    let flags: u64 = if change.reset { 1 } else { 0 }
+    let debug = cache.gated
+    if trace is .Some(t) {
+        if !s.owns(t) || t.len() < c.channels()+c.heads*c.dv || batch != 1 { fail invalid("invalid GDP trace") }
+        debug = t
+        flags += 2
+    }
+    let q = c.heads*c.dk
+    let v = c.heads*c.dv
+    let channels = c.channels()
+    let args: Vec<eng_gpu.Arg> = []
+    let strides: Vec<eng_gpu.Arg> = []
+    let first: u64 = 0
+    // The resident matrices can use different GGML encodings. Decode all
+    // their rows against this token in one launch without repacking.
+    let combined = !fast && batch == 1 && w.inputs.len() > 1 && w.inputs.len() <= 5
+    if combined { s.project_many(w.inputs, x, cache.projected)? }
+    for m in w.inputs {
+        let dest = cache.projected.slice(first*batch, m.rows*batch)?
+        if !combined { project(mut s, m, x, dest, batch, fast)? }
+        for row in [0u64, q, 4*q, channels, channels+v, channels+v+c.heads] {
+            if row >= first && row < first+m.rows {
+                args.push(dest.slice(row-first, 1)?.arg())
+                strides.push(.Value { bits: m.rows })
+            }
+        }
+        first += m.rows
+    }
+    args.append_copy(strides)
+    args.append_copy([w.params.arg(), change.state.arg(), cache.gated.arg(),
+        .Value { bits: cache.eps.to_bits().to_u64() }, .Value { bits: flags },
+        .Value { bits: batch }, debug.arg()])
+    if change.saved is .Some(saved) {
+        args.push(saved.arg())
+        args.push(.Value { bits: change.stride })
+        s.dispatch(cache.capture, args, 128*c.heads)?
+    } else {
+        s.dispatch(cache.delta, args, 128*c.heads)?
+    }
+    let result = try project(mut s, w.output, cache.gated, out, batch, fast)
+    cache.history.commit(slot, sequence, result.is_ok())?
+    result?
+}
+
+/// Fast mode requests Q8_1 activations on supported projections and needs
+/// compute capability 8.0 or later. It can change model outputs.
+pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64,
+    layer: Layer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool = false)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    run(mut cache, mut s, slot, sequence, layer, x, out, tokens, .None, fast)?
+}

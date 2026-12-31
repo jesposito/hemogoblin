@@ -1,0 +1,85 @@
+namespace q4_draft
+
+priv fn greedy(scores: [f32]) -> u32 {
+    let best: u64 = 0
+    for i in 1..scores.len() {
+        if scores[i] > scores[best] { best = i }
+    }
+    best.to_u32()
+}
+
+priv fn evaluate(model: q4.Model, mut state: q4.State, ids: [u32], mut picks: [u32], workers: u64)
+    -> Batch<Option<q4.Verified>> needs { std.tasks.Tasks } fails { Error } {
+    if ids.len() == 0 || (picks.len() > 1 && picks.len() != ids.len()) { fail .Shape }
+    let marks: Option<q4.Verified> = .None
+    let bytes: u64 = 0
+    let hidden = if picks.len() > 1 {
+        let v = model.verify(mut state, ids, workers) catch { cause => fail .TargetFailed { cause } }
+        bytes = v.bytes()
+        let rows = std.mem.take(mut v.hidden)
+        marks = .Some(move v)
+        rows
+    } else {
+        model.hidden(mut state, ids, workers) catch { cause => fail .TargetFailed { cause } }
+    }
+    if picks.len() > 0 {
+        let start = (ids.len() - picks.len()) * model.embed * model.streams
+        let logits = Vec.filled(picks.len() * model.vocab, 0.0f32)
+        model.logits(mut state, hidden.view_of()[start..hidden.len()], mut logits, workers)
+        for t in 0..picks.len() {
+            picks[t] = greedy(logits.view_of()[t * model.vocab..(t + 1) * model.vocab])
+        }
+    }
+    Batch { rows: hidden, marks, bytes }
+}
+
+priv fn commit(model: q4.Model, mut state: q4.State, move marks: Option<q4.Verified>, kept: u64) fails { Error } {
+    let .Some(v) = move marks else { fail .Shape }
+    state.keep(model, move v, kept) catch { cause => fail .TargetFailed { cause } }
+}
+
+priv fn proposal(layer: nextn.Layer<quant.Matrix>, model: q4.Model, mut cache: nextn.State, token: u32,
+    mut hidden: [f32], workers: u64) -> u32 needs { std.tasks.Tasks } fails { Error } {
+    let embedding = Vec.filled(model.embed, 0.0f32)
+    model.embedding(token, mut embedding) catch { cause => fail .TargetFailed { cause } }
+    let logits = Vec.filled(model.vocab, 0.0f32)
+    cache.eval(layer, embedding, mut hidden, mut logits, workers) catch {
+        nextn.Error.BadShape => fail .DraftFailed { cause: .BadShape },
+        nextn.Error.BadConfig => fail .DraftFailed { cause: .BadConfig },
+        nextn.Error.LoopEnabled => fail .DraftFailed { cause: .LoopEnabled },
+        attention.Error.BadConfig => fail .Attention { cause: .BadConfig },
+        attention.Error.BadIndex => fail .Attention { cause: .BadIndex },
+        attention.Error.BadShape => fail .Attention { cause: .BadShape },
+    }
+    greedy(logits)
+}
+
+priv fn catch_up(layer: nextn.Layer<quant.Matrix>, model: q4.Model, mut cache: nextn.State, start: u64, ids: [u32],
+    shifted: [f32], workers: u64) needs { std.tasks.Tasks } fails { Error } {
+    cache.truncate(start) catch { cause => fail .Attention { cause } }
+    let embeddings = Vec.filled(ids.len() * model.embed, 0.0f32)
+    for t in 0..ids.len() {
+        model.embedding(ids[t], mut embeddings.slice_mut(t * model.embed, (t + 1) * model.embed)) catch {
+            cause => fail .TargetFailed { cause }
+        }
+    }
+    cache.catch_up(layer, embeddings, shifted, workers) catch {
+        nextn.Error.BadShape => fail .DraftFailed { cause: .BadShape },
+        nextn.Error.BadConfig => fail .DraftFailed { cause: .BadConfig },
+        nextn.Error.LoopEnabled => fail .DraftFailed { cause: .LoopEnabled },
+        attention.Error.BadConfig => fail .Attention { cause: .BadConfig },
+        attention.Error.BadIndex => fail .Attention { cause: .BadIndex },
+        attention.Error.BadShape => fail .Attention { cause: .BadShape },
+    }
+}
+
+/// Plain Qwen4Exp CPU adapter. Start with fresh states for the same model
+/// and one pass. The caller supplies the task scheduler.
+pub fn qwen(model: q4.Model, mut state: q4.State, layer: nextn.Layer<quant.Matrix>, mut cache: nextn.State,
+    prompt: [u32], options: Options) -> Output needs { std.tasks.Tasks } fails { Error } {
+    drive(mut state, mut cache, prompt, options, false, { => () },
+        { st, _dc, ids, picks, w => try evaluate(model, mut st, ids, mut picks, w) },
+        { st, _dc, move marks, kept => try commit(model, mut st, move marks, kept) },
+        { _st, dc, token, row, w => try proposal(layer, model, mut dc, token, mut row, w) },
+        { _st, dc, start, ids, rows, w => try catch_up(layer, model, mut dc, start, ids, rows, w) })?
+}

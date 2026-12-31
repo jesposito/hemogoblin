@@ -1,0 +1,7 @@
+Package {
+    name: "load"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Fs, .Env, .Stdio]
+    ffi: Ffi { symbols: ["open", "pread", "close", "aligned_alloc", "free", "memcpy", "memcmp"] }
+}

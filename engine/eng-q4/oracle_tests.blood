@@ -1,0 +1,353 @@
+/// Parity with llama.cpp 4066b9d plus qwen4exp-loop.patch on the fabricated `tiny.gguf`, from the
+/// dumps under `models/ref-qwen4`. Without that folder the tests print a note and pass.
+namespace q4
+
+priv const TOL: f32 = 1.0e-4
+
+priv fn root() -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    for r in ["models/ref-qwen4", "../models/ref-qwen4"] {
+        let there: Option<bool> = try std.sys.Fs.exists("$r/tiny.gguf")
+        if there ?? false { return .Some(r.clone()) }
+    }
+    std.sys.Stdio.eprintln("skipped: models/ref-qwen4 is not there")
+    .None
+}
+
+priv fn floats_at(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(b.len() / 4)
+    for i in 0..b.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(b, i * 4))) }
+    out
+}
+
+priv fn ids(r: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let out: Vec<u32> = []
+    for w in std.sys.Fs.read_text("${r}tokens.txt")?.trim().split(" ") {
+        out.push(std.num.parse_u64(w)?.to_u32())
+    }
+    out
+}
+
+/// The largest difference between `a` and `b`, which must be within `TOL`.
+priv fn gap(what: str, a: [f32], b: [f32]) needs { std.sys.Stdio } {
+    assert a.len() == b.len()
+    let most: f32 = 0.0
+    for i in 0..a.len() { most = std.f32.max(most, (a[i] - b[i]).abs()) }
+    std.sys.Stdio.eprintln("$what: max abs diff $most")
+    assert most <= TOL
+}
+
+/// `from` holds the model files and tokens, `dumps` the llama.cpp taps to compare with; both
+/// are folders under the oracle root, or empty for the root itself.
+priv fn prefill(from: str, dumps: str, ggml: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/${from}tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes(), ggml })?
+    let tokens = ids("$r/$from")?
+    assert tokens.len() == 16 && m.layers == 4
+    let st = State.new(m, m.layers)?
+    let x = m.start(tokens)?
+    gap("start", x, floats_at("$r/${dumps}plain/prefill/hc_init.f32")?)
+    for i in 0..m.layers {
+        m.block(mut st, i, i, tokens, mut x, 2)?
+        gap("block $i", x, floats_at("$r/${dumps}plain/prefill/l_last-$i.f32")?)
+    }
+    let logits = Vec.filled(tokens.len() * m.vocab, 0.0f32)
+    m.logits(mut st, x, mut logits, 2)
+    gap("logits", logits, floats_at("$r/${dumps}plain/prefill/logits.f32")?)
+}
+
+test "plain prefill: the residual after every block and all logits equal llama.cpp's" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        prefill("", "", false)?
+    }
+}
+
+priv fn decode(from: str, dumps: str, ggml: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/${from}tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes(), ggml })?
+    let tokens = ids("$r/$from")?
+    let st = State.new(m, m.layers)?
+    let got: Vec<f32> = []
+    for t in 0..tokens.len() {
+        for v in m.eval(mut st, tokens[t..t + 1], 1)? { got.push(v) }
+    }
+    gap("step logits", got, floats_at("$r/${dumps}plain/step/logits.f32")?)
+    gap("step against prefill", got, floats_at("$r/${dumps}plain/prefill/logits.f32")?)
+}
+
+test "plain decode: one token a call gives llama.cpp's step logits, and so the prefill's" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        decode("", "", false)?
+    }
+}
+
+priv fn refusal() needs { std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, weights.Error, arch.Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/tiny.gguf")?
+    defer { file.close() ?? () }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let _ = a.names.remove("blk.2.ssm_out.weight")
+    let why = try { let _ = bind(a, Files { first: file.bytes() })?; "" } catch {
+        Error.Missing { name } => name,
+        e => "$e",
+    }
+    assert why == "blk.2.ssm_out.weight"
+}
+
+test "bind names the tensor a file lacks" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        refusal()?
+    }
+}
+
+/// Runs `passes` passes over the dumped tokens two ways: block by block against every loop tap
+/// of the prefill, then through `Model.looped` one token a call against the step logits.
+priv fn loops(from: str, dumps: str, passes: u32, ggml: bool) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let dir = "$r/${dumps}loop$passes"
+    let file = weights.open("$r/${from}tiny.gguf")?
+    defer { file.close() ?? () }
+    let addon = weights.open("$r/${from}loop.gguf")?
+    defer { addon.close() ?? () }
+    let f = Files { first: file.bytes(), addon: addon.bytes(), ggml }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let l = bind_loop(arch.loop_plan(a, addon, .Some(passes))?, f)?
+    let m = bind(a, f)?
+    let tokens = ids("$r/$from")?
+    assert l.start == 2 && l.end == 4 && l.slots == 4 + 2 * (passes.to_u64() - 1) && l.omega == 0.0
+    let st = State.new(m, l.slots)?
+    let x = m.start(tokens)?
+    for i in 0..l.start { m.block(mut st, i, i, tokens, mut x, 2)? }
+    let anchor = x.clone()
+    for i in l.start..l.end {
+        m.block(mut st, i, i, tokens, mut x, 2)?
+        gap("loop$passes block $i", x, floats_at("$dir/prefill/l_last-$i.f32")?)
+    }
+    for pass in 1..l.passes {
+        let prev = x.clone()
+        m.enter(l, pass, anchor, prev, mut x, 2)
+        gap("loop$passes entry $pass", x, floats_at("$dir/prefill/loop_entry-$pass.f32")?)
+        for i in l.start..l.end {
+            m.steer(l, pass, i, prev, mut x, 2)
+            if i == 3 { gap("loop$passes mixer before 3, pass $pass", x, floats_at(if pass == 1 { "$dir/prefill/loop_mix-3.f32" } else { "$dir/prefill/loop_mix-3.2.f32" })?) }
+            let slot = l.slot(m.layers, pass, i)
+            m.block(mut st, i, slot, tokens, mut x, 2)?
+            gap("loop$passes slot $slot", x, floats_at("$dir/prefill/l_last-$slot.f32")?)
+        }
+    }
+    let logits = Vec.filled(tokens.len() * m.vocab, 0.0f32)
+    m.logits(mut st, x, mut logits, 2)
+    gap("loop$passes prefill logits", logits, floats_at("$dir/prefill/logits.f32")?)
+
+    let fresh = State.new(m, l.slots)?
+    let got: Vec<f32> = []
+    for t in 0..tokens.len() {
+        for v in m.looped(l, mut fresh, tokens[t..t + 1], 1)? { got.push(v) }
+    }
+    gap("loop$passes step logits", got, floats_at("$dir/step/logits.f32")?)
+    let again = State.new(m, l.slots)?
+    let whole = m.looped(l, mut again, tokens, 2)?
+    gap("loop$passes looped prefill, last row", whole, logits[15 * m.vocab..16 * m.vocab])
+}
+
+test "two passes: entry, mixer, every slot's residual and the logits equal llama.cpp's, prefill and decode" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        loops("", "", 2, false)?
+    }
+}
+
+test "three passes: the second plane and its own slots equal llama.cpp's, prefill and decode" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        loops("", "", 3, false)?
+    }
+}
+
+/// Binds the real model from its headers when `Q4_FIRST`, `Q4_SECOND` and `Q4_LOOP` name the two
+/// shards and the loop add-on. No weight of the shards is read; the add-on's small tensors are.
+priv fn real() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+    fails { std.sys.IoError, weights.Error, arch.Error, Error } {
+    let first = std.os.env("Q4_FIRST") ?? ""
+    if first == "" {
+        std.test.skip("skipped: Q4_FIRST, Q4_SECOND and Q4_LOOP are not set")
+        return
+    }
+    let one = weights.open(first)?
+    defer { one.close() ?? () }
+    let two = weights.open(std.os.env("Q4_SECOND") ?? "")?
+    defer { two.close() ?? () }
+    let addon = weights.open(std.os.env("Q4_LOOP") ?? "")?
+    defer { addon.close() ?? () }
+    let a = arch.split(one, two)?
+    let names = a.names.len()
+    let m = bind(a, Files { first: one.bytes(), second: two.bytes(), decode: false })?
+    std.sys.Stdio.eprintln("bound ${m.layers} blocks, ${m.streams} streams of ${m.embed}, vocabulary ${m.vocab}, from $names tensors")
+    assert m.layers == 40 && m.streams == 4 && m.embed == 2048 && m.vocab == 248320
+    for passes in [2u32, 3] {
+        let l = bind_loop(arch.loop_plan(a, addon, .Some(passes))?, Files { first: one.bytes(), addon: addon.bytes() })?
+        std.sys.Stdio.eprintln("loop $passes: blocks ${l.start}..${l.end}, ${l.slots} slots, omega ${l.omega}")
+        assert l.start == 12 && l.end == 28 && l.slots == 40 + 16 * (passes.to_u64() - 1)
+        assert l.slot(m.layers, 1, 15) == 43 && (passes == 2 || l.slot(m.layers, 2, 15) == 59)
+    }
+}
+
+test "the real two shards and loop add-on bind and shape-check from their headers" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        real()?
+    }
+}
+
+test "the quantised model, left quantised in the mapping, equals llama.cpp on its decoded weights: plain" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        prefill("quant/", "exact/", false)?
+        decode("quant/", "exact/", false)?
+    }
+}
+
+test "the quantised model equals llama.cpp on its decoded weights: two and three passes" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        loops("quant/", "exact/", 2, false)?
+        loops("quant/", "exact/", 3, false)?
+    }
+}
+
+priv fn snapshot() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes() })?
+    let tokens = ids("$r/")?
+    let st = State.new(m, m.layers)?
+    let _ = m.eval(mut st, tokens[0..8], 1)?
+    let kept = st.clone()
+    let on = m.eval(mut st, tokens[8..16], 1)?
+    // The snapshot did not move with the original, and replays to the same floats.
+    let again = m.eval(mut kept, tokens[8..16], 1)?
+    assert again == on
+    let want = floats_at("$r/plain/prefill/logits.f32")?
+    gap("replayed snapshot", again, want[15 * m.vocab..16 * m.vocab])
+    let fresh = State.new(m, m.layers)?
+    let x = m.hidden(mut fresh, tokens, 2)?
+    gap("hidden", x, floats_at("$r/plain/prefill/l_last-3.f32")?)
+}
+
+test "a cloned state replays to the same logits, and hidden is the last block's residual" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        snapshot()?
+    }
+}
+
+priv fn native() needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let file = weights.open("$r/quant/tiny.gguf")?
+    defer { file.close() ?? () }
+    let a = arch.describe(file.metadata()?, file.tensors())?
+    let tokens = ids("$r/quant/")?
+    let want = floats_at("$r/quant/plain/prefill/logits.f32")?
+    let worst: Vec<f32> = []
+    for ggml in [false, true] {
+        let m = bind(a, Files { first: file.bytes(), ggml })?
+        let st = State.new(m, m.layers)?
+        let x = m.start(tokens)?
+        m.block(mut st, 0, 0, tokens, mut x, 2)?
+        // llama.cpp's rounding, block 0: exact to float rounding. Later blocks drift, because a
+        // last-bit difference in any float step can tip an 8-bit rounding downstream.
+        if ggml { gap("llama.cpp rounding, block 0", x, floats_at("$r/quant/plain/prefill/l_last-0.f32")?) }
+        let fresh = State.new(m, m.layers)?
+        let got = m.eval(mut fresh, tokens, 2)?
+        let most: f32 = 0.0
+        for i in 0..got.len() { most = std.f32.max(most, (got[i] - want[15 * m.vocab + i]).abs()) }
+        std.sys.Stdio.eprintln("against llama.cpp on the quantised file, ggml $ggml: last logits max abs diff $most")
+        worst.push(most)
+    }
+    assert worst[1] < 0.05 && worst[1] < worst[0]
+}
+
+test "bound with llama.cpp's rounding, block 0 of the quantised model is exact and the logits land closer" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        native()?
+    }
+}
+
+test "real geometry: every block and the logits equal llama.cpp's" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        prefill("geom/", "geom/", false)?
+        decode("geom/", "geom/", false)?
+    }
+}
+
+/// Over the default 30 s on a busy machine, so only with `Q4_GEOM=1` and a longer limit.
+priv fn geom_loops() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    if (std.os.env("Q4_GEOM") ?? "") != "1" {
+        std.test.skip("skipped: Q4_GEOM is not 1")
+        return
+    }
+    loops("geom/", "geom/", 2, false)?
+    loops("geom/", "geom/", 3, false)?
+}
+
+test "real geometry, two and three passes: every loop tap and the logits equal llama.cpp's (Q4_GEOM=1)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        geom_loops()?
+    }
+}
+
+/// 2105 tokens at the real model's block shapes, past the point where the indexer starts to
+/// choose which older tokens the attention sees. Slow, so only with `Q4_LONG=1` (2105 tokens)
+/// or `Q4_LONG=2` (4200) and `--release`.
+priv fn long() needs { std.test.Asserts, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, Error } {
+    let .Some(r) = root() else { return }
+    let which = std.os.env("Q4_LONG") ?? ""
+    if which != "1" && which != "2" {
+        std.test.skip("skipped: Q4_LONG is not 1 or 2")
+        return
+    }
+    let run = if which == "1" { "long" } else { "long2" }
+    let file = weights.open("$r/geom/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes() })?
+    let tokens: Vec<u32> = []
+    for w in std.sys.Fs.read_text(if which == "1" { "$r/geom/long.txt" } else { "$r/geom/long2/tokens.txt" })?.trim().split(" ") { tokens.push(std.num.parse_u64(w)?.to_u32()) }
+    let st = State.new(m, m.layers)?
+    // llama.cpp was fed 16 batches of 128, then 56, then 1; `Q4_BATCH=128` feeds the same way.
+    let batch = std.num.parse_u64(std.os.env("Q4_BATCH") ?? "100000")?
+    let logits = Vec.filled(tokens.len() * m.vocab, 0.0f32)
+    let at: u64 = 0
+    while at < tokens.len() {
+        let end = if at + batch >= tokens.len() - 1 && at < tokens.len() - 1 && batch < tokens.len() { tokens.len() - 1 } else { std.num.min(at + batch, tokens.len()) }
+        let x = m.hidden(mut st, tokens[at..end], 2)?
+        m.logits(mut st, x, mut logits[at * m.vocab..end * m.vocab], 2)
+        at = end
+    }
+    let want = floats_at("$r/geom/$run/prefill/logits.f32")?
+    // Row by row, so a difference says where in the sequence it starts.
+    let shown: u64 = 0
+    let before: f32 = 0.0
+    for t in 0..tokens.len() {
+        let most: f32 = 0.0
+        for i in 0..m.vocab { most = std.f32.max(most, (logits[t * m.vocab + i] - want[t * m.vocab + i]).abs()) }
+        if most > 1.0e-5 && shown < 12 {
+            std.sys.Stdio.eprintln("token $t: max abs diff $most (largest before it $before)")
+            shown += 1
+        }
+        before = std.f32.max(before, most)
+    }
+    gap("long prefill logits, ${tokens.len()} tokens", logits, want)
+}
+
+test "real geometry, 2105 or 4200 tokens: all logits equal llama.cpp's (Q4_LONG=1 or 2)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        long()?
+    }
+}

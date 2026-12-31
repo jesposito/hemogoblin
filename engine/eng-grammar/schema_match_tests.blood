@@ -1,0 +1,551 @@
+/// Matching goldens ported from llama.cpp `tests/test-grammar-integration.cpp` (MIT, see NOTICE).
+namespace grammar
+
+test "llama.cpp schema 1: min 0" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": 0
+        }"#)?)?
+    assert matches(g, r#"0"#)
+    assert matches(g, r#"10"#)
+    assert matches(g, r#"12"#)
+    assert matches(g, r#"10000"#)
+    assert !matches(g, r#"-1"#)
+    assert !matches(g, r#"-10"#)
+    assert !matches(g, r#"-10000"#)
+    assert !matches(g, r#"-100000000000000000000000000000000"#)
+    assert !matches(g, r#"100000000000000000000000000000000"#)
+    assert !matches(g, r#"00"#)
+    assert !matches(g, r#"01"#)
+    assert !matches(g, r#"-0"#)
+}
+
+test "llama.cpp schema 2: min 2" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": 2
+        }"#)?)?
+    assert matches(g, r#"2"#)
+    assert matches(g, r#"3"#)
+    assert matches(g, r#"4"#)
+    assert matches(g, r#"10"#)
+    assert matches(g, r#"20"#)
+    assert matches(g, r#"1234567890000000"#)
+    assert !matches(g, r#"0"#)
+    assert !matches(g, r#"1"#)
+    assert !matches(g, r#"-1"#)
+    assert !matches(g, r#"-100"#)
+    assert !matches(g, r#"0"#)
+    assert !matches(g, r#"1"#)
+    assert !matches(g, r#"01"#)
+    assert !matches(g, r#"02"#)
+    assert !matches(g, r#"12345678900000000"#)
+}
+
+test "llama.cpp schema 3: min 456" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": 456
+        }"#)?)?
+    assert matches(g, r#"456"#)
+    assert matches(g, r#"4560"#)
+    assert matches(g, r#"457"#)
+    assert matches(g, r#"460"#)
+    assert matches(g, r#"500"#)
+    assert !matches(g, r#"455"#)
+    assert !matches(g, r#"356"#)
+    assert !matches(g, r#"50"#)
+    assert !matches(g, r#"050"#)
+    assert !matches(g, r#"-1"#)
+    assert !matches(g, r#"-456"#)
+}
+
+test "llama.cpp schema 4: min -123" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": -123
+        }"#)?)?
+    assert matches(g, r#"-123"#)
+    assert matches(g, r#"-122"#)
+    assert matches(g, r#"-11"#)
+    assert matches(g, r#"-1"#)
+    assert matches(g, r#"0"#)
+    assert matches(g, r#"1"#)
+    assert matches(g, r#"123"#)
+    assert matches(g, r#"1234"#)
+    assert matches(g, r#"2345"#)
+    assert !matches(g, r#"-1234"#)
+    assert !matches(g, r#"-124"#)
+}
+
+test "llama.cpp schema 5: max 9999" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "maximum": 9999
+        }"#)?)?
+    assert matches(g, r#"-99999"#)
+    assert matches(g, r#"0"#)
+    assert matches(g, r#"9999"#)
+    assert !matches(g, r#"10000"#)
+    assert !matches(g, r#"99991"#)
+}
+
+test "llama.cpp schema 6: max -9999" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "maximum": -9999
+        }"#)?)?
+    assert matches(g, r#"-10000"#)
+    assert matches(g, r#"-9999"#)
+    assert !matches(g, r#"-9998"#)
+    assert !matches(g, r#"0"#)
+    assert !matches(g, r#"9999"#)
+}
+
+test "llama.cpp schema 7: min 5 max 30" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 30
+        }"#)?)?
+    assert matches(g, r#"5"#)
+    assert matches(g, r#"10"#)
+    assert matches(g, r#"30"#)
+    assert !matches(g, r#"05"#)
+    assert !matches(g, r#"4"#)
+    assert !matches(g, r#"-1"#)
+    assert !matches(g, r#"31"#)
+    assert !matches(g, r#"123"#)
+    assert !matches(g, r#"0123"#)
+}
+
+test "llama.cpp schema 8: min 1 max 900719925474091" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 900719925474091
+        }"#)?)?
+    assert matches(g, r#"1"#)
+    assert matches(g, r#"2"#)
+    assert matches(g, r#"10"#)
+    assert matches(g, r#"900719925474090"#)
+    assert matches(g, r#"900719925474091"#)
+    assert !matches(g, r#"0"#)
+    assert !matches(g, r#"01"#)
+    assert !matches(g, r#"900719925474092"#)
+    assert !matches(g, r#"9007199254740910"#)
+}
+
+test "llama.cpp schema 9: min -1 max 1" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": -1,
+            "maximum": 1
+        }"#)?)?
+    assert matches(g, r#"-1"#)
+    assert matches(g, r#"0"#)
+    assert matches(g, r#"1"#)
+    assert !matches(g, r#"-11"#)
+    assert !matches(g, r#"-10"#)
+    assert !matches(g, r#"-2"#)
+    assert !matches(g, r#"2"#)
+    assert !matches(g, r#"10"#)
+    assert !matches(g, r#"11"#)
+}
+
+test "llama.cpp schema 10: min -123 max 42" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "minimum": -123,
+            "maximum": 42
+        }"#)?)?
+    assert matches(g, r#"-123"#)
+    assert matches(g, r#"-122"#)
+    assert matches(g, r#"-13"#)
+    assert matches(g, r#"-11"#)
+    assert matches(g, r#"-2"#)
+    assert matches(g, r#"-1"#)
+    assert matches(g, r#"0"#)
+    assert matches(g, r#"1"#)
+    assert matches(g, r#"5"#)
+    assert matches(g, r#"10"#)
+    assert matches(g, r#"39"#)
+    assert matches(g, r#"40"#)
+    assert matches(g, r#"42"#)
+    assert !matches(g, r#"-0123"#)
+    assert !matches(g, r#"-124"#)
+    assert !matches(g, r#"-1123"#)
+    assert !matches(g, r#"-200"#)
+    assert !matches(g, r#"43"#)
+    assert !matches(g, r#"123"#)
+    assert !matches(g, r#"0123"#)
+}
+
+test "llama.cpp schema 11: exclusive min  max" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "exclusiveMaximum": 10000
+        }"#)?)?
+    assert matches(g, r#"1"#)
+    assert matches(g, r#"9999"#)
+    assert !matches(g, r#"0"#)
+    assert !matches(g, r#"01"#)
+    assert !matches(g, r#"10000"#)
+    assert !matches(g, r#"99999"#)
+}
+
+test "llama.cpp schema 12: empty schema (object)" {
+    let g = Grammar.parse(schema_to_gbnf(r#"
+            {}
+        "#)?)?
+    assert matches(g, r#"{}"#)
+    assert matches(g, r#"{"foo": "bar"}"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"[]"#)
+    assert !matches(g, r#"null"#)
+    assert !matches(g, r#""""#)
+    assert !matches(g, r#"true"#)
+}
+
+test "llama.cpp schema 13: exotic formats (list)" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "items": [
+                { "format": "date" },
+                { "format": "uuid" },
+                { "format": "time" },
+                { "format": "date-time" }
+            ]
+        }"#)?)?
+    assert matches(g, r#"["2012-04-23", "12345678-1234-1234-1234-1234567890ab", "18:25:43.511Z", "2012-04-23T18:25:43.511Z"]"#)
+    assert !matches(g, r#"["foo", "bar"]"#)
+    assert !matches(g, r#"["12345678-1234-1234-1234-1234567890ab"]"#)
+}
+
+test "llama.cpp schema 14: string" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "string"
+        }"#)?)?
+    assert matches(g, r#""foo""#)
+    assert matches(g, r#""bar""#)
+    assert matches(g, r#""""#)
+    assert !matches(g, r#"{}"#)
+    assert !matches(g, r#""foo": "bar""#)
+}
+
+test "llama.cpp schema 15: string w min length 1" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "string",
+            "minLength": 1
+        }"#)?)?
+    assert matches(g, r#""foo""#)
+    assert matches(g, r#""bar""#)
+    assert !matches(g, r#""""#)
+    assert !matches(g, r#"{}"#)
+    assert !matches(g, r#""foo": "bar""#)
+}
+
+test "llama.cpp schema 16: string w min length 3" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+                "type": "string",
+                "minLength": 3
+        }"#)?)?
+    assert matches(g, r#""foo""#)
+    assert matches(g, r#""bar""#)
+    assert matches(g, r#""foobar""#)
+    assert !matches(g, r#""""#)
+    assert !matches(g, r#""f""#)
+    assert !matches(g, r#""fo""#)
+}
+
+test "llama.cpp schema 17: string w max length" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "string",
+            "maxLength": 3
+        }"#)?)?
+    assert matches(g, r#""foo""#)
+    assert matches(g, r#""bar""#)
+    assert matches(g, r#""""#)
+    assert matches(g, r#""f""#)
+    assert matches(g, r#""fo""#)
+    assert !matches(g, r#""foobar""#)
+}
+
+test "llama.cpp schema 18: string w min  max length" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4
+        }"#)?)?
+    assert matches(g, r#""foo""#)
+    assert matches(g, r#""bar""#)
+    assert matches(g, r#""f""#)
+    assert matches(g, r#""barf""#)
+    assert !matches(g, r#""""#)
+    assert !matches(g, r#""barfo""#)
+    assert !matches(g, r#""foobar""#)
+}
+
+test "llama.cpp schema 19: boolean" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "boolean"
+        }"#)?)?
+    assert matches(g, r#"true"#)
+    assert matches(g, r#"false"#)
+    assert !matches(g, r#""""#)
+    assert !matches(g, r#""true""#)
+    assert !matches(g, r#"True"#)
+    assert !matches(g, r#"FALSE"#)
+}
+
+test "llama.cpp schema 20: integer" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "integer"
+        }"#)?)?
+    assert matches(g, r#"0"#)
+    assert matches(g, r#"12345"#)
+    assert matches(g, r#"1234567890123456"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"01"#)
+    assert !matches(g, r#"007"#)
+    assert !matches(g, r#"12345678901234567  "#)
+}
+
+test "llama.cpp schema 21: string const" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "const": "foo"
+        }"#)?)?
+    assert matches(g, r#""foo""#)
+    assert !matches(g, r#"foo"#)
+    assert !matches(g, r#""bar""#)
+}
+
+test "llama.cpp schema 22: non-string const" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "const": true
+        }"#)?)?
+    assert matches(g, r#"true"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"foo"#)
+    assert !matches(g, r#""true""#)
+}
+
+test "llama.cpp schema 23: non-string const" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "enum": ["red", "amber", "green", null, 42, ["foo"]]
+        }"#)?)?
+    assert matches(g, r#""red""#)
+    assert matches(g, r#"null"#)
+    assert matches(g, r#"42"#)
+    assert matches(g, r#"["foo"]"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"420"#)
+    assert !matches(g, r#"true"#)
+    assert !matches(g, r#"foo"#)
+}
+
+test "llama.cpp schema 24: simple pattern" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "pattern": "^[a-zA-Z0-9_-]*$"
+        }"#)?)?
+    assert matches(g, r#""""#)
+    assert matches(g, r#""He_llo-12""#)
+    assert !matches(g, r#""!""#)
+    assert !matches(g, r#""Hello World""#)
+}
+
+test "llama.cpp schema 25: pattern with escapes" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "pattern": "^a\\^\\$\\.\\[\\]\\(\\)\\|\\{\\}\\*\\+\\?b$"
+        }"#)?)?
+    assert matches(g, r#""a^$.[]()|{}*+?b""#)
+    assert !matches(g, r#""ab""#)
+}
+
+test "llama.cpp schema 26: " {
+    let g = Grammar.parse(schema_to_gbnf(r#"
+            {
+                "type": ["array", "null"],
+                "items": { "type": "string" }
+            }
+        "#)?)?
+    assert matches(g, r#"null"#)
+    assert matches(g, r#"[]"#)
+    assert matches(g, r#"["123"]"#)
+    assert matches(g, r#"["foo", "bar"]"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"[123]"#)
+    assert !matches(g, r#""foo""#)
+    assert !matches(g, r#"["foo", 42]"#)
+}
+
+test "llama.cpp schema 27: min+max items" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "items": {
+                "type": ["number", "integer"]
+            },
+            "minItems": 3,
+            "maxItems": 5
+        }"#)?)?
+    assert matches(g, r#"[1, 2, 3]"#)
+    assert matches(g, r#"[1, 2, 3, 4]"#)
+    assert matches(g, r#"[1, 2, 3, 4, 5]"#)
+    assert !matches(g, r#"[1, 2]"#)
+    assert !matches(g, r#"[1, 2, 3, 4, 5, 6]"#)
+    assert !matches(g, r#"1"#)
+}
+
+test "llama.cpp schema 28: object properties" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "object",
+            "properties": {
+                "number": { "type": "number" },
+                "street_name": { "type": "string" },
+                "street_type": { "enum": ["Street", "Avenue", "Boulevard"] }
+            }
+        }"#)?)?
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type":"Avenue"}"#)
+    assert matches(g, r#"{ "street_name": "Pennsylvania" }"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania" }"#)
+    assert matches(g, r#"{}"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type": "Avenue" }"#)
+    assert !matches(g, r#"{ "number": "1600", "street_name": "Pennsylvania", "street_type":"Avenue"}"#)
+    assert !matches(g, r#"{ "street_name": "Pennsylvania", "number": 1600 }"#)
+    assert !matches(g, r#"{ "number": "1600", "street_name": "Pennsylvania", "street_type":"Avenue"}"#)
+    assert !matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type":"Avenue", "direction":"NW"}"#)
+}
+
+test "llama.cpp schema 29: additional properties cant override other properties" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "properties": {
+                "a": {"type": "integer"},
+                "b": {"type": "integer"}
+            },
+            "additionalProperties": true
+        }"#)?)?
+    assert matches(g, r#"{"a": 42}"#)
+    assert matches(g, r#"{"c": ""}"#)
+    assert matches(g, r#"{"a": 42, "c": ""}"#)
+    assert matches(g, r#"{"a_": ""}"#)
+    assert !matches(g, r#""#)
+    assert !matches(g, r#"{"a": ""}"#)
+    assert !matches(g, r#"{"a": "", "b": ""}"#)
+}
+
+test "llama.cpp schema 30: object properties, additionalProperties true" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "object",
+            "properties": {
+                "number": { "type": "number" },
+                "street_name": { "type": "string" },
+                "street_type": { "enum": ["Street", "Avenue", "Boulevard"] }
+            },
+            "additionalProperties": true
+        }"#)?)?
+    assert matches(g, r#"{}"#)
+    assert matches(g, r#"{"number":1600,"street_name":"Pennsylvania","street_type":"Avenue"}"#)
+    assert matches(g, r#"{ "street_name": "Pennsylvania" }"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania" }"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type":"Avenue", "direction":"NW"}"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type": "Avenue" }"#)
+    assert !matches(g, r#"{ "number": "1600", "street_name": "Pennsylvania", "street_type":"Avenue"}"#)
+    assert !matches(g, r#"{ "street_name": "Pennsylvania", "number": 1600, "street_type":"Avenue"}"#)
+}
+
+test "llama.cpp schema 31: required + optional props each in original order" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "type": "object",
+            "properties": {
+                "number": { "type": "number" },
+                "street_name": { "type": "string" },
+                "street_type": { "enum": ["Street", "Avenue", "Boulevard"] }
+            },
+            "additionalProperties": false
+        }"#)?)?
+    assert matches(g, r#"{ "street_name": "Pennsylvania" }"#)
+    assert matches(g, r#"{ "number": 1600, "street_type":"Avenue"}"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania" }"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type":"Avenue"}"#)
+    assert matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type": "Avenue" }"#)
+    assert !matches(g, r#"{ "street_type": "Avenue", "number": 1600 }"#)
+    assert !matches(g, r#"{ "number": 1600, "street_name": "Pennsylvania", "street_type": "Avenue", "direction": "NW" }"#)
+}
+
+test "llama.cpp schema 32: required + optional props each in original order" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "properties": {
+                "b": {"type": "string"},
+                "a": {"type": "string"},
+                "d": {"type": "string"},
+                "c": {"type": "string"}
+            },
+            "required": ["a", "b"],
+            "additionalProperties": false
+        }"#)?)?
+    assert matches(g, r#"{"b": "foo", "a": "bar"}"#)
+    assert matches(g, r#"{"b":"foo","a":"bar","d":"qux"}"#)
+    assert matches(g, r#"{"b":"foo", "a":"bar", "d":"qux", "c":"baz"}"#)
+    assert !matches(g, r#"{"a": "foo", "b": "bar"}"#)
+    assert !matches(g, r#"{"b": "bar"}"#)
+    assert !matches(g, r#"{"a": "foo", "c": "baz"}"#)
+    assert !matches(g, r#"{"a":"foo", "b":"bar", "c":"baz", "d":"qux"}"#)
+}
+
+test "llama.cpp schema 33: required props" {
+    let g = Grammar.parse(schema_to_gbnf(r#"{
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://example.com/product.schema.json",
+            "title": "Product",
+            "description": "A product from Acme's catalog",
+            "type": "object",
+            "properties": {
+                "productId": {
+                "description": "The unique identifier for a product",
+                "type": "integer"
+                },
+                "productName": {
+                "description": "Name of the product",
+                "type": "string"
+                },
+                "price": {
+                "description": "The price of the product",
+                "type": "number",
+                "exclusiveMinimum": 0
+                },
+                "tags": {
+                "description": "Tags for the product",
+                "type": "array",
+                "items": {
+                    "type": "string"
+                },
+                "minItems": 1,
+                "uniqueItems": true
+                },
+                "dimensions": {
+                "type": "object",
+                "properties": {
+                    "length": {
+                    "type": "number"
+                    },
+                    "width": {
+                    "type": "number"
+                    },
+                    "height": {
+                    "type": "number"
+                    }
+                },
+                "required": [ "length", "width", "height" ]
+                }
+            },
+            "required": [ "productId", "productName", "price" ]
+        }"#)?)?
+    assert matches(g, r#"{"productId": 1, "productName": "A green door", "price": 12.50}"#)
+    assert matches(g, r#"{"productId": 1, "productName": "A green door", "price": 12.50, "tags": ["home", "green"]}"#)
+    assert matches(g, r#"{"productId": 1, "productName": "A green door", "price": 12.50, "tags": ["home", "green"], "dimensions": {"length": 785, "width": 250.5, "height": -0.359}}"#)
+    assert !matches(g, r#"{}"#)
+    assert !matches(g, r#"{"productName": "A green door", "price": 12.50, "productId": 1}"#)
+    assert !matches(g, r#"{"productId": 1, "productName": "A green door"}"#)
+    assert !matches(g, r#"{"productName": "A green door", "price": 12.50}"#)
+    assert !matches(g, r#"{"productId": 1, "productName": "A green door", "price": 12.50, "tags": []}"#)
+    assert !matches(g, r#"{"productId": 1, "productName": "A green door", "price": 12.50, "dimensions": {"length": 785, "width": 250.5, "height": -0.359}, "tags": ["home", "green"]}"#)
+}

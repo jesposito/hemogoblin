@@ -1,0 +1,52 @@
+namespace quant
+
+/// IQ2_XXS and IQ3_XXS pack four seven-bit sign fields below a scale nibble.
+/// IQ2_XS pairs a nine-bit grid index with the sign field. All three derive
+/// the eighth sign bit by even parity. IQ2_S stores the entire sign byte.
+@inline(always)
+priv fn low_group(b: [u8], kind: u32, j: u64) -> (u64, u8) {
+    if kind == 22 {
+        let high = (b[66+j/4] >> (2*(j%4)).to_u8()) & 3
+        return (IQ2S[b[2+j].to_u64() + high.to_u64()*256], b[34+j])
+    }
+    let bits: u8 = 0
+    let word: u64 = 0
+    if kind == 17 {
+        let code = std.bytes.load_u16_le(b, 2 + j*2)
+        bits = (code >> 9).to_u8()
+        word = IQ2XS[(code & 511).to_u64()]
+    } else {
+        let start = 2 + j/4*8
+        let offset = if kind == 16 { start+4 } else { 66+j/4*4 }
+        bits = ((std.bytes.load_u32_le(b, offset) >> (7*(j%4)).to_u32()) & 127).to_u8()
+        if kind == 16 {
+            word = IQ2XXS[b[start+j%4].to_u64()]
+        } else {
+            let a = IQ3XXS[b[2+2*j].to_u64()]
+            let c = IQ3XXS[b[3+2*j].to_u64()]
+            word = a.to_u64() | (c.to_u64() << 32)
+        }
+    }
+    (word, bits | ((bits.popcount() & 1) << 7))
+}
+
+@inline(always)
+priv fn low_bytes(b: [u8], kind: u32, g: u64) -> simd<u8, 16> {
+    let (a, lo) = low_group(b, kind, 2*g)
+    let (c, hi) = low_group(b, kind, 2*g+1)
+    let buf: [u8; 16] = [0; 16]
+    std.simd.u64x2.from_array([a,c]).store(mut buf, 0)
+    let v = std.simd.u8x16.load(buf, 0)
+    std.simd.u8x16.select(bit_flags(lo, hi), std.simd.u8x16.splat(0).wrapping_sub(v), v)
+}
+
+@inline(always)
+priv fn low_multiplier(b: [u8], kind: u32, g: u64) -> i32 {
+    let v = if kind == 16 { b[9 + g/2*8] >> 4 }
+        else if kind == 18 { b[69 + g/2*4] >> 4 }
+        else { (b[b.len()-8 + g/2] >> (4*(g%2)).to_u8()) & 15 }
+    2*v.to_i32()+1
+}
+
+@inline(always)
+priv fn low_factor(kind: u32) -> f32 { if kind == 18 { 0.25 } else { 0.125 } }

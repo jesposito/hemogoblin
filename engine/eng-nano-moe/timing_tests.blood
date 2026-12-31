@@ -1,0 +1,116 @@
+/// CPU timing at Nano's real MoE shapes (512 experts, 10 used, 3072 wide, latent 768, expert
+/// width 4096) with made-up weights. Not a parity test: it checks only that results are finite
+/// and do not depend on the thread count. Off unless `NANO_TIMING` is set.
+namespace nanomoe
+
+priv fn noise(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let s = seed
+    for _ in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(((s >> 40).to_f32() / 16777216.0f32 - 0.5f32) * scale)
+    }
+    out
+}
+
+/// A bank of `count` experts that holds only `inner.outputs() / rows` distinct ones and repeats
+/// them, so 512 experts fit in a few megabytes. Each call must stay inside one expert, as
+/// `moe` does. Repeating hides the cost of reading ten cold experts out of tens of gigabytes.
+@derive(Copy)
+priv struct Tiled<M> {
+    inner: M,
+    count: u64,
+    rows: u64,
+}
+
+impl<M: forward.Mat> forward.Mat for Tiled<M> {
+    fn inputs(w: Tiled<M>) -> u64 { w.inner.inputs() }
+    fn outputs(w: Tiled<M>) -> u64 { w.count * w.rows }
+    fn rows(w: Tiled<M>, x: [f32], first: u64, mut out: [f32]) { w.inner.rows(x, first % w.inner.outputs(), mut out) }
+}
+
+/// Random payload for a GGML block type whose blocks start with an F16 scale, set to 0.01.
+priv fn packed(kind: u32, inputs: u64, rows: u64, seed: u64) -> Vec<u8> {
+    let .Some(layout) = gguf.block_layout(kind) else { return [] }
+    let n = inputs / layout.elements * layout.bytes * rows
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let s = seed
+    for i in 0..n {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+        out.push(if i % layout.bytes == 0 { 0x1f } else if i % layout.bytes == 1 { 0x21 } else { (s >> 56).to_u8() })
+    }
+    out
+}
+
+/// F32 noise as a GGML F32 payload.
+priv fn plain(n: u64, seed: u64, scale: f32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(n * 4)
+    for x in noise(n, seed, scale) { out.push_u32_le(x.to_bits()) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A matrix that is not a bank, in the bank's type so one `Moe<M>` holds both.
+priv fn single(inner: quant.Matrix) -> Tiled<quant.Matrix> from { inner } {
+    Tiled { inner, count: 1, rows: inner.outputs() }
+}
+
+priv fn clock<M: forward.Mat>(label: str, m: Moe<M>, x_sc: [f32], x_sh: [f32]) needs { std.tasks.Tasks, std.sys.Stdio } {
+    let c = Config { used: 10, scale: 3.16, eps: 1.0e-5 }
+    let d = m.router.inputs()
+    let tokens = x_sc.len() / d
+    let s = Scratch.new()
+    let one: Vec<f32> = Vec.filled(d, 0.0f32)
+    let steps: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    let whole: Vec<f32> = Vec.filled(x_sc.len(), 0.0f32)
+    let a = std.perf.now_ns()
+    for t in 0..tokens { moe(m, c, x_sc[t * d..(t + 1) * d], x_sh[t * d..(t + 1) * d], mut s, mut steps[t * d..(t + 1) * d], 1) }
+    let b = std.perf.now_ns()
+    for t in 0..tokens { moe(m, c, x_sc[t * d..(t + 1) * d], x_sh[t * d..(t + 1) * d], mut s, mut one, 4) }
+    let e = std.perf.now_ns()
+    moe_all(m, c, x_sc, x_sh, mut s, mut whole, 4)
+    let f = std.perf.now_ns()
+    for i in 0..steps.len() { assert steps[i].is_finite() }
+    assert whole == steps && one == steps[(tokens - 1) * d..tokens * d]
+    let n = tokens.to_f64() * 1.0e6
+    std.sys.Stdio.eprintln("nanomoe timing $label banks: ${(b - a).to_f64() / n} ms/token on 1 thread, ${(e - b).to_f64() / n} with rows on 4, ${(f - e).to_f64() / n} with $tokens tokens across 4")
+}
+
+priv fn timing() needs { std.test.Asserts, std.tasks.Tasks, std.sys.Env, std.sys.Stdio } fails { quant.Error } {
+    if std.sys.Env.var("NANO_TIMING").is_none() {
+        std.test.skip("Skipping real-shape MoE timing, set NANO_TIMING=1 to run it")
+        return
+    }
+    let d: u64 = 3072
+    let latent: u64 = 768
+    let ff: u64 = 4096
+    let experts: u64 = 512
+    let held: u64 = 4
+    let router = plain(experts * d, 1, 0.05)
+    let bias = noise(experts, 2, 0.1)
+    let down_w = plain(latent * d, 3, 0.03)
+    let up_w = plain(d * latent, 4, 0.03)
+    let norm = noise(latent, 5, 2.0)
+    let shared_up = plain(ff * d, 6, 0.03)
+    let shared_down = plain(d * ff, 7, 0.03)
+    let tokens: u64 = 4
+    let x_sc = noise(tokens * d, 8, 2.0)
+    let x_sh = noise(tokens * d, 9, 2.0)
+    // F32 banks first, then the kinds Nano's expert banks use. Everything else stays F32.
+    for kind in [0u32, 16, 17, 18, 22, 21, 23] {
+        let up_bytes = if kind == 0 { plain(held * ff * latent, 10, 0.05) } else { packed(kind, latent, held * ff, 20) }
+        let down_bytes = if kind == 0 { plain(held * latent * ff, 11, 0.01) } else { packed(kind, ff, held * latent, 21) }
+        clock("GGML kind $kind", Moe {
+            router: single(quant.Matrix.from_bytes(router, 0, d, experts)?), bias,
+            latent_down: single(quant.Matrix.from_bytes(down_w, 0, d, latent)?),
+            latent_up: single(quant.Matrix.from_bytes(up_w, 0, latent, d)?), routed_norm: norm,
+            up: Tiled { inner: quant.Matrix.from_bytes(up_bytes, kind, latent, held * ff)?, count: experts, rows: ff },
+            down: Tiled { inner: quant.Matrix.from_bytes(down_bytes, kind, ff, held * latent)?, count: experts, rows: latent },
+            shared_up: single(quant.Matrix.from_bytes(shared_up, 0, d, ff)?),
+            shared_down: single(quant.Matrix.from_bytes(shared_down, 0, ff, d)?),
+        }, x_sc, x_sh)
+    }
+}
+
+test "real-shape MoE timing on CPU" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { timing()? }
+}

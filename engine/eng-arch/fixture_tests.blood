@@ -1,0 +1,95 @@
+namespace arch
+
+/// Two miniature layers for tests without the external GGUFs.
+priv fn tiny() -> weights.Metadata {
+    weights.Metadata {
+        feed_forward_length_by_layer: [],
+        expert_feed_forward_length_by_layer: [],
+        vocab_size: .None,
+        expert_shared_count: .None,
+        expert_gating_func: .None,
+        moe_latent_size: .None,
+        expert_weights_scale: .None,
+        expert_weights_norm: .None,
+        router_bias_space: .None,
+        architecture: "qwen35", block_count: 2, context_length: 16, embedding_length: 8,
+        feed_forward_length: .Some(12), head_count: 2, head_count_kv: 1, head_count_kv_by_layer: [],
+        key_length: .Some(4), value_length: .Some(4), rope_dimension_count: .Some(2),
+        rope_freq_base: .Some(10000.0), rope_scaling_type: .None, rope_scaling_factor: .None,
+        rope_original_context_length: .None, layer_norm_epsilon: .None,
+        layer_norm_rms_epsilon: .Some(1.0e-6), nextn_predict_layers: .None, full_attention_interval: .Some(2),
+        expert_count: .None, expert_used_count: .None, expert_feed_forward_length: .None,
+        expert_shared_feed_forward_length: .None, ssm_conv_kernel: .Some(4), ssm_state_size: .Some(2),
+        ssm_group_count: .Some(2), ssm_time_step_rank: .Some(4), ssm_inner_size: .Some(8),
+        hyper_connection_count: .None, hyper_connection_low_rank: .None, indexer_head_count: .None,
+        indexer_key_length: .None, indexer_top_k: .None, ple_ngram_size: .None, ple_heads_per_ngram: .None,
+        ple_conv_kernel: .None, ple_eos_token_id: .None, ple_image_token_id: .None,
+        embedding_length_per_layer_input: .None, sliding_window: .None, shared_kv_layers: .None,
+        key_length_swa: .None, value_length_swa: .None, rope_dimension_count_swa: .None,
+        rope_freq_base_swa: .None, final_logit_softcapping: .None, rope_dimension_sections: [1, 0, 0, 0],
+        compress_ratios: [], ple_layers: [], recurrent_layers: [], sliding_window_pattern: [],
+        ple_layer_multipliers: [], ple_head_offsets: [], ple_head_vocab_sizes: [],
+    }
+}
+
+priv fn tensor(name: str, rows: u64) -> weights.Tensor {
+    weights.Tensor {
+        name: name.clone(), elem_type: 0, n_dims: 2, dims: [8, rows, 1, 1],
+        offset: 0, byte_len: 32 * rows,
+    }
+}
+
+test "the interval schedule and the KV projection must agree" {
+    let ts: Vec<weights.Tensor> = [
+        tensor("token_embd.weight", 16), tensor("blk.0.ssm_a", 1),
+        tensor("blk.1.attn_k.weight", 4), tensor("blk.1.attn_v.weight", 4),
+    ]
+    let a = describe(tiny(), ts)?
+    assert a.family is .Qwen35 { ffn: 12, .. }
+    assert a.tied_head && a.vocab == 16
+    assert a.layers[0].attention == .Recurrent && a.layers[1].attention == .Full
+    let bad = tiny()
+    bad.head_count_kv_by_layer = [2]
+    assert (try describe(move bad, ts)) is .Err(.InvalidSchedule)
+    let explicit = tiny()
+    explicit.recurrent_layers = [false, true]
+    assert (try describe(move explicit, ts)) is .Err(.InvalidTensor)
+    let invalid = tiny()
+    invalid.full_attention_interval = .Some(0)
+    assert (try describe(move invalid, ts)) is .Err(.InvalidSchedule)
+    let other = tiny()
+    other.architecture = "unknown"
+    assert (try describe(move other, ts)) is .Err(.Unsupported)
+    ts.push(tensor("output.weight", 17))
+    assert (try describe(tiny(), ts)) is .Err(.InvalidTensor)
+}
+
+test "expert count and pool ratios must admit the requested selection budgets" {
+    let m = tiny()
+    m.architecture = "qwen4exp"
+    m.expert_count = .Some(8)
+    m.expert_used_count = .Some(2)
+    m.expert_feed_forward_length = .Some(4)
+    m.expert_shared_feed_forward_length = .Some(4)
+    m.indexer_top_k = .Some(8)
+    m.indexer_key_length = .Some(4)
+    m.indexer_head_count = .Some(2)
+    m.hyper_connection_count = .Some(4)
+    m.hyper_connection_low_rank = .Some(2)
+    m.ple_ngram_size = .Some(2)
+    m.ple_heads_per_ngram = .Some(1)
+    m.embedding_length_per_layer_input = .Some(8)
+    m.ple_layer_multipliers = [3, 7]
+    m.ple_head_vocab_sizes = [13]
+    m.ple_head_offsets = [0]
+    m.ple_layers = [0]
+    m.compress_ratios = [0, 4]
+    assert identify(m)? is .Qwen4Exp { top_k: 2, .. }
+    m.compress_ratios = [2, 4]
+    assert (try identify(m)) is .Err(.InvalidSchedule)
+    m.compress_ratios = [0, 3]
+    assert (try identify(m)) is .Err(.InvalidSchedule)
+    m.compress_ratios = [0, 4]
+    m.expert_used_count = .Some(9)
+    assert (try identify(m)) is .Err(.InvalidSchedule)
+}

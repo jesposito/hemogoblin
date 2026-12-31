@@ -1,0 +1,211 @@
+/// Reader tasks fill caller-owned slots straight from disk and hand each one over as a
+/// linear Chunk. A slot is not written again until its chunk is recycled.
+namespace load
+
+pub shareable extern service Disk {
+    priv fn open(@ptr path: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "open";
+    priv fn pread(fd: i32, address: u64, count: u64, offset: i64) -> i64 fails { std.os.Errno } = "pread";
+    priv fn close(fd: i32) -> i32 = "close";
+}
+
+// ponytail: Linux x86-64 value; aarch64 uses 65536.
+priv const O_DIRECT: i32 = 16384
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// O_DIRECT: bypasses the page cache. Best for a cold file.
+    Direct,
+    /// Ordinary reads through the page cache. Best for a file already cached.
+    Buffered,
+}
+
+@derive(Copy)
+pub struct Config { pub readers: u64 = 8, pub mode: Mode = .Direct, pub checksum: bool = false }
+
+pub struct Error { pub message: str }
+
+/// One filled slot. `address` holds `len` valid bytes of the file starting at `file_offset`;
+/// `index` is the position of its read in the plan. Give it back with `Loader.recycle`.
+pub linear struct Chunk {
+    pub index: u64,
+    pub slot: u64,
+    pub address: u64,
+    pub file_offset: u64,
+    pub len: u64,
+    pub pieces: Vec<Piece>,
+    pub checksum: Option<u64>,
+}
+
+@derive(Copy)
+priv struct Done { index: u64, slot: u64, got: u64, sum: u64, errno: i32 }
+
+pub struct Loader {
+    priv free: std.sync.Channel<u64>,
+    priv done: std.sync.Channel<Done>,
+    priv reads: Vec<Read>,
+    priv slots: Vec<u64>,
+    priv claimed: std.sync.Atomic<u64>,
+    priv delivered: std.sync.Atomic<u64>,
+    priv fd: i32,
+    priv checksum: bool,
+}
+
+/// Hash of `len` bytes at `address`, the same one a Chunk carries.
+@overflow(wrap)
+pub fn checksum(address: u64, len: u64) -> u64 needs { std.Unsafe } {
+    let words = std.ffi.Ptr.from_raw<u64>(address)
+    let h: u64 = len
+    for i in 0..len / 8 {
+        h = std.u64.rotate_left(h ^ words.read_at(i), 29) * 11400714819323198485
+    }
+    let bytes = std.ffi.Ptr.from_raw<u8>(address)
+    for i in len / 8 * 8..len {
+        h = std.u64.rotate_left(h ^ bytes.read_at(i).to_u64(), 29) * 11400714819323198485
+    }
+    h
+}
+
+priv fn need(r: Read) -> u64 {
+    let n: u64 = 0
+    for p in r.pieces { n = std.num.max(n, p.src_offset + p.len) }
+    n
+}
+
+/// Read until the wanted bytes are in or the file ends. Returns bytes read and errno.
+priv fn fill(fd: i32, address: u64, r: Read) -> (u64, i32) needs { Disk } {
+    let want = need(r)
+    let got: u64 = 0
+    while got < want {
+        let n = try Disk.pread(fd, address + got, r.len - got, (r.file_offset + got).to_i64())
+        match n {
+            .Ok(k) => {
+                got = got + k.to_u64()
+                if k.to_u64() % BLOCK != 0 { break }
+            },
+            .Err(e) => { if e.code != std.os.EINTR { return (got, e.code) } },
+        }
+    }
+    (got, 0)
+}
+
+priv fn reader(l: Loader) needs { Disk, std.Unsafe } {
+    while true {
+        let .Ok(slot) = try l.free.recv() else { return }
+        let i = l.claimed.fetch_add(1, .Relaxed)
+        if i >= l.reads.len() { return }
+        let (got, errno) = fill(l.fd, l.slots[slot], l.reads[i])
+        let sum = if l.checksum && errno == 0 { checksum(l.slots[slot], got) } else { 0 }
+        let _ = l.done.send(Done { index: i, slot, got, sum, errno })
+    }
+}
+
+priv fn readers(l: Loader, n: u64) needs { Disk, std.Unsafe, std.tasks.Tasks } {
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..n {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { reader(l) }
+            tasks.push_linear(move t)
+        }
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+    }
+}
+
+/// The next filled slot, in completion order, or `.None` once every read was delivered.
+/// Blocks while readers work; with every slot held and none recycled it would block forever.
+pub fn Loader.next(l: Loader) -> Option<Chunk> fails { Error } {
+    if l.delivered.load(.Relaxed) == l.reads.len() { return .None }
+    let .Ok(d) = try l.done.recv() else { fail Error { message: "loader stopped" } }
+    let r = l.reads[d.index]
+    if d.errno != 0 {
+        let name = std.os.Errno { code: d.errno }.name()
+        fail Error { message: "read at ${r.file_offset} failed: $name" }
+    }
+    if d.got < need(r) {
+        fail Error { message: "short read at ${r.file_offset}: got ${d.got} of ${need(r)} bytes" }
+    }
+    let _ = l.delivered.fetch_add(1, .Relaxed)
+    .Some(Chunk {
+        index: d.index,
+        slot: d.slot,
+        address: l.slots[d.slot],
+        file_offset: r.file_offset,
+        len: d.got,
+        pieces: r.pieces.clone(),
+        checksum: if l.checksum { .Some(d.sum) } else { .None },
+    })
+}
+
+/// Return a slot to the readers. Call only when nothing still reads from it.
+pub fn Loader.recycle(l: Loader, move chunk: Chunk) {
+    let Chunk { slot, .. } = move chunk
+    let _ = l.free.send(slot)
+}
+
+/// Give up a chunk without returning its slot: no reader writes that slot again.
+/// For the error path, when a copy out of the slot may still be running.
+pub fn Chunk.discard(move chunk: Chunk) {
+    let Chunk { .. } = move chunk
+}
+
+priv fn release(move l: Loader) {
+    let Loader { free, done, .. } = move l
+    std.sync.Channel.release(move free)
+    std.sync.Channel.release(move done)
+}
+
+priv fn check(reads: [Read], slots: [u64], slot_bytes: u64, config: Config) fails { Error } {
+    if config.readers == 0 || slots.len() == 0 { fail Error { message: "need at least one reader and one slot" } }
+    if slot_bytes == 0 || slot_bytes % BLOCK != 0 { fail Error { message: "slot_bytes must be a positive multiple of 4096" } }
+    for a in slots {
+        if a == 0 || a % BLOCK != 0 { fail Error { message: "slot addresses must be 4096-aligned" } }
+    }
+    for r in reads {
+        if r.len > slot_bytes || r.len % BLOCK != 0 || r.file_offset % BLOCK != 0 || need(r) > r.len {
+            fail Error { message: "read at ${r.file_offset} does not fit an aligned slot; build reads with load.plan" }
+        }
+    }
+}
+
+/// Run `body` with readers filling `slots` (addresses of `slot_bytes` writable bytes each, valid
+/// and untouched by others until this returns) from `path`. Readers are joined before returning.
+@inline
+pub fn with_loader<R: ?Discard>(
+    path: str,
+    move reads: Vec<Read>,
+    slots: [u64],
+    slot_bytes: u64,
+    config: Config,
+    body: Loader -> R from { body } fails E,
+) -> R needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error, E } {
+    check(reads, slots, slot_bytes, config)?
+    let flags = std.os.O_RDONLY | std.os.O_CLOEXEC | if config.mode is .Direct { O_DIRECT } else { 0 }
+    let cpath = std.bytes.Bytes.new()
+    cpath.push_str(path)
+    cpath.push_byte(0)
+    let fd = Disk.open(cpath.view_of(), flags, 0u32) catch {
+        std.os.Errno { code } => fail Error { message: "could not open $path: ${std.os.Errno { code }.name()}" }
+    }
+    defer { let _ = Disk.close(fd) }
+    let l = Loader {
+        free: std.sync.Channel.new<u64>(slots.len()),
+        done: std.sync.Channel.new<Done>(slots.len()),
+        reads: move reads,
+        slots: slots.to_vec(),
+        claimed: std.sync.Atomic.new<u64>(0),
+        delivered: std.sync.Atomic.new<u64>(0),
+        fd,
+        checksum: config.checksum,
+    }
+    for i in 0..slots.len() { let _ = l.free.send(i) }
+    defer { release(move l) }
+    let n = std.num.min(config.readers, slots.len())
+    scope {
+        let crew = fork { readers(l, n) }
+        defer {
+            l.claimed.store(l.reads.len(), .Relaxed)
+            std.sync.Channel.close(l.free)
+            let _ = std.tasks.Task.join(move crew)
+        }
+        body(l)?
+    }
+}

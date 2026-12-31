@@ -1,0 +1,15 @@
+I planted tomato seedlings three weeks ago and the lower leaves are turning yellow. What are the likely causes and what should I check first?
+The soil stays wet for days after I water. Given that, what exactly should I change this week, and how will I know it worked?
+Thanks. Now write me a short watering schedule for the next month as a table.
+
+"Four score and seven years ago our fathers brought forth on this continent, a new nation, conceived in Liberty, and dedicated to the proposition that all men are created equal." Explain in plain modern English what this sentence claims, and why the speaker starts by counting years.
+Rewrite that sentence the way a sports commentator would say it, then the way a lawyer would.
+Which of your two versions loses more of the original meaning, and why?
+
+I have a list of dictionaries in Python, each with keys "name" and "score". Write a function that returns the three highest scoring names, with ties broken alphabetically.
+Now make it work when some dictionaries have no "score" key, and add three test cases.
+Explain the time complexity of your final version to someone who has never heard of big O.
+
+My grandmother turns ninety next month and I have to give a two minute speech at the party. She was a nurse for forty years and still does the crossword every morning. Draft it.
+Make it funnier, but keep one sincere moment near the end.
+Now cut it to what I can say in forty seconds.

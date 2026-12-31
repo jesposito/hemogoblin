@@ -1,0 +1,119 @@
+/// `server MODEL.gguf`: serves the model on 127.0.0.1 with OpenAI-style endpoints.
+namespace server
+
+/// Serve open GGUF models on this machine’s loopback address.
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(positional: true, value_name: "MODEL.gguf", help: "one or more [NAME=]FILE[,SECOND_SHARD] arguments")
+    models: Vec<str>,
+    @cli.Command(last_wins: true, default: "8095", value_name: "PORT", help: "port on 127.0.0.1")
+    port: u16,
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "most tokens in a prompt and its reply; 0 uses the model's own limit")
+    context: u64,
+    @cli.Command(last_wins: true, default: "8", value_name: "N", help: "threads, 1 to 8")
+    threads: u64,
+    @cli.Command(help: "use GGML activation rounding for CPU models that support it")
+    ggml: bool,
+    @cli.Command(help: "require device residency before accepting requests")
+    gpu: bool,
+    @cli.Command(help: "time three loopback streams against model 1, model 2, then model 1 and exit")
+    switch_probe: bool,
+    @cli.Command(help: "allow CPU generation if GPU admission fails")
+    cpu_fallback: bool,
+    @cli.Command(default: "0", help: "seconds to keep a recently used model before a swap")
+    linger_s: u64,
+    @cli.Command(default: "30", help: "seconds to wait for a busy device")
+    drain_s: u64,
+    @cli.Command(default: "0", help: "evict after this many idle seconds (0 keeps the model)")
+    ttl_s: u64,
+    @cli.Command(help: "model to keep ready when the card is otherwise empty")
+    home: Option<str>,
+    @cli.Command(default: "0", help: "seconds before restoring the home model")
+    home_after_s: u64,
+}
+
+/// The file name without its folder and `.gguf`.
+pub fn stem(path: str) -> str {
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1]
+    if name.ends_with(".gguf") { name[0..name.len() - 5].clone() } else { name.clone() }
+}
+
+/// Stops the server when a watched signal has arrived.
+priv layer Ticker.Signals(watcher: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let got: Option<Option<std.sys.Signal>> = try std.sys.Signals.try_recv(watcher)
+        if got is .Some(.Some(_)) { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+priv fn run(c: Cli)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { Bad } {
+    if c.switch_probe && c.models.len() != 2 { fail Bad { message: "--switch-probe needs two model specifications" } }
+    let files = Vec.new_linear<eng_model.Files>()
+    defer { files.drain_with { move f => f.close() } }
+    let names: Vec<str> = []
+    for spec in c.models {
+        let fields = spec.split("=")
+        let spec = fields[fields.len() - 1].split("@")
+        let paths = spec[0].split(",")
+        let passes = if spec.len() == 1 { 1u32 } else { std.num.parse_u32(spec[1]) ?? fail Bad { message: "invalid pass count" } }
+        if spec.len() > 2 || passes > 8 { fail Bad { message: "invalid loop specification" } }
+        if fields.len() > 2 || paths.is_empty() { fail Bad { message: "expected [NAME=]FILE[,SECOND_SHARD]" } }
+        names.push(if fields.len() == 2 { fields[0].clone() } else { stem(paths[0]) })
+        let file = eng_model.open(paths, passes) catch { eng_model.Error { message } => fail Bad { message } }
+        files.push_linear(move file)
+    }
+    let limit = if c.gpu && (c.context == 0 || c.context > GPU_CONTEXT) { GPU_CONTEXT } else { c.context }
+    let served: Result<(), Bad> = eng_model.with_models(files.view_linear(), c.threads, c.ggml, limit) { models =>
+        try listen(c, names, models)
+    } catch { eng_model.Error { message } => fail Bad { message } }
+    served?
+}
+
+priv fn listen(c: Cli, names: [str], models: [eng_model.Model])
+    needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver } fails { Bad } {
+    let home: Option<u64> = .None
+    if c.home is .Some(name) {
+        for i in 0..names.len() { if names[i] == name { home = .Some(i) } }
+        if home.is_none() { fail Bad { message: "unknown home model" } }
+    }
+    let policy = Policy { trace: c.switch_probe, home, home_after_s: c.home_after_s, linger_s: c.linger_s, ttl_s: c.ttl_s, drain_s: c.drain_s }
+    let ctx = Context.new(models, names, 0, if !c.gpu { .Cpu } else if c.cpu_fallback { .PreferGpu } else { .Gpu })?
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch {
+        e => {
+            ctx.close()
+            fail Bad { message: "could not watch for SIGTERM: $e" }
+        },
+    }
+    defer ctx.close()
+    defer { let _closed: Option<()> = try std.sys.Signals.close(move signals) }
+    let (srv, handle) = bind(if c.switch_probe { 0 } else { c.port }) catch {
+        std.sys.IoError { kind, .. } => fail Bad { message: "could not listen on 127.0.0.1:${c.port}: $kind" },
+    }
+    defer handle.release()
+    std.sys.Stdio.eprintln("server: ${std.text.join(names.to_vec(), ", ")} on 127.0.0.1:${handle.port()}")
+    provide { Ticker.Signals(signals) } {
+        if c.switch_probe {
+            scope {
+                let client = fork { probe(handle, names, c.gpu) }
+                let ended: Result<(), Bad> = try serve(ctx, models, policy, move srv, handle)
+                let measured = client.join_ok()
+                ended?
+                if !measured.is_empty() { fail Bad { message: measured } }
+            }
+        } else {
+            serve(ctx, models, policy, move srv, handle)?
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } {
+    let c = cli.parse<Cli>(std.os.args()) catch { u => return cli.report(u) }
+    let result: Result<(), Bad> = provide { std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } { try run(c) }
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("server: ${e.message}")
+        return 1
+    }
+    0
+}

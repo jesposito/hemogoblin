@@ -1,0 +1,353 @@
+/// Header reader for the six-section NemoChonk DMTP5 v3.1 companion.
+/// All returned offsets are absolute file positions. No payloads are decoded.
+namespace nano
+
+@derive(Copy, Eq, Show)
+pub enum DraftError { Header, Section, Frame, Manifest, Tensor, Prior, Expert, Fixture, Unsupported }
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub offset: u64,
+    pub length: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Codec { F32, BF16, U8, S8K, S2E8P, Mxfp4 }
+
+pub struct Trunk {
+    pub span: Span,
+    pub codec: Codec,
+    /// Strata shape order, outermost dimension first.
+    pub shape: Vec<u64>,
+    pub fwht128: bool,
+}
+
+@derive(Copy)
+pub struct DraftExpert {
+    pub codec: Codec,
+    pub prior: f32,
+    pub up: Span,
+    pub down: Span,
+    pub up_fwht128: bool,
+    pub down_fwht128: bool,
+}
+
+@derive(Copy)
+pub struct Golden {
+    pub codec: Codec,
+    pub encoded: Span,
+    pub decoded_f16: Span,
+    pub dot: f32,
+    pub dot_fwht128: f32,
+}
+
+pub struct Dmtp {
+    pub sections: Vec<Span>,
+    pub trunk: Map<str, Trunk>,
+    pub experts: Vec<DraftExpert>,
+    pub fixtures: Vec<Golden>,
+    pub x_f32: Span,
+    pub slots: u64,
+    pub rank: u64,
+    pub adapter_bytes: u64,
+    pub declared_adapter_bytes: u64,
+    pub absorbed_norm: bool,
+}
+
+priv const ALIGN: u64 = 16384
+priv const MAX_MANIFEST: u64 = 65536
+
+priv fn section_table(b: [u8], size: u64) -> Vec<Span> fails { DraftError } {
+    if b.len() < ALIGN || size < ALIGN || std.bytes.load_u64_le(b,0) != 0x0100415441525453 ||
+        std.bytes.load_u32_le(b,8) != 1 || std.bytes.load_u16_le(b,12) != 0 || std.bytes.load_u16_le(b,14) != 6 { fail .Header }
+    let table: Vec<Span> = []
+    let total = ALIGN
+    for i in 0..6 {
+        let base = 32+64*i
+        let at = std.bytes.load_u64_le(b,base)
+        let len = std.bytes.load_u64_le(b,base+8)
+        if at < ALIGN || at%ALIGN != 0 || len == 0 || len%ALIGN != 0 || at > size || len > size-at || len > size-total { fail .Section }
+        for s in table { if at < s.offset+s.length && s.offset < at+len { fail .Section } }
+        table.push(Span { offset: at, length: len })
+        total += len
+    }
+    if total != size || table[0].length > MAX_MANIFEST || table[2].length != ALIGN ||
+        table[3].length != ALIGN || table[5].length != 2*ALIGN { fail .Section }
+    table
+}
+
+priv fn inflate(b: [u8]) -> Vec<u8> fails { DraftError } {
+    if b.len() > MAX_MANIFEST { fail .Frame }
+    let (info,n) = std.compress.zstd.scan_frame(b) catch { _ => fail .Frame }
+    if info.window > 1048576 || info.dict_id != 0 || (info.content_size ?? 0) > MAX_MANIFEST { fail .Frame }
+    // The installed file has a single skippable zstd frame as padding.
+    if n < b.len() {
+        if b.len()-n < 8 || (std.bytes.load_u32_le(b,n) & 0xfffffff0) != 0x184d2a50 ||
+            std.bytes.load_u32_le(b,n+4).to_u64() != b.len()-n-8 { fail .Frame }
+    }
+    std.compress.zstd.decompress(b[0..n],MAX_MANIFEST) catch { _ => fail .Frame }
+}
+
+priv fn object(n: std.json.DocNode) fails { DraftError } {
+    if !n.is_object() { fail .Manifest }
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let fields = n.fields()
+    while fields.next(n) is .Some(field) {
+        if !keys.insert(field.key_str()) { fail .Manifest }
+    }
+}
+
+priv fn number(n: std.json.DocNode, key: str) -> u64 fails { DraftError } {
+    let .Some(field) = n.get(key) else { fail .Manifest }
+    field.as_u64() ?? fail .Manifest
+}
+
+priv fn label(n: std.json.DocNode, key: str) -> str fails { DraftError } {
+    let .Some(field) = n.get(key) else { fail .Manifest }
+    field.as_str() ?? fail .Manifest
+}
+
+priv fn boolean(n: std.json.DocNode, key: str) -> bool fails { DraftError } {
+    let .Some(field) = n.get(key) else { fail .Manifest }
+    field.as_bool() ?? fail .Manifest
+}
+
+priv fn child(parent: Span, at: u64, len: u64) -> Span fails { DraftError } {
+    if at > parent.length || len == 0 || len > parent.length-at { fail .Section }
+    Span { offset: parent.offset+at, length: len }
+}
+
+// Sizes and formats are part of the Nano DMTP5 profile, independent of the
+// offsets chosen by the writer. Zero denotes an absent trailing dimension.
+priv fn layout(name: str) -> (Codec,u64,u64,u64) fails { DraftError } {
+    match name {
+        "mtp_norm_e.weight" | "mtp_norm_h.weight" | "mtp_norm.weight" |
+        "mtp_layers.0.attention_norm.weight" | "mtp_layers.0.ffn_norm.weight" |
+        "mtp_layers.0.shortcut_moe_pre_norm.weight" |
+        "mtp_layers.0.attention.indexer.q_input_norm.weight" |
+        "mtp_layers.0.attention.indexer.q_input_norm.bias" => (.F32,3072,0,0),
+        "mtp_linear.weight" => (.S8K,3072,6144,0),
+        "mtp_layers.0.attention.wq.weight" | "mtp_layers.0.shared_experts.w1.weight" => (.S8K,4096,3072,0),
+        "mtp_layers.0.attention.wk.weight" | "mtp_layers.0.attention.wv.weight" => (.S8K,256,3072,0),
+        "mtp_layers.0.attention.wo.weight" | "mtp_layers.0.shared_experts.w2.weight" => (.S8K,3072,4096,0),
+        "mtp_layers.0.attention.indexer.wq_b.weight" | "mtp_layers.0.gate.weight" => (.BF16,512,3072,0),
+        "mtp_layers.0.attention.indexer.wk.weight" => (.BF16,128,3072,0),
+        "mtp_layers.0.attention.indexer.k_norm.weight" | "mtp_layers.0.attention.indexer.k_norm.bias" => (.F32,128,0,0),
+        "mtp_layers.0.attention.indexer.weights_proj.weight" => (.BF16,4,3072,0),
+        "mtp_layers.0.router_biases" => (.F32,512,0,0),
+        "mtp_layers.0.routed_expert_down_proj.weight" => (.S8K,768,3072,0),
+        "mtp_layers.0.routed_expert_up_proj.weight" => (.S8K,3072,768,0),
+        "dmtp5.slot_pos_emb" => (.F32,4,3072,0),
+        "dmtp5.lora_A" => (.BF16,4,64,6144),
+        "dmtp5.lora_B" => (.BF16,4,3072,64),
+        "dmtp5.W_tree" => (.BF16,4,64,3072),
+        "dmtp5.conf_head.weight" => (.F32,1,3072,0),
+        "dmtp5.conf_head.bias" => (.F32,1,0,0),
+        "sq.e8p_tables" => (.U8,256,8,0),
+        _ => fail .Tensor,
+    }
+}
+
+priv fn trunk_entry(n: std.json.DocNode, name: str, section: Span) -> Trunk fails { DraftError } {
+    let (codec,x,y,z) = layout(name)?
+    let shape: Vec<u64> = [x]
+    if y != 0 { shape.push(y) }
+    if z != 0 { shape.push(z) }
+    let .Some(dims) = n.get("shape") else { fail .Tensor }
+    if !dims.is_array() || dims.len() != shape.len() { fail .Tensor }
+    let elems: u64 = 1
+    for i in 0..shape.len() {
+        let .Some(d) = dims.at(i) else { fail .Tensor }
+        if d.as_u64() != .Some(shape[i]) { fail .Tensor }
+        elems *= shape[i]
+    }
+    let (kind,size) = match codec {
+        .F32 => ("F32",elems*4),
+        .BF16 => ("BF16",elems*2),
+        .U8 => ("U8",elems),
+        .S8K => ("S8_K",elems/256*262),
+        _ => fail .Tensor,
+    }
+    let fwht128 = boolean(n,"fwht128")?
+    let offset = number(n,"offset")?
+    if label(n,"format")? != kind || number(n,"bytes")? != size || fwht128 != (codec == .S8K) ||
+        offset%256 != 0 { fail .Tensor }
+    Trunk { codec, shape: move shape, span: child(section,offset,size)?, fwht128 }
+}
+
+priv fn parse_trunk(root: std.json.DocNode, section: Span) -> (Map<str, Trunk>,u64) fails { DraftError } {
+    let .Some(list) = root.get("trunk_tensors") else { fail .Manifest }
+    if !list.is_array() || list.len() != 31 { fail .Manifest }
+    let entries = Map.new<str, Trunk>()
+    let spans: Vec<Span> = []
+    let adapter: u64 = 0
+    for i in 0..list.len() {
+        let .Some(n) = list.at(i) else { fail .Manifest }
+        object(n)?
+        let name = label(n,"name")?
+        if entries.contains(name) { fail .Tensor }
+        let t = trunk_entry(n,name,section)?
+        let s = t.span
+        for prev in spans {
+            if prev.offset < s.offset+s.length && s.offset < prev.offset+prev.length { fail .Tensor }
+        }
+        spans.push(s)
+        if name.starts_with("dmtp5.") { adapter += s.length }
+        let _ = entries.insert(move name,move t)
+    }
+    (move entries,adapter)
+}
+
+priv fn expert_directory(root: std.json.DocNode, priors: [u8], index: [u8], section: Span)
+    -> Vec<DraftExpert> fails { DraftError } {
+    let .Some(ids) = root.get("hot_expert_ids") else { fail .Manifest }
+    if !ids.is_array() || ids.len() != 64 || priors.len() < 512*4 || index.len() != 512*32 { fail .Expert }
+    let hot = Vec.filled(512,false)
+    for k in 0..ids.len() {
+        let .Some(id) = ids.at(k) else { fail .Expert }
+        let e = id.as_u64() ?? fail .Expert
+        if e >= 512 || hot[e] { fail .Expert }
+        hot[e] = true
+    }
+    let entries: Vec<DraftExpert> = Vec.with_capacity(512)
+    let sum: f64 = 0.0
+    let end: u64 = 0
+    for i in 0..512 {
+        let p = std.f32.from_bits(std.bytes.load_u32_le(priors,4*i))
+        if !p.is_finite() || p < 0.0 || p > 1.0 { fail .Prior }
+        sum += p.to_f64()
+        let k = i*32
+        let code: u8 = if hot[i] { 9 } else { 7 }
+        let half: u64 = 4096*768/256*(if hot[i] { 136 } else { 70 })
+        if std.bytes.load_u16_le(index,k).to_u64() != i || index[k+2] != code || index[k+3] != code ||
+            std.bytes.load_u16_le(index,k+4) != (if hot[i] { 0 } else { 1 }) ||
+            std.bytes.load_u16_le(index,k+6) != 3 || std.bytes.load_u64_le(index,k+8) != end ||
+            std.bytes.load_u32_le(index,k+16).to_u64() != 2*half ||
+            std.bytes.load_u32_le(index,k+20).to_u64() != half ||
+            std.bytes.load_u32_le(index,k+24).to_u64() != half ||
+            std.bytes.load_u32_le(index,k+28).to_u64() != half { fail .Expert }
+        entries.push(DraftExpert {
+            codec: if hot[i] { .Mxfp4 } else { .S2E8P }, prior: p,
+            up: child(section,end,half)?, down: child(section,end+half,half)?,
+            up_fwht128: true, down_fwht128: true,
+        })
+        end += 2*half
+    }
+    if end != section.length { fail .Expert }
+    if (sum-1.0).abs() > 0.0001 { fail .Prior }
+    entries
+}
+
+priv fn score(n: std.json.DocNode, key: str) -> f32 fails { DraftError } {
+    let .Some(field) = n.get(key) else { fail .Fixture }
+    let v = field.as_f64() ?? fail .Fixture
+    if !v.to_f32().is_finite() { fail .Fixture }
+    v.to_f32()
+}
+
+priv fn golden(b: [u8], section: Span) -> (Vec<Golden>, Span) fails { DraftError } {
+    if b.len() < 4 { fail .Fixture }
+    let n = std.bytes.load_u32_le(b,0).to_u64()
+    if n == 0 || n > ALIGN || n > b.len()-4 || n+4 >= section.length { fail .Fixture }
+    let body = child(section,4+n,section.length-4-n)?
+    let doc = std.json.Doc.parse_bytes(b[4..4+n]) catch { _ => fail .Fixture }
+    let r = doc.root()
+    object(r)?
+    let .Some(records) = r.get("records") else { fail .Fixture }
+    if !records.is_array() || records.len() != 3 || number(r,"version")? != 31 { fail .Fixture }
+    let x = child(body,number(r,"x_offset")?,2560*4)?
+    let items: Vec<Golden> = []
+    let spans: Vec<Span> = [x]
+    for i in 0..3 {
+        let .Some(record) = records.at(i) else { fail .Fixture }
+        object(record)?
+        let (codec,name,sb) = match i {
+            0 => (Codec.S2E8P,"S2_E8P",70u64),
+            1 => (Codec.S8K,"S8_K",262u64),
+            _ => (Codec.Mxfp4,"MXFP4",136u64),
+        }
+        if label(record,"code")? != name || number(record,"code_id")? != i+7 ||
+            number(record,"n_elems")? != 2560 || number(record,"sb_bytes")? != sb ||
+            number(record,"enc_bytes")? != sb*10 { fail .Fixture }
+        let encoded = child(body,number(record,"enc_offset")?,sb*10)?
+        let decoded_f16 = child(body,number(record,"dec_f16_offset")?,5120)?
+        for s in [encoded,decoded_f16] {
+            for other in spans {
+                if s.offset < other.offset+other.length && other.offset < s.offset+s.length { fail .Fixture }
+            }
+            spans.push(s)
+        }
+        items.push(Golden {
+            codec, encoded, decoded_f16, dot: score(record,"dot_f32")?, dot_fwht128: score(record,"dot_fwht128")?,
+        })
+    }
+    (move items,x)
+}
+
+priv fn parse_dmtp(move sections: Vec<Span>, manifest: [u8], priors: [u8], index: [u8], fixtures: [u8])
+    -> Dmtp fails { DraftError } {
+    let json = inflate(manifest)?
+    let doc = std.json.Doc.parse_bytes_with(json,std.json.ParseOptions { surrogates: .Reject }) catch { _ => fail .Manifest }
+    let root = doc.root()
+    object(root)?
+    let slots = number(root,"adapter_slots")?
+    let rank = number(root,"adapter_rank")?
+    if label(root,"architecture")? != "nemochonk_mistral5_nano_95b_a7b_dmtp5" ||
+        label(root,"format_version")? != "strata_v3.1_c1.2" || slots != 4 || rank != 64 ||
+        number(root,"num_experts")? != 512 || number(root,"hot_mxfp4_experts")? != 64 ||
+        number(root,"cold_s2_e8p_experts")? != 448 || !boolean(root,"expert_norm_absorbed_into_up_proj")? ||
+        !boolean(root,"w1_apply_fwht")? || !boolean(root,"w2_apply_fwht")? { fail .Unsupported }
+    let (trunk,adapter_bytes) = parse_trunk(root,sections[1])?
+    let experts = expert_directory(root,priors,index,sections[4])?
+    let (gold,vector) = golden(fixtures,sections[5])?
+    Dmtp {
+        sections: move sections, trunk: move trunk, experts: move experts, fixtures: move gold, x_f32: vector,
+        slots, rank, adapter_bytes, declared_adapter_bytes: number(root,"adapter_bytes")?, absorbed_norm: true,
+    }
+}
+
+priv fn section_bytes(b: [u8], s: Span) -> [u8] from { b } {
+    b[s.offset..s.offset+s.length]
+}
+
+/// Inspect a read-only mapping. Sections 1 and 4 are never dereferenced.
+pub fn dmtp5(b: [u8]) -> Dmtp fails { DraftError } {
+    let sections = section_table(b,b.len())?
+    let a = sections[0]
+    let p = sections[2]
+    let e = sections[3]
+    let g = sections[5]
+    parse_dmtp(move sections,section_bytes(b,a),section_bytes(b,p),section_bytes(b,e),section_bytes(b,g))?
+}
+
+priv fn read_to(fd: std.os.Fd, start: u64, length: u64, mut b: std.bytes.Bytes)
+    needs { std.sys.Fs } fails { std.sys.IoError, DraftError } {
+    while b.len() < length {
+        let n = std.sys.Fs.read_at(fd,start+b.len(),length-b.len(),mut b)?
+        if n == 0 { fail .Section }
+    }
+}
+
+/// Read the header, manifest, priors, expert directory and golden JSON only.
+/// The returned descriptors own their metadata and contain absolute offsets.
+pub fn inspect_dmtp5(path: str) -> Dmtp needs { std.sys.Fs } fails { std.sys.IoError, DraftError } {
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer { std.sys.Fs.close(move fd) ?? () }
+    let size = std.sys.Fs.size(fd)?
+    if size < ALIGN { fail .Header }
+    let header = std.bytes.Bytes.new()
+    read_to(fd,0,ALIGN,mut header)?
+    let sections = section_table(header,size)?
+    let manifest = std.bytes.Bytes.new()
+    let priors = std.bytes.Bytes.new()
+    let index = std.bytes.Bytes.new()
+    let fixtures = std.bytes.Bytes.new()
+    read_to(fd,sections[0].offset,sections[0].length,mut manifest)?
+    read_to(fd,sections[2].offset,2048,mut priors)?
+    read_to(fd,sections[3].offset,16384,mut index)?
+    read_to(fd,sections[5].offset,4,mut fixtures)?
+    let length = std.bytes.load_u32_le(fixtures,0).to_u64()
+    if length == 0 || length > ALIGN { fail .Fixture }
+    read_to(fd,sections[5].offset,length+4,mut fixtures)?
+    parse_dmtp(move sections,manifest,priors,index,fixtures)?
+}

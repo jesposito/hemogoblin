@@ -1,0 +1,71 @@
+/// The real Nano file through the composed GPU model, for an announced window only. Runs with
+/// `NANO_GPU_FULL=1`: `NANO_FILE` is the model, `NANO_IDS` the prompt ids, `NANO_WANT` the CPU
+/// package's greedy ids after the prompt, comma separated. It sizes the arena from the header,
+/// uploads, then feeds the prompt and the CPU's ids one at a time and checks that the card's
+/// argmax is the CPU's at every step.
+namespace nano_gpu
+
+priv fn list(text: str) -> Vec<u32> fails { std.Malformed, std.Overflow } {
+    let out: Vec<u32> = []
+    for part in text.trim().split(",") { if part.len() > 0 { out.push(std.num.parse_u64(part)?.to_u32()) } }
+    out
+}
+
+priv fn real_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: [u32], slots: u64, fast: bool)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let began = std.perf.now_ns()
+    let g = upload(mut s, m, std.num.max(prompt.len(), 1), prompt.len() + want.len() + 1, fast)?
+    if g.fast { std.sys.Stdio.eprintln("NANO_FAST=1: int8 activations (not exact) everywhere but the routers, attention K, V and indexer rows, and these types left exact: [${exact_kinds(m)}]") }
+    s.sync()?
+    std.sys.Stdio.eprintln("nano window upload: ${s.used()} arena bytes in ${(std.perf.now_ns() - began).to_f64() / 1.0e9} s")
+    let st = State.new(mut s, g, m, slots)?
+    began = std.perf.now_ns()
+    let next = g.greedy(mut s, m, mut st, prompt)?
+    std.sys.Stdio.eprintln("nano window prefill: ${prompt.len()} tokens in ${(std.perf.now_ns() - began).to_f64() / 1.0e9} s, next id $next")
+    let same: u64 = if want.len() > 0 && next == want[0] { 1 } else { 0 }
+    let got: Vec<u32> = [next]
+    began = std.perf.now_ns()
+    // Fed the CPU's own ids, so one disagreement does not hide the steps after it.
+    for i in 0..want.len() {
+        if i + 1 == want.len() { break }
+        let id = g.greedy(mut s, m, mut st, want[i..i + 1])?
+        got.push(id)
+        if id == want[i + 1] { same += 1 }
+    }
+    let steps = got.len() - 1
+    let took = (std.perf.now_ns() - began).to_f64() / 1.0e9
+    std.sys.Stdio.eprintln("nano window ids: $got")
+    std.sys.Stdio.eprintln("nano window: the card's next id equals the CPU's at $same of ${got.len()} steps; $steps steps in $took s (${steps.to_f64() / took} tokens/s, $slots expert slots a block)")
+    assert want.len() == 0 || same == got.len()
+}
+
+priv fn window() needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.test.Asserts }
+    fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
+    if (std.sys.Env.var("NANO_GPU_FULL") ?? "") != "1" {
+        std.test.skip("NANO_GPU_FULL is not 1")
+        return
+    }
+    let .Some(path) = std.sys.Env.var("NANO_FILE") else { fail eng_gpu.Error { message: "NANO_FILE is not set" } }
+    let prompt = list(std.sys.Env.var("NANO_IDS") ?? "1,42,7,99")?
+    let want = list(std.sys.Env.var("NANO_WANT") ?? "")?
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+    let need = required(m, std.num.max(prompt.len(), 1))
+    let slots = std.num.parse_u64(std.sys.Env.var("NANO_SLOTS") ?? "16")?
+    let history = prompt.len() + want.len() + 1
+    let sized = need + state_bytes(m, std.num.max(prompt.len(), 1), history, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1")? + 64 * 1024 * 1024
+    let arena = if std.sys.Env.var("NANO_ARENA_MIB") is .Some(mib) { std.num.parse_u64(mib)? * 1024 * 1024 } else { sized }
+    std.sys.Stdio.eprintln("nano window sizing: ${m.layers} blocks, $need bytes bound for the non-expert model, $arena in the arena, ${m.header.bank_bytes} bytes of expert banks stay on the host")
+    let made: Result<eng_gpu.Session, eng_gpu.Error> = try eng_gpu.new_session(arena)
+    if made is .Err(e) { std.sys.Stdio.eprintln("nano window failed before upload: ${e.message}") }
+    let s = made?
+    let result: Result<(), eng_gpu.Error> = try { real_run(mut s, m, prompt, want, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1")? }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("nano window failed: ${e.message}") }
+    result?
+}
+
+test "GPU Nano, real file: sizing, upload and greedy ids equal the CPU package's" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { window()? }
+}

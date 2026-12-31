@@ -1,0 +1,18 @@
+Package {
+    name: "q4_draft"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "q4moe" }
+        Dep { name: "q4", caps: [.Fs] }
+        Dep { name: "nextn" }
+        Dep { name: "attention" }
+        Dep { name: "quant", caps: [.Fs] }
+    ]
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio, .Clock]
+    test_deps: [
+        Dep { name: "eng_tokens" }
+        Dep { name: "arch", caps: [.Fs] }
+    ]
+}

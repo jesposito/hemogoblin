@@ -1,0 +1,93 @@
+namespace q4_draft_gpu
+
+// ref/greedy.cpp on the stock CPU model, no drafting.
+priv const EXPECTED: [u32; 64] = [
+    176, 220, 215, 247, 82, 133, 134, 180, 220, 172, 67, 147, 225, 239, 113, 212,
+    26, 152, 125, 236, 258, 23, 70, 232, 84, 47, 70, 105, 32, 44, 32, 239,
+    243, 113, 62, 70, 64, 32, 233, 211, 238, 104, 67, 95, 223, 56, 223, 16,
+    133, 175, 17, 104, 30, 177, 227, 169, 253, 109, 151, 108, 233, 216, 130, 231,
+]
+
+priv fn compare(mut s: eng_gpu.Session, g: q4_gpu.Model, d: q4_gpu.Draft, m: q4.Model,
+    prompt: [u32], want: [u32], depth: u64, accepted: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks, std.sys.Stdio }
+    fails { eng_gpu.Error, q4_draft.Error } {
+    let st = State.new(mut s, g, m, prompt.len() + want.len() + 1)?
+    let result = generate(mut s, g, m, d, mut st, prompt,
+        q4_draft.Options { limit: want.len(), lookahead: depth })?
+    let stats = result.stats
+    std.sys.Stdio.eprintln("GPU lookahead $depth, accepted ${stats.accepted}/${stats.proposed}, ${stats.rollbacks} rollbacks, peak ${stats.peak_snapshot_bytes} bytes")
+    assert result.tokens.view_of() == want
+    assert stats.accepted == accepted
+    if depth > 0 {
+        // Three recurrent slots each reserve a delta matrix and nine
+        // history channels per value head. PLE adds one 256-float row
+        // and the 16-byte hash context. Count only the verified rows.
+        let c = m.delta
+        let bytes = 3 * 4 * (c.head_size + 9) * c.head_size * c.value_heads + 1040
+        assert stats.peak_snapshot_bytes == (depth + 1) * bytes
+        assert stats.snapshot_bytes == (stats.proposed + stats.verifications) * bytes
+        assert st.target.snapshot_bytes() == 0
+        assert st.draft.len()? == prompt.len() + want.len()
+    }
+    if depth == 0 { assert stats.proposed == 0 && st.draft.len()? == 0 }
+    // Replay the target alone and catch the draft up one token at a time.
+    // A wrong shift or an untrimmed suffix can alter the draft without
+    // changing greedy output, so compare its next logits as well.
+    let baseline = q4_gpu.State.new(mut s, g, m, g.slots(), prompt.len() + want.len() + 1)?
+    let next = g.greedy(mut s, m, mut baseline, prompt, 1)?
+    let width = g.embed * g.streams
+    let clean = q4_gpu.DraftState.new(mut s, m.softmax, m.indexer, prompt.len() + want.len() + 1)?
+    s.upload(d.hidden.offset(), Vec.filled(width, 0.0f32))?
+    for i in 0..prompt.len() {
+        g.draft_catch_up(mut s, d, mut clean, [prompt[i]])?
+        d.duplicate(mut s, g.x.slice(i * width, width)?, d.hidden, width)?
+    }
+    for id in want {
+        g.draft_catch_up(mut s, d, mut clean, [id])?
+        assert next == id
+        next = g.greedy(mut s, m, mut baseline, [id], 1)?
+        d.duplicate(mut s, g.x, d.hidden, width)?
+    }
+    if depth > 0 {
+        g.draft(mut s, d, mut clean, [next])?
+        let reference = s.download(g.scores.offset(), g.vocab)?
+        d.duplicate(mut s, st.seed, d.hidden, width)?
+        g.draft(mut s, d, mut st.draft, [next])?
+        let actual = s.download(g.scores.offset(), g.vocab)?
+        for i in 0..g.vocab { assert (reference[i] - actual[i]).abs() <= 1.0e-4f32 }
+    }
+    assert g.greedy(mut s, m, mut st.target, [next], 1)? == g.greedy(mut s, m, mut baseline, [next], 1)?
+}
+
+priv fn exercise(m: q4.Model, layer: nextn.Layer<quant.Matrix>, first: [u8], prompt: [u32])
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks, std.sys.Stdio }
+    fails { eng_gpu.Error, q4_draft.Error } {
+    let s = eng_gpu.new_session(64 * 1024 * 1024)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let g = q4_gpu.upload(mut s, m, first, prompt.len())?
+    let d = q4_gpu.upload_draft(mut s, g, layer)?
+    compare(mut s, g, d, m, [56, 226], [109, 56, 91], 0, 0)?
+    compare(mut s, g, d, m, [56, 226], [109, 56, 91], 1, 1)?
+    compare(mut s, g, d, m, [56, 226], [109, 56, 91], 2, 1)?
+    compare(mut s, g, d, m, prompt, EXPECTED, 3, 0)?
+    std.sys.Stdio.eprintln("GPU adapter arena used ${s.used()} bytes")
+}
+
+test "device drafts, full and partial acceptance, and 64 target-only IDs" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("GPU integration skipped")
+            return
+        }
+        let r = std.sys.Env.var("QWEN4_REF") ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+        let prompt: Vec<u32> = []
+        for word in std.sys.Fs.read_text("$r/tokens.txt")?.trim().split(" ") {
+            prompt.push(std.num.parse_u64(word)?.to_u32())
+        }
+        let file = weights.open("$r/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = q4.bind(arch.describe(file.metadata()?, file.tensors())?, q4.Files { first: file.bytes() })?
+        q4_draft.with_layer(file, m, { layer => exercise(m, layer, file.bytes(), prompt)? })?
+    }
+}

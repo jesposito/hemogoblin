@@ -1,0 +1,113 @@
+namespace quant
+
+// ggml_get_type_traits(...)->to_float and ggml_get_type_traits_cpu(...)->vec_dot
+// on eight 2048-wide rows. See models/zoo/ref/types/oracle.cpp.
+priv fn check_packed(kind: u32, decoded_hash: str, ordered_bits: [u32], native_bits: [u32])
+    needs { std.sys.Stdio } fails { Error } {
+    let .Some(layout) = gguf.block_layout(kind) else { fail .Shape }
+    let data: Vec<u8> = []
+    for i in 0..8*2048/layout.elements {
+        let start = data.len()
+        for j in 0..layout.bytes { data.push(((j*73+i*31+41)%256).to_u8()) }
+        let at: u64 = match kind { 10 => 80, 11 => 108, 34 => 52, 35 => 64, _ => 0 }
+        data.put_u16_le(start+at,((0x2043+7*i) | ((i%2)<<15)).to_u16())
+        if kind == 10 || kind == 3 || kind == 7 {
+            data.put_u16_le(start+at+2,(0x1c06+3*i).to_u16())
+        }
+    }
+    let m = Experts.from_bytes(data,kind,2048,4,2)?.folded()
+    let x = input_vector(2048)
+    let fast: [f32; 8] = [0.0; 8]
+    let serial: [f32; 8] = [0.0; 8]
+    let ordered: [f32; 8] = [0.0; 8]
+    let native: [f32; 8] = [0.0; 8]
+    m.matvec(x,mut fast)?
+    m.matvec(x,mut serial,.Scalar)?
+    m.matvec(x,mut ordered,.Ordered)?
+    adapter(m.with_kernel(.Ggml),x,mut native)
+    let raw: Vec<u8> = []
+    let row = Vec.filled(2048,0.0f32)
+    for r in 0..8 {
+        m.row(r,mut row)?
+        for v in row { raw.push_u32_le(v.to_bits()) }
+        assert fast[r].to_bits() == forward.dot(row,x).to_bits()
+        assert ordered[r].to_bits() == ordered_bits[r] && serial[r].to_bits() == ordered_bits[r]
+        if native[r].to_bits() != native_bits[r] {
+            std.sys.Stdio.eprintln("$kind row $r native got ${native[r]} expected ${std.f32.from_bits(native_bits[r])}")
+            assert native[r].to_bits() == native_bits[r]
+        }
+    }
+    assert std.enc.hex_32(std.crypto.sha256(raw)) == decoded_hash
+}
+
+test "packed ggml kind 11 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(11,"b252f582329a56cf509598869bcd6ae332f3b63a521ab646bd1eef9e3f57ed9b",
+            [0xc18274a2, 0xc0719e07, 0xc1961d8d, 0xbff964d3, 0xc18ba2ec, 0xc0b16fc7, 0xc1534832, 0xc0f54f6f],
+            [0xc182367c, 0xc06f89dc, 0xc1965bb8, 0xbff96c08, 0xc18bb2b5, 0xc0b146ec, 0xc1522ee3, 0xc0f4dc70])?
+    }
+}
+
+test "packed ggml kind 10 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(10,"1902204b0d11afe249fe8ba7c0fb07f4df375a1dbd3f008b6b3103d2cafc4a94",
+            [0x40fe4086, 0x406ee0ca, 0x4100523c, 0x40c49eff, 0x412c72c5, 0x406b8397, 0x410ee7e1, 0x402f2d9b],
+            [0x40fde8de, 0x406f26d8, 0x4100210a, 0x40c4b09e, 0x412c3a71, 0x406b2de6, 0x410ebbce, 0x402e73a4])?
+    }
+}
+
+test "packed ggml kind 34 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(34,"060fb1dbd5825be2242fb68bbd1892256f30bc16945b00d0d0d38a1a239d9c1f",
+            [0xbe48a7fc, 0xbeb485ce, 0xbe205c3c, 0xbdb1766e, 0xbf29236a, 0xbe8a1a42, 0xbe1e0a5f, 0xbd10b556],
+            [0xbe489506, 0xbeb4ac75, 0xbe2050d9, 0xbdb212d8, 0xbf2931f2, 0xbe89b820, 0xbe1eba6e, 0xbd12c2f8])?
+    }
+}
+
+test "packed ggml kind 35 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(35,"9493a32889fa62801cc77496506ef2f1b438af1076ac5a831070564ed2fc9ff9",
+            [0x3c6f3893, 0x3eab4790, 0x3d5485ec, 0x3e4a960d, 0x3d318993, 0x3eaed7b4, 0x3c1e204e, 0x3f52f59b],
+            [0x3c5f8480, 0x3eaaec5f, 0x3d4e9948, 0x3e49d7ba, 0x3d2b7a10, 0x3eae3a9e, 0x3c0232a0, 0x3f52c9ff])?
+    }
+}
+
+test "packed ggml kind 41 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(41,"4b55f0234c85d1203b5896d5d542c80775e38e9095aae754e9a0734287d28341",
+            [0xbe89c92e, 0xbda6fffe, 0xbe2f6556, 0x3d804a7c, 0xbe6d9bf5, 0xbe5c9212, 0xbef4f206, 0xbefed594],
+            [0xbe89e67a, 0xbda75f0e, 0xbe2f89a4, 0x3d813348, 0xbe6de482, 0xbe5cb6d5, 0xbef4d2cb, 0xbefea8a4])?
+    }
+}
+
+test "packed ggml kind 42 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(42,"2b8228753e005a0c5d43011386feea159d3f18f60ab7eb767f30bf1473554809",
+            [0x3cd7d03a, 0xbd80634e, 0xbccd9311, 0xbe8c2454, 0xbe79eddb, 0xbf508ab7, 0xbc72e8f3, 0x3eca03db],
+            [0x3ccde030, 0xbd7e0494, 0xbcda8d18, 0xbe8bb053, 0xbe7db238, 0xbf50b971, 0xbc91e490, 0x3ec9729c])?
+    }
+}
+
+test "packed ggml kind 3 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(3,"5710eea26f9dd7c6dcf9fbe6903cae316b3aed7a1c27eb7719a9343162907f88",
+            [0xc06929c1, 0xc097e25d, 0xc07c83df, 0xc0174bef, 0xc1380ccc, 0xc179ec65, 0xc15358b8, 0xc0e151f5],
+            [0xc06954f9, 0xc0977fab, 0xc07c2330, 0xc017b6f9, 0xc1383039, 0xc179436b, 0xc15306cb, 0xc0e20440])?
+    }
+}
+
+test "packed ggml kind 6 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(6,"560350405710a5165c35136dd9487f016af0e7583fc28127dc4be3cb775fa158",
+            [0xc0ba2bdf, 0xc090a694, 0xc0b96148, 0xc1943d4c, 0xc197e8d3, 0xc176e3b1, 0xc199ce0d, 0xc27bca50],
+            [0xc0ba5530, 0xc0915bec, 0xc0ba4c77, 0xc1946609, 0xc1980abe, 0xc17818bd, 0xc19a913f, 0xc27c0ddc])?
+    }
+}
+
+test "packed ggml kind 7 matches all reference bits" {
+    provide { std.sys.Host } {
+        check_packed(7,"e986a925af067af97e9a8954941665d1be601474aba790a1570c5ade2a6ec33c",
+            [0x4044042f, 0xc0b35e9d, 0xc021f4f4, 0xc0be7b0e, 0x4124aee8, 0xc1934759, 0xc1077831, 0xc19597b1],
+            [0x40431fbc, 0xc0b32685, 0xc0222df0, 0xc0bf8726, 0x4123f6d6, 0xc19318cf, 0xc107a269, 0xc1967ad8])?
+    }
+}

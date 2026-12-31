@@ -1,0 +1,342 @@
+namespace weights
+
+priv fn header(tensors: u64, keys: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(gguf.MAGIC_LE)
+    b.push_u32_le(3)
+    b.push_u64_le(tensors)
+    b.push_u64_le(keys)
+    b
+}
+
+priv fn string_field(mut b: Vec<u8>, s: str) {
+    b.push_u64_le(s.len())
+    b.push_bytes(s)
+}
+
+priv fn align(mut b: Vec<u8>) {
+    while b.len() % 32 != 0 { b.push(0) }
+}
+
+priv fn cube(kind: u32) -> Vec<u8> {
+    let b = header(1, 0)
+    string_field(mut b, "cube")
+    b.push_u32_le(3)
+    b.push_u64_le(2)
+    b.push_u64_le(2)
+    b.push_u64_le(2)
+    b.push_u32_le(kind)
+    b.push_u64_le(0)
+    align(mut b)
+    for i in 0..8 { b.push_u32_le(i.to_f32().to_bits()) }
+    b
+}
+
+test "table and rows use GGML axis order and values survive close" {
+    provide { std.sys.MemFs } {
+        let input = cube(0)
+        std.sys.Fs.write("/model", input)?
+        let all = {
+            let model = open("/model")?
+            defer { model.close() ?? () }
+            assert model.tensors().len() == 1
+            let t = model.tensor("cube")?
+            assert t.n_dims == 3
+            assert t.dims[3] == 1
+            assert t.byte_len == 32
+            assert t.offset == input.len() - 32
+            assert std.bytes.eq(model.bytes(), input)
+            let part = model.rows("cube", 1, 2)?
+            assert part == [2.0, 3.0, 4.0, 5.0]
+            assert model.rows("cube", 4, 0)?.is_empty()
+            model.values("cube")?
+        }
+        assert all == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    }
+}
+
+test "unsupported tensors can be listed and invalid ranges fail before arithmetic" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/model", cube(26))?
+        let model = open("/model")?
+        defer { model.close() ?? () }
+        assert model.tensor("cube")?.elem_type == 26
+        assert (try model.values("cube")) is .Err(.UnsupportedType { kind: 26 })
+        assert (try model.values("missing")) is .Err(.UnknownTensor { name: "missing" })
+        assert (try model.rows("cube", 4, 1)) is .Err(.RowRange)
+        assert (try model.rows("cube", std.u64.MAX, 0)) is .Err(.RowRange)
+        assert (try model.rows("cube", 1, std.u64.MAX)) is .Err(.RowRange)
+        assert (try model.metadata()) is .Err(.MetadataKey { key: "general.architecture" })
+    }
+}
+
+priv fn probe(path: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let model = open(path)?
+    model.close() ?? ()
+}
+
+test "truncated data preserves the GGUF failure status at open" {
+    provide { std.sys.MemFs } {
+        let b = cube(0)
+        std.sys.Fs.write("/short", b.slice(0, b.len() - 1))?
+        probe("/short") catch {
+            Error.InvalidFile { status: .TruncatedFile } => return,
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "bad magic and non UTF-8 tensor names fail at open" {
+    let b = cube(0)
+    b[32] = 255
+    assert (try read_table(b)) is .Err(.InvalidTensor)
+    b[0] = 0
+    assert (try read_table(b)) is .Err(.InvalidFile { status: .BadMagic })
+}
+
+priv fn item(mut b: Vec<u8>, key: str, kind: gguf.ValueType, bits: u32) {
+    string_field(mut b, "toy.$key")
+    b.push_u32_le(kind.to_u32())
+    b.push_u32_le(bits)
+}
+
+priv fn settings(scaling: str) -> Vec<u8> {
+    let b = header(0, 11)
+    string_field(mut b, "general.architecture")
+    b.push_u32_le(gguf.ValueType.String.to_u32())
+    string_field(mut b, "toy")
+    item(mut b, "block_count", .Uint32, 3)
+    item(mut b, "embedding_length", .Uint32, 64)
+    item(mut b, "context_length", .Uint32, 512)
+    item(mut b, "attention.head_count", .Uint32, 4)
+    item(mut b, "attention.key_length", .Uint32, 16)
+    item(mut b, "attention.value_length", .Uint32, 8)
+    item(mut b, "attention.layer_norm_epsilon", .Float32, 0x38000000)
+    item(mut b, "rope.scaling.original_context_length", .Uint32, 256)
+    item(mut b, scaling, .Float32, 0x40000000)
+    string_field(mut b, "toy.rope.scaling.type")
+    b.push_u32_le(gguf.ValueType.String.to_u32())
+    string_field(mut b, "linear")
+    align(mut b)
+    b
+}
+
+test "architecture selects the metadata prefix and KV heads default to query heads" {
+    provide { std.sys.MemFs } {
+        let keys: Vec<str> = ["rope.scaling.factor", "rope.scale_linear"]
+        for key in keys {
+            std.sys.Fs.write("/toy", settings(key))?
+            let model = open("/toy")?
+            defer { model.close() ?? () }
+            assert model.tensors().is_empty()
+            let meta = model.metadata()?
+            assert meta.architecture == "toy"
+            assert meta.block_count == 3
+            assert meta.context_length == 512
+            assert meta.embedding_length == 64
+            assert meta.head_count == 4
+            assert meta.head_count_kv == 4
+            assert meta.key_length == .Some(16)
+            assert meta.value_length == .Some(8)
+            assert meta.layer_norm_epsilon == .Some(std.f32.from_bits(0x38000000))
+            assert meta.layer_norm_rms_epsilon.is_none()
+            assert meta.rope_scaling_type == .Some("linear")
+            assert meta.rope_scaling_factor == .Some(2.0)
+            assert meta.rope_original_context_length == .Some(256)
+            assert meta.rope_freq_base.is_none()
+            assert meta.rope_dimension_count.is_none()
+        }
+    }
+}
+
+test "a malformed optional metadata field is distinct from an absent field" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/bad", settings("attention.head_count_kv"))?
+        let model = open("/bad")?
+        defer { model.close() ?? () }
+        assert (try model.metadata()) is .Err(.MetadataKey { key: "toy.attention.head_count_kv" })
+    }
+}
+
+test "file errors are distinct from GGUF validation errors" {
+    provide { std.sys.MemFs } {
+        probe("/missing") catch {
+            std.sys.IoError { .. } => return,
+            _ => ?,
+        }
+        assert false
+    }
+}
+
+test "metadata rejects invalid scalars or strings and missing required fields" {
+    provide { std.sys.MemFs } {
+        let keys: Vec<str> = ["toy.rope.scaling.type", "toy.attention.layer_norm_epsilon", "toy.block_count"]
+        for key in keys {
+            let b = settings("rope.scaling.factor")
+            let .Some(kv) = gguf.find_kv(b, key) else { fail Error.InvalidTensor }
+            if key == "toy.block_count" {
+                b[kv.key.offset] = 120
+            } else if key == "toy.rope.scaling.type" {
+                // Invalidate UTF-8 without changing the header layout.
+                b[kv.value_offset + 8] = 255
+            } else {
+                b.put_u32_le(kv.value_offset - 4, gguf.ValueType.Uint32.to_u32())
+            }
+            std.sys.Fs.write("/bad", b)?
+            let model = open("/bad")?
+            defer { model.close() ?? () }
+            let .Err(.MetadataKey { key: failed }) = try model.metadata() else { fail Error.InvalidTensor }
+            assert failed == key
+        }
+    }
+}
+
+priv fn array_header(mut b: Vec<u8>, key: str, kind: gguf.ValueType, n: u64) {
+    item(mut b, key, .Array, kind.to_u32())
+    b.push_u64_le(n)
+}
+
+test "per-layer settings retain signed dimensions booleans and wide PLE numbers" {
+    provide { std.sys.MemFs } {
+        let b = header(0, 9)
+        string_field(mut b, "general.architecture")
+        b.push_u32_le(gguf.ValueType.String.to_u32())
+        string_field(mut b, "toy")
+        item(mut b, "block_count", .Uint32, 2)
+        item(mut b, "embedding_length", .Uint32, 64)
+        item(mut b, "context_length", .Uint32, 512)
+        item(mut b, "attention.head_count", .Uint32, 4)
+        array_header(mut b, "attention.head_count_kv", .Int32, 2)
+        b.push_u32_le(4)
+        let second = b.len()
+        b.push_u32_le(1)
+        array_header(mut b, "attention.sliding_window_pattern", .Bool, 2)
+        b.push(1)
+        b.push(0)
+        array_header(mut b, "ple.layer_multipliers", .Uint64, 1)
+        b.push_u64_le(23703573157769)
+        item(mut b, "rope.freq_base_swa", .Float32, 0x40000000)
+        align(mut b)
+        std.sys.Fs.write("/ok", b)?
+        let good = open("/ok")?
+        defer { good.close() ?? () }
+        let m = good.metadata()?
+        assert m.head_count_kv == 4 && m.head_count_kv_by_layer == [4, 1]
+        assert m.sliding_window_pattern == [true, false]
+        assert m.ple_layer_multipliers == [23703573157769]
+        assert m.rope_freq_base_swa == .Some(2.0)
+        assert good.split()?.is_none()
+        assert (try good.loop_settings()) is .Err(.MetadataKey { key: "qwen4exp.loop.start" })
+        b.put_u32_le(second, 0xffffffff)
+        std.sys.Fs.write("/bad", b)?
+        let bad = open("/bad")?
+        defer { bad.close() ?? () }
+        assert (try bad.metadata()) is .Err(.MetadataKey { key: "toy.attention.head_count_kv" })
+    }
+}
+
+test "split identifiers are zero based and require the complete triple" {
+    provide { std.sys.MemFs } {
+        let b = header(0, 3)
+        string_field(mut b, "split.no")
+        b.push_u32_le(gguf.ValueType.Uint16.to_u32())
+        let at = b.len()
+        b.push_u16_le(1)
+        string_field(mut b, "split.count")
+        b.push_u32_le(gguf.ValueType.Uint16.to_u32())
+        b.push_u16_le(2)
+        string_field(mut b, "split.tensors.count")
+        b.push_u32_le(gguf.ValueType.Int32.to_u32())
+        b.push_u32_le(912)
+        align(mut b)
+        std.sys.Fs.write("/ok", b)?
+        let good = open("/ok")?
+        defer { good.close() ?? () }
+        assert good.split()? == .Some(Split { no: 1, count: 2, tensor_count: 912 })
+        b.put_u16_le(at, 2)
+        std.sys.Fs.write("/bad", b)?
+        let bad = open("/bad")?
+        defer { bad.close() ?? () }
+        assert (try bad.split()) is .Err(.MetadataKey { key: "split.no" })
+        b.put_u16_le(at, 0)
+        b.put_u32_le(16, 2)
+        std.sys.Fs.write("/short", b)?
+        let short = open("/short")?
+        defer { short.close() ?? () }
+        assert (try short.split()) is .Err(.MetadataKey { key: "split.tensors.count" })
+    }
+}
+
+test "heterogeneous FFNs preserve zero widths and reject mismatched lengths" {
+    provide { std.sys.MemFs } {
+        for count in [1u64, 2] {
+            let b = header(0, 9)
+            string_field(mut b, "general.architecture")
+            b.push_u32_le(gguf.ValueType.String.to_u32())
+            string_field(mut b, "toy")
+            item(mut b, "block_count", .Uint32, 2)
+            item(mut b, "embedding_length", .Uint32, 64)
+            item(mut b, "context_length", .Uint32, 512)
+            item(mut b, "attention.head_count", .Uint32, 4)
+            array_header(mut b, "feed_forward_length", .Uint32, count)
+            b.push_u32_le(16)
+            if count == 2 { b.push_u32_le(0) }
+            array_header(mut b, "expert_feed_forward_length", .Int32, 2)
+            b.push_u32_le(0)
+            b.push_u32_le(32)
+            string_field(mut b, "toy.expert_weights_norm")
+            b.push_u32_le(gguf.ValueType.Bool.to_u32())
+            b.push(1)
+            string_field(mut b, "toy.router_bias_space")
+            b.push_u32_le(gguf.ValueType.String.to_u32())
+            string_field(mut b, "score")
+            align(mut b)
+            std.sys.Fs.write("/widths", b)?
+            let model = open("/widths")?
+            defer { model.close() ?? () }
+            if count == 1 {
+                assert (try model.metadata()) is .Err(.MetadataKey { key: "toy.feed_forward_length" })
+            } else {
+                let m = model.metadata()?
+                assert m.feed_forward_length_by_layer == [16, 0] && m.feed_forward_length == .Some(16)
+                assert m.expert_feed_forward_length_by_layer == [0, 32] && m.expert_feed_forward_length == .Some(0)
+                assert m.expert_weights_norm == .Some(true) && m.router_bias_space == .Some("score")
+            }
+        }
+    }
+}
+
+test "sliding attention records a scalar period or a layer mask" {
+    provide { std.sys.MemFs } {
+        for mask in [false, true] {
+            let b = header(0, 6)
+            string_field(mut b, "general.architecture")
+            b.push_u32_le(gguf.ValueType.String.to_u32())
+            string_field(mut b, "toy")
+            item(mut b, "block_count", .Uint32, 3)
+            item(mut b, "embedding_length", .Uint32, 64)
+            item(mut b, "context_length", .Uint32, 512)
+            item(mut b, "attention.head_count", .Uint32, 4)
+            if mask {
+                item(mut b, "attention.sliding_window_pattern", .Array, gguf.ValueType.Bool.to_u32())
+                b.push_u64_le(3)
+                b.push(1)
+                b.push(1)
+                b.push(0)
+            } else {
+                item(mut b, "attention.sliding_window_pattern", .Uint32, 3)
+            }
+            align(mut b)
+            std.sys.Fs.write("/toy", b)?
+            let file = open("/toy")?
+            defer { file.close() ?? () }
+            let m = file.metadata()?
+            if mask {
+                assert m.sliding_window_period.is_none() && m.sliding_window_pattern == [true, true, false]
+            } else {
+                assert m.sliding_window_period == .Some(3) && m.sliding_window_pattern.is_empty()
+            }
+        }
+    }
+}

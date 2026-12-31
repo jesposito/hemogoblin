@@ -1,0 +1,101 @@
+/// GGML blocks are little-endian. Keep the stored column order within each row.
+namespace weights
+
+priv fn half(b: [u8], at: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(b, at)).to_f32()
+}
+
+/// Q4_0 and Q5_0 centre the integer codes. Q4_1 and Q5_1 store an additive minimum.
+priv fn small_block(b: [u8], kind: u32, mut out: [f32]) {
+    let scale = half(b, 0)
+    let affine = kind == 3 || kind == 7
+    let five = kind == 6 || kind == 7
+    let minimum: f32 = if affine { half(b, 2) } else { 0.0 }
+    let zero: f32 = if affine { 0.0 } else if five { 16.0 } else { 8.0 }
+    let start: u64 = if affine { 4 } else { 2 }
+    let low = start + if five { 4 } else { 0 }
+    for i in 0..32 {
+        let pair = b[low + i % 16]
+        let code = if i < 16 { pair & 15 } else { pair >> 4 }
+        if five {
+            code = code | (((b[start + i / 8] >> (i % 8).to_u8()) & 1) << 4)
+        }
+        let value = scale * (code.to_f32() - zero)
+        out[i] = if affine { value + minimum } else { value }
+    }
+}
+
+/// Q4_K and Q5_K share eight pairs of 6-bit coefficients. The last four
+/// pairs borrow the top two bits of each of the first eight bytes.
+priv fn k45_block(b: [u8], five: bool, mut out: [f32]) {
+    let d = half(b, 0)
+    let m = half(b, 2)
+    let start: u64 = if five { 48 } else { 16 }
+    for g in 0..8 {
+        let sc = if g < 4 { b[4 + g] & 63 } else {
+            (b[8 + g] & 15) | ((b[g] >> 6) << 4)
+        }
+        let mn = if g < 4 { b[8 + g] & 63 } else {
+            (b[8 + g] >> 4) | ((b[4 + g] >> 6) << 4)
+        }
+        let scale = d * sc.to_f32()
+        let minimum = m * mn.to_f32()
+        for j in 0..32 {
+            let pair = b[start + g / 2 * 32 + j]
+            let code = if g % 2 == 0 { pair & 15 } else { pair >> 4 }
+            if five { code = code | (((b[16 + j] >> g.to_u8()) & 1) << 4) }
+            out[g * 32 + j] = scale * code.to_f32() - minimum
+        }
+    }
+}
+
+/// In each half-block, four groups of 32 share a plane of high bit pairs.
+/// The two 16-value runs in each group have separate signed scales.
+priv fn k6_block(b: [u8], mut out: [f32]) {
+    let d = half(b, 208)
+    for g in 0..8 {
+        let low = g / 4 * 64 + g % 2 * 32
+        let high = 128 + g / 4 * 32
+        for j in 0..32 {
+            let lo = (b[low + j] >> (g / 2 % 2 * 4).to_u8()) & 15
+            let hi = (b[high + j] >> (g % 4 * 2).to_u8()) & 3
+            let code = (lo | (hi << 4)).to_f32() - 32.0
+            let scale = b[192 + g * 2 + j / 16].to_i8().to_f32()
+            out[g * 32 + j] = d * scale * code
+        }
+    }
+}
+
+/// The GGUF table guarantees whole blocks and bounds the number of elements.
+priv fn decode(b: [u8], kind: u32) -> Vec<f32> fails { Error } {
+    let .Some(layout) = gguf.block_layout(kind) else { fail .UnsupportedType { kind } }
+    match kind {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 30 => (),
+        _ => fail .UnsupportedType { kind },
+    }
+    let blocks = b.len() / layout.bytes
+    let out: Vec<f32> = Vec.filled(blocks * layout.elements, 0.0)
+    match kind {
+        0 => for i in 0..blocks { out[i] = std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)) },
+        1 => for i in 0..blocks { out[i] = half(b, i * 2) },
+        30 => for i in 0..blocks {
+            out[i] = std.f32.from_bits(std.bytes.load_u16_le(b, i * 2).to_u32() << 16)
+        },
+        _ => for i in 0..blocks {
+            let at = i * layout.bytes
+            let block = b[at..at + layout.bytes]
+            let pos = i * layout.elements
+            let dst = out.items.slice_mut(pos, pos + layout.elements)
+            match kind {
+                8 => {
+                    let scale = half(block, 0)
+                    for j in 0..32 { dst[j] = scale * block[2 + j].to_i8().to_f32() }
+                },
+                12 | 13 => k45_block(block, kind == 13, mut dst),
+                14 => k6_block(block, mut dst),
+                _ => small_block(block, kind, mut dst),
+            }
+        },
+    }
+    out
+}

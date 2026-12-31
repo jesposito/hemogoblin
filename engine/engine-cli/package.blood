@@ -1,0 +1,16 @@
+/// `engine MODEL.gguf --ids 1,2,3`, `--prompt TEXT` or `--chat TEXT`: the `engine` package from
+/// the command line.
+Package {
+    name: "engine_cli"
+    version: "0.1.0"
+    entry: "engine_cli.main"
+    caps: [.Fs, .Stdio, .Env, .Scheduler]
+    test_caps: []
+    deps: [
+        Dep { name: "engine", caps: [.Fs] }
+        Dep { name: "forward", caps: [] }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "eng_tokens", caps: [] }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

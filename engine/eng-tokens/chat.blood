@@ -1,0 +1,1196 @@
+namespace eng_tokens
+
+pub struct Message {
+    pub role: str,
+    pub content: str,
+    pub content_value: Option<std.json.Value> = .None,
+    pub reasoning_content: Option<std.json.Value> = .None,
+    pub tool_calls: Option<Vec<std.json.Value>> = .None,
+    pub tool_call_id: Option<str> = .None,
+}
+
+pub struct TemplateVariable {
+    pub name: str,
+    pub value: std.json.Value,
+}
+
+pub struct ChatOptions {
+    pub add_generation_prompt: bool = false,
+    pub bos_token: str = "",
+    pub eos_token: str = "",
+    pub tools: Vec<std.json.Value> = [],
+    pub date_string: Option<str> = .None,
+    pub enable_thinking: Option<bool> = .None,
+    pub variables: Vec<TemplateVariable> = [],
+}
+
+@derive(Eq)
+pub enum TemplateError {
+    Invalid(str),
+    Unsupported(str),
+    Exception(str),
+}
+
+priv enum Lexeme {
+    Text(str),
+    Statement(str),
+    Expression(str),
+}
+
+priv enum Node {
+    Text(str),
+    Expression(str),
+    Set { name: str, expression: str },
+    For { name: str, expression: str, condition: Option<str>, body: Vec<u64> },
+    If { branches: Vec<Branch>, otherwise: Vec<u64> },
+    Macro { name: str, params: Vec<str>, body: Vec<u64> },
+}
+
+priv struct Branch {
+    condition: str,
+    body: Vec<u64>,
+}
+
+priv struct Program {
+    nodes: Vec<Node>,
+    root: Vec<u64>,
+}
+
+priv struct Parser {
+    lexemes: Vec<Lexeme>,
+    at: u64,
+    nodes: Vec<Node>,
+}
+
+priv struct ParsedBlock {
+    body: Vec<u64>,
+    terminator: str,
+}
+
+priv enum Value {
+    Undefined,
+    Null,
+    Text(str),
+    Bool(bool),
+    Number(i64),
+    JsonNumber(std.json.Number),
+    List(Vec<Value>),
+    Dict(Map<str, Value>),
+    Slice { start: Option<i64>, end: Option<i64>, step: Option<i64> },
+    Message { role: str, content: std.json.Value, reasoning_content: Option<std.json.Value>, tool_calls: Option<Vec<std.json.Value>>, tool_call_id: Option<str> },
+    Loop { index0: u64, count: u64 },
+}
+
+priv struct Arg {
+    name: str,
+    value: Value,
+    /// The variable the argument names, when it is one bare name; else empty.
+    source: str,
+}
+
+priv fn from_json(value: std.json.Value) -> Value {
+    match value {
+        .Null => .Null,
+        .Bool { value: flag } => .Bool(flag),
+        .Number { value: number } => .JsonNumber(number.clone()),
+        .Str { value: text } => .Text(text.clone()),
+        .List { items } => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() { out.push(from_json(items[i])) }
+            .List(out)
+        },
+        .Object { keys, values } => {
+            let out = Map.new<str, Value>()
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                out.insert(keys[i].clone(), from_json(values[i]))
+            }
+            .Dict(out)
+        },
+    }
+}
+
+priv fn json_list(values: Vec<std.json.Value>) -> Value {
+    let out: Vec<Value> = []
+    for value in values { out.push(from_json(value)) }
+    .List(out)
+}
+
+priv fn to_json(value: Value) -> std.json.Value {
+    match value {
+        .Undefined | .Null | .Slice { .. } | .Loop { .. } => .Null,
+        .Text(text) => .Str { value: text.clone() },
+        .Bool(flag) => .Bool { value: flag },
+        .Number(number) => std.json.Value.from_i64(number),
+        .JsonNumber(number) => .Number { value: number.clone() },
+        .List(items) => {
+            let out = std.buf.new<std.json.Value>()
+            for item in items { out.push(to_json(item)) }
+            .List { items: out }
+        },
+        .Dict(items) => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            for key in items.keys_view() {
+                keys.push(key.clone())
+                values.push(to_json(items.lookup(key) ?? .Null))
+            }
+            .Object { keys, values }
+        },
+        .Message { role, content, reasoning_content, tool_calls, tool_call_id } => {
+            let keys = std.buf.new<str>()
+            let values = std.buf.new<std.json.Value>()
+            keys.push("role")
+            values.push(.Str { value: role.clone() })
+            keys.push("content")
+            values.push(content.clone())
+            if reasoning_content is .Some(reasoning) {
+                keys.push("reasoning_content")
+                values.push(reasoning.clone())
+            }
+            if tool_calls is .Some(calls) {
+                let items = std.buf.new<std.json.Value>()
+                for call in calls { items.push(call.clone()) }
+                keys.push("tool_calls")
+                values.push(.List { items })
+            }
+            if tool_call_id is .Some(id) {
+                keys.push("tool_call_id")
+                values.push(.Str { value: id.clone() })
+            }
+            .Object { keys, values }
+        },
+    }
+}
+
+priv struct MacroDef {
+    params: Vec<str>,
+    body: Vec<u64>,
+}
+
+priv struct Env {
+    vars: Map<str, Value>,
+    macros: Map<str, MacroDef>,
+    program: Program,
+}
+
+@derive(Copy, Eq)
+priv enum TokenKind {
+    Name,
+    String,
+    Number,
+    Symbol,
+}
+
+priv struct ExprToken {
+    kind: TokenKind,
+    text: str,
+}
+
+priv struct ExprParser {
+    tokens: Vec<ExprToken>,
+    at: u64,
+}
+
+priv fn is_tag_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn next_open(text: str, at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for mark in ["{%", "{{", "{#"] {
+        let found: Option<u64> = try text.find_from(mark, at)
+        if found is .Some(pos) && (best is .None || pos < best.unwrap_or(std.u64.MAX)) { best = found }
+    }
+    best
+}
+
+priv fn find_tag_close(template: str, start: u64, close_mark: str) -> Option<u64> {
+    if close_mark == "#}" { return try template.find_from(close_mark, start) }
+    let at = start
+    let quote: u8 = 0
+    while at < template.len() {
+        let c = template.byte(at)
+        if quote != 0 {
+            if c == '\\' {
+                at += 2
+                continue
+            }
+            if c == quote { quote = 0 }
+        } else if c == '\'' || c == '"' {
+            quote = c
+        } else if at + 1 < template.len() && template[at..at + 2] == close_mark {
+            return .Some(at)
+        }
+        at += 1
+    }
+    .None
+}
+
+priv fn trim_line_end(text: str, at_source_start: bool) -> str {
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == ' ' || text.byte(end - 1) == '\t' || text.byte(end - 1) == '\r') { end -= 1 }
+    if end == 0 && at_source_start { return "" }
+    if end > 0 && text.byte(end - 1) == '\n' { text[0..end].clone() } else { text.clone() }
+}
+
+priv fn trim_line_last_text(mut out: Vec<Lexeme>) {
+    if out.is_empty() { return }
+    let at = out.len() - 1
+    match out[at] {
+        .Text(text) => {
+            let trimmed = trim_line_end(text, at == 0)
+            out[at] = .Text(trimmed)
+        },
+        _ => {},
+    }
+}
+
+priv fn trim_text_end(text: str) -> str {
+    let end = text.len()
+    while end > 0 && is_tag_space(text.byte(end - 1)) { end -= 1 }
+    text[0..end].clone()
+}
+
+priv fn trim_last_text(mut out: Vec<Lexeme>) {
+    if out.is_empty() { return }
+    let at = out.len() - 1
+    match out[at] {
+        .Text(text) => {
+            let trimmed = trim_text_end(text)
+            out[at] = .Text(trimmed)
+        },
+        _ => {},
+    }
+}
+
+priv fn lex_template(template: str) -> Vec<Lexeme> fails { TemplateError } {
+    let out: Vec<Lexeme> = []
+    let at: u64 = 0
+    while at < template.len() {
+        let .Some(open) = next_open(template, at) else {
+            out.push(.Text(template[at..template.len()].clone()))
+            break
+        }
+        if open > at { out.push(.Text(template[at..open].clone())) }
+        let close_mark = if template[open..open + 2] == "{%" { "%}" } else if template[open..open + 2] == "{{" { "}}" } else { "#}" }
+        if close_mark != "}}" { trim_line_last_text(mut out) }
+        let content_start = open + 2
+        if content_start < template.len() && template.byte(content_start) == '-' {
+            trim_last_text(mut out)
+            content_start += 1
+        }
+        let found: Option<u64> = find_tag_close(template, content_start, close_mark)
+        let .Some(close) = found else { fail .Invalid("unclosed template tag") }
+        let content_end = close
+        let trim_after = content_end > content_start && template.byte(content_end - 1) == '-'
+        if trim_after { content_end -= 1 }
+        let content = template[content_start..content_end].trim().clone()
+        if close_mark == "%}" {
+            out.push(.Statement(content))
+        } else if close_mark == "}}" {
+            out.push(.Expression(content))
+        }
+        at = close + 2
+        while trim_after && at < template.len() && is_tag_space(template.byte(at)) { at += 1 }
+        if !trim_after && close_mark != "}}" && at < template.len() && template.byte(at) == '\n' { at += 1 }
+    }
+    out
+}
+
+priv fn add_node(mut parser: Parser, move node: Node) -> u64 {
+    let id = parser.nodes.len()
+    parser.nodes.push(node)
+    id
+}
+
+priv fn parse_block(mut parser: Parser) -> ParsedBlock fails { TemplateError } {
+    let body: Vec<u64> = []
+    while parser.at < parser.lexemes.len() {
+        let at = parser.at
+        parser.at += 1
+        match parser.lexemes[at] {
+            .Text(text) => {
+                let id = add_node(mut parser, .Text(text.clone()))
+                body.push(id)
+            },
+            .Expression(expression) => {
+                let id = add_node(mut parser, .Expression(expression.clone()))
+                body.push(id)
+            },
+            .Statement(statement) => {
+                if statement == "endfor" || statement == "endif" || statement == "endmacro" || statement == "endgeneration" || statement == "else" || statement.starts_with("elif ") {
+                    return ParsedBlock { body, terminator: statement.clone() }
+                }
+                if statement.starts_with("for ") {
+                    let rest = statement[4..statement.len()].trim()
+                    let separator: Option<u64> = try rest.find(" in ")
+                    let .Some(at_in) = separator else { fail .Invalid("for needs a name and an iterable") }
+                    let name = rest[0..at_in].trim().clone()
+                    let expression = rest[at_in + 4..rest.len()].trim().clone()
+                    let filter_at: Option<u64> = try expression.find(" if ")
+                    let condition: Option<str> = match filter_at {
+                        .Some(at) => {
+                            let condition = expression[at + 4..expression.len()].trim().clone()
+                            expression = expression[0..at].trim().clone()
+                            Option<str>.Some(condition)
+                        },
+                        .None => .None,
+                    }
+                    let nested = parse_block(mut parser)?
+                    if nested.terminator != "endfor" { fail .Invalid("for has no endfor") }
+                    let id = add_node(mut parser, .For { name, expression, condition, body: nested.body })
+                    body.push(id)
+                } else if statement.starts_with("if ") {
+                    let id = parse_if(mut parser, statement[3..statement.len()].trim())?
+                    body.push(id)
+                } else if statement.starts_with("macro ") {
+                    let rest = statement[6..statement.len()].trim()
+                    let open: Option<u64> = try rest.find("(")
+                    let .Some(open_at) = open else { fail .Invalid("macro needs parameters") }
+                    if !rest.ends_with(")") { fail .Invalid("macro needs a closing parenthesis") }
+                    let name = rest[0..open_at].trim().clone()
+                    let params: Vec<str> = []
+                    let parameters = rest[open_at + 1..rest.len() - 1].clone()
+                    for param in parameters.split(",") {
+                        if !param.trim().is_empty() { params.push(param.trim().clone()) }
+                    }
+                    let nested = parse_block(mut parser)?
+                    if nested.terminator != "endmacro" { fail .Invalid("macro has no endmacro") }
+                    let id = add_node(mut parser, .Macro { name, params, body: nested.body })
+                    body.push(id)
+                } else if statement == "generation" {
+                    let nested = parse_block(mut parser)?
+                    if nested.terminator != "endgeneration" { fail .Invalid("generation has no endgeneration") }
+                    for id in nested.body { body.push(id) }
+                } else if statement.starts_with("set ") {
+                    let rest = statement[4..statement.len()].trim()
+                    let separator: Option<u64> = try rest.find("=")
+                    let .Some(at_equals) = separator else { fail .Invalid("set needs an assignment") }
+                    let id = add_node(mut parser, .Set {
+                        name: rest[0..at_equals].trim().clone(),
+                        expression: rest[at_equals + 1..rest.len()].trim().clone(),
+                    })
+                    body.push(id)
+                } else {
+                    fail .Unsupported(statement.clone())
+                }
+            },
+        }
+    }
+    ParsedBlock { body, terminator: "" }
+}
+
+priv fn parse_if(mut parser: Parser, first_condition: str) -> u64 fails { TemplateError } {
+    let branches: Vec<Branch> = []
+    let otherwise: Vec<u64> = []
+    let condition = first_condition.clone()
+    loop {
+        let nested = parse_block(mut parser)?
+        branches.push(Branch { condition, body: nested.body })
+        if nested.terminator.starts_with("elif ") {
+            condition = nested.terminator[5..nested.terminator.len()].trim().clone()
+            continue
+        }
+        if nested.terminator == "else" {
+            let tail = parse_block(mut parser)?
+            if tail.terminator != "endif" { fail .Invalid("else has no endif") }
+            otherwise = tail.body
+        } else if nested.terminator != "endif" {
+            fail .Invalid("if has no endif")
+        }
+        break
+    }
+    add_node(mut parser, .If { branches, otherwise })
+}
+
+priv fn parse_program(template: str) -> Program fails { TemplateError } {
+    let parser = Parser { lexemes: lex_template(template)?, at: 0, nodes: [] }
+    let parsed = parse_block(mut parser)?
+    if !parsed.terminator.is_empty() { fail .Invalid("unexpected ${parsed.terminator}".clone()) }
+    Program { nodes: parser.nodes, root: parsed.body }
+}
+
+priv fn name_start(c: u8) -> bool { c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+priv fn name_continue(c: u8) -> bool { name_start(c) || (c >= '0' && c <= '9') }
+
+priv fn lex_expression(text: str) -> Vec<ExprToken> fails { TemplateError } {
+    let out: Vec<ExprToken> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.byte(at)
+        if is_tag_space(c) {
+            at += 1
+            continue
+        }
+        if name_start(c) {
+            let start = at
+            at += 1
+            while at < text.len() && name_continue(text.byte(at)) { at += 1 }
+            out.push(ExprToken { kind: .Name, text: text[start..at].clone() })
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let start = at
+            at += 1
+            while at < text.len() && text.byte(at) >= '0' && text.byte(at) <= '9' { at += 1 }
+            out.push(ExprToken { kind: .Number, text: text[start..at].clone() })
+            continue
+        }
+        if c == '\'' || c == '"' {
+            let quote = c
+            at += 1
+            let value = ""
+            let closed = false
+            while at < text.len() {
+                let current = text.byte(at)
+                if current == quote {
+                    at += 1
+                    closed = true
+                    break
+                }
+                if current == '\\' {
+                    at += 1
+                    if at >= text.len() { break }
+                    let escaped = text.byte(at)
+                    match escaped {
+                        'n' => out_char(mut value, '\n'),
+                        'r' => out_char(mut value, '\r'),
+                        't' => out_char(mut value, '\t'),
+                        '\\' => out_char(mut value, '\\'),
+                        '\'' => out_char(mut value, '\''),
+                        '"' => out_char(mut value, '"'),
+                        _ => {
+                            out_char(mut value, '\\')
+                            out_char(mut value, escaped)
+                        },
+                    }
+                    at += 1
+                } else {
+                    let decoded = std.text.decode_char_bounded(text, at, text.len())
+                    value.push(text[at..at + decoded.len])
+                    at += decoded.len
+                }
+            }
+            if !closed { fail .Invalid("unclosed string") }
+            out.push(ExprToken { kind: .String, text: value })
+            continue
+        }
+        let width = if at + 1 < text.len() && ((c == '=' && text.byte(at + 1) == '=') || (c == '!' && text.byte(at + 1) == '=') || (c == '>' && text.byte(at + 1) == '=') || (c == '<' && text.byte(at + 1) == '=')) { 2 } else { 1 }
+        let symbol = text[at..at + width]
+        let symbols: Vec<str> = ["==", "!=", ">=", "<=", ">", "<", "(", ")", "[", "]", ".", ",", "|", "~", "+", "-", "=", ":", "{", "}", "%", "*"]
+        if !symbols.contains(symbol) {
+            fail .Invalid("unexpected expression character at $at".clone())
+        }
+        out.push(ExprToken { kind: .Symbol, text: symbol.clone() })
+        at += width
+    }
+    out
+}
+
+priv fn out_char(mut out: str, c: u8) {
+    std.text.push_char(mut out, std.text.Char(c.to_u32()))
+}
+
+priv fn parse_args(mut parser: ExprParser, mut env: Env) -> Vec<Arg> fails { TemplateError } {
+    let args: Vec<Arg> = []
+    if take(mut parser, ")") { return args }
+    loop {
+        let name = ""
+        if parser.at + 1 < parser.tokens.len() && parser.tokens[parser.at].kind == .Name && parser.tokens[parser.at + 1].text == "=" {
+            name = parser.tokens[parser.at].text.clone()
+            parser.at += 2
+        }
+        let source = if parser.at + 1 < parser.tokens.len() && parser.tokens[parser.at].kind == .Name
+            && (parser.tokens[parser.at + 1].text == "," || parser.tokens[parser.at + 1].text == ")") { parser.tokens[parser.at].text.clone() } else { "" }
+        let value = parse_expression(mut parser, mut env)?
+        args.push(Arg { name, value, source })
+        if take(mut parser, ")") { break }
+        expect(mut parser, ",")?
+    }
+    args
+}
+
+priv fn argument(args: [Arg], name: str, position: u64) -> Value {
+    for arg in args {
+        if arg.name == name { return arg.value.clone() }
+    }
+    if position < args.len() { args[position].value.clone() } else { .Undefined }
+}
+
+priv fn peek(parser: ExprParser, text: str) -> bool {
+    parser.at < parser.tokens.len() && parser.tokens[parser.at].text == text
+}
+
+priv fn take(mut parser: ExprParser, text: str) -> bool {
+    if !peek(parser, text) { return false }
+    parser.at += 1
+    true
+}
+
+priv fn expect(mut parser: ExprParser, text: str) fails { TemplateError } {
+    if !take(mut parser, text) { fail .Invalid("expected $text".clone()) }
+}
+
+priv fn parse_expression(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_or(mut parser, mut env)?
+    if take(mut parser, "if") {
+        let condition = parse_or(mut parser, mut env)?
+        expect(mut parser, "else")?
+        let alternative = parse_expression(mut parser, mut env)?
+        return if truthy(condition) { value } else { alternative }
+    }
+    value
+}
+
+priv fn parse_or(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_and(mut parser, mut env)?
+    while take(mut parser, "or") {
+        let right = parse_and(mut parser, mut env)?
+        value = if truthy(value) { value } else { right }
+    }
+    value
+}
+
+priv fn parse_and(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_not(mut parser, mut env)?
+    while take(mut parser, "and") {
+        let right = parse_not(mut parser, mut env)?
+        value = if truthy(value) { right } else { value }
+    }
+    value
+}
+
+priv fn parse_not(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    if take(mut parser, "not") { return .Bool(!truthy(parse_not(mut parser, mut env)?)) }
+    parse_is(mut parser, mut env)?
+}
+
+priv fn parse_is(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_compare(mut parser, mut env)?
+    if !take(mut parser, "is") { return value }
+    let negate = take(mut parser, "not")
+    if parser.at >= parser.tokens.len() { fail .Invalid("expected a type test") }
+    let test_name = parser.tokens[parser.at].text.clone()
+    parser.at += 1
+    let result = match test_name {
+        "defined" => !(value is .Undefined),
+        "undefined" => value is .Undefined,
+        "none" => value is .Null,
+        "true" => value is .Bool(true),
+        "false" => value is .Bool(false),
+        "mapping" => value is .Dict(_) || value is .Message { .. },
+        "iterable" => value is .Text(_) || value is .List(_) || value is .Dict(_),
+        "string" => value is .Text(_),
+        "number" => value is .Number(_) || value is .JsonNumber(_),
+        "boolean" => value is .Bool(_),
+        _ => fail .Unsupported("type test $test_name"),
+    }
+    .Bool(if negate { !result } else { result })
+}
+
+priv fn parse_compare(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let left = parse_concat(mut parser, mut env)?
+    if parser.at >= parser.tokens.len() { return left }
+    let op = parser.tokens[parser.at].text.clone()
+    let not_in = op == "not" && parser.at + 1 < parser.tokens.len() && parser.tokens[parser.at + 1].text == "in"
+    let operators: Vec<str> = ["==", "!=", ">", "<", ">=", "<=", "in"]
+    if !operators.contains(op) && !not_in { return left }
+    parser.at += 1
+    if not_in {
+        parser.at += 1
+        op = "not in"
+    }
+    let right = parse_concat(mut parser, mut env)?
+    match op {
+        "==" => .Bool(values_equal(left, right)),
+        "!=" => .Bool(!values_equal(left, right)),
+        ">" => .Bool(compare_numbers(left, right) == .Greater),
+        "<" => .Bool(compare_numbers(left, right) == .Less),
+        ">=" => .Bool(compare_numbers(left, right) != .Less),
+        "<=" => .Bool(compare_numbers(left, right) != .Greater),
+        "in" => .Bool(value_contains(right, left)),
+        "not in" => .Bool(!value_contains(right, left)),
+        _ => left,
+    }
+}
+
+priv fn parse_concat(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_add(mut parser, mut env)?
+    while take(mut parser, "~") {
+        let right = parse_add(mut parser, mut env)?
+        value = .Text("${to_text(value)}${to_text(right)}")
+    }
+    value
+}
+
+/// `*` and `%` on whole numbers; `%` takes the sign of the divisor, as Python's does.
+priv fn parse_multiply(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_postfix(mut parser, mut env)?
+    while peek(parser, "*") || peek(parser, "%") {
+        let op = parser.tokens[parser.at].text.clone()
+        parser.at += 1
+        let right = as_number(parse_postfix(mut parser, mut env)?)
+        if op == "*" { value = .Number(as_number(value) * right) } else {
+            if right == 0 { fail .Invalid("modulo by zero") }
+            value = .Number((as_number(value) % right + right) % right)
+        }
+    }
+    value
+}
+
+priv fn parse_add(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_multiply(mut parser, mut env)?
+    while peek(parser, "+") || peek(parser, "-") {
+        let op = parser.tokens[parser.at].text.clone()
+        parser.at += 1
+        let right = parse_multiply(mut parser, mut env)?
+        if op == "+" && value is .List(_) && right is .List(_) {
+            let left_items = match value { .List(items) => items, _ => [] }
+            let right_items = match right { .List(items) => items, _ => [] }
+            left_items.append_move(right_items)
+            value = .List(left_items)
+        } else if op == "+" && (value is .Text(_) || right is .Text(_)) {
+            value = .Text("${to_text(value)}${to_text(right)}")
+        } else {
+            let left_number = as_number(value)
+            let right_number = as_number(right)
+            if op == "+" { value = .Number(left_number + right_number) } else { value = .Number(left_number - right_number) }
+        }
+    }
+    value
+}
+
+priv fn parse_postfix(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    let value = parse_primary(mut parser, mut env)?
+    loop {
+        if take(mut parser, ".") {
+            if parser.at >= parser.tokens.len() || parser.tokens[parser.at].kind != .Name { fail .Invalid("expected a field name") }
+            let field = parser.tokens[parser.at].text.clone()
+            parser.at += 1
+            if take(mut parser, "(") {
+                let args = parse_args(mut parser, mut env)?
+                value = value_method(value, field, args)?
+            } else {
+                value = value_field(value, field)
+            }
+        } else if take(mut parser, "[") {
+            let first: Option<Value> = if peek(parser, ":") { .None } else { .Some(parse_expression(mut parser, mut env)?) }
+            if take(mut parser, ":") {
+                let end = if peek(parser, "]") || peek(parser, ":") { Option<i64>.None } else { Option<i64>.Some(as_number(parse_expression(mut parser, mut env)?)) }
+                let step: Option<i64> = if take(mut parser, ":") {
+                    if peek(parser, "]") { Option<i64>.None } else { Option<i64>.Some(as_number(parse_expression(mut parser, mut env)?)) }
+                } else {
+                    .None
+                }
+                expect(mut parser, "]")?
+                let start: Option<i64> = match first { .Some(key) => .Some(as_number(key)), .None => .None }
+                value = value_index(value, .Slice { start, end, step })
+            } else {
+                let .Some(key) = first else { fail .Invalid("empty subscript") }
+                expect(mut parser, "]")?
+                value = value_index(value, key)
+            }
+        } else if take(mut parser, "|") {
+            if parser.at >= parser.tokens.len() || parser.tokens[parser.at].kind != .Name { fail .Invalid("expected a filter name") }
+            let filter = parser.tokens[parser.at].text.clone()
+            parser.at += 1
+            let args: Vec<Arg> = []
+            if take(mut parser, "(") { args = parse_args(mut parser, mut env)? }
+            value = apply_filter(value, filter, args)?
+        } else {
+            break
+        }
+    }
+    value
+}
+
+priv fn render_macro(mut env: Env, definition: MacroDef, args: [Arg]) -> str fails { TemplateError } {
+    let local = env.clone()
+    for i in 0..definition.params.len() {
+        let name = definition.params[i].clone()
+        local.vars.insert(name.clone(), argument(args, name, i))
+    }
+    let out = ""
+    render_nodes(local.program, definition.body, mut local, mut out)?
+    // Jinja namespaces are shared objects: what a macro sets on one the caller passed by name is
+    // kept. ponytail: positional arguments only, and only through the name, not other aliases.
+    for i in 0..definition.params.len() {
+        if i < args.len() && args[i].name.is_empty() && !args[i].source.is_empty() && local.vars.lookup(definition.params[i]) is .Some(.Dict(values)) {
+            if env.vars.lookup(args[i].source) is .Some(.Dict(_)) { env.vars.insert(args[i].source.clone(), .Dict(values)) }
+        }
+    }
+    out
+}
+
+priv fn parse_primary(mut parser: ExprParser, mut env: Env) -> Value fails { TemplateError } {
+    if parser.at >= parser.tokens.len() { fail .Invalid("expected an expression") }
+    let token = parser.tokens[parser.at].text.clone()
+    let kind = parser.tokens[parser.at].kind
+    parser.at += 1
+    if kind == .String { return .Text(token) }
+    if kind == .Number {
+        let number = std.num.parse_i64(token) catch { _ => fail .Invalid("invalid number $token".clone()) }
+        return .Number(number)
+    }
+    if token == "(" {
+        if take(mut parser, ")") { return .List([]) }
+        let values: Vec<Value> = []
+        values.push(parse_expression(mut parser, mut env)?)
+        while take(mut parser, ",") { values.push(parse_expression(mut parser, mut env)?) }
+        expect(mut parser, ")")?
+        return if values.len() == 1 { values[0].clone() } else { .List(values) }
+    }
+    if token == "[" {
+        let values: Vec<Value> = []
+        if !take(mut parser, "]") {
+            loop {
+                values.push(parse_expression(mut parser, mut env)?)
+                if take(mut parser, "]") { break }
+                expect(mut parser, ",")?
+            }
+        }
+        return .List(values)
+    }
+    if token == "{" {
+        let values = Map.new<str, Value>()
+        if !take(mut parser, "}") {
+            loop {
+                let key = parse_expression(mut parser, mut env)?
+                expect(mut parser, ":")?
+                let value = parse_expression(mut parser, mut env)?
+                values.insert(to_text(key), value)
+                if take(mut parser, "}") { break }
+                expect(mut parser, ",")?
+            }
+        }
+        return .Dict(values)
+    }
+    if token == "-" { return .Number(-as_number(parse_primary(mut parser, mut env)?)) }
+    if token == "+" { return .Number(as_number(parse_primary(mut parser, mut env)?)) }
+    if kind != .Name { fail .Invalid("unexpected token $token".clone()) }
+    if token == "true" { return .Bool(true) }
+    if token == "false" { return .Bool(false) }
+    if token == "none" || token == "None" { return .Null }
+    if take(mut parser, "(") {
+        let args = parse_args(mut parser, mut env)?
+        if token == "namespace" || token == "dict" {
+            let values = Map.new<str, Value>()
+            for arg in args {
+                if !arg.name.is_empty() { values.insert(arg.name.clone(), arg.value.clone()) }
+            }
+            return .Dict(values)
+        }
+        let macro_definition = env.macros.lookup(token)
+        if macro_definition is .Some(definition) {
+            return .Text(render_macro(mut env, definition, args)?)
+        }
+        if token == "raise_exception" {
+            let message = if args.is_empty() { "template exception" } else { to_text(argument(args, "", 0)) }
+            fail .Exception(message)
+        }
+        fail .Unsupported("function $token".clone())
+    }
+    env.vars.lookup(token) ?? .Undefined
+}
+
+priv fn as_number(value: Value) -> i64 {
+    match value {
+        .Number(number) => number,
+        .JsonNumber(number) => std.num.parse_i64(number.text) ?? 0,
+        .Bool(flag) => if flag { 1 } else { 0 },
+        .Text(text) => std.num.parse_i64(text) ?? 0,
+        _ => 0,
+    }
+}
+
+priv fn truthy(value: Value) -> bool {
+    match value {
+        .Undefined | .Null => false,
+        .Text(text) => !text.is_empty(),
+        .Bool(flag) => flag,
+        .Number(number) => number != 0,
+        .JsonNumber(number) => (std.num.parse_f64(number.text) ?? 0.0f64) != 0.0,
+        .List(items) => !items.is_empty(),
+        .Dict(items) => !items.is_empty(),
+        _ => true,
+    }
+}
+
+priv fn to_text(value: Value) -> str {
+    match value {
+        .Undefined | .Null => "",
+        .Text(text) => text.clone(),
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Number(number) => std.text.show(number),
+        .JsonNumber(number) => number.text.clone(),
+        .List(_) | .Dict(_) | .Slice { .. } => "",
+        .Message { content, .. } => content.as_str() ?? content.encode(),
+        .Loop { index0, .. } => std.text.show(index0),
+    }
+}
+
+priv fn values_equal(left: Value, right: Value) -> bool {
+    match left {
+        .Undefined => right is .Undefined,
+        .Null => right is .Null,
+        .Text(a) => match right { .Text(b) => a == b, _ => false },
+        .Bool(a) => match right { .Bool(b) => a == b, _ => false },
+        .Number(a) => match right { .Number(b) => a == b, .JsonNumber(b) => b.text == std.text.show(a), _ => false },
+        .JsonNumber(a) => match right { .JsonNumber(b) => a == b, .Number(b) => a.text == std.text.show(b), _ => false },
+        .Message { role, .. } => match right { .Message { role: other, .. } => role == other, _ => false },
+        _ => false,
+    }
+}
+
+priv fn compare_numbers(left: Value, right: Value) -> Ordering {
+    as_number(left).cmp(as_number(right))
+}
+
+priv fn value_contains(container: Value, wanted: Value) -> bool {
+    match container {
+        .Text(text) => text.contains(to_text(wanted)),
+        .List(items) => {
+            for item in items {
+                if values_equal(item, wanted) { return true }
+            }
+            false
+        },
+        .Dict(items) => items.contains(to_text(wanted)),
+        .Message { reasoning_content, tool_calls, tool_call_id, .. } => match to_text(wanted) {
+            "role" | "content" => true,
+            "reasoning_content" => reasoning_content.is_some(),
+            "tool_calls" => tool_calls.is_some(),
+            "tool_call_id" => tool_call_id.is_some(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn value_field(value: Value, field: str) -> Value {
+    match value {
+        .Message { role, content, reasoning_content, tool_calls, tool_call_id } => match field {
+            "role" => .Text(role.clone()),
+            "content" => from_json(content),
+            "reasoning_content" => match reasoning_content {
+                .Some(reasoning) => from_json(reasoning),
+                .None => .Undefined,
+            },
+            "tool_calls" => match tool_calls {
+                .Some(calls) => json_list(calls),
+                .None => .Undefined,
+            },
+            "tool_call_id" => match tool_call_id {
+                .Some(id) => .Text(id.clone()),
+                .None => .Undefined,
+            },
+            _ => .Undefined,
+        },
+        .Dict(values) => values.lookup(field) ?? .Undefined,
+        .Loop { index0, count } => match field {
+            "index0" => .Number(index0.to_i64()),
+            "index" => .Number(index0.to_i64() + 1),
+            "first" => .Bool(index0 == 0),
+            "last" => .Bool(index0 + 1 == count),
+            "length" => .Number(count.to_i64()),
+            _ => .Undefined,
+        },
+        _ => .Undefined,
+    }
+}
+
+priv fn slice_list(items: [Value], start: Option<i64>, end: Option<i64>, step: Option<i64>) -> Value {
+    let count = items.len().to_i64()
+    let stride = step.unwrap_or(1)
+    if stride == 0 { return .List([]) }
+    let i = match start {
+        .Some(value) => if value < 0 { count + value } else { value },
+        .None => if stride > 0 { 0 } else { count - 1 },
+    }
+    let to = match end {
+        .Some(value) => if value < 0 { count + value } else { value },
+        .None => if stride > 0 { count } else { -1 },
+    }
+    let out: Vec<Value> = []
+    while (stride > 0 && i < to) || (stride < 0 && i > to) {
+        if i >= 0 && i < count { out.push(items[i.to_u64()].clone()) }
+        i += stride
+    }
+    .List(out)
+}
+
+priv fn value_index(value: Value, key: Value) -> Value {
+    match value {
+        .Message { .. } => value_field(value, to_text(key)),
+        .Dict(values) => values.lookup(to_text(key)) ?? .Undefined,
+        .List(items) => match key {
+            .Slice { start, end, step } => slice_list(items, start, end, step),
+            _ => {
+                let index = as_number(key)
+                if index < 0 { return .Undefined }
+                items.get_cloned(index.to_u64()) ?? .Undefined
+            },
+        },
+        .Text(text) => {
+            let index = as_number(key)
+            if index < 0 { return .Undefined }
+            let at: u64 = 0
+            let current: i64 = 0
+            while at < text.len() {
+                let decoded = std.text.decode_char_bounded(text, at, text.len())
+                if current == index { return .Text(text[at..at + decoded.len].clone()) }
+                current += 1
+                at += decoded.len
+            }
+            .Undefined
+        },
+        _ => .Undefined,
+    }
+}
+
+priv fn value_method(value: Value, method: str, args: Vec<Arg>) -> Value fails { TemplateError } {
+    match method {
+        "get" => {
+            let found = value_index(value, argument(args, "", 0))
+            if found is .Undefined {
+                if args.len() > 1 { argument(args, "", 1) } else { .Null }
+            } else {
+                found
+            }
+        },
+        "items" => match value {
+            .Dict(values) => {
+                let out: Vec<Value> = []
+                for key in values.keys_view() {
+                    out.push(.List([.Text(key.clone()), values.lookup(key) ?? .Undefined]))
+                }
+                .List(out)
+            },
+            _ => .List([]),
+        },
+        "startswith" => .Bool(to_text(value).starts_with(to_text(argument(args, "", 0)))),
+        "endswith" => .Bool(to_text(value).ends_with(to_text(argument(args, "", 0)))),
+        "strip" => .Text(to_text(value).trim().clone()),
+        "replace" => .Text(to_text(value).replace(to_text(argument(args, "", 0)), to_text(argument(args, "", 1)))),
+        "split" => {
+            let parts: Vec<Value> = []
+            if args.is_empty() {
+                for part in to_text(value).split_whitespace() { parts.push(.Text(part.clone())) }
+            } else {
+                for part in to_text(value).split(to_text(argument(args, "", 0))) { parts.push(.Text(part.clone())) }
+            }
+            .List(parts)
+        },
+        _ => fail .Unsupported("method $method"),
+    }
+}
+
+priv fn minja_json_spacing(encoded: str) -> str {
+    let out = Vec.new<u8>()
+    let at: u64 = 0
+    let quoted = false
+    while at < encoded.len() {
+        let c = encoded.byte(at)
+        if quoted && c == '\\' {
+            out.push(c)
+            if at + 1 < encoded.len() { out.push(encoded.byte(at + 1)) }
+            at += 2
+            continue
+        }
+        if c == '"' { quoted = !quoted }
+        out.push(c)
+        if !quoted && (c == ':' || c == ',') { out.push(' ') }
+        at += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn apply_filter(value: Value, filter: str, args: Vec<Arg>) -> Value fails { TemplateError } {
+    match filter {
+        "trim" => .Text(to_text(value).trim().clone()),
+        "length" => match value {
+            .Text(text) => .Number(std.text.char_count(text).to_i64()),
+            .List(items) => .Number(items.len().to_i64()),
+            .Dict(items) => .Number(items.len().to_i64()),
+            _ => .Number(0),
+        },
+        "lower" => .Text(std.text.lower(to_text(value))),
+        "upper" => .Text(std.text.upper(to_text(value))),
+        "first" => match value {
+            .List(items) => if items.is_empty() { .Undefined } else { items[0].clone() },
+            _ => value_index(value, .Number(0)),
+        },
+        "last" => match value {
+            .List(items) => if items.is_empty() { .Undefined } else { items[items.len() - 1].clone() },
+            .Text(text) => {
+                if text.is_empty() { return .Text("") }
+                let at = text.len()
+                while at > 0 {
+                    at -= 1
+                    if text.is_char_boundary(at) { return .Text(text[at..text.len()].clone()) }
+                }
+                .Text("")
+            },
+            _ => .Undefined,
+        },
+        "join" => {
+            let separator = to_text(argument(args, "", 0))
+            match value {
+                .List(items) => {
+                    let parts: Vec<str> = []
+                    for item in items { parts.push(to_text(item)) }
+                    .Text(std.text.join(parts, separator))
+                },
+                _ => .Text(""),
+            }
+        },
+        "map" => match value {
+            .List(items) => {
+                let attribute = to_text(argument(args, "attribute", 0))
+                let out: Vec<Value> = []
+                for item in items { out.push(value_field(item, attribute)) }
+                .List(out)
+            },
+            _ => .List([]),
+        },
+        "list" => value.clone(),
+        "default" => {
+            let fallback = argument(args, "", 0)
+            let use_empty = truthy(argument(args, "", 1))
+            if value is .Undefined || value is .Null || (use_empty && !truthy(value)) { fallback } else { value.clone() }
+        },
+        "items" => value_method(value, "items", [])?,
+        "string" => .Text(to_text(value)),
+        "sort" => match value {
+            .List(items) => {
+                let attribute = to_text(argument(args, "attribute", 0))
+                let sorted = items.clone()
+                sorted.sort_by(|a, b| compare_numbers(value_field(a, attribute), value_field(b, attribute)))
+                .List(sorted)
+            },
+            _ => value.clone(),
+        },
+        "safe" => value.clone(),
+        "tojson" => {
+            let encoded = to_json(value).encode()
+            if args.is_empty() { return .Text(minja_json_spacing(encoded)) }
+            let indent = as_number(argument(args, "indent", 0))
+            if indent < 0 { fail .Invalid("tojson indent cannot be negative") }
+            let pretty = std.json.format_pretty_with(encoded, std.json.PrettyOptions { indent: indent.to_u64() }) catch {
+                _ => fail .Invalid("could not format JSON"),
+            }
+            .Text(pretty)
+        },
+        _ => fail .Unsupported("filter $filter".clone()),
+    }
+}
+
+priv fn set_target(mut env: Env, target: str, move value: Value) fails { TemplateError } {
+    let separator: Option<u64> = try target.find(".")
+    let .Some(at) = separator else {
+        env.vars.insert(target.clone(), move value)
+        return
+    }
+    let root_name = target[0..at].trim()
+    let field = target[at + 1..target.len()].trim()
+    let root = env.vars.lookup(root_name) ?? .Undefined
+    let .Dict(values) = root else { fail .Invalid("assignment target $root_name is not a namespace") }
+    values.insert(field.clone(), move value)
+    env.vars.insert(root_name.clone(), .Dict(values))
+}
+
+priv fn assign_loop_target(mut env: Env, target: str, move item: Value) fails { TemplateError } {
+    if !target.contains(",") {
+        env.vars.insert(target.clone(), move item)
+        return
+    }
+    let names = target.split(",")
+    let .List(values) = item else { fail .Invalid("tuple loop value is not a list") }
+    if names.len() != values.len() { fail .Invalid("tuple loop arity mismatch") }
+    for i in 0..names.len() {
+        env.vars.insert(names[i].trim().clone(), values[i].clone())
+    }
+}
+
+priv fn restore_var(mut env: Env, name: str, move old: Option<Value>) {
+    let _ = env.vars.shift_remove(name)
+    if move old is .Some(value) { env.vars.insert(name.clone(), value) }
+}
+
+priv fn render_nodes(program: Program, nodes: [u64], mut env: Env, mut out: str) fails { TemplateError } {
+    for id in nodes {
+        match program.nodes[id] {
+            .Text(text) => out.push(text),
+            .Expression(expression) => {
+                let parser = ExprParser { tokens: lex_expression(expression)?, at: 0 }
+                let value = parse_expression(mut parser, mut env)?
+                out.push(to_text(value))
+            },
+            .Set { name, expression } => {
+                let parser = ExprParser { tokens: lex_expression(expression)?, at: 0 }
+                let value = parse_expression(mut parser, mut env)?
+                set_target(mut env, name, value)?
+            },
+            .If { branches, otherwise } => {
+                let rendered = for branch in branches {
+                    let parser = ExprParser { tokens: lex_expression(branch.condition)?, at: 0 }
+                    if truthy(parse_expression(mut parser, mut env)?) {
+                        render_nodes(program, branch.body, mut env, mut out)?
+                        break true
+                    }
+                } else { false }
+                if !rendered { render_nodes(program, otherwise, mut env, mut out)? }
+            },
+            .Macro { name, params, body } => {
+                env.macros.insert(name.clone(), MacroDef { params: params.clone(), body: body.clone() })
+            },
+            .For { name, expression, condition, body } => {
+                let parser = ExprParser { tokens: lex_expression(expression)?, at: 0 }
+                let iterable = parse_expression(mut parser, mut env)?
+                let .List(items) = iterable else { fail .Invalid("for iterable is not a list") }
+                let count = items.len()
+                let old_value = env.vars.shift_remove(name)
+                let old_loop = env.vars.shift_remove("loop")
+                let index0: u64 = 0
+                for item in move items {
+                    assign_loop_target(mut env, name, item)?
+                    env.vars.insert("loop", .Loop { index0, count })
+                    let allowed = match condition {
+                        .Some(filter) => {
+                            let filter_parser = ExprParser { tokens: lex_expression(filter)?, at: 0 }
+                            truthy(parse_expression(mut filter_parser, mut env)?)
+                        },
+                        .None => true,
+                    }
+                    if allowed { render_nodes(program, body, mut env, mut out)? }
+                    index0 += 1
+                }
+                restore_var(mut env, name, move old_value)
+                restore_var(mut env, "loop", move old_loop)
+            },
+        }
+    }
+}
+
+pub fn render_chat(template: str, messages: [Message], options: ChatOptions = ChatOptions {}) -> str fails { TemplateError } {
+    let program = parse_program(template)?
+    let values: Vec<Value> = []
+    for message in messages {
+        let content = match message.content_value {
+            .Some(value) => value.clone(),
+            .None => std.json.Value.Str { value: message.content.clone() },
+        }
+        values.push(.Message { role: message.role.clone(), content, reasoning_content: message.reasoning_content.clone(), tool_calls: message.tool_calls.clone(), tool_call_id: message.tool_call_id.clone() })
+    }
+    let vars = Map.new<str, Value>()
+    vars.insert("messages", .List(values))
+    vars.insert("add_generation_prompt", .Bool(options.add_generation_prompt))
+    vars.insert("bos_token", .Text(options.bos_token.clone()))
+    vars.insert("eos_token", .Text(options.eos_token.clone()))
+    vars.insert("tools", if options.tools.is_empty() { .Null } else { json_list(options.tools) })
+    if options.date_string is .Some(date) { vars.insert("date_string", .Text(date.clone())) }
+    if options.enable_thinking is .Some(enabled) { vars.insert("enable_thinking", .Bool(enabled)) }
+    for variable in options.variables { vars.insert(variable.name.clone(), from_json(variable.value)) }
+    let env = Env { vars, macros: Map.new<str, MacroDef>(), program: program.clone() }
+    let out = ""
+    render_nodes(program, program.root, mut env, mut out)?
+    out
+}

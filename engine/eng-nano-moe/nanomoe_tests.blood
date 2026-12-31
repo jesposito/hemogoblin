@@ -1,0 +1,72 @@
+/// Hand-worked cases that need no fixture, with the arithmetic in comments.
+namespace nanomoe
+
+priv fn near(a: f32, b: f32) -> bool {
+    (a - b).abs() <= 1.0e-6 * std.f32.max(1.0f32, b.abs())
+}
+
+test "activation is the squared positive part of 16 tanh(x / 16)" {
+    assert activation(0.0) == 0.0 && activation(-3.0) == 0.0
+    // 16 tanh(1/8) = 1.989648, squared 3.958699.
+    assert near(activation(2.0), 3.958699)
+    // tanh saturates: the cap is 16 squared.
+    assert near(activation(1000.0), 256.0)
+    // Negative control: a plain squared ReLU gives 4 and has no cap.
+    assert !near(activation(2.0), 4.0)
+}
+
+test "route ranks by probability plus bias and weights by probability alone" {
+    // Logits 0, ln 3, -ln 3, 0 are probabilities 0.5, 0.75, 0.25, 0.5.
+    let ln3: f32 = 1.0986123
+    let probs = [0.0f32, ln3, -ln3, 0.0]
+    // Ranks with the bias: 0.5, 0.75, 0.85, 0.5. Expert 2 leads, then 1, then 0 before 3 on the tie.
+    let order = [9u32, 9, 9]
+    let weights = [0.0f32, 0.0, 0.0]
+    route(mut probs, [0.0f32, 0.0, 0.6, 0.0], 3.0, mut order, mut weights)
+    assert order[0] == 2 && order[1] == 1 && order[2] == 0
+    assert near(probs[1], 0.75) && near(probs[2], 0.25)
+    // Chosen probabilities 0.25 + 0.75 + 0.5 = 1.5, so each weight is its probability times 2.
+    assert near(weights[0], 0.5) && near(weights[1], 1.5) && near(weights[2], 1.0)
+
+    // Negative control: with no bias expert 2 is not chosen at all.
+    let again = [0.0f32, ln3, -ln3, 0.0]
+    route(mut again, [0.0f32, 0.0, 0.0, 0.0], 3.0, mut order, mut weights)
+    assert order[0] == 1 && order[1] == 0 && order[2] == 3
+}
+
+priv fn worked() needs { std.tasks.Tasks } {
+    // Width 2, latent 2, two experts with one hidden unit each, one used.
+    let router = [1.0f32, 0.0, 0.0, 1.0]
+    let identity = [1.0f32, 0.0, 0.0, 1.0]
+    let up = [1.0f32, 0.0, 0.0, 1.0]
+    let down = [1.0f32, 2.0, 3.0, 4.0]
+    let shared_up = [1.0f32, 1.0]
+    let shared_down = [0.5f32, -0.5]
+    let m = Moe {
+        router: forward.Dense { w: router, inputs: 2 }, bias: [0.0f32, 0.0],
+        latent_down: forward.Dense { w: identity, inputs: 2 }, latent_up: forward.Dense { w: identity, inputs: 2 },
+        routed_norm: [2.0f32, 0.5],
+        up: forward.Dense { w: up, inputs: 2 }, down: forward.Dense { w: down, inputs: 1 },
+        shared_up: forward.Dense { w: shared_up, inputs: 2 }, shared_down: forward.Dense { w: shared_down, inputs: 1 },
+    }
+    let s = Scratch.new()
+    let out = [0.0f32, 0.0]
+    moe(m, Config { used: 1, scale: 1.0, eps: 1.0e-5 }, [1.0f32, 2.0], [0.0f32, 0.0], mut s, mut out, 1)
+    // x_sc = [1, 2] routes to expert 1 with weight 1 (one expert, scale 1). Its hidden unit is
+    // a = activation(2) = 3.958699 and its output a * [3, 4]. RMS of that is a * sqrt(12.5),
+    // so the normed value is [3, 4] / sqrt(12.5) times the norm weights [2, 0.5], bar the epsilon.
+    // x_sh is zero, so the shared branch adds nothing.
+    assert s.order[0] == 1 && near(s.weights[0], 1.0)
+    let r = 12.5f32.sqrt()
+    assert (out[0] - 6.0f32 / r).abs() <= 1.0e-5 && (out[1] - 2.0f32 / r).abs() <= 1.0e-5
+    // The shared branch: activation(1 + 1) * [0.5, -0.5] added to the same routed output.
+    let both = [0.0f32, 0.0]
+    moe(m, Config { used: 1, scale: 1.0, eps: 1.0e-5 }, [1.0f32, 2.0], [1.0f32, 1.0], mut s, mut both, 1)
+    assert near(both[0] - out[0], 0.5f32 * 3.958699f32) && near(both[1] - out[1], -0.5f32 * 3.958699f32)
+    // Negative control: unit norm weights would give [3, 4] / sqrt(12.5).
+    assert (out[0] - 3.0f32 / r).abs() > 0.5
+}
+
+test "one token through two projections per expert, the routed norm and the shared branch" {
+    provide { std.tasks.PoolTasks } { worked() }
+}

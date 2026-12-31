@@ -1,0 +1,300 @@
+/// Nano's sparse multi-query attention on a GPU session: one shared key and value head, many
+/// query heads, and an indexer that picks the `top_k` cells a token attends once it sees more
+/// than that. Keys and values are resident as BF16 and indexer keys as FP8 E4M3, as the CPU
+/// package `nanoattn` stores them. Every float buffer holds one token after another.
+namespace nanoattn_gpu
+
+/// `nanoattn.Config`, plus how much one call and one cache may hold.
+pub struct Shape {
+    pub embed: u64,
+    pub heads: u64,
+    pub head_size: u64,
+    pub index_heads: u64,
+    pub index_size: u64,
+    pub top_k: u64,
+    pub ln_eps: f32,
+    /// The most tokens one call may carry.
+    pub tokens: u64,
+    /// The most cells a cache used with this work area may hold.
+    pub cells: u64,
+    /// Add the key and value rows' products left to right, as the reference does, so the BF16
+    /// codes stored for a given input are the reference's. Off, the rows use the faster
+    /// regrouped sum and a code can land one step away.
+    pub ordered: bool = false,
+    /// Do the query and output projections with `eng_gpu`'s int8 rows where they read the
+    /// matrix's kind: close to, not equal to, the exact result. Keys, values and the indexer
+    /// stay exact.
+    pub fast: bool = false,
+}
+
+/// One block's attention weights. The four norm buffers are the indexer's LayerNorm weights
+/// and biases: `embed` floats for the query side, `index_size` for the key side.
+pub struct Weights {
+    pub q: eng_gpu.Matrix,
+    pub k: eng_gpu.Matrix,
+    pub v: eng_gpu.Matrix,
+    pub output: eng_gpu.Matrix,
+    pub index_q: eng_gpu.Matrix,
+    pub index_k: eng_gpu.Matrix,
+    pub index_proj: eng_gpu.Matrix,
+    pub index_q_norm: eng_gpu.DevicePtr<f32>,
+    pub index_q_bias: eng_gpu.DevicePtr<f32>,
+    pub index_k_norm: eng_gpu.DevicePtr<f32>,
+    pub index_k_bias: eng_gpu.DevicePtr<f32>,
+}
+
+/// One sequence's cells for one block: `cells * head_size` BF16 keys and values and
+/// `cells * index_size` FP8 indexer keys, the first `len` cells filled.
+pub struct Cache {
+    priv keys: eng_gpu.DevicePtr<u8>,
+    priv values: eng_gpu.DevicePtr<u8>,
+    priv index: eng_gpu.DevicePtr<u8>,
+    priv cells: u64,
+    priv len: u64,
+}
+
+pub fn Cache.new(mut s: eng_gpu.Session, c: Shape, cells: u64) -> Cache needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if cells == 0 || cells > c.cells { fail eng_gpu.Error { message: "bad nanoattn cache size" } }
+    Cache { keys: s.alloc_bytes(cells * c.head_size * 2)?, values: s.alloc_bytes(cells * c.head_size * 2)?, index: s.alloc_bytes(cells * c.index_size)?, cells, len: 0 }
+}
+
+pub fn Cache.len(c: Cache) -> u64 { c.len }
+
+/// Forgets every cell, for a new prompt. Nothing is cleared on the device.
+pub fn Cache.reset(mut c: Cache) { c.len = 0 }
+
+/// Forgets every cell from `len` on.
+pub fn Cache.truncate(mut c: Cache, len: u64) fails { eng_gpu.Error } {
+    if len > c.len { fail eng_gpu.Error { message: "cannot truncate a cache past its end" } }
+    c.len = len
+}
+
+/// A host copy of the filled cells.
+pub struct Snapshot {
+    priv keys: Vec<u8>,
+    priv values: Vec<u8>,
+    priv index: Vec<u8>,
+    priv len: u64,
+}
+
+/// The stored codes of the filled cells, one cell after another: BF16 keys and values
+/// (`head_size` a cell) and FP8 E4M3 indexer keys (`index_size` a cell).
+pub struct Codes {
+    pub keys: Vec<u16>,
+    pub values: Vec<u16>,
+    pub index: Vec<u8>,
+}
+
+priv fn words(b: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(b.len() / 2)
+    for i in 0..b.len() / 2 { out.push(b[i * 2].to_u16() | (b[i * 2 + 1].to_u16() << 8u16)) }
+    out
+}
+
+/// What the cache holds, for comparing against a reference's stored codes.
+pub fn Cache.codes(c: Cache, mut s: eng_gpu.Session) -> Codes needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let held = c.snapshot(mut s)?
+    Codes { keys: words(held.keys), values: words(held.values), index: held.index.clone() }
+}
+
+/// Stored codes that differ from a reference's values encoded as the cache encodes them.
+@derive(Copy)
+pub struct Flips {
+    pub keys: u64,
+    pub values: u64,
+    pub index: u64,
+}
+
+/// Compares the filled cells with `keys` and `values` (`head_size` floats a cell, before BF16
+/// rounding) and `index` (`index_size` a cell, before FP8 rounding).
+pub fn Cache.flips(c: Cache, mut s: eng_gpu.Session, keys: [f32], values: [f32], index: [f32]) -> Flips
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let held = c.codes(mut s)?
+    if keys.len() != held.keys.len() || values.len() != held.values.len() || index.len() != held.index.len() {
+        fail eng_gpu.Error { message: "reference rows do not match the filled cells" }
+    }
+    let out = Flips { keys: 0, values: 0, index: 0 }
+    for i in 0..keys.len() {
+        if held.keys[i] != nanoattn.bf16(keys[i]) { out.keys += 1 }
+        if held.values[i] != nanoattn.bf16(values[i]) { out.values += 1 }
+    }
+    for i in 0..index.len() {
+        if held.index[i] != nanoattn.e4m3(index[i]) { out.index += 1 }
+    }
+    out
+}
+
+pub fn Cache.snapshot(c: Cache, mut s: eng_gpu.Session) -> Snapshot needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if c.len == 0 { return Snapshot { keys: [], values: [], index: [], len: 0 } }
+    let wide = c.keys.len() / c.cells
+    let narrow = c.index.len() / c.cells
+    Snapshot { keys: s.download_bytes(c.keys.offset(), c.len * wide)?, values: s.download_bytes(c.values.offset(), c.len * wide)?,
+        index: s.download_bytes(c.index.offset(), c.len * narrow)?, len: c.len }
+}
+
+/// Puts a snapshot of a cache with the same row sizes back.
+pub fn Cache.restore(mut c: Cache, mut s: eng_gpu.Session, from: Snapshot) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if from.len > c.cells || from.keys.len() != from.len * (c.keys.len() / c.cells) || from.index.len() != from.len * (c.index.len() / c.cells) {
+        fail eng_gpu.Error { message: "snapshot does not fit the cache" }
+    }
+    if from.len > 0 {
+        s.upload_bytes(c.keys.offset(), from.keys)?
+        s.upload_bytes(c.values.offset(), from.values)?
+        s.upload_bytes(c.index.offset(), from.index)?
+    }
+    c.len = from.len
+}
+
+/// The kernels and the working buffers, made once per session and shape.
+pub struct Work {
+    pub shape: Shape,
+    priv xnorm: eng_gpu.Kernel,
+    priv project: eng_gpu.Kernel,
+    priv key: eng_gpu.Kernel,
+    priv score: eng_gpu.Kernel,
+    priv select: eng_gpu.Kernel,
+    priv attend: eng_gpu.Kernel,
+    priv xn: eng_gpu.DevicePtr<f32>,
+    priv q: eng_gpu.DevicePtr<f32>,
+    priv raw: eng_gpu.DevicePtr<f32>,
+    priv iq: eng_gpu.DevicePtr<f32>,
+    priv head: eng_gpu.DevicePtr<f32>,
+    priv scores: eng_gpu.DevicePtr<f32>,
+    priv probs: eng_gpu.DevicePtr<f32>,
+    priv attended: eng_gpu.DevicePtr<f32>,
+    /// After `eval`: the cells each token attended, lowest first, `shape.top_k` slots a token.
+    pub selected: eng_gpu.DevicePtr<u32>,
+    /// After `eval`: how many of those slots each token used.
+    pub count: eng_gpu.DevicePtr<u32>,
+}
+
+pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = shape.clone()
+    if c.embed == 0 || c.heads == 0 || c.head_size == 0 || c.index_heads == 0 || c.index_size == 0 || c.top_k == 0 || c.tokens == 0
+        || c.cells == 0 || c.cells > std.u32.MAX.to_u64() {
+        fail eng_gpu.Error { message: "empty nanoattn shape" }
+    }
+    let module = s.load_module(nanoattn_ptx())?
+    let t = c.tokens
+    Work {
+        shape: shape.clone(),
+        xnorm: s.lookup(module, c"nattn_xnorm")?,
+        project: s.lookup(module, c"nattn_project")?,
+        key: s.lookup(module, c"nattn_key")?,
+        score: s.lookup(module, c"nattn_score")?,
+        select: s.lookup(module, c"nattn_select")?,
+        attend: s.lookup(module, c"nattn_attend")?,
+        xn: s.alloc_f32(t * c.embed)?,
+        q: s.alloc_f32(t * c.heads * c.head_size)?,
+        raw: s.alloc_f32(t * c.index_size)?,
+        iq: s.alloc_f32(t * c.index_heads * c.index_size)?,
+        head: s.alloc_f32(t * c.index_heads)?,
+        // ponytail: a score for every cell of every token of a call; score in chunks of tokens
+        // if a long prefill over a long cache makes this the biggest buffer.
+        scores: s.alloc_f32(t * c.cells)?,
+        probs: s.alloc_f32(t * c.heads * c.top_k)?,
+        attended: s.alloc_f32(t * c.heads * c.head_size)?,
+        selected: s.alloc_u32(t * c.top_k)?,
+        count: s.alloc_u32(t)?,
+    }
+}
+
+/// `n` bytes as the arena hands them out: rounded up to 16.
+priv fn padded(n: u64) -> u64 { (n + 15) / 16 * 16 }
+
+/// The most arena bytes `Work.new(shape)` takes. No session needed.
+pub fn work_bytes(c: Shape) -> u64 {
+    let t = c.tokens
+    let nq = c.heads * c.head_size
+    padded(4 * t * c.embed) + 2 * padded(4 * t * nq) + padded(4 * t * c.index_size) + padded(4 * t * c.index_heads * c.index_size) + padded(4 * t * c.index_heads)
+        + padded(4 * t * c.cells) + padded(4 * t * c.heads * c.top_k) + padded(4 * t * c.top_k) + padded(4 * t)
+}
+
+/// The most arena bytes `Cache.new(shape, cells)` takes. No session needed.
+pub fn cache_bytes(c: Shape, cells: u64) -> u64 { 2 * padded(cells * c.head_size * 2) + padded(cells * c.index_size) }
+
+priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
+
+priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
+
+/// How many pieces a row of `k` values is cut into, one a warp: four when a quarter row is a
+/// whole number of stored blocks in every one of `kinds`, else one.
+// The rule `q4moe_gpu` uses; it is private there.
+/// The most input floats one `fast_rows` call takes.
+priv const FAST_LIMIT: u64 = 262144
+
+/// Whether `eng_gpu`'s int8 rows take this matrix.
+priv fn quick(m: eng_gpu.Matrix) -> bool {
+    eng_gpu.supports_fast_rows(m.kind, m.k, 1)
+}
+
+/// y = m x for `tokens` inputs through the int8 rows, as many a call as they take.
+priv fn dense(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let at: u64 = 0
+    while at < tokens {
+        let n = std.num.min(FAST_LIMIT / m.k, tokens - at)
+        s.fast_rows(m, x.slice(at * m.k, n * m.k)?, y.slice(at * m.rows, n * m.rows)?, n)?
+        at += n
+    }
+}
+
+priv fn split(k: u64, kinds: [u64]) -> u64 {
+    for kind in kinds {
+        let block: u64 = match kind {
+            0 | 1 | 30 => 1,
+            2 | 3 | 6 | 7 | 8 | 20 => 32,
+            _ => 256,
+        }
+        if k % (4 * block) != 0 { return 1 }
+    }
+    4
+}
+
+priv fn fits(m: eng_gpu.Matrix, inputs: u64, outputs: u64) -> bool { m.k == inputs && m.rows == outputs }
+
+/// `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` (`embed` floats each) join `cache`
+/// and `out` gets one `attn_output` row a token. A row sees itself and every earlier cell.
+/// Six launches and one matrix product. `x` and `out` may not overlap.
+pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let nq = c.heads * c.head_size
+    let niq = c.index_heads * c.index_size
+    let bad = !fits(m.q, c.embed, nq) || !fits(m.k, c.embed, c.head_size) || !fits(m.v, c.embed, c.head_size) || !fits(m.output, nq, c.embed)
+        || !fits(m.index_q, c.embed, niq) || !fits(m.index_k, c.embed, c.index_size) || !fits(m.index_proj, c.embed, c.index_heads)
+        || m.index_q_norm.len() < c.embed || m.index_q_bias.len() < c.embed || m.index_k_norm.len() < c.index_size || m.index_k_bias.len() < c.index_size
+        || cache.keys.len() != cache.cells * c.head_size * 2 || cache.index.len() != cache.cells * c.index_size
+    if bad || tokens == 0 || tokens > c.tokens || cache.len + tokens > cache.cells || cache.len + tokens > c.cells || x.len() < tokens * c.embed || out.len() < tokens * c.embed {
+        fail eng_gpu.Error { message: "attention does not match the nanoattn shape" }
+    }
+    let base = cache.len
+    let span = base + tokens
+    let pieces = split(c.embed, [m.q.kind, m.k.kind, m.v.kind, m.index_k.kind, m.index_q.kind, m.index_proj.kind])
+    let head_scale = 1.0f32 / niq.to_f32().sqrt()
+    s.dispatch(w.xnorm, [x.arg(), m.index_q_norm.arg(), m.index_q_bias.arg(), w.xn.arg(), value(c.embed), value(tokens), real(c.ln_eps)], tokens * 128)?
+    s.dispatch(w.project, [m.q.data.arg(), m.k.data.arg(), m.v.data.arg(), m.index_k.data.arg(), m.index_q.data.arg(), m.index_proj.data.arg(), x.arg(), w.xn.arg(),
+        w.q.arg(), cache.keys.arg(), cache.values.arg(), w.raw.arg(), w.iq.arg(), w.head.arg(), value(c.embed), value(c.heads), value(c.head_size), value(c.index_heads),
+        value(c.index_size), value(tokens), value(base), value(pieces), real(head_scale), value(m.q.kind), value(m.k.kind), value(m.v.kind), value(m.index_k.kind),
+        value(m.index_q.kind), value(m.index_proj.kind), value(if c.ordered { 1 } else { 0 }), value(if c.fast && quick(m.q) { 1 } else { 0 })], tokens * (nq + 2 * c.head_size + c.index_size + niq + c.index_heads) * 128)?
+    if c.fast && quick(m.q) { dense(mut s, m.q, x, w.q, tokens)? }
+    s.dispatch(w.key, [w.raw.arg(), m.index_k_norm.arg(), m.index_k_bias.arg(), cache.index.arg(), value(c.index_size), value(tokens), value(base), real(c.ln_eps)], tokens * 128)?
+    // Scores are only needed once some token of the call sees more than top_k cells.
+    if span > c.top_k {
+        s.dispatch(w.score, [w.iq.arg(), w.head.arg(), cache.index.arg(), w.scores.arg(), value(c.index_heads), value(c.index_size), value(tokens), value(base),
+            value(span), value(c.top_k)], tokens * span)?
+    }
+    s.dispatch(w.select, [w.scores.arg(), w.selected.arg(), w.count.arg(), value(tokens), value(base), value(span), value(c.top_k)], tokens * 128)?
+    s.dispatch(w.attend, [w.q.arg(), cache.keys.arg(), cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(c.heads),
+        value(c.head_size), value(tokens), value(c.top_k), real(1.0f32 / c.head_size.to_f32().sqrt())], tokens * c.heads * 128)?
+    if c.fast && quick(m.output) { dense(mut s, m.output, w.attended, out, tokens)? } else { s.project_matrix(m.output, w.attended, out, tokens)? }
+    cache.len = span
+}
+
+/// The cells token `t` of the last `eval` attended, lowest first.
+pub fn selected(mut s: eng_gpu.Session, w: Work, t: u64) -> Vec<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if t >= w.shape.tokens { fail eng_gpu.Error { message: "no such token" } }
+    let n = s.download_u32(w.count.offset() + t * 4, 1)?[0].to_u64()
+    if n == 0 || n > w.shape.top_k { fail eng_gpu.Error { message: "token was not evaluated" } }
+    s.download_u32(w.selected.offset() + t * w.shape.top_k * 4, n)?
+}

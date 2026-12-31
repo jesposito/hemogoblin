@@ -1,0 +1,8 @@
+Package {
+    name: "gpu_probe"
+    version: "0.1.0"
+    entry: "gpu_probe.main"
+    caps: [.Env, .Stdio, .Fs]
+    deps: [Dep { name: "eng_gpu", allow_ffi: true }, Dep { name: "forward" }, Dep { name: "weights", caps: [.Fs] }]
+    ffi: Ffi { symbols: ["getpid"] }
+}

@@ -1,0 +1,162 @@
+/// The repeated core: blocks `[start, end)` run `passes` times with the same weights, each extra
+/// pass entered through the add-on's entry transform and steered by its mixers.
+namespace q4
+
+/// The cross-pass mixer that runs just before block `at` on every extra pass.
+pub struct Steer {
+    pub at: u64,
+    pub norm: Vec<f32>,
+    pub a: quant.Matrix,
+    pub b: quant.Matrix,
+    pub gamma: Vec<f32>,
+    pub opd: Vec<f32>,
+}
+
+pub struct Loop {
+    pub start: u64,
+    pub end: u64,
+    pub passes: u64,
+    /// Block runs one token makes, for `State.new`.
+    pub slots: u64,
+    /// LoopCD strength; zero leaves the last pass as it is.
+    pub omega: f32,
+    pub norm_a: Vec<f32>,
+    pub norm_s: Vec<f32>,
+    pub gs: Vec<f32>,
+    pub gm: Vec<f32>,
+    pub entry_a: quant.Matrix,
+    pub entry_b: quant.Matrix,
+    pub steers: Vec<Steer>,
+}
+
+/// Binds the add-on's tensors for `plan`, which must ask for more than one pass. `f.addon` is
+/// the add-on file. `omega` comes from the add-on's `loop.info` table when it has one.
+pub fn bind_loop(plan: arch.LoopPlan, f: Files) -> Loop from { f } fails { Error } {
+    if plan.passes < 2 { fail .Passes }
+    let n = plan.names
+    let k = plan.passes
+    let steers: Vec<Steer> = []
+    for at in plan.mixers {
+        steers.push(Steer {
+            at: at.to_u64(), norm: floats(f, n, "blk.$at.loop${k}_mix_norm.weight", 0)?,
+            gamma: floats(f, n, "blk.$at.loop${k}_mix_gamma.weight", 0)?, opd: floats(f, n, "blk.$at.loop${k}_mix_opd.weight", 0)?,
+            a: view(f, find(f, n, "blk.$at.loop${k}_mix_a.weight", 0, 0)?)?, b: view(f, find(f, n, "blk.$at.loop${k}_mix_b.weight", 0, 0)?)?,
+        })
+    }
+    let omega: f32 = 0.0
+    if n.contains("loop.info.weight") {
+        let info = floats(f, n, "loop.info.weight", 0)?
+        if info.len() == 10 { omega = info[1 + k.to_u64()] }
+    }
+    Loop {
+        start: plan.start.to_u64(), end: plan.end.to_u64(), passes: k.to_u64(), slots: plan.slots.to_u64(), omega,
+        norm_a: floats(f, n, "loop$k.entry_norm_a.weight", 0)?, norm_s: floats(f, n, "loop$k.entry_norm_s.weight", 0)?,
+        gs: floats(f, n, "loop$k.entry_gs.weight", 0)?, gm: floats(f, n, "loop$k.entry_gm.weight", 0)?,
+        entry_a: view(f, find(f, n, "loop$k.entry_a.weight", 0, 0)?)?, entry_b: view(f, find(f, n, "loop$k.entry_b.weight", 0, 0)?)?,
+        steers: move steers,
+    }
+}
+
+/// The cache slot block `phys` uses on extra pass `pass` (1 is the first repeat) of a model
+/// with `layers` blocks.
+pub fn Loop.slot(l: Loop, layers: u64, pass: u64, phys: u64) -> u64 requires pass >= 1 && phys >= l.start && phys < l.end {
+    layers + (l.end - l.start) * (pass - 1) + phys - l.start
+}
+
+priv fn rms(x: [f32], eps: f32) -> f32 {
+    (forward.dot(x, x) / x.len().to_f32() + eps).sqrt()
+}
+
+/// `out = w * x / R(x)`, stream by stream.
+priv fn normed(x: [f32], w: [f32], d: u64, eps: f32, mut out: [f32]) {
+    for s in 0..x.len() / d {
+        let r = rms(x[s * d..(s + 1) * d], eps)
+        for j in s * d..(s + 1) * d { out[j] = w[j] * x[j] / r }
+    }
+}
+
+/// Rescales each stream of `x` to the RMS of the same stream of `like`.
+priv fn matched(mut x: [f32], like: [f32], d: u64, eps: f32) {
+    for s in 0..x.len() / d {
+        let k = rms(like[s * d..(s + 1) * d], eps) / rms(x[s * d..(s + 1) * d], eps)
+        for j in s * d..(s + 1) * d { x[j] *= k }
+    }
+}
+
+/// `b(a(x))`, a low-rank map with nothing between its halves.
+priv fn low_rank(a: quant.Matrix, b: quant.Matrix, x: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    let mid = Vec.filled(a.outputs(), 0.0f32)
+    forward.apply(a, x, 0, mut mid, workers)
+    forward.apply(b, mid, 0, mut out, workers)
+}
+
+/// Starts extra pass `pass`: writes into `x` the residual the core begins from, made from the
+/// residual `anchor` that entered the core on the first pass and `prev`, what the pass before
+/// left. All three hold one token after another.
+pub fn Model.enter(m: Model, l: Loop, pass: u64, anchor: [f32], prev: [f32], mut x: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires pass >= 1 && pass < l.passes && anchor.len() == x.len() && prev.len() == x.len() {
+    let d = m.embed
+    let wide = d * m.streams
+    let plane = (pass - 1) * wide
+    let cat = Vec.filled(2 * wide, 0.0f32)
+    let like = Vec.filled(wide, 0.0f32)
+    let delta = Vec.filled(wide, 0.0f32)
+    for t in 0..x.len() / wide {
+        let a = anchor[t * wide..(t + 1) * wide]
+        normed(prev[t * wide..(t + 1) * wide], l.norm_s, d, m.eps, mut cat[0..wide])
+        normed(a, l.norm_a, d, m.eps, mut cat[wide..2 * wide])
+        low_rank(l.entry_a, l.entry_b, cat, mut delta, workers)
+        matched(mut delta, a, d, m.eps)
+        for j in 0..wide { like[j] = cat[j] }
+        matched(mut like, a, d, m.eps)
+        for j in 0..wide { x[t * wide + j] = a[j] + l.gs[plane + j] * (like[j] - a[j]) + l.gm[plane + j] * delta[j] }
+    }
+}
+
+/// Steers `x` just before block `phys` on extra pass `pass`, if the add-on has a mixer there.
+pub fn Model.steer(m: Model, l: Loop, pass: u64, phys: u64, prev: [f32], mut x: [f32], workers: u64) needs { std.tasks.Tasks }
+    requires pass >= 1 && pass < l.passes && prev.len() == x.len() {
+    let d = m.embed
+    let wide = d * m.streams
+    let plane = (pass - 1) * wide
+    for s in l.steers {
+        if s.at != phys { continue }
+        let u = Vec.filled(wide, 0.0f32)
+        let push = Vec.filled(wide, 0.0f32)
+        for t in 0..x.len() / wide {
+            normed(prev[t * wide..(t + 1) * wide], s.norm, d, m.eps, mut u)
+            low_rank(s.a, s.b, u, mut push, workers)
+            matched(mut push, x[t * wide..(t + 1) * wide], d, m.eps)
+            for j in 0..wide { x[t * wide + j] = s.opd[plane + j] * x[t * wide + j] + s.gamma[plane + j] * push[j] }
+        }
+    }
+}
+
+/// `Model.eval` with the core repeated as `l` says. `st` needs `l.slots` slots.
+pub fn Model.looped(m: Model, l: Loop, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Error } requires tokens.len() > 0 && l.end <= m.layers {
+    let x = m.start(tokens)?
+    for i in 0..l.start { m.block(mut st, i, i, tokens, mut x, workers)? }
+    let anchor = x.clone()
+    for i in l.start..l.end { m.block(mut st, i, i, tokens, mut x, workers)? }
+    let first = x.clone()
+    for pass in 1..l.passes {
+        let prev = x.clone()
+        m.enter(l, pass, anchor, prev, mut x, workers)
+        for i in l.start..l.end {
+            m.steer(l, pass, i, prev, mut x, workers)
+            m.block(mut st, i, l.slot(m.layers, pass, i), tokens, mut x, workers)?
+        }
+    }
+    if l.omega != 0.0 {
+        // LoopCD pushes the last pass away from the first, then restores its size.
+        let last = x.clone()
+        for j in 0..x.len() { x[j] += l.omega * (x[j] - first[j]) }
+        let wide = m.embed * m.streams
+        for t in 0..x.len() / wide { matched(mut x[t * wide..(t + 1) * wide], last[t * wide..(t + 1) * wide], m.embed, m.eps) }
+    }
+    for i in l.end..m.layers { m.block(mut st, i, i, tokens, mut x, workers)? }
+    let out = Vec.filled(m.vocab, 0.0f32)
+    m.logits(mut st, x[x.len() - m.embed * m.streams..x.len()], mut out, workers)
+    out
+}

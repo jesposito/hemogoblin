@@ -1,0 +1,26 @@
+/// `q4_gpu`: the Qwen4Exp model on one `eng_gpu.Session`, composed from the GPU pieces, with
+/// the residual streams kept on the device between blocks. The CPU reference is `q4`.
+Package {
+    name: "q4_gpu"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "eng_gpu", allow_ffi: true }
+        Dep { name: "q4", caps: [.Fs] }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "q4moe_gpu", allow_ffi: true }
+        Dep { name: "recurrent_gpu", allow_ffi: true }
+        Dep { name: "attention" }
+        Dep { name: "q4_attn_gpu", allow_ffi: true }
+        Dep { name: "nextn" }
+        Dep { name: "q4_ple" }
+        Dep { name: "q4_ple_gpu", caps: [.Fs], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    test_deps: [
+        Dep { name: "q4moe" }
+        Dep { name: "arch", caps: [.Fs] }
+    ]
+}

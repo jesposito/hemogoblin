@@ -1,0 +1,161 @@
+namespace q35
+
+priv fn check_free() needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["--query-gpu=memory.free", "--format=csv,noheader"]
+    let response = std.sys.Process.run(cmd)?
+    let lines = response.stdout.trim().lines()
+    assert !lines.is_empty()
+    for line in lines {
+        let fields = line.trim().split(" ")
+        assert (std.num.parse_u64(fields[0]) ?? 0) >= 3000
+    }
+}
+
+priv fn footprint() needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command("nvidia-smi")
+    cmd.args = ["--query-compute-apps=pid,used_gpu_memory", "--format=csv,noheader,nounits"]
+    let response = std.sys.Process.run(cmd)?
+    let pid = std.os.current_pid()
+    for line in response.stdout.lines() {
+        let parts = line.split(",")
+        if parts.len() == 2 && parts[0].trim() == "$pid" {
+            let measured = std.num.parse_u64(parts[1].trim()) ?? std.u64.MAX
+            std.sys.Stdio.eprintln("GPU process memory $measured MiB")
+            assert measured <= 500
+            return
+        }
+    }
+    std.sys.Stdio.eprintln("GPU process memory unavailable")
+}
+
+priv fn gpu_oracle(mut s: eng_gpu.Session, file: weights.Model, root: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+    fails { Error, weights.Error, arch.Error, quant.Error, eng_gpu.Error, std.sys.IoError } {
+    let ids = tokens()
+    let invalid: Option<Gpu> = try upload(mut s, file, 15, 16)
+    assert invalid.is_none()
+    let before = s.used()
+    let g = upload(mut s, file, 24, 16)?
+    assert s.used() - before <= gpu_bytes(file, 24, 16)?
+    let out = s.alloc_f32(260 * 16)?
+    let used = s.used()
+    let trace = Vec.filled(8 * 16 * 64, 0.0f32)
+    let all = gpu_pass(mut g, mut s, ids, mut trace, out)?
+    let pre = check_trace(trace, "$root/prefill", 16)?
+    let pre_logits = greedy_rows(all, tap("$root/prefill/logits.f32")?, 260)
+    let m = load(file)?
+    let cpu = State.new(m)?
+    let cpu_trace = Vec.filled(trace.len(), 0.0f32)
+    let x = pass(m, mut cpu, ids, 1, mut cpu_trace)?
+    let host = Vec.filled(all.len(), 0.0f32)
+    logits(m, x, 1, mut host)
+    let cpu_error = std.f32.max(compare(trace, cpu_trace), greedy_rows(all, host, 260))
+    assert g.len() == 16
+    let rejected: Option<Vec<f32>> = try g.eval(mut s, ids)
+    assert rejected.is_none()
+    assert g.len() == 16
+    g.reset()?
+    assert g.len() == 0
+    let steps: Vec<f32> = []
+    let step_trace = Vec.filled(8 * 64, 0.0f32)
+    let decode: f32 = 0.0
+    for t in 0..16 {
+        let row = gpu_pass(mut g, mut s, [ids[t]], mut step_trace, out)?
+        decode = std.f32.max(decode, check_trace(step_trace, "$root/step/$t", 1)?)
+        for value in row { steps.push(value) }
+    }
+    let step_logits = greedy_rows(steps, tap("$root/step/logits.f32")?, 260)
+    let _ = greedy_rows(steps, host, 260)
+    let _ = greedy_rows(steps, all, 260)
+    g.reset()?
+    let rejected: Option<Vec<f32>> = try g.eval(mut s, Vec.filled(17, 0u32))
+    assert rejected.is_none()
+    let _ = g.eval(mut s, ids.view_of()[0..5])?
+    let rejected: Option<Vec<f32>> = try g.eval(mut s, [1, 260])
+    assert rejected.is_none()
+    let rejected: Option<Vec<f32>> = try g.eval(mut s, [])
+    assert rejected.is_none()
+    assert g.len() == 5
+    let last = g.eval(mut s, ids.view_of()[5..16])?
+    let _ = greedy_rows(last, all.view_of()[15 * 260..16 * 260], 260)
+    g.reset()?
+    let generated = std.sys.Fs.read("$root/greedy.u32")?
+    assert generated.len() == 48
+    let next = forward.greedy(g.eval(mut s, ids.view_of()[0..4])?)
+    for i in 0..12 {
+        assert next == std.bytes.load_u32_le(generated, i * 4)
+        if i < 11 { next = forward.greedy(g.eval(mut s, [next])?) }
+    }
+    assert used == s.used()
+    std.sys.Stdio.eprintln("GPU prefill blocks $pre logits $pre_logits, step blocks $decode logits $step_logits, CPU max $cpu_error")
+    std.sys.Stdio.eprintln("16 greedy matches and 12 generated IDs, arena $used bytes")
+}
+
+test "GPU target matches llama.cpp and CPU from prefill through generation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        assert tokens().len() == 16
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("Set HEMO_GPU_TEST=1 to run the GPU oracle")
+            return
+        }
+        let root = std.sys.Env.var("Q35_REF") ?? "../models/ref-qwen35"
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        assert describe(file)?.bound == 124
+        check_free()?
+        let s = eng_gpu.new_session(8 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        gpu_oracle(mut s, file, root)?
+        gpu_packed(mut s, root)?
+        footprint()?
+    }
+}
+
+priv fn gpu_packed(mut s: eng_gpu.Session, root: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver }
+    fails { Error, weights.Error, arch.Error, quant.Error, eng_gpu.Error, std.sys.IoError } {
+    let file = weights.open("$root/packed.gguf")?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    let st = State.new(m)?
+    let g = upload_bound(mut s, m, 16, 16)?
+    let ids = tokens()
+    let host = Vec.filled(4 * 16 * 256, 0.0f32)
+    let x = pass(m, mut st, ids, 1, mut host)?
+    let expected = Vec.filled(16 * 260, 0.0f32)
+    logits(m, x, 1, mut expected)
+    let trace = Vec.filled(host.len(), 0.0f32)
+    let out = s.alloc_f32(expected.len())?
+    let all = gpu_pass(mut g, mut s, ids, mut trace, out)?
+    let blocks = compare(trace, host)
+    let pre = greedy_rows(all, expected, 260)
+    g.reset()?
+    let peak: f32 = 0.0
+    for i in 0..16 {
+        let row = g.eval(mut s, [ids[i]])?
+        peak = std.f32.max(peak, greedy_rows(row, expected.view_of()[i * 260..(i + 1) * 260], 260))
+    }
+    std.sys.Stdio.eprintln("Q4_K/Q6_K GPU vs CPU blocks $blocks logits $pre step $peak, total arena ${s.used()} bytes")
+}
+
+test "GPU reservation covers weights and scales with context and batch" {
+    provide { std.sys.Host } {
+        let override = std.sys.Env.var("Q35_REF")
+        let root = override ?? "../models/ref-qwen35"
+        if override.is_none() && !std.sys.Fs.exists("$root/packed.gguf")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/packed.gguf")?
+        defer { file.close() ?? () }
+        let h = describe(file)?
+        let a = h.config.full
+        let bytes = gpu_bytes(file, 32, 4)?
+        let m = load(file)?
+        assert bytes == m.gpu_bytes(32, 4)?
+        assert bytes > h.target_bytes && bytes < 8388608
+        assert gpu_bytes(file, 32, 5)? > bytes
+        assert gpu_bytes(file, 33, 4)? - bytes == 4 * (2*a.kv_heads*a.head_size + 4*a.heads + 2)
+        assert (try arena_bytes(h, 32, 0)) is .Err(.Context)
+        assert (try arena_bytes(h, 32, 33)) is .Err(.Context)
+        assert (try arena_bytes(h, std.u64.MAX, 1)) is .Err(.Context)
+    }
+}

@@ -1,0 +1,101 @@
+namespace quant
+
+/// All paths use the same f32 input, weights and reusable output.
+/// The expanded paths start with weights.values already materialized.
+@derive(Copy)
+priv enum Path { Vector, Ggml, Ordered, Scalar, Plain, Forward }
+
+priv fn run_case(w: Matrix, expanded: [f32], x: [f32], mut out: [f32], path: Path) fails { Error } {
+    match path {
+        .Vector => w.matvec(x, mut out)?,
+        .Ggml => w.matvec(x, mut out, .Ggml)?,
+        .Ordered => w.matvec(x, mut out, .Ordered)?,
+        .Scalar => w.matvec(x, mut out, .Scalar)?,
+        .Plain => for i in 0..out.len() {
+            out[i] = plain(expanded[i * x.len()..(i + 1) * x.len()], x)
+        },
+        .Forward => for i in 0..out.len() {
+            out[i] = forward.dot(expanded[i * x.len()..(i + 1) * x.len()], x)
+        },
+    }
+}
+
+priv fn median_us(w: Matrix, expanded: [f32], x: [f32], mut out: [f32], path: Path)
+    -> f64 fails { Error } {
+    let reps: u64 = if w.outputs() > 10000 { 1 } else { 5 }
+    run_case(w, expanded, x, mut out, path)?
+    let samples: Vec<u64> = []
+    for j in 0..9 {
+        let before = std.perf.now_ns()
+        for k in 0..reps {
+            run_case(w, expanded, x, mut out, path)?
+            let _ = std.f32.black_box(out[j + k])
+        }
+        samples.push(std.perf.now_ns() - before)
+    }
+    samples.sort()
+    samples[4].to_f64() / reps.to_f64() / 1000.0
+}
+
+priv fn measure(variant: str, name: str)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { Error, weights.Error, std.sys.IoError } {
+    let model = weights.open(model_path(variant))?
+    defer { model.close() ?? () }
+    let w = matrix(model, name)?
+    let x = input_vector(w.inputs())
+    let expanded = model.values(name)?
+    let out: Vec<f32> = Vec.filled(w.outputs(), 0.0)
+    let fast = median_us(w, expanded, x, mut out, .Vector)?
+    let fused = out.clone()
+    let ordered = median_us(w, expanded, x, mut out, .Ordered)?
+    let reference = out.clone()
+    let serial = median_us(w, expanded, x, mut out, .Scalar)?
+    assert reference == out
+    let baseline = median_us(w, expanded, x, mut out, .Plain)?
+    assert reference == out
+    let engine = median_us(w, expanded, x, mut out, .Forward)?
+    assert fused == out
+    let kind = model.tensor(name)?.elem_type
+    std.sys.Stdio.eprintln("$variant $name kind=$kind ${w.outputs()}x${w.inputs()} FMA=$fast ordered=$ordered scalar=$serial plain=$baseline forward=$engine us")
+}
+
+test "single thread matvec timings" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("QUANT_BENCH") != .Some("1") { std.test.skip("QUANT_BENCH is not set"); return }
+        let down = "blk.0.ffn_down.weight"
+        let gate = "blk.0.ffn_gate.weight"
+        let vocab = "token_embd.weight"
+        measure("F32", down)?
+        measure("f16", down)?
+        measure("Q8_0", down)?
+        measure("Q4_0", "blk.2.ffn_down.weight")?
+        measure("Q4_0", down)?
+        measure("Q4_K_M", "blk.11.ffn_down.weight")?
+        measure("Q5_K_M", "blk.11.ffn_down.weight")?
+        measure("Q4_K_M", down)?
+        measure("Q4_K_M", gate)?
+        measure("Q5_K_M", gate)?
+        measure("F32", vocab)?
+        measure("f16", vocab)?
+        measure("Q8_0", vocab)?
+    }
+}
+
+test "single thread GGML versus exact activations" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("QUANT_BENCH") != .Some("1") { std.test.skip("QUANT_BENCH is not set"); return }
+        let empty: [f32; 0] = []
+        let n: u64 = 2048
+        let x = input_vector(n)
+        let y: Vec<f32> = Vec.filled(512, 0.0)
+        for k in [0u32,1,2,3,6,7,8,12,13,14,20,21,23,30] {
+            let .Some(layout) = gguf.block_layout(k) else { fail Error.Shape }
+            let data: Vec<u8> = Vec.filled(n*512/layout.elements*layout.bytes, 0x23)
+            let w = Matrix.from_bytes(data, k, n, 512)?
+            let exact = median_us(w, empty, x, mut y, .Vector)?
+            let native = median_us(w, empty, x, mut y, .Ggml)?
+            std.sys.Stdio.eprintln("kind=$k 512x2048 exact=$exact ggml=$native us")
+        }
+        assert y.len() == 512
+    }
+}

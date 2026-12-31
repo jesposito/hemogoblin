@@ -1,0 +1,115 @@
+/// Token samplers over a logits row. `sample` runs them in llama.cpp's order: repetition penalty,
+/// top-k, top-p, min-p, temperature, then a seeded draw.
+namespace forward
+
+@derive(Copy)
+pub struct Sampling {
+    /// `0` or less picks the most likely surviving token.
+    pub temperature: f32,
+    /// Keep the `top_k` most likely tokens. `0` keeps all.
+    pub top_k: u64,
+    /// Keep the most likely tokens whose probabilities reach `top_p`. `1` keeps all.
+    pub top_p: f32,
+    /// Drop tokens less likely than `min_p` times the most likely one. `0` keeps all.
+    pub min_p: f32,
+    /// Divide a positive logit, or multiply a negative one, of each of the last `repeat_last_n`
+    /// tokens. `1` changes nothing.
+    pub repeat_penalty: f32,
+    pub repeat_last_n: u64,
+}
+
+/// Plain sampling from the model's distribution: every filter off, temperature `1`.
+pub fn Sampling.plain() -> Sampling {
+    Sampling { temperature: 1.0, top_k: 0, top_p: 1.0, min_p: 0.0, repeat_penalty: 1.0, repeat_last_n: 0 }
+}
+
+@derive(Copy)
+pub struct Candidate {
+    pub token: u32,
+    pub logit: f32,
+}
+
+/// The most likely token; the lowest id wins a tie.
+pub fn greedy(logits: [f32]) -> u32 requires logits.len() > 0 {
+    let best: u64 = 0
+    for i in 1..logits.len() { if logits[i] > logits[best] { best = i } }
+    best.to_u32()
+}
+
+pub fn penalize(mut logits: [f32], history: [u32], penalty: f32, last_n: u64) {
+    let from = if history.len() > last_n { history.len() - last_n } else { 0 }
+    let seen: Set<u32> = Set.new()
+    for i in from..history.len() {
+        let t = history[i].to_u64()
+        if t < logits.len() && seen.insert(history[i]) {
+            logits[t] = if logits[t] > 0.0 { logits[t] / penalty } else { logits[t] * penalty }
+        }
+    }
+}
+
+/// Every token with its logit, most likely first; the lowest id wins a tie.
+pub fn candidates(logits: [f32]) -> Vec<Candidate> {
+    let c: Vec<Candidate> = Vec.with_capacity(logits.len())
+    for i in 0..logits.len() { c.push(Candidate { token: i.to_u32(), logit: logits[i] }) }
+    c.sort_by { (a: Candidate, b: Candidate) -> Ordering =>
+        if a.logit > b.logit { .Less } else if a.logit < b.logit { .Greater } else { a.token.cmp(b.token) }
+    }
+    c
+}
+
+/// Probabilities of sorted candidates at `temperature`.
+pub fn probabilities(c: [Candidate], temperature: f32) -> Vec<f32> requires temperature > 0.0 {
+    let p: Vec<f32> = Vec.with_capacity(c.len())
+    for x in c { p.push(x.logit / temperature) }
+    softmax(mut p)
+    p
+}
+
+pub fn top_k(mut c: Vec<Candidate>, k: u64) {
+    if k > 0 && k < c.len() { c.truncate(k) }
+}
+
+/// Keeps the shortest run of the most likely candidates whose probabilities sum to `p` or more.
+pub fn top_p(mut c: Vec<Candidate>, p: f32) {
+    if p >= 1.0 || c.len() == 0 { return }
+    let probs = probabilities(c, 1.0)
+    let sum: f32 = 0.0
+    let keep: u64 = 0
+    while keep < c.len() && sum < p {
+        sum += probs[keep]
+        keep += 1
+    }
+    c.truncate(std.num.max(keep, 1))
+}
+
+/// Drops candidates less likely than `p` times the most likely one.
+pub fn min_p(mut c: Vec<Candidate>, p: f32) {
+    if p <= 0.0 || c.len() == 0 { return }
+    let floor = c[0].logit + p.ln()
+    let keep: u64 = 1
+    while keep < c.len() && c[keep].logit >= floor { keep += 1 }
+    c.truncate(keep)
+}
+
+/// The index where the running sum of `probs` first passes `u`, for `u` in `[0, 1)`.
+pub fn pick(probs: [f32], u: f32) -> u64 requires probs.len() > 0 {
+    let sum: f32 = 0.0
+    for i in 0..probs.len() {
+        sum += probs[i]
+        if u < sum { return i }
+    }
+    probs.len() - 1
+}
+
+/// The next token for `logits`, given the tokens so far in `history`. The same `rng` state
+/// (`std.rand.seeded(seed)`) gives the same token.
+pub fn sample(logits: [f32], history: [u32], s: Sampling, mut rng: std.rand.Rng) -> u32 requires logits.len() > 0 {
+    let l = logits.to_vec()
+    penalize(mut l, history, s.repeat_penalty, s.repeat_last_n)
+    let c = candidates(l)
+    top_k(mut c, s.top_k)
+    top_p(mut c, s.top_p)
+    min_p(mut c, s.min_p)
+    if s.temperature <= 0.0 { return c[0].token }
+    c[pick(probabilities(c, s.temperature), rng.unit_f32())].token
+}

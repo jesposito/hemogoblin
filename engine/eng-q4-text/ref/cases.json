@@ -1,0 +1,27 @@
+{
+  "texts": [
+    "", "Hello, world!", "v1.2.3-beta+sha.001", "Kia ora, Tāmaki Makaurau! Māori – Aotearoa.",
+    "He's I'LL we'd they've YOU'RE ain't O’Hara", "é café café — noël Å", "你好，世界！ 日本語と한글",
+    "नमस्ते दुनिया। বাংলা", "العَرَبِيَّة، فارسی ۱۲۳۴۵", "🚀 👨‍👩‍👧‍👦 👋🏽 🏳️‍🌈 🇳🇿 ♥️",
+    "a\u00a0b\u2003c\u200bd\u2028e\u3000f", "  \t  \n\r\n\r\t   ", "                       leading  spaces         ",
+    "first\r\n\r\n    next\n\n\n\tindent\r\n", "                                                                   ",
+    "0 123 4567 123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890",
+    "１２３４５６７８９０ ١٢٣٤٥٦٧٨٩٠ ०१२३४५६७८९", "-4.003e+017, 0xff_20 192.168.0.1/24",
+    "def f(x: int) -> str:\n    return f'π={x**2:.4f}'  # test\n", "fn main() {\n\tlet a = [0u64; 4]; // hello\n}\n",
+    "const foo = (a,b) => a?.x ?? b[0];\n/* x != y && y >= -1 */", "{\"key\":true,\"array\":[null,\"\\n\",42]}",
+    "```sh\nprintf '%s\\n' \"$HOME\" | head -n 2\n```", "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+    "a<|endoftext|>b<|im_end|><|im_end|>c", "<|vision_start|><|image_pad|><|vision_end|>",
+    "<think> α </think> <tool_call>\n<function=city>\n</function>\n</tool_call>", "<|extra_999|> <|im_start|x> <|im_",
+    "goblin🧌foo_bar42\t  去年12月31日。", "!!!!!!!!!????????...---\n\n  's\n"
+  ],
+  "messages": [
+    {"role":"system","content":"Answer briefly.\nKeep the macrons."},
+    {"role":"user","content":"Kia ora! What's the capital of NZ?"},
+    {"role":"assistant","content":"  Wellington.\n"},
+    {"role":"user","content":"  And the weather in Ōtautahi?\n"}
+  ],
+  "tools": [
+    {"type":"function","function":{"name":"weather","description":"Read weather","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}},
+    {"type":"function","function":{"name":"local_time","description":"Local time","parameters":{"type":"object","properties":{}}}}
+  ]
+}

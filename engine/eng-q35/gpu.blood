@@ -1,0 +1,228 @@
+/// Device-resident target decoder, one sequence per instance.
+namespace q35
+
+priv struct GpuBlock {
+    attn_norm: eng_gpu.DevicePtr<f32>,
+    post_norm: eng_gpu.DevicePtr<f32>,
+    recurrent: bool,
+    slot: u64,
+    gate: eng_gpu.Matrix,
+    up: eng_gpu.Matrix,
+    down: eng_gpu.Matrix,
+}
+
+pub struct Gpu {
+    priv config: Config,
+    priv context: u64,
+    priv pos: u64,
+    priv pending: bool,
+    priv embedding: eng_gpu.Matrix,
+    priv output_norm: eng_gpu.DevicePtr<f32>,
+    priv output: eng_gpu.Matrix,
+    priv blocks: Vec<GpuBlock>,
+    priv delta: Vec<recurrent_gpu.Layer>,
+    priv full: Vec<q4_attn_gpu.Weights>,
+    priv state: recurrent_gpu.Cache,
+    priv kv: q4_attn_gpu.Cache,
+    priv ids: eng_gpu.DevicePtr<u32>,
+    priv x: eng_gpu.DevicePtr<f32>,
+    priv input: eng_gpu.DevicePtr<f32>,
+    priv branch: eng_gpu.DevicePtr<f32>,
+    priv gate: eng_gpu.DevicePtr<f32>,
+    priv up: eng_gpu.DevicePtr<f32>,
+    priv logits: eng_gpu.DevicePtr<f32>,
+}
+
+priv fn matrix(mut s: eng_gpu.Session, m: quant.Matrix) -> eng_gpu.Matrix
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    eng_gpu.matrix(mut s, m.bytes(), m.kind().to_u64(), m.outputs(), m.inputs())?
+}
+
+priv fn packed(m: quant.Matrix) -> recurrent_gpu.Packed from { m } {
+    recurrent_gpu.Packed { bytes: m.bytes(), kind: m.kind().to_u64(), rows: m.outputs(), k: m.inputs() }
+}
+
+// Match Cache.new in recurrent_gpu and q4_attn_gpu. The upper bound
+// allows a full alignment gap per packed tensor and per scratch allocation.
+priv fn arena_bytes(h: Header, context: u64, batch: u64) -> u64 fails { Error } {
+    estimate(h.config, h.recurrent_layers, h.full_layers, h.target_bytes, h.bound, context, batch)?
+}
+
+pub fn Model.gpu_bytes(m: Model, context: u64, batch: u64) -> u64 fails { Error } {
+    estimate(m.config, m.delta.len(), m.full.len(), m.target_bytes, m.bound, context, batch)?
+}
+
+priv fn estimate(c: Config, recurrent_layers: u64, full_layers: u64, target_bytes: u64, bound: u64,
+    context: u64, batch: u64) -> u64 fails { Error } {
+    let d = c.delta
+    let a = c.full
+    let limit = std.u32.MAX.to_u64()
+    if batch == 0 || batch > context || context > c.context ||
+        d.head_size == 0 || d.head_size > 128 || d.value_heads == 0 || d.value_heads > 4096 ||
+        d.key_heads == 0 || d.key_heads > d.value_heads || a.heads == 0 || a.kv_heads == 0 ||
+        a.head_size == 0 || c.embed == 0 || c.ffn == 0 { fail .Context }
+    let kv = a.kv_heads*a.head_size
+    let q = a.heads*a.head_size
+    let inner = d.head_size*d.value_heads
+    let projected = 2*d.key_heads*d.head_size + 2*inner + 2*d.value_heads
+    let state = (d.head_size+9)*inner
+    let rec = std.num.max(1u64, recurrent_layers)
+    let full = std.num.max(1u64, full_layers)
+    if batch > 134217728 / std.num.max(projected, std.num.max(c.embed, c.ffn)) ||
+        rec > limit / state || context > limit / kv || batch > limit / q / 2 ||
+        batch > limit / a.heads / context { fail .Context }
+    let delta = rec * state + batch * (projected + inner)
+    let scratch = batch * (1 + 3*c.embed + 2*c.ffn) + c.vocab
+    let attention = batch * (4*q + kv + a.heads*context) + 2 + 2*context
+    let fixed = 4*(delta + attention + scratch) + 16*(bound + 24)
+    let per_layer = 8*context*kv
+    if target_bytes > std.u64.MAX - fixed || full > (std.u64.MAX - fixed - target_bytes) / per_layer {
+        fail .Context
+    }
+    target_bytes + fixed + full * per_layer
+}
+
+/// Conservative session reservation for one upload including state and scratch.
+/// Reads the GGUF header only. Excludes CUDA context and module overhead.
+pub fn gpu_bytes(file: weights.Model, context: u64, batch: u64) -> u64
+    fails { Error, arch.Error, weights.Error } {
+    arena_bytes(describe(file)?, context, batch)?
+}
+
+/// Upload the target once. Context limits the length of the sequence, batch
+/// limits each append. All returned handles are tied to this session.
+pub fn upload(mut s: eng_gpu.Session, file: weights.Model, context: u64, batch: u64) -> Gpu
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error, arch.Error, weights.Error } {
+    let m = load(file) catch {
+        quant.Error.Shape | quant.Error.UnsupportedType { .. } | quant.Error.PayloadLength |
+        quant.Error.InputLength | quant.Error.OutputLength | quant.Error.RowRange => fail .Config,
+        _ => ?,
+    }
+    upload_bound(mut s, m, context, batch)?
+}
+
+/// Upload from an existing CPU binding. No file handle or additional GGUF parse.
+pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64) -> Gpu
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let e = m.config.embed
+    let f = m.config.ffn
+    let required = m.gpu_bytes(context, batch)?
+    if required > s.capacity() - s.used() {
+        fail eng_gpu.Error { message: "Qwen35 requires a reservation of $required bytes" }
+    }
+    let blocks: Vec<GpuBlock> = []
+    let delta: Vec<recurrent_gpu.Layer> = []
+    let full: Vec<q4_attn_gpu.Weights> = []
+    for b in m.blocks {
+        if b.recurrent {
+            let r = m.delta[b.slot]
+            let w = recurrent.Weights {
+                inputs: .Separate { qkv: packed(r.qkv), z: packed(r.z), beta: packed(r.beta), alpha: packed(r.alpha) },
+                kernel: recurrent.Kernel { conv: r.taps, a: r.a, dt: r.dt, norm: r.norm },
+                out: packed(r.out),
+            }
+            delta.push(recurrent_gpu.upload_split(mut s, m.config.delta, w)?)
+        } else {
+            let a = m.full[b.slot]
+            full.push(q4_attn_gpu.Weights {
+                q: matrix(mut s, a.q)?, k: matrix(mut s, a.k)?, v: matrix(mut s, a.v)?,
+                output: matrix(mut s, a.output)?,
+                q_norm: q4_attn_gpu.floats(mut s, a.q_norm)?,
+                k_norm: q4_attn_gpu.floats(mut s, a.k_norm)?,
+                indexer: .None,
+            })
+        }
+        blocks.push(GpuBlock {
+            attn_norm: q4_attn_gpu.floats(mut s, b.attn_norm)?,
+            post_norm: q4_attn_gpu.floats(mut s, b.post_norm)?,
+            recurrent: b.recurrent, slot: b.slot,
+            gate: matrix(mut s, b.gate)?, up: matrix(mut s, b.up)?, down: matrix(mut s, b.down)?,
+        })
+    }
+    let state = recurrent_gpu.Cache.new(mut s, m.config.delta, std.num.max(1u64, delta.len()), 1, batch)?
+    let kv = q4_attn_gpu.Cache.new(mut s, m.config.full, .None, context, std.num.max(1u64, full.len()), 1, batch)?
+    Gpu {
+        context, pos: 0, pending: false, blocks, delta, full, state, kv,
+        embedding: matrix(mut s, m.embedding)?,
+        output_norm: q4_attn_gpu.floats(mut s, m.output_norm)?,
+        output: matrix(mut s, m.output)?,
+        ids: s.alloc_u32(batch)?, x: s.alloc_f32(batch * e)?,
+        input: s.alloc_f32(batch * e)?, branch: s.alloc_f32(batch * e)?,
+        gate: s.alloc_f32(batch * f)?, up: s.alloc_f32(batch * f)?,
+        logits: s.alloc_f32(m.config.vocab)?, config: m.config.clone(),
+    }
+}
+
+pub fn Gpu.len(g: Gpu) -> u64 { g.pos }
+
+pub fn Gpu.reset(mut g: Gpu) fails { eng_gpu.Error } {
+    g.state.reset_sequence(0)?
+    g.kv.reset_sequence(0)?
+    g.pos = 0
+    g.pending = false
+}
+
+priv fn norm(mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, w: eng_gpu.DevicePtr<f32>,
+    y: eng_gpu.DevicePtr<f32>, eps: f32, n: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    s.core(c"rms", [x.arg(), w.arg(), y.arg(), .Value { bits: w.len() },
+        .Value { bits: eps.to_bits().to_u64() }, .Value { bits: 0 }], n * 128)?
+}
+
+priv fn combine(mut s: eng_gpu.Session, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>,
+    n: u64, op: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    s.core(c"combine", [x.arg(), y.arg(), .Value { bits: n }, .Value { bits: op }], n)?
+}
+
+// Collect every residual and every logit only when the oracle supplies trace
+// storage. The public path projects the final row and reads back just that row.
+priv fn gpu_pass(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], mut trace: [f32],
+    out: eng_gpu.DevicePtr<f32>) -> Vec<f32> needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let n = tokens.len()
+    let c = g.config
+    check_tokens(c, g.pos, tokens, g.context)?
+    if n > g.ids.len() { fail .Context }
+    if g.pending || !s.owns(g.ids) { fail .Config }
+    let ids = g.ids.slice(0, n)?
+    s.upload_u32(ids.offset(), tokens)?
+    let table = g.embedding
+    s.lookup_rows(table.kind, table.data, ids, g.x, table.rows, table.k)?
+    // A failed launch can leave only some layers advanced. Require a reset
+    // before accepting another append in that case.
+    g.pending = true
+    for i in 0..c.layers {
+        let b = g.blocks[i]
+        norm(mut s, g.x, b.attn_norm, g.input, c.eps, n)?
+        if b.recurrent {
+            g.state.eval(mut s, b.slot, 0, g.delta[b.slot], g.input, g.branch, n)?
+        } else {
+            g.kv.eval(mut s, b.slot, 0, g.full[b.slot], g.input, g.branch, n)?
+        }
+        combine(mut s, g.x, g.branch, n * c.embed, 0)?
+        norm(mut s, g.x, b.post_norm, g.input, c.eps, n)?
+        s.project_matrix(b.gate, g.input, g.gate, n)?
+        s.project_matrix(b.up, g.input, g.up, n)?
+        combine(mut s, g.gate, g.up, n * c.ffn, 2)?
+        s.project_matrix(b.down, g.gate, g.branch, n)?
+        combine(mut s, g.x, g.branch, n * c.embed, 0)?
+        if !trace.is_empty() {
+            let row = s.download(g.x.offset(), n * c.embed)?
+            for j in 0..row.len() { trace[i * row.len() + j] = row[j] }
+        }
+    }
+    let rows = if trace.is_empty() { 1u64 } else { n }
+    let src = g.x.slice((n - rows) * c.embed, rows * c.embed)?
+    norm(mut s, src, g.output_norm, g.input, c.eps, rows)?
+    s.project_matrix(g.output, g.input, out, rows)?
+    let logits = s.download(out.offset(), c.vocab * rows)?
+    g.pos += n
+    g.pending = false
+    logits
+}
+
+/// Append one or more IDs, returning the final token's logits.
+pub fn Gpu.eval(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32]) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let empty: Vec<f32> = []
+    let out = g.logits
+    gpu_pass(mut g, mut s, tokens, mut empty, out)?
+}

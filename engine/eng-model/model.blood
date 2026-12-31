@@ -1,0 +1,255 @@
+/// Open the mappings once. A bound model borrows them for all its sequences.
+namespace eng_model
+
+@derive(Show)
+pub struct Error { pub message: str }
+
+pub linear struct Files {
+    priv parts: Vec<weights.Model>,
+    priv passes: u32,
+}
+
+pub fn open(paths: [str], passes: u32 = 1) -> Files needs { std.sys.Fs } fails { Error } {
+    let extra: u64 = if passes > 1 { 1 } else { 0 }
+    if paths.len() <= extra || paths.len() > 2 + extra { fail Error { message: "expected a GGUF file or two ordered shards, plus a loop file for extra passes" } }
+    let parts = Vec.new_linear<weights.Model>()
+    errdefer { parts.drain_with { move f => f.close() ?? () } }
+    for path in paths {
+        let file = weights.open(path) catch {
+            std.sys.IoError { kind, .. } => fail Error { message: "cannot read $path ($kind)" },
+            e => fail Error { message: "$path: $e" },
+        }
+        parts.push_linear(move file)
+    }
+    Files { parts: move parts, passes }
+}
+
+pub fn Files.close(move files: Files) {
+    let Files { parts, passes: _ } = move files
+    parts.drain_with { move f => f.close() ?? () }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Family { Llama, Qwen4, Qwen35, Nano }
+
+/// Weights borrow from the open mappings.
+priv enum Decoder { Llama(engine.Mapped), Qwen4(q4.Model), Qwen35(q35.Model), Nano(nano.Model) }
+
+pub fn Model.family(m: Model) -> Family {
+    match m.decoder {
+        .Llama(_) => .Llama,
+        .Qwen4(_) => .Qwen4,
+        .Qwen35(_) => .Qwen35,
+        .Nano(_) => .Nano,
+    }
+}
+
+pub struct Model {
+    priv decoder: Decoder,
+    pub context: u64,
+    pub vocab: u64,
+    pub text: Text,
+    priv workers: u64,
+    priv bytes: [u8],
+    priv tensors: Vec<weights.Tensor>,
+    priv addon: Vec<weights.Tensor> = [],
+    priv loops: Vec<q4.Loop> = [],
+}
+
+pub struct Text {
+    priv qwen: bool,
+    pub words: eng_tokens.Tokenizer,
+    pub stop: Vec<u32>,
+    priv bos: str,
+    priv bos_id: Option<u32>,
+    priv eos: str,
+}
+
+priv fn bind_forward(file: weights.Model, context: u64, ggml: bool) -> engine.Mapped from { file } fails { Error } {
+    engine.mapped_at(file, if ggml { .Ggml } else { .Fused }, context) catch { e => fail Error { message: "$e" } }
+}
+
+pub fn with_models<R>(files: [Files], threads: u64, ggml: bool = false, limit: u64 = 0, use_models: |[Model]| -> R) -> R fails { Error } {
+    let raw: Vec<q4.Files> = []
+    let inputs: Vec<nano.File> = []
+    let plans: Vec<arch.LoopPlan> = []
+    let repeat: Vec<u64> = []
+    let layouts: Vec<arch.Arch> = []
+    let standard: Vec<bool> = []
+    let index: Vec<u64> = []
+    for i in 0..files.len() {
+        let parts = files[i].parts.view_linear()
+        let looping = files[i].passes > 1
+        let n = if looping { parts.len() - 1 } else { parts.len() }
+        let second: [u8] = if n == 2 { parts[1].bytes() } else { [] }
+        let addon: [u8] = if looping { parts[n].bytes() } else { [] }
+        raw.push(q4.Files { first: parts[0].bytes(), second, addon, ggml })
+        inputs.push(nano.File { bytes: parts[0].bytes() })
+        let meta = parts[0].metadata() catch { e => fail Error { message: "$e" } }
+        if looping && meta.architecture != "qwen4exp" { fail Error { message: "only Qwen4Exp accepts a loop add-on" } }
+        let generic = parts.len() == 1 && (try engine.config(parts[0])).is_ok()
+        standard.push(generic)
+        index.push(layouts.len())
+        if n == 2 {
+            layouts.push(arch.split(parts[0], parts[1]) catch { _ => fail Error { message: "invalid shard set" } })
+        } else if !generic {
+            layouts.push(arch.describe(move meta, parts[0].tensors()) catch { e => fail Error { message: "architecture: $e" } })
+        }
+        repeat.push(plans.len())
+        if looping {
+            plans.push(arch.loop_plan(layouts[index[i]], parts[n], .Some(files[i].passes)) catch { _ => fail Error { message: "invalid loop add-on or pass count" } })
+        }
+    }
+    with_raw(files, raw, layouts, index, standard, inputs, plans, repeat, threads, limit, ggml, use_models)?
+}
+
+priv fn with_raw<R>(files: [Files], raw: [q4.Files], layouts: [arch.Arch], index: [u64], standard: [bool], inputs: [nano.File], plans: [arch.LoopPlan], repeat: [u64], threads: u64, limit: u64, ggml: bool, use_models: |[Model]| -> R) -> R fails { Error } {
+    let models: Vec<Model> = []
+    for i in 0..files.len() {
+        let parts = files[i].parts.view_linear()
+        let meta = parts[0].metadata() catch { e => fail Error { message: "$e" } }
+        let trained = meta.context_length.to_u64()
+        let context = if limit == 0 { trained } else { std.num.min(trained, limit) }
+        let workers = std.num.clamp(threads, 1, 8)
+        let bytes = raw[i].first
+        let tensors = parts[0].tensors().to_vec()
+        let words = eng_tokens.Tokenizer.from_gguf(bytes) catch { _ => fail Error { message: "missing or unsupported tokenizer for ${meta.architecture}" } }
+        let bos_id = gguf.get_u32(bytes, "tokenizer.ggml.bos_token_id")
+        let bos = if bos_id is .Some(id) { words.decode([id]) } else { "" }
+        let end = gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id") ?? fail Error { message: "missing EOS token" }
+        let eos = words.decode([end])
+        let stop: Vec<u32> = [end]
+        let text = Text { words, stop, bos, bos_id, eos, qwen: meta.architecture == "qwen4exp" || meta.architecture == "qwen35" }
+        if standard[i] {
+            // The generic forward pass validates architecture-specific attention and RoPE.
+            let m = bind_forward(parts[0], context, ggml)?
+            m.workers = workers
+            let model = Model { context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Llama(move m) }
+            models.push(move model)
+            continue
+        }
+        let a = layouts[index[i]]
+        let vocab = a.vocab
+        match a.family {
+            .Qwen4Exp { .. } => {
+                let m = q4.bind(layouts[index[i]], raw[i]) catch { e => fail Error { message: "Qwen4: $e" } }
+                let loops: Vec<q4.Loop> = []
+                if files[i].passes > 1 {
+                    loops.push(q4.bind_loop(plans[repeat[i]], raw[i]) catch { e => fail Error { message: "Qwen4 loop: $e" } })
+                }
+                let addon: Vec<weights.Tensor> = if loops.is_empty() { [] } else { parts[parts.len() - 1].tensors().to_vec() }
+                let model = Model { loops, addon, context, vocab, text, workers, bytes, tensors, decoder: .Qwen4(move m) }
+                models.push(move model)
+            },
+            .NemoChonk { draft_only: false, .. } if parts.len() == 1 => {
+                let m = nano.bind(layouts[index[i]], inputs[i]) catch { e => fail Error { message: "Nano: $e" } }
+                models.push(Model { context, vocab, text, workers, bytes, tensors, decoder: .Nano(move m) })
+            },
+            .Qwen35 { .. } if parts.len() == 1 => {
+                let m = q35.load(parts[0]) catch { _ => fail Error { message: "cannot bind Qwen3.6 tensors" } }
+                let model = Model { context, vocab, text, workers, bytes, tensors, decoder: .Qwen35(move m) }
+                models.push(move model)
+            },
+            _ => fail Error { message: "no decoder for ${a.metadata.architecture} with ${parts.len()} file(s)" },
+        }
+    }
+    use_models(models)
+}
+priv const CHATML: str = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"
+
+/// Use the model's template. Qwen vocabulary-only test files omit it.
+pub fn Text.chat(m: Text, messages: [eng_tokens.Message], tools: [std.json.Value] = []) -> Vec<u32> fails { Error } {
+    let options = eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: m.bos.clone(), eos_token: m.eos.clone(), tools: tools.to_vec() }
+    let text = try {
+        if m.qwen && m.words.chat_template().is_none() {
+            eng_tokens.render_chat(CHATML, messages, options)?
+        } else {
+            m.words.render_chat(messages, options)?
+        }
+    } catch { _ => fail Error { message: "the model's chat template could not render these messages" } }
+    let ids = m.words.encode(text, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    single_bos(move ids, m.bos_id)
+}
+
+/// The chat template and tokenizer can both prepend the same special token.
+priv fn single_bos(move ids: Vec<u32>, bos: Option<u32>) -> Vec<u32> {
+    if ids.len() >= 2 && ids[0] == ids[1] && bos == .Some(ids[0]) {
+        return ids.view_of()[1..ids.len()].to_vec()
+    }
+    move ids
+}
+
+/// A CPU snapshot includes all recurrent histories as well as attention.
+pub struct State {
+    priv pos: u64 = 0,
+    priv history: History,
+}
+
+priv enum History { Empty, Llama(forward.Cache), Qwen4(q4.State), Nano(nano.State), Qwen35(q35.State) }
+
+impl slots.State for State {
+    fn len(s: State) -> u64 { s.pos }
+    fn snapshot(s: State) -> State { s.clone() }
+    fn truncate(mut s: State, len: u64) -> bool {
+        if len == s.pos { return true }
+        if len > s.pos { return false }
+        let old = std.mem.replace(mut s.history, History.Empty)
+        match move old {
+            .Llama(kv) => {
+                kv.keep(len)
+                s.history = .Llama(move kv)
+                s.pos = len
+                true
+            },
+            other => { s.history = move other; false },
+        }
+    }
+}
+
+pub fn Model.new_state(m: Model) -> State fails { Error } {
+    let history: History = match m.decoder {
+        .Llama(ll) => .Llama(forward.Cache.new(ll.config.layers)),
+        .Qwen4(q) => .Qwen4(q4.State.new(q, if m.loops.is_empty() { q.layers } else { m.loops[0].slots }) catch { e => fail Error { message: "$e" } }),
+        .Nano(n) => .Nano(nano.State.new(n) catch { e => fail Error { message: "$e" } }),
+        .Qwen35(q) => .Qwen35(q35.State.new(q) catch { e => fail Error { message: "$e" } }),
+    }
+    State { history: move history }
+}
+
+/// Append one or more IDs. Discard the sequence if evaluation fails.
+pub fn Model.eval(m: Model, mut s: State, ids: [u32]) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    if ids.is_empty() || s.pos > m.context || ids.len() > m.context - s.pos {
+        fail Error { message: "invalid state or context length" }
+    }
+    for id in ids { if id.to_u64() >= m.vocab { fail Error { message: "invalid token $id" } } }
+    let old = std.mem.replace(mut s.history, History.Empty)
+    let (history, logits) = match move old {
+        .Llama(kv) => {
+            let .Llama(ll) = m.decoder else { s.history = .Llama(move kv); fail Error { message: "wrong decoder state" } }
+            let scores = forward.eval(ll, mut kv, ids) catch { forward.BadToken { token } => fail Error { message: "invalid token $token" } }
+            (History.Llama(move kv), move scores)
+        },
+        .Nano(st) => {
+            let .Nano(n) = m.decoder else { s.history = .Nano(move st); fail Error { message: "wrong decoder state" } }
+            let scores = n.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
+            (History.Nano(move st), move scores)
+        },
+        .Qwen4(st) => {
+            let .Qwen4(q) = m.decoder else { s.history = .Qwen4(move st); fail Error { message: "wrong decoder state" } }
+            let scores = try {
+                if m.loops.is_empty() { q.eval(mut st, ids, m.workers)? }
+                else { q.looped(m.loops[0], mut st, ids, m.workers)? }
+            } catch { e => fail Error { message: "$e" } }
+            (History.Qwen4(move st), move scores)
+        },
+        .Qwen35(st) => {
+            let .Qwen35(q) = m.decoder else { s.history = .Qwen35(move st); fail Error { message: "wrong decoder state" } }
+            let scores = q.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
+            (History.Qwen35(move st), move scores)
+        },
+        other => { s.history = move other; fail Error { message: "wrong decoder state" } },
+    }
+    s.history = move history
+    s.pos += ids.len()
+    logits
+}

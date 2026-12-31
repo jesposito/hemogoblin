@@ -1,0 +1,135 @@
+namespace eng_api
+
+@derive(Eq, Show)
+pub struct Error {
+    pub message: str,
+}
+
+@derive(Copy, Eq)
+pub enum ResponseFormat {
+    Text,
+    Json,
+}
+
+pub struct Request {
+    pub model: str,
+    pub messages: Vec<eng_tokens.Message>,
+    pub prompt: str,
+    pub stream: bool,
+    pub max_tokens: Option<u64>,
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub min_p: Option<f32>,
+    pub repeat_penalty: Option<f32>,
+    pub top_k: Option<u64>,
+    pub seed: Option<u64>,
+    pub stop: Vec<str>,
+    pub thinking_budget: Option<u64>,
+    pub reasoning_effort: Option<str>,
+    pub response_format: ResponseFormat,
+    pub tools: Vec<std.json.Value>,
+}
+
+
+@derive(std.Json, Copy, Eq)
+pub struct Cached {
+    pub cached_tokens: u64 = 0,
+}
+
+@derive(Copy, Eq)
+pub enum Device { Cpu, Gpu }
+
+impl std.Json for Device {
+    fn to_json(d: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, if d == .Gpu { "gpu" } else { "cpu" })
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Device fails { std.json.Bad } {
+        Device.from_json_at(bytes, mut at, 0)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Device fails { std.json.Bad } {
+        let start = at
+        let value = std.json.get_str(bytes, mut at)?
+        if value == "cpu" { return .Cpu }
+        if value == "gpu" { return .Gpu }
+        let offset = start
+        fail std.json.Bad { at: start, field: .None, expected: "cpu or gpu", found: std.json.lex(bytes, mut offset) }
+    }
+    fn absent() -> Device fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "device", found: .Missing }
+    }
+}
+
+/// Per-request server timings. Rates count only tokens evaluated during this request.
+@derive(std.Json, Copy, Eq)
+pub struct Timings {
+    pub device: Device,
+    pub resident_hit: bool,
+    pub load_us: u32,
+    pub prompt_us: u32,
+    pub first_sample_us: u32,
+    pub first_decode_us: u32,
+    pub prompt_tokens_per_second: f32,
+    pub decode_tokens_per_second: f32,
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Usage {
+    pub prompt_tokens: u64 = 0,
+    pub completion_tokens: u64 = 0,
+    pub total_tokens: u64 = 0,
+    pub prompt_tokens_details: Cached = Cached {},
+    @std.Json(omit_empty)
+    pub timings: Option<Timings> = .None,
+}
+
+pub struct ToolCall {
+    pub id: str = "",
+    pub name: str = "",
+    pub arguments: std.json.Value = .Null,
+}
+
+@derive(Copy, Eq)
+pub enum FinishReason {
+    Stop,
+    Length,
+    ToolCalls,
+    ContentFilter,
+}
+
+pub struct Response {
+    pub id: str = "",
+    pub model: str = "",
+    pub created: u64 = 0,
+    pub content: str = "",
+    pub reasoning: str = "",
+    pub tool_calls: Vec<ToolCall> = [],
+    pub finish_reason: FinishReason = .Stop,
+    pub usage: Usage = Usage {},
+}
+
+pub enum StreamEvent {
+    Reasoning(str),
+    Content(str),
+    ToolCall(ToolCall),
+    Done { finish_reason: FinishReason, usage: Usage },
+}
+
+@derive(Copy, Eq)
+priv enum BlockKind {
+    Closed,
+    Thinking,
+    Text,
+    Tool,
+}
+
+@derive(Copy)
+pub struct AnthropicStream {
+    priv input_tokens: u64,
+    priv next_index: u64,
+    priv block: BlockKind,
+    priv started: bool,
+}
+
+pub fn AnthropicStream.new(input_tokens: u64) -> AnthropicStream {
+    AnthropicStream { input_tokens, next_index: 0, block: .Closed, started: false }
+}

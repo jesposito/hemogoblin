@@ -1,0 +1,216 @@
+namespace eng_gpu
+
+priv struct Ring {
+    pin: u64 = 0, slot: u64, aligned: u64 = 0,
+    streams: Vec<u64> = [],
+    sync: u64, query: u64, destroy: u64, copy: u64, unpin: u64,
+}
+
+priv fn finish_streams(r: Ring) needs { Driver, std.Unsafe } fails { Error } {
+    for stream in r.streams {
+        check_status("cuStreamSynchronize", Driver.release(r.sync, stream))?
+    }
+}
+
+priv fn drain(r: Ring) needs { Driver, std.Unsafe } {
+    for stream in r.streams { let _ = Driver.release(r.sync, stream) }
+}
+
+priv fn free_ring(r: Ring) -> str needs { Driver, std.Unsafe } {
+    let faults = ""
+    for stream in r.streams {
+        release_one(r.sync, stream, "cuStreamSynchronize", mut faults)
+        release_one(r.destroy, stream, "cuStreamDestroy", mut faults)
+    }
+    release_one(r.unpin, r.pin, "cuMemFreeHost", mut faults)
+    faults
+}
+
+/// Each slot is writable after its own stream has drained. Both streams use
+/// CUDA's default blocking semantics so ordered work on stream zero remains safe.
+priv fn new_ring(lib: u64, api: Api, slot: u64, count: u64 = 2) -> Ring needs { Driver, std.Unsafe } fails { Error } {
+    let create_stream = required(lib, c"cuStreamCreate")?
+    let r = Ring { slot, query: required(lib, c"cuStreamQuery")?, sync: required(lib, c"cuStreamSynchronize")?, destroy: required(lib, c"cuStreamDestroy_v2")?,
+                   copy: required(lib, c"cuMemcpyHtoDAsync_v2")?, unpin: api.unpin }
+    errdefer { let _ = free_ring(r) }
+    let pin: u64 = 0
+    check_status("cuMemAllocHost", Driver.alloc(api.pin, mut pin, slot * count + 4095))?
+    r.pin = pin
+    r.aligned = (pin + 4095) / 4096 * 4096
+    for _i in 0..count {
+        let stream: u64 = 0
+        check_status("cuStreamCreate", Driver.stream_create(create_stream, mut stream, 0))?
+        r.streams.push(stream)
+    }
+    r
+}
+
+priv fn stream_copy(r: Ring, dst: u64, source: [u8], chunk: u64) needs { Driver, std.Unsafe } fails { Error } {
+    if chunk == 0 || chunk > r.slot { fail Error { message: "invalid upload chunk" } }
+    errdefer { drain(r) }
+    let pos: u64 = 0
+    let i: u64 = 0
+    while pos < source.len() {
+        let n = std.num.min(chunk, source.len() - pos)
+        let host = r.pin + (i % 2) * r.slot
+        let stream = r.streams[i % 2]
+        if i >= 2 { check_status("reuse upload buffer", Driver.release(r.sync, stream))? }
+        let _ = Driver.stage(host, source[pos..pos + n], n)
+        check_status("cuMemcpyHtoDAsync", Driver.async_copy(r.copy, dst + pos, host, n, stream))?
+        pos += n
+        i += 1
+    }
+    finish_streams(r)?
+}
+
+priv const SLOT_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(Copy)
+priv struct Part { src: u64, dst: u64, len: u64 }
+priv struct Transfers { base: u64 = 0, size: u64 = 0, parts: Vec<Part> = [] }
+
+/// Linux memmem with an empty needle returns the start without touching
+/// the first page of each tensor in a cold mapping. Compare it only during
+/// binding. CUDA always reads from a live slice provided to finish_upload.
+priv fn identity(data: [u8]) -> u64 needs { Driver } {
+    if data.len() == 0 { 0 } else { Driver.first(data, data.len(), data, 0) }
+}
+
+/// Best effort Linux MADV_WILLNEED on complete pages of the requested span.
+priv fn advise_range(file: [u8], pos: u64, len: u64) needs { Driver } {
+    if len < 1048576 { return }
+    let start = pos + (4096 - ((identity(file) + pos) % 4096)) % 4096
+    let n = (pos + len - start) / 4096 * 4096
+    let _ = Driver.advise(file[start..start + n], n, 3)
+}
+
+priv fn check_destination(t: Transfers, offset: u64, n: u64) fails { Error } {
+    for p in t.parts {
+        if overlaps(p.dst, p.len, offset, n) { fail Error { message: "overlapping upload destinations" } }
+    }
+}
+
+priv fn queue_bytes(mut t: Transfers, offset: u64, data: [u8]) -> bool needs { Driver } fails { Error } {
+    if t.base == 0 { return false }
+    let address = identity(data)
+    let n = data.len()
+    check_destination(t, offset, n)?
+    if address < t.base || address - t.base >= t.size { return false }
+    let src = address - t.base
+    if n > t.size - src { fail Error { message: "range extends past upload file" } }
+    t.parts.push(Part { src, dst: offset, len: n })
+    true
+}
+
+priv fn prepare_ring(mut s: Session) -> bool needs { Driver, std.Unsafe } {
+    if s.owner.rings.len() == 0 {
+        let r: Option<Ring> = try new_ring(s.lib, s.api, SLOT_BYTES)
+        let .Some(value) = move r else { return false }
+        s.owner.rings.push(move value)
+    }
+    true
+}
+
+priv fn transfer_bytes(mut s: Session, dst: u64, source: [u8]) needs { Driver, std.Unsafe } fails { Error } {
+    if source.len() >= 1048576 && prepare_ring(mut s) {
+        stream_copy(s.owner.rings[0], dst, source, SLOT_BYTES)?
+    } else {
+        check_status("upload bytes", Driver.upload_bytes(s.api.upload, dst, source, source.len()))?
+    }
+}
+
+priv fn coalesce(mut parts: Vec<Part>) -> Vec<Part> {
+    parts.sort_by(|a, b| a.src.cmp(b.src))
+    let spans: Vec<Part> = []
+    for p in parts {
+        if spans.len() > 0 {
+            let i = spans.len() - 1
+            let last = spans[i]
+            if last.src + last.len == p.src && last.dst + last.len == p.dst {
+                spans[i].len += p.len
+                continue
+            }
+        }
+        spans.push(p)
+    }
+    spans
+}
+
+/// Pack small transfers into a staging slot and enqueue them on one stream.
+/// The CPU waits once per slot reuse, regardless of the number of tensors.
+priv fn execute_batch(s: Session, file: [u8], parts: [Part]) needs { Driver, std.Unsafe } fails { Error } {
+    errdefer { if s.owner.rings.len() > 0 { drain(s.owner.rings[0]) } }
+    let next: u64 = 0
+    let used = SLOT_BYTES
+    let advised: u64 = 0
+    for p in parts {
+        if p.src + p.len > advised {
+            let ahead = std.num.min(file.len() - p.src, 4 * SLOT_BYTES)
+            advise_range(file, p.src, ahead)
+            advised = p.src + ahead
+        }
+        if s.owner.rings.len() == 0 {
+            check_status("upload bytes", Driver.upload_bytes(s.api.upload, s.base + p.dst, file[p.src..p.src + p.len], p.len))?
+            continue
+        }
+        let r = s.owner.rings.get_view(0) ?? fail Error { message: "missing staging buffer" }
+        let pos: u64 = 0
+        while pos < p.len {
+            if used == SLOT_BYTES {
+                next = (next + 1) % 2
+                check_status("wait for upload slot", Driver.release(r.sync, r.streams[next]))?
+                used = 0
+            }
+            if p.src + pos >= advised {
+                let ahead = std.num.min(file.len() - p.src - pos, 4 * SLOT_BYTES)
+                advise_range(file, p.src + pos, ahead)
+                advised = p.src + pos + ahead
+            }
+            let n = std.num.min(SLOT_BYTES - used, p.len - pos)
+            let host = r.pin + next * SLOT_BYTES + used
+            let _ = Driver.stage(host, file[p.src + pos..p.src + pos + n], n)
+            check_status("stage weights", Driver.async_copy(r.copy, s.base + p.dst + pos, host, n, r.streams[next]))?
+            used += n
+            pos += n
+        }
+    }
+    if s.owner.rings.len() != 0 { finish_streams(s.owner.rings[0])? }
+}
+
+/// Queue byte slices inside one live GGUF mapping. Other mappings and
+/// converted host vectors upload immediately. Keep the mapping immutable.
+pub fn Session.begin_upload(mut s: Session, file: [u8]) needs { Driver, std.Unsafe } fails { Error } {
+    if s.batch.base != 0 || file.len() == 0 || s.bytes == 0 { fail Error { message: "invalid or nested upload" } }
+    s.batch = Transfers { base: identity(file), size: file.len() }
+}
+
+/// Complete every queued copy before returning. Drop a failed model region
+/// rather than trying to launch kernels against a partial upload.
+pub fn Session.finish_upload(mut s: Session, file: [u8]) needs { Driver, std.Unsafe } fails { Error } {
+    if s.batch.base == 0 || s.batch.size != file.len() || identity(file) != s.batch.base {
+        fail Error { message: "expected the original GGUF mapping" }
+    }
+    let spans = coalesce(mut s.batch.parts)
+    enter_upload(s)?
+    let _ = prepare_ring(mut s)
+    let result = try execute_batch(s, file, spans)
+    leave(s, move result)?
+    s.batch = Transfers {}
+}
+
+@derive(Copy)
+pub struct UploadSpan { pub file_offset: u64, pub dst_offset: u64, pub len: u64 }
+
+/// Transfer responsibility for all pending ranges to a direct reader. Fill
+/// them before using this region and drop the region if any transfer fails.
+pub fn Session.upload_plan(mut s: Session, file: [u8]) -> Vec<UploadSpan> needs { Driver } fails { Error } {
+    if s.batch.base == 0 || s.batch.size != file.len() || identity(file) != s.batch.base {
+        fail Error { message: "expected the original GGUF mapping" }
+    }
+    let plan: Vec<UploadSpan> = []
+    for p in coalesce(mut s.batch.parts) {
+        plan.push(UploadSpan { file_offset: p.src, dst_offset: p.dst, len: p.len })
+    }
+    s.batch = Transfers {}
+    plan
+}

@@ -1,0 +1,154 @@
+/// Device state shared by gated recurrent mixers with one row per slot.
+/// Rows hold raw convolution history followed by the recurrent matrix.
+namespace recurrent_gpu
+
+pub struct History {
+    priv slots: u64,
+    priv capacity: u64,
+    priv width: u64,
+    priv active: Vec<bool>,
+    priv state: eng_gpu.DevicePtr<f32>,
+    priv restore: eng_gpu.Kernel,
+    priv marks: Option<eng_gpu.DevicePtr<f32>>,
+    priv verify_rows: u64,
+    priv verify_sequence: u64,
+    priv recorded: Vec<bool>,
+    priv before: Vec<bool>,
+}
+
+pub fn History.new(mut s: eng_gpu.Session, module: eng_gpu.Module,
+    slots: u64, sequences: u64, capacity: u64, width: u64)
+    -> History needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if slots == 0 || sequences == 0 || width == 0 || capacity == 0 ||
+        slots > std.u32.MAX.to_u64() / width / sequences {
+        fail eng_gpu.Error { message: "invalid recurrent history size" }
+    }
+    History {
+        slots, capacity, width,
+        restore: s.lookup(module, c"delta_restore")?,
+        marks: .None, verify_rows: 0, verify_sequence: 0, recorded: [], before: [],
+        state: s.alloc_f32(width * slots * sequences)?,
+        active: Vec.filled(slots * sequences, false),
+    }
+}
+
+priv fn index(cache: History, slot: u64, sequence: u64) -> u64 fails { eng_gpu.Error } {
+    if slot >= cache.slots || sequence >= cache.active.len() / cache.slots {
+        fail eng_gpu.Error { message: "invalid recurrent slot or sequence" }
+    }
+    sequence * cache.slots + slot
+}
+
+pub fn History.reset(mut cache: History, slot: u64, sequence: u64) fails { eng_gpu.Error } {
+    if cache.verify_rows != 0 { fail eng_gpu.Error { message: "finish verification before reset" } }
+    let i = index(cache, slot, sequence)?
+    cache.active[i] = false
+}
+
+pub fn History.reset_sequence(mut cache: History, sequence: u64) fails { eng_gpu.Error } {
+    if cache.verify_rows != 0 { fail eng_gpu.Error { message: "finish verification before reset" } }
+    let first = index(cache, 0, sequence)?
+    for i in first..first + cache.slots { cache.active[i] = false }
+}
+
+pub struct Update {
+    pub state: eng_gpu.DevicePtr<f32>,
+    pub reset: bool,
+    pub saved: Option<eng_gpu.DevicePtr<f32>>,
+    pub stride: u64,
+}
+
+/// Validate the sequence before projecting. Saved rows are token-major.
+pub fn History.prepare(cache: History, s: eng_gpu.Session, slot: u64, sequence: u64, batch: u64)
+    -> Update fails { eng_gpu.Error } {
+    let at = index(cache, slot, sequence)?
+    if !s.owns(cache.state) || batch == 0 || batch > cache.capacity ||
+        (cache.verify_rows != 0 && (sequence != cache.verify_sequence ||
+        batch != cache.verify_rows || cache.recorded[slot])) {
+        fail eng_gpu.Error { message: "invalid recurrent session, batch or verification slot" }
+    }
+    let stride = cache.slots * cache.width
+    let saved: Option<eng_gpu.DevicePtr<f32>> = .None
+    if cache.verify_rows != 0 {
+        let .Some(marks) = cache.marks else { fail eng_gpu.Error { message: "missing checkpoints" } }
+        saved = .Some(marks.slice(slot*cache.width, (batch-1)*stride+cache.width)?)
+    }
+    Update { state: cache.state.slice(at*cache.width, cache.width)?, reset: !cache.active[at], saved, stride }
+}
+
+/// Call after the state kernel succeeds, including on a failed output projection.
+pub fn History.commit(mut cache: History, slot: u64, sequence: u64, success: bool) fails { eng_gpu.Error } {
+    let at = index(cache, slot, sequence)?
+    if cache.verify_rows != 0 { cache.recorded[slot] = true }
+    cache.active[at] = success
+}
+
+/// Reserve once for speculative verification of one sequence at a time.
+/// One checkpoint per slot per candidate is held in this session's arena.
+pub fn History.reserve_verify(mut cache: History, mut s: eng_gpu.Session, max_rows: u64) fails { eng_gpu.Error } {
+    let stride = cache.slots * cache.width
+    if cache.marks.is_some() || max_rows == 0 || max_rows > cache.capacity ||
+        max_rows > std.u32.MAX.to_u64() / stride || !s.owns(cache.state) {
+        fail eng_gpu.Error { message: "invalid verification reservation" }
+    }
+    cache.marks = .Some(s.alloc_f32(max_rows * stride)?)
+    cache.recorded = Vec.filled(cache.slots, false)
+    cache.before = Vec.filled(cache.slots, false)
+}
+
+/// Each participating slot must receive exactly one eval of n tokens.
+pub fn History.begin_verify(mut cache: History, sequence: u64, n: u64) fails { eng_gpu.Error } {
+    let .Some(marks) = cache.marks else { fail eng_gpu.Error { message: "reserve verification first" } }
+    let first = index(cache, 0, sequence)?
+    if cache.verify_rows != 0 || n == 0 || n > marks.len() / cache.slots / cache.width {
+        fail eng_gpu.Error { message: "invalid verification batch" }
+    }
+    for i in 0..cache.slots {
+        cache.recorded[i] = false
+        cache.before[i] = cache.active[first+i]
+    }
+    cache.verify_rows = n
+    cache.verify_sequence = sequence
+}
+
+/// Keep the first kept candidates. Reject all with kept = 0. Restoring a
+/// contiguous run of slots costs one device launch. Full acceptance costs none.
+pub fn History.finish_verify(mut cache: History, mut s: eng_gpu.Session, kept: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if cache.verify_rows == 0 || kept > cache.verify_rows || !s.owns(cache.state) {
+        fail eng_gpu.Error { message: "invalid accepted prefix or session" }
+    }
+    let first = cache.verify_sequence * cache.slots
+    let count = cache.width
+    let .Some(marks) = cache.marks else { fail eng_gpu.Error { message: "missing checkpoints" } }
+    if kept != 0 {
+        for i in 0..cache.slots {
+            if cache.recorded[i] && !cache.active[first+i] {
+                fail eng_gpu.Error { message: "roll back the failed verification batch" }
+            }
+        }
+    }
+    if kept < cache.verify_rows {
+        let at: u64 = 0
+        while at < cache.slots {
+            if !cache.recorded[at] {
+                at += 1
+                continue
+            }
+            let end = at+1
+            while end < cache.slots && cache.recorded[end] { end += 1 }
+            let n = (end-at)*count
+            let src = marks.slice((kept*cache.slots+at)*count, n)?
+            let dst = cache.state.slice((first+at)*count, n)?
+            s.dispatch(cache.restore, [src.arg(), dst.arg(), .Value { bits: n }], n)?
+            for i in at..end { cache.active[first+i] = kept > 0 || cache.before[i] }
+            at = end
+        }
+    }
+    cache.verify_rows = 0
+}
+
+/// Resident checkpoint payload. Excludes alignment and the working state.
+pub fn History.verify_bytes(cache: History) -> u64 {
+    if cache.marks is .Some(marks) { marks.len()*4 } else { 0 }
+}

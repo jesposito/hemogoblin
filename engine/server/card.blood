@@ -1,0 +1,168 @@
+/// One shared session. Only activate and use a model under the same lock.
+/// A busy region stays pinned while its reply is being sampled and sent.
+namespace server
+
+@derive(Copy)
+pub struct Policy {
+    pub trace: bool = false,
+    pub linger_s: u64 = 0,
+    pub drain_s: u64 = 30,
+    pub ttl_s: u64 = 0,
+    pub home: Option<u64> = .None,
+    pub home_after_s: u64 = 0,
+}
+
+priv enum Seat {
+    Empty,
+    Idle { device: eng_model.Device, last: u64 },
+    Busy(eng_model.Device),
+}
+
+priv fn Seat.idle_since(seat: Seat) -> Option<u64> {
+    if seat is .Idle { last, .. } { .Some(last) } else { .None }
+}
+
+/// Prefer the least recently used idle model. Linger can delay a swap
+/// only until the waiting request's drain deadline.
+priv fn victim(count: u64, p: Policy, now: u64, waited: u64, idle_since: |u64| -> Option<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    let oldest = std.u64.MAX
+    for i in 0..count {
+        let .Some(last) = idle_since(i) else { continue }
+        if now - last < p.linger_s && waited < p.drain_s { continue }
+        if last < oldest { best = .Some(i); oldest = last }
+    }
+    best
+}
+
+priv fn expired(idle: Option<u64>, i: u64, p: Policy, now: u64) -> bool {
+    idle is .Some(last) && p.ttl_s != 0 && p.home != .Some(i) && now - last >= p.ttl_s
+}
+
+@derive(Copy)
+pub struct Admission {
+    pub fed: u64,
+    pub gpu: bool = false,
+    pub resident_hit: bool = false,
+    pub load_us: u32 = 0,
+}
+
+pub linear struct Card {
+    priv session: eng_gpu.Session,
+    priv holders: Vec<Seat>,
+    priv sizes: Vec<u64>,
+    priv policy: Policy,
+    priv empty_since: u64 = 0,
+}
+
+pub fn Card.open(models: [eng_model.Model], limits: [u64], policy: Policy) -> Card
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let sizes: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..models.len() {
+        let bytes = models[i].device_bytes(limits[i]) ?? 0
+        sizes.push(bytes)
+        total += (bytes + 15) / 16 * 16
+    }
+    // fit=true caps the sum at the free memory measured after opening the context.
+    let session = eng_gpu.new_session(total, .Index { index: 0 }, true)?
+    Card { session: move session, holders: Vec.filled<Seat>(models.len(), .Empty), sizes, policy }
+}
+
+pub fn Card.close(move card: Card) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let Card { session, holders: _, sizes: _, policy: _, empty_since: _ } = move card
+    session.close()?
+}
+
+priv fn Card.drop(mut c: Card, i: u64, now: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    c.session.drop_model(i)?
+    c.holders[i] = .Empty
+    if c.session.reserved() == 0 { c.empty_since = now }
+}
+
+/// False means retry after another generation step. Never evict an active reply.
+priv fn Card.load(mut c: Card, i: u64, m: eng_model.Model, limit: u64, now: u64, waited: u64) -> bool
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if c.holders[i] is .Idle { .. } { return true }
+    if c.holders[i] is .Busy(_) { fail eng_gpu.Error { message: "model is busy" } }
+    let bytes = c.sizes[i]
+    if bytes == 0 { fail eng_gpu.Error { message: "no device plan for ${m.family()}" } }
+    if bytes > c.session.capacity() { fail eng_gpu.Error { message: "$bytes bytes needed, ${c.session.capacity()} available" } }
+    while (try c.session.reserve(i, bytes)).is_err() {
+        let .Some(other) = victim(c.holders.len(), c.policy, now, waited, |n: u64| -> Option<u64> { c.holders[n].idle_since() }) else {
+            if waited >= c.policy.drain_s { fail eng_gpu.Error { message: "device still busy after drain deadline" } }
+            return false
+        }
+        c.drop(other, now)?
+    }
+    errdefer { c.session.drop_model(i) ?? () }
+    let device = m.upload(mut c.session, limit)?
+    c.holders[i] = .Idle { device: move device, last: now }
+    true
+}
+
+pub fn Card.acquire(mut c: Card, i: u64, m: eng_model.Model, limit: u64, prompt: [u32], started: u64) -> Option<Admission>
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio } fails { eng_gpu.Error } {
+    let before = std.sys.Clock.now()
+    let now = before / 1000000000
+    let hit = c.holders[i] is .Idle { .. }
+    if !c.load(i, m, limit, now, now - started)? { return .None }
+    c.session.activate(i)?
+    errdefer { c.drop(i, now) ?? () }
+    let current = std.mem.replace(mut c.holders[i], Seat.Empty)
+    let .Idle { device, .. } = move current else { fail eng_gpu.Error { message: "model is busy" } }
+    let fed = device.prepare(prompt)?
+    let us = elapsed_us(std.sys.Clock.now() - before)
+    if c.policy.trace {
+        std.sys.Stdio.eprintln("switch family=${m.family()} resident=$hit acquire_us=$us context=$limit plan_bytes=${c.sizes[i]} used_bytes=${c.session.used()} reserved_bytes=${c.session.reserved()} capacity_bytes=${c.session.capacity()}")
+    }
+    c.holders[i] = .Busy(move device)
+    .Some(Admission { fed, gpu: true, resident_hit: hit, load_us: us })
+}
+
+pub fn Card.eval(mut c: Card, i: u64, m: eng_model.Model, ids: [u32]) -> Vec<f32>
+    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks } fails { eng_gpu.Error } {
+    c.session.activate(i)?
+    let current = std.mem.replace(mut c.holders[i], Seat.Empty)
+    let .Busy(device) = move current else { fail eng_gpu.Error { message: "inactive model" } }
+    let scores = device.eval(m, mut c.session, ids)?
+    c.holders[i] = .Busy(move device)
+    scores
+}
+
+pub fn Card.finish(mut c: Card, i: u64, valid: bool)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock } fails { eng_gpu.Error } {
+    let now = std.sys.Clock.now() / 1000000000
+    if !valid { c.drop(i, now)?; return }
+    let current = std.mem.replace(mut c.holders[i], Seat.Empty)
+    let .Busy(device) = move current else { fail eng_gpu.Error { message: "inactive model" } }
+    c.holders[i] = .Idle { device: move device, last: now }
+}
+
+/// The home model is loaded at startup and after an empty interval.
+pub fn Card.idle(mut c: Card, models: [eng_model.Model], limits: [u64])
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock } fails { eng_gpu.Error } {
+    let now = std.sys.Clock.now() / 1000000000
+    for i in 0..c.holders.len() {
+        if expired(c.holders[i].idle_since(), i, c.policy, now) { c.drop(i, now)? }
+    }
+    if c.policy.home is .Some(i) && c.session.reserved() == 0 && (c.empty_since == 0 || now - c.empty_since >= c.policy.home_after_s) {
+        // Don't continuously retry a home model that doesn't fit.
+        c.policy.home = .None
+        let _ = c.load(i, models[i], limits[i], now, 0) catch {
+            eng_gpu.Error { message } => fail eng_gpu.Error { message: "home model disabled ($message)" },
+        }
+        c.policy.home = .Some(i)
+    }
+}
+
+test "residency respects busy, linger, drain deadline, TTL and home" {
+    let p = Policy { linger_s: 5, drain_s: 10, ttl_s: 20, home: .Some(2) }
+    let group: Vec<Option<u64>> = [.None, .Some(9), .Some(8)]
+    assert victim(3, p, 10, 9, |i: u64| -> Option<u64> { group[i] }).is_none()
+    assert victim(3, p, 10, 10, |i: u64| -> Option<u64> { group[i] }) == .Some(2)
+    assert victim(3, p, 13, 0, |i: u64| -> Option<u64> { group[i] }) == .Some(2)
+    assert victim(1, p, 100, 100, |i: u64| -> Option<u64> { group[i] }).is_none()
+    assert !expired(.None, 0, p, 100) && !expired(.Some(8), 2, p, 100)
+    assert !expired(.Some(8), 1, p, 27) && expired(.Some(8), 1, p, 28)
+}

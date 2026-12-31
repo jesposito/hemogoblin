@@ -1,0 +1,147 @@
+/// Greedy sample-and-match for a single sequence with private draft KV.
+namespace q4_draft
+
+@derive(Show)
+pub enum Error {
+    EmptyPrompt,
+    Backend { message: str },
+    Shape,
+    TargetFailed { cause: q4.Error },
+    DraftFailed { cause: nextn.Error },
+    Attention { cause: attention.Error },
+}
+
+/// Finished residuals and a short-lived rollback record for this batch.
+pub struct Batch<M> {
+    pub rows: Vec<f32>,
+    pub marks: M,
+    pub bytes: u64 = 0,
+}
+
+/// Consume consecutive IDs and return all flat residual rows. Fill picks
+/// with greedy IDs for all positions or just the last one. Earlier
+/// positions must be independent of later IDs.
+pub trait Target<S, M> {
+    fn run(model: Self, mut state: S, ids: [u32], mut picks: [u32], workers: u64)
+        -> Batch<M> fails { Error };
+    fn keep(model: Self, mut state: S, move marks: M, kept: u64) fails { Error };
+}
+
+/// A proposal consumes one token and updates the supplied hidden row in
+/// place. Sync truncates to the given starting position before appending
+/// confirmed tokens with shifted target hidden rows.
+pub trait Draft<T, D> {
+    fn propose(layer: Self, model: T, mut cache: D, token: u32, mut hidden: [f32], workers: u64)
+        -> u32 fails { Error };
+    fn sync(layer: Self, model: T, mut cache: D, start: u64, ids: [u32], shifted: [f32], workers: u64)
+        fails { Error };
+}
+
+@derive(Copy)
+pub struct Options {
+    pub limit: u64,
+    pub lookahead: u64 = 3,
+    pub eos: Option<u32> = .None,
+    pub workers: u64 = 1,
+}
+
+@derive(Copy)
+pub struct Stats {
+    pub proposed: u64 = 0,
+    pub accepted: u64 = 0,
+    pub verifications: u64 = 0,
+    pub rollbacks: u64 = 0,
+    pub snapshot_bytes: u64 = 0,
+    pub peak_snapshot_bytes: u64 = 0,
+}
+
+pub fn Stats.rate(s: Stats) -> f64 {
+    if s.proposed == 0 { 0.0 } else { s.accepted.to_f64() / s.proposed.to_f64() }
+}
+
+pub struct Output {
+    pub tokens: Vec<u32> = [],
+    pub stats: Stats = Stats {},
+}
+
+/// Start from empty caches. On success both contain the prompt and all
+/// returned tokens, including EOS. Zero lookahead leaves the draft unused.
+/// Discard both caches if a backend call fails.
+pub fn generate<T: Target<S, M>, L: Draft<T, D>, S: std.Storable, D: std.Storable, M: std.Storable>(
+    model: T, mut state: S, layer: L, mut cache: D, prompt: [u32], options: Options) -> Output fails { Error } {
+    drive(mut state, mut cache, prompt, options, false, { => () },
+        { st, _dc, ids, picks, w => try model.run(mut st, ids, mut picks, w) },
+        { st, _dc, move marks, kept => try model.keep(mut st, move marks, kept) },
+        { _st, dc, token, row, w => try layer.propose(model, mut dc, token, mut row, w) },
+        { _st, dc, start, ids, rows, w => try layer.sync(model, mut dc, start, ids, rows, w) })?
+}
+
+/// Inline adapter for backends that require services. The ready hook runs
+/// once after prefill. With resident=true, keep residuals on the device,
+/// return empty rows and handle the hidden shift and feedback in sync and
+/// propose. Otherwise the driver supplies and updates host hidden rows.
+@inline
+pub fn drive<S: std.Storable + ?Discard, D: std.Storable, M: std.Storable>(mut state: S, mut cache: D, prompt: [u32], options: Options, resident: bool,
+    ready: () -> (),
+    run: (mut S, mut D, [u32], mut [u32], u64) -> Result<Batch<M>, Error>,
+    keep: (mut S, mut D, move M, u64) -> Result<(), Error>,
+    propose: (mut S, mut D, u32, mut [f32], u64) -> Result<u32, Error>,
+    sync: (mut S, mut D, u64, [u32], [f32], u64) -> Result<(), Error>) -> Output fails { Error } {
+    if prompt.len() == 0 { fail .EmptyPrompt }
+    let workers = std.num.clamp(options.workers, 1, 8)
+    let ids = prompt.to_vec()
+    let seed: Vec<f32> = []
+    let result = Output {}
+    let start: u64 = 0
+    while true {
+        let prefill = start == 0
+        let verify = !prefill && ids.len() > 1
+        let picks = Vec.filled(if prefill { 1u64 } else { ids.len() }, 0u32)
+        let batch = run(mut state, mut cache, ids, mut picks, workers)?
+        if batch.rows.is_empty() != resident || batch.rows.len() % ids.len() != 0 { fail .Shape }
+        let width = batch.rows.len() / ids.len()
+        if prefill { seed = Vec.filled(width, 0.0f32) }
+        if width != seed.len() { fail .Shape }
+        let kept = ids.len()
+        if verify {
+            kept = 1
+            while kept < ids.len() && ids[kept] == picks[kept - 1] { kept += 1 }
+            result.stats.proposed += ids.len() - 1
+            result.stats.verifications += 1
+            result.stats.accepted += kept - 1
+            result.stats.snapshot_bytes += batch.bytes
+            result.stats.peak_snapshot_bytes = std.num.max(result.stats.peak_snapshot_bytes, batch.bytes)
+            if kept < ids.len() { result.stats.rollbacks += 1 }
+            keep(mut state, mut cache, move batch.marks, kept)?
+        }
+        // Discard speculative draft cells and use only target rows.
+        if options.lookahead > 0 {
+            let shifted = seed.clone()
+            let last = (kept - 1) * width
+            for i in 0..last { shifted.push(batch.rows[i]) }
+            sync(mut state, mut cache, start, ids.view_of()[0..kept], shifted, workers)?
+            seed = batch.rows.view_of()[last..last + width].to_vec()
+        }
+        if prefill { ready() }
+        start += kept
+        if !prefill {
+            for i in 0..kept { result.tokens.push(ids[i]) }
+            if options.eos == .Some(ids[kept - 1]) { break }
+        }
+        if result.tokens.len() == options.limit { break }
+        // After a mismatch take the target correction. A full match
+        // leaves a bonus target pick. Both seed the next batch.
+        let pending = picks[if prefill { 0u64 } else { kept - 1 }]
+        ids = [pending]
+        let budget = std.num.min(options.lookahead, options.limit - result.tokens.len() - 1)
+        if budget > 0 && options.eos != .Some(pending) {
+            let row = seed.clone()
+            for i in 0..budget {
+                let id = propose(mut state, mut cache, ids[i], mut row, workers)?
+                ids.push(id)
+                if options.eos == .Some(id) { break }
+            }
+        }
+    }
+    result
+}

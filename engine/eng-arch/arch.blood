@@ -1,0 +1,259 @@
+/// Header-only descriptions of the decoder families in SPEC.md.
+namespace arch
+
+@derive(Copy, Eq, Show)
+pub enum Error { Unsupported, MissingSetting, InvalidSchedule, InvalidSplit, DuplicateTensor, InvalidTensor, InvalidLoop }
+
+@derive(Copy, Eq, Show)
+pub struct DeltaNet {
+    pub kernel: u32,
+    pub head_size: u32,
+    pub key_heads: u32,
+    pub value_heads: u32,
+    pub inner: u32,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Family {
+    NemoChonk { config: Nano, draft_only: bool },
+    Qwen4Exp {
+        delta: DeltaNet, streams: u32, rank: u32, experts: u32, top_k: u32,
+        expert_width: u32, shared_width: u32, index_heads: u32, index_dim: u32,
+        index_top_k: u32, ple_width: u32, ngram: u32, heads_per_ngram: u32,
+    },
+    Qwen35 { delta: DeltaNet, ffn: u32 },
+    Gemma4 { ffn: u32, window: u32, shared_kv_layers: u32, softcap: f32 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Attention { Recurrent, Full, Indexed { pool: u32 }, Sliding, Gdp, Sparse }
+
+@derive(Copy, Eq, Show)
+pub enum FeedForward { None, Dense { width: u32 }, Experts { width: u32 } }
+
+/// Gdp uses the per-head state dimensions. Sparse and Gdp have zero rotary dimensions.
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    pub attention: Attention,
+    pub ffn: FeedForward,
+    /// False for base slots described only by a standalone draft header.
+    pub present: bool,
+    pub nextn: bool,
+    pub ple: bool,
+    pub kv_heads: u32,
+    pub key_dim: u32,
+    pub value_dim: u32,
+    pub rope_dim: u32,
+    pub rope_base: f32,
+    pub separate_v: bool,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Source { First, Second, Loop }
+
+/// Absolute byte offset within source. No reference to mapped bytes is retained.
+@derive(Copy, Eq, Show)
+pub struct Location {
+    pub source: Source,
+    pub offset: u64,
+    pub byte_len: u64,
+    pub elem_type: u32,
+    pub n_dims: u32,
+    pub dims: [u64; 4],
+}
+
+pub struct Arch {
+    pub family: Family,
+    pub metadata: weights.Metadata,
+    pub main_layers: u32,
+    pub layers: Vec<Layer>,
+    pub vocab: u64,
+    pub tied_head: bool,
+    pub names: Map<str, Location>,
+}
+
+priv fn need(n: Option<u32>) -> u32 fails { Error } {
+    let .Some(v) = n else { fail .MissingSetting }
+    if v == 0 { fail .InvalidSchedule }
+    v
+}
+
+priv fn delta(m: weights.Metadata) -> DeltaNet fails { Error } {
+    let d = DeltaNet {
+        kernel: need(m.ssm_conv_kernel)?, head_size: need(m.ssm_state_size)?,
+        key_heads: need(m.ssm_group_count)?, value_heads: need(m.ssm_time_step_rank)?,
+        inner: need(m.ssm_inner_size)?,
+    }
+    if d.head_size.to_u64() * d.value_heads.to_u64() != d.inner.to_u64() || d.value_heads % d.key_heads != 0 {
+        fail .InvalidSchedule
+    }
+    d
+}
+
+priv fn identify(m: weights.Metadata) -> Family fails { Error } {
+    match m.architecture {
+        "qwen4exp" => {
+            let experts = need(m.expert_count)?
+            let k = need(m.expert_used_count)?
+            let ngram = need(m.ple_ngram_size)?
+            let heads = need(m.ple_heads_per_ngram)?
+            let budget = need(m.indexer_top_k)?
+            let pool: u32 = 0
+            for ratio in m.compress_ratios {
+                if ratio == 0 { continue }
+                if ratio == 1 || budget % ratio != 0 || (pool != 0 && pool != ratio) { fail .InvalidSchedule }
+                pool = ratio
+            }
+            let total = (ngram - 1).to_u64() * heads.to_u64()
+            if k > experts || total == 0 || m.ple_head_offsets.len() != total || m.ple_head_vocab_sizes.len() != total ||
+                m.ple_layer_multipliers.len() != m.ple_layers.len() * ngram.to_u64() || m.ple_layers.len() != 1 ||
+                m.compress_ratios.len() != m.block_count.to_u64() { fail .InvalidSchedule }
+            .Qwen4Exp {
+                delta: delta(m)?, streams: need(m.hyper_connection_count)?, rank: need(m.hyper_connection_low_rank)?,
+                experts, top_k: k, expert_width: need(m.expert_feed_forward_length)?,
+                shared_width: need(m.expert_shared_feed_forward_length)?,
+                index_heads: need(m.indexer_head_count)?, index_dim: need(m.indexer_key_length)?,
+                index_top_k: budget, ple_width: need(m.embedding_length_per_layer_input)?,
+                ngram, heads_per_ngram: heads,
+            }
+        },
+        "qwen35" => .Qwen35 { delta: delta(m)?, ffn: need(m.feed_forward_length)? },
+        "gemma4" => {
+            let .Some(softcap) = m.final_logit_softcapping else { fail .MissingSetting }
+            if m.sliding_window_pattern.len() != m.block_count.to_u64() { fail .InvalidSchedule }
+            .Gemma4 {
+                ffn: need(m.feed_forward_length)?, window: need(m.sliding_window)?,
+                shared_kv_layers: m.shared_kv_layers ?? 0, softcap,
+            }
+        },
+        _ => fail .Unsupported,
+    }
+}
+
+priv fn add(mut names: Map<str, Location>, tensors: [weights.Tensor], source: Source) fails { Error } {
+    for t in tensors {
+        if names.contains(t.name) { fail .DuplicateTensor }
+        names.insert(t.name.clone(), Location {
+            source, offset: t.offset, byte_len: t.byte_len, elem_type: t.elem_type,
+            n_dims: t.n_dims, dims: t.dims,
+        })
+    }
+}
+
+priv fn at(names: Map<str, Location>, name: str) -> Location fails { Error } {
+    let .Some(v) = names.lookup(name) else { fail .InvalidTensor }
+    v
+}
+
+priv fn attention(m: weights.Metadata, i: u64, nextn: bool) -> Attention fails { Error } {
+    if m.architecture == "gemma4" {
+        return if m.sliding_window_pattern[i] { .Sliding } else { .Full }
+    }
+    let recurrent = if m.recurrent_layers.is_empty() {
+        let interval = m.full_attention_interval ?? 4
+        if interval == 0 { fail .InvalidSchedule }
+        !nextn && (i + 1) % interval.to_u64() != 0
+    } else { m.recurrent_layers[i] }
+    let pool = if m.compress_ratios.is_empty() { 0 } else { m.compress_ratios[i] }
+    if recurrent {
+        if nextn || pool != 0 { fail .InvalidSchedule }
+        return .Recurrent
+    }
+    if pool != 0 { .Indexed { pool } } else { .Full }
+}
+
+priv fn schedule(m: weights.Metadata, main: u32, names: Map<str, Location>) -> Vec<Layer> fails { Error } {
+    let ffn: FeedForward = if m.architecture == "qwen4exp" {
+        .Experts { width: need(m.expert_feed_forward_length)? }
+    } else { .Dense { width: need(m.feed_forward_length)? } }
+    let n = m.block_count.to_u64()
+    if n == 0 || n > names.len() || m.head_count == 0 || m.embedding_length == 0 { fail .InvalidSchedule }
+    for len in [m.head_count_kv_by_layer.len(), m.recurrent_layers.len(), m.compress_ratios.len()] {
+        if len != 0 && len != n { fail .InvalidSchedule }
+    }
+    for p in m.ple_layers { if p >= main { fail .InvalidSchedule } }
+    let layers: Vec<Layer> = Vec.with_capacity(n)
+    for i in 0..n {
+        let nextn = i >= main.to_u64()
+        let mode = attention(m, i, nextn)?
+        let ple = m.ple_layers.contains(i.to_u32())
+        if ple && mode != .Recurrent { fail .InvalidSchedule }
+        let swa = mode == .Sliding
+        let base = if swa { m.rope_freq_base_swa } else { m.rope_freq_base }
+        let .Some(rope_base) = base else { fail .MissingSetting }
+        let kv_heads = if m.head_count_kv_by_layer.is_empty() { m.head_count_kv } else { m.head_count_kv_by_layer[i] }
+        if kv_heads == 0 || m.head_count % kv_heads != 0 { fail .InvalidSchedule }
+        let key_dim = need(if swa { m.key_length_swa } else { m.key_length })?
+        let value_dim = need(if swa { m.value_length_swa } else { m.value_length })?
+        let rope_dim = need(if swa { m.rope_dimension_count_swa } else { m.rope_dimension_count })?
+        if rope_dim > key_dim || rope_dim % 2 != 0 { fail .InvalidSchedule }
+        let separate_v = names.contains("blk.$i.attn_v.weight")
+        if mode == .Recurrent {
+            let _ = at(names, "blk.$i.ssm_a")?
+        } else {
+            let k = at(names, "blk.$i.attn_k.weight")?
+            if k.dims[0] != m.embedding_length.to_u64() || k.dims[1] != kv_heads.to_u64() * key_dim.to_u64() {
+                fail .InvalidTensor
+            }
+            if !separate_v && (swa || m.architecture != "gemma4") { fail .InvalidTensor }
+        }
+        if nextn { let _ = at(names, "blk.$i.nextn.eh_proj.weight")? }
+        layers.push(Layer {
+            attention: mode, ffn, present: true, nextn, ple, kv_heads,
+            key_dim, value_dim, rope_dim, rope_base, separate_v,
+        })
+    }
+    layers
+}
+
+priv fn assemble(move m: weights.Metadata, move names: Map<str, Location>) -> Arch fails { Error } {
+    let mtp = m.nextn_predict_layers ?? 0
+    if mtp >= m.block_count { fail .InvalidSchedule }
+    let main_layers = m.block_count - mtp
+    let embed = at(names, "token_embd.weight")?
+    if embed.n_dims != 2 || embed.dims[0] != m.embedding_length.to_u64() { fail .InvalidTensor }
+    let tied_head = !names.contains("output.weight")
+    if names.lookup("output.weight") is .Some(head) {
+        if head.n_dims != 2 || head.dims[0] != embed.dims[0] || head.dims[1] != embed.dims[1] {
+            fail .InvalidTensor
+        }
+    }
+    if m.architecture == "qwen4exp" {
+        let table = at(names, "per_layer_token_embd.weight")?
+        if table.dims[0] != need(m.embedding_length_per_layer_input)?.to_u64() { fail .InvalidTensor }
+        for i in 0..m.ple_head_offsets.len() {
+            let start = m.ple_head_offsets[i]
+            let size = m.ple_head_vocab_sizes[i]
+            if size == 0 || start >= table.dims[1] || size > table.dims[1] - start { fail .InvalidTensor }
+        }
+    }
+    let family = if m.architecture == "nemochonk" {
+        if tied_head || embed.dims[1] != need(m.vocab_size)?.to_u64() { fail .InvalidTensor }
+        let draft_only = mtp > 0 && !names.contains("blk.0.attn_norm.weight")
+        Family.NemoChonk { config: nano_config(m)?, draft_only }
+    } else { identify(m)? }
+    let layers = match family {
+        .NemoChonk { config, draft_only } => nano_schedule(m, config, main_layers, draft_only, names)?,
+        _ => schedule(m, main_layers, names)?,
+    }
+    Arch { family, metadata: move m, main_layers, layers: move layers, vocab: embed.dims[1], tied_head, names: move names }
+}
+
+/// Single-file model or complete tensor list in one address space.
+pub fn describe(move metadata: weights.Metadata, tensors: [weights.Tensor]) -> Arch fails { Error } {
+    let names = Map.new<str, Location>()
+    add(mut names, tensors, .First)?
+    assemble(move metadata, move names)?
+}
+
+/// Preserve each shard's absolute offsets. Only shard zero has model settings.
+pub fn split(first: weights.Model, second: weights.Model) -> Arch fails { weights.Error, Error } {
+    let .Some(a) = first.split()? else { fail .InvalidSplit }
+    let .Some(b) = second.split()? else { fail .InvalidSplit }
+    if a.no != 0 || b.no != 1 || a.count != 2 || b.count != 2 || a.tensor_count != b.tensor_count ||
+        first.tensors().len() + second.tensors().len() != a.tensor_count.to_u64() { fail .InvalidSplit }
+    let names = Map.new<str, Location>()
+    add(mut names, first.tensors(), .First)?
+    add(mut names, second.tensors(), .Second)?
+    assemble(first.metadata()?, move names)?
+}

@@ -1,0 +1,206 @@
+/// Resident model regions within the Session allocation. The pool owns the
+/// addresses. Eviction never frees a CUDA allocation or destroys a context.
+namespace eng_gpu
+
+@derive(Copy)
+priv struct Slot {
+    key: u64, offset: u64, size: u64, used: u64, touched: u64, epoch: u64,
+}
+
+priv struct Pool {
+    slots: Vec<Slot> = [],
+    clock: u64 = 0,
+}
+
+priv fn slot_index(p: Pool, key: u64) -> Option<u64> {
+    for i in 0..p.slots.len() {
+        if p.slots[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+/// The number of resident models is small. Search gaps without moving
+/// occupied regions, so every live pointer retains its address.
+priv fn gap(p: Pool, total: u64, bytes: u64) -> Option<u64> {
+    let at: u64 = 0
+    while at <= total && bytes <= total - at {
+        let next = at
+        for r in p.slots {
+            if at < r.offset + r.size && r.offset < at + bytes {
+                next = (r.offset + r.size + 15) / 16 * 16
+                break
+            }
+        }
+        if next == at { return .Some(at) }
+        at = next
+    }
+    .None
+}
+
+priv fn Pool.reserve(mut p: Pool, total: u64, key: u64, bytes: u64, evict: bool) -> Vec<u64> fails { Error } {
+    if bytes == 0 || bytes > total || total > std.u64.MAX - 15 || slot_index(p, key) is .Some(_) {
+        fail Error { message: "empty, oversized or duplicate model region" }
+    }
+    let removed: Vec<u64> = []
+    let at = gap(p, total, bytes)
+    while at is .None {
+        if !evict { fail Error { message: "no contiguous space for $bytes device bytes" } }
+        let oldest: u64 = 0
+        for i in 1..p.slots.len() {
+            if p.slots[i].touched < p.slots[oldest].touched { oldest = i }
+        }
+        let victim = p.slots.remove(oldest) catch { _ => fail Error { message: "missing LRU region" } }
+        removed.push(victim.key)
+        at = gap(p, total, bytes)
+    }
+    p.clock += 1
+    p.slots.push(Slot { key, offset: at ?? 0, size: bytes, used: 0, touched: p.clock, epoch: p.clock })
+    removed
+}
+
+pub fn Session.contains(s: Session, key: u64) -> bool { slot_index(s.pool, key) is .Some(_) }
+pub fn Session.model_bytes(s: Session, key: u64) -> u64 {
+    if slot_index(s.pool, key) is .Some(i) { s.pool.slots[i].size } else { 0 }
+}
+
+pub fn Session.reserved(s: Session) -> u64 {
+    let total: u64 = 0
+    for slot in s.pool.slots { total += slot.size }
+    total
+}
+
+priv fn save_cursor(mut s: Session) {
+    for i in 0..s.pool.slots.len() {
+        if s.pool.slots[i].epoch == s.epoch { s.pool.slots[i].used = s.cursor }
+    }
+}
+
+priv fn select_slot(mut s: Session, slot: Slot) {
+    s.epoch = slot.epoch
+    s.base = s.owner.a + slot.offset
+    s.bytes = slot.size
+    s.cursor = slot.used
+}
+
+/// Reserve before allocating. A failed capacity check leaves all current
+/// models valid. Successful eviction returns the keys in eviction order.
+pub fn Session.reserve(mut s: Session, key: u64, bytes: u64, evict: bool = false) -> Vec<u64>
+    needs { Driver, std.Unsafe } fails { Error } {
+    if s.pool.clock == 0 && s.cursor != 0 { fail Error { message: "reserve before allocating anonymous buffers" } }
+    if s.batch.base != 0 { fail Error { message: "pending model upload" } }
+    save_cursor(mut s)
+    if evict { s.sync()? }
+    let removed = s.pool.reserve(s.total, key, bytes, evict)?
+    let slot = s.pool.slots[s.pool.slots.len() - 1]
+    select_slot(mut s, slot)
+    removed
+}
+
+/// A single owner serialises activate + eval. Stream order protects prior
+/// launches, so changing slots alone does not need a device synchronization.
+pub fn Session.activate(mut s: Session, key: u64) fails { Error } {
+    let i = slot_index(s.pool, key) ?? fail Error { message: "model is not resident" }
+    if s.batch.base != 0 { fail Error { message: "pending model upload" } }
+    save_cursor(mut s)
+    s.pool.clock += 1
+    s.pool.slots[i].touched = s.pool.clock
+    let slot = s.pool.slots[i]
+    select_slot(mut s, slot)
+}
+
+pub fn Session.drop_model(mut s: Session, key: u64) needs { Driver, std.Unsafe } fails { Error } {
+    let i = slot_index(s.pool, key) ?? fail Error { message: "model is not resident" }
+    if s.batch.base != 0 && s.pool.slots[i].epoch == s.epoch { s.batch = Transfers {} }
+    s.sync()?
+    let slot = s.pool.slots.remove(i) catch { _ => fail Error { message: "missing model region" } }
+    if slot.epoch == s.epoch {
+        s.cursor = 0
+        s.epoch = 0
+        s.bytes = 0
+        s.base = s.owner.a
+    }
+}
+
+test "pool refuses overcommit and evicts by last activation" {
+    let p = Pool {}
+    assert p.reserve(128, 1, 32, false)? == []
+    assert p.reserve(128, 2, 64, false)? == []
+    assert p.reserve(128, 3, 32, false)? == []
+    assert (try p.reserve(128, 4, 64, false)) is .Err(_)
+    assert (try p.reserve(128, 4, 129, true)) is .Err(_)
+    assert (try p.reserve(128, 1, 16, true)) is .Err(_)
+    assert p.slots.len() == 3
+    p.slots[0].touched = 10
+    assert p.reserve(128, 4, 64, true)? == [2]
+    assert p.slots[2].offset == 32
+    assert p.reserve(128, 5, 128, true)? == [3, 4, 1]
+}
+
+priv fn Pool.trim(mut p: Pool, epoch: u64, used: u64) fails { Error } {
+    for i in 0..p.slots.len() {
+        if p.slots[i].epoch == epoch {
+            if used == 0 || used > p.slots[i].size { fail Error { message: "invalid model cursor" } }
+            p.slots[i].used = used
+            p.slots[i].size = used
+            return
+        }
+    }
+    fail Error { message: "no active region to trim" }
+}
+
+/// Return unallocated tail space to the pool after all model and state
+/// allocations. The base address and generation of every model stay fixed.
+pub fn Session.trim(mut s: Session) -> u64 needs { Driver, std.Unsafe } fails { Error } {
+    s.sync()?
+    s.pool.trim(s.epoch, s.cursor)?
+    s.bytes = s.cursor
+    s.bytes
+}
+
+test "trimming one region reclaims only its unused aligned tail" {
+    let p = Pool {}
+    let _ = p.reserve(128, 1, 96, false)?
+    let _ = p.reserve(128, 2, 32, false)?
+    let id = p.slots[0].epoch
+    assert (try p.trim(id, 0)) is .Err(_)
+    assert (try p.trim(id + 9, 32)) is .Err(_)
+    assert (try p.trim(id, 97)) is .Err(_)
+    p.trim(id, 31)?
+    assert p.slots[0].size == 31 && p.slots[0].epoch == id && p.slots[1].offset == 96
+    assert (try p.reserve(128, 3, 65, false)) is .Err(_)
+    assert p.reserve(128, 3, 64, false)? == []
+    assert p.slots[2].offset == 32
+}
+
+test "pool reserve keeps regions disjoint and reports what it evicted" (seed: u64, mut t: std.Tape) {
+    let total = (t.pick(16) + 1) * 64
+    let p = Pool {}
+    assert (try p.reserve(total, 0, 0, true)) is .Err(_)
+    for key in 0..t.pick(14) {
+        let bytes = t.pick(total + 32)
+        let evict = t.pick(2) == 0
+        let before: Vec<u64> = []
+        for r in p.slots { before.push(r.key) }
+        match try p.reserve(total, key, bytes, evict) {
+            .Ok(removed) => {
+                assert evict || removed.is_empty()
+                assert p.slots.len() + removed.len() == before.len() + 1
+                for k in removed { assert before.contains(k) && slot_index(p, k) is .None }
+                assert slot_index(p, key) is .Some(_)
+            },
+            .Err(_) => {
+                assert p.slots.len() == before.len()
+                for k in before { assert slot_index(p, k) is .Some(_) }
+                assert bytes == 0 || bytes > total || !evict
+            },
+        }
+        for i in 0..p.slots.len() {
+            let a = p.slots[i]
+            assert a.size > 0 && a.offset % 16 == 0 && a.offset + a.size <= total
+            for j in 0..i {
+                let b = p.slots[j]
+                assert a.key != b.key && (a.offset + a.size <= b.offset || b.offset + b.size <= a.offset)
+            }
+        }
+    }
+}

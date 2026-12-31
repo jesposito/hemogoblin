@@ -1,0 +1,171 @@
+/// Records which experts the router picked, and replays that record through a pool of any
+/// size to count the misses it would have had.
+namespace routing
+
+/// One expert-layer call for one token: the ids the router picked in `block`.
+pub struct Call { pub block: u64, pub ids: Vec<u32> }
+
+pub struct Error { pub message: str }
+
+/// Collects calls in the order they happen. An engine keeps one in its state, off by
+/// default; `note` on a recorder that is off does nothing, so recording costs one test.
+pub struct Recorder { pub on: bool = false, priv calls: Vec<Call> = [] }
+
+/// A recorder that records.
+pub fn Recorder.new() -> Recorder { Recorder { on: true } }
+
+/// A recorder that ignores `note` until `on` is set.
+pub fn Recorder.off() -> Recorder { Recorder {} }
+
+pub fn Recorder.note(mut r: Recorder, block: u64, ids: [u32]) {
+    if r.on { r.calls.push(Call { block, ids: ids.to_vec() }) }
+}
+
+pub fn Recorder.len(r: Recorder) -> u64 { r.calls.len() }
+
+/// The calls as a trace file: every pick in order, for `replay`.
+pub fn Recorder.trace(r: Recorder) -> str { write_trace(r.calls) }
+
+/// The calls as a `hemo-routing 1` histogram, the file the load planner reads.
+pub fn Recorder.histogram(r: Recorder) -> str { histogram(r.calls) }
+
+priv const TRACE: str = "hemo-trace 1"
+
+/// A header line, then `<block> <id> <id> ...` per call.
+pub fn write_trace(calls: [Call]) -> str {
+    let out = "$TRACE\n"
+    for c in calls {
+        out.push("${c.block}")
+        for id in c.ids { out.push(" $id") }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn read_trace(text: str) -> Vec<Call> fails { Error } {
+    let calls: Vec<Call> = []
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != TRACE { fail Error { message: "not a hemo-trace 1 file" } }
+    for n in 1..lines.len() {
+        if lines[n].is_empty() { continue }
+        let v: Vec<u64> = []
+        for x in lines[n].split(" ") {
+            let k = std.num.parse_u64(x) catch { _ => fail Error { message: "line ${n + 1}: not a number" } }
+            if k > 4294967295 { fail Error { message: "line ${n + 1}: id too large" } }
+            v.push(k)
+        }
+        let ids: Vec<u32> = []
+        for i in 1..v.len() { ids.push(v[i].to_u32()) }
+        calls.push(Call { block: v[0], ids })
+    }
+    calls
+}
+
+@derive(Copy)
+priv struct Tally { block: u64, id: u32, count: u64 }
+
+/// Picks per (block, expert), most picked first, ties by block then id.
+priv fn tally(calls: [Call]) -> Vec<Tally> {
+    let at: Map<u64, u64> = Map.new()
+    let out: Vec<Tally> = []
+    for c in calls {
+        for id in c.ids {
+            let key = c.block * 4294967296 + id.to_u64()
+            if at.lookup(key) is .Some(i) {
+                out[i].count = out[i].count + 1
+            } else {
+                at.insert(key, out.len())
+                out.push(Tally { block: c.block, id, count: 1 })
+            }
+        }
+    }
+    out.sort_by(|a: Tally, b: Tally| if a.count != b.count { std.Ord.cmp(b.count, a.count) } else if a.block != b.block { std.Ord.cmp(a.block, b.block) } else { std.Ord.cmp(a.id, b.id) })
+    out
+}
+
+/// `hemo-routing 1`, then `<block> <expert> <count>` per line, most picked first.
+pub fn histogram(calls: [Call]) -> str {
+    let out = "hemo-routing 1\n"
+    for t in tally(calls) { out.push("${t.block} ${t.id} ${t.count}\n") }
+    out
+}
+
+/// What a pool of `slots` per block would have done with a trace.
+@derive(Copy, Eq, Show)
+pub struct Misses {
+    pub slots: u64,
+    /// Expert uses in the trace.
+    pub picks: u64,
+    /// Uses whose expert was not in the pool.
+    pub misses: u64,
+    /// Different (block, expert) pairs used: a pool that starts empty misses each at least once.
+    pub distinct: u64,
+}
+
+priv struct Pool { block: u64, held: Vec<u32>, stamp: Vec<u64>, clock: u64 = 1 }
+
+priv fn pool_of(mut pools: Vec<Pool>, block: u64) -> u64 {
+    for i in 0..pools.len() { if pools[i].block == block { return i } }
+    pools.push(Pool { block, held: [], stamp: [] })
+    pools.len() - 1
+}
+
+// ponytail: linear scans of a pool of at most a few hundred slots; index by id if traces grow.
+priv fn slot_of(p: Pool, id: u32) -> Option<u64> {
+    for i in 0..p.held.len() { if p.held[i] == id { return .Some(i) } }
+    .None
+}
+
+/// Replays `calls` through one least-recently-used pool of `slots` per block, following the
+/// GPU pool's rule: a call first refreshes the experts it finds, then loads the missing ones
+/// over the coldest slots. With `prewarm`, each pool starts holding the trace's own most
+/// picked experts of its block, which flatters the result: a real hot set comes from earlier runs.
+pub fn replay(calls: [Call], slots: u64, prewarm: bool) -> Misses {
+    let pools: Vec<Pool> = []
+    let hot = tally(calls)
+    if prewarm {
+        for t in hot {
+            let i = pool_of(mut pools, t.block)
+            if pools[i].held.len() < slots {
+                pools[i].held.push(t.id)
+                pools[i].stamp.push(0)
+            }
+        }
+    }
+    let out = Misses { slots, picks: 0, misses: 0, distinct: hot.len() }
+    for c in calls {
+        let i = pool_of(mut pools, c.block)
+        pools[i].clock = pools[i].clock + 1
+        let now = pools[i].clock
+        for id in c.ids { if slot_of(pools[i], id) is .Some(s) { pools[i].stamp[s] = now } }
+        for id in c.ids {
+            out.picks = out.picks + 1
+            if slot_of(pools[i], id) is .Some(_) { continue }
+            out.misses = out.misses + 1
+            if slots == 0 { continue }
+            if pools[i].held.len() < slots {
+                pools[i].held.push(id)
+                pools[i].stamp.push(now)
+            } else {
+                let cold: u64 = 0
+                for s in 1..slots { if pools[i].stamp[s] < pools[i].stamp[cold] { cold = s } }
+                pools[i].held[cold] = id
+                pools[i].stamp[cold] = now
+            }
+        }
+    }
+    out
+}
+
+/// One line per pool size: slots, picks, misses and miss percentages, empty start and prewarmed.
+pub fn table(calls: [Call], sizes: [u64]) -> str {
+    let out = "slots picks distinct cold_misses cold_pct prewarmed_misses prewarmed_pct\n"
+    for n in sizes {
+        let cold = replay(calls, n, false)
+        let warm = replay(calls, n, true)
+        let per = std.num.max(cold.picks, 1)
+        out.push("$n ${cold.picks} ${cold.distinct} ${cold.misses} ${cold.misses * 10000 / per / 100}.${cold.misses * 10000 / per % 100 / 10}${cold.misses * 10000 / per % 10} ")
+        out.push("${warm.misses} ${warm.misses * 10000 / per / 100}.${warm.misses * 10000 / per % 100 / 10}${warm.misses * 10000 / per % 10}\n")
+    }
+    out
+}

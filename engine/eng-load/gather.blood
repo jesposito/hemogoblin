@@ -1,0 +1,35 @@
+namespace load
+
+/// One copy: `len` bytes at `from` in bank number `bank`, to the raw address `to`.
+@derive(Copy)
+pub struct Move { pub bank: u64, pub from: u64, pub to: u64, pub len: u64 }
+
+pub shareable extern service Memory {
+    priv fn copy(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy";
+}
+
+priv fn every(banks: [[u8]], moves: [Move], first: u64, step: u64) needs { Memory, std.Unsafe } {
+    let i = first
+    while i < moves.len() {
+        let m = moves[i]
+        let _ = Memory.copy(m.to, banks[m.bank][m.from..m.from + m.len], m.len)
+        i += step
+    }
+}
+
+/// Copies every move and returns when all are done, sharing them over `workers` tasks.
+/// A source outside its bank traps; every destination must be writable for `len` bytes
+/// and no two may overlap.
+pub fn gather(banks: [[u8]], moves: [Move], workers: u64) needs { Memory, std.Unsafe, std.tasks.Tasks } {
+    // ponytail: round-robin by index, the moves of one expert layer are near equal in size.
+    let n = std.num.max(1, std.num.min(workers, moves.len()))
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for w in 1..n {
+            let t: std.tasks.Task<(), std.tasks.NoError> = fork { every(banks, moves, w, n) }
+            tasks.push_linear(move t)
+        }
+        every(banks, moves, 0, n)
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+    }
+}

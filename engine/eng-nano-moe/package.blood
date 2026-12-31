@@ -1,0 +1,14 @@
+/// `nanomoe`: Nano's latent shortcut mixture-of-experts feed-forward. Nothing is kept
+/// between tokens.
+Package {
+    name: "nanomoe"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio]
+    deps: [Dep { name: "forward", source: .Path { path: "../eng-forward" }, caps: [] }]
+    test_deps: [
+        Dep { name: "weights", source: .Path { path: "../eng-weights" }, caps: [.Fs] }
+        Dep { name: "quant", source: .Path { path: "../eng-quant" }, caps: [.Fs] }
+        Dep { name: "gguf", source: .Blood }
+    ]
+}

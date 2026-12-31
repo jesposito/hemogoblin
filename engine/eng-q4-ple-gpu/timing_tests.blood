@@ -1,0 +1,83 @@
+namespace q4_ple_gpu
+
+priv fn median_us(mut samples: Vec<u64>) -> f64 {
+    samples.sort_u64()
+    samples[samples.len() / 2].to_f64() / 1000.0
+}
+
+// Synthetic BF16, the same two projection dimensions as block 1.
+priv fn projection(mut s: eng_gpu.Session, rows: u64) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let data = Vec.filled(rows * 2048 * 2, 0u8)
+    for i in 0..rows * 2048 {
+        data[2 * i] = (i % 113).to_u8()
+        data[2 * i + 1] = if i % 3 == 0 { 186 } else { 58 }
+    }
+    eng_gpu.matrix(mut s, data, 30, rows, 2048)?
+}
+
+priv fn timing(mut s: eng_gpu.Session)
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error, quant.Error } {
+    let bank = Vec.filled(72 * 4096, 0u8)
+    for i in 0..bank.len() { bank[i] = if i % 18 == 1 { 28 } else { (i % 251).to_u8() } }
+    let host = quant.Matrix.from_bytes(bank, 20, 128, 4096)?
+    let resident = eng_gpu.matrix(mut s, bank, 20, 4096, 128)?
+    let offsets = Vec.filled(16, 0u64)
+    for h in 0..16 { offsets[h] = h * 256 }
+    let sizes: [u64; 16] = [251; 16]
+    let multipliers: [u64; 3] = [23703573157769, 20109073645365, 8052009151]
+    let config = q4_ple.Config { eos: 248044, offsets, sizes, multipliers }
+    let norm = vector(mut s, Vec.filled(8192, 1.0f32))?
+    let layer = Layer {
+        config, table: .Host { matrix: host },
+        key: projection(mut s, 8192)?, value: projection(mut s, 2048)?,
+        norm_key: norm, norm_query: norm, norm_conv: norm,
+        conv1d: vector(mut s, Vec.filled(32768, 0.01f32))?,
+    }
+    let w = Work.new(mut s, 2048, 16)?
+    let state = State.new(mut s, 2048)?
+    let x = vector(mut s, Vec.filled(16 * 8192, 0.125f32))?
+    for n in [1u64, 16] {
+        let tokens = Vec.filled(n, 0u32)
+        for i in 0..n { tokens[i] = (17 * i + 317).to_u32() }
+        apply(mut s, w, layer, mut state, tokens, x)?
+        let expected = s.download(w.emb.offset(), n * 2048)?
+        select_rows(mut s, w, .Resident { matrix: resident }, state.ids, 128)?
+        assert s.download(w.emb.offset(), n * 2048)? == expected
+        let read: Vec<u64> = []
+        let upload: Vec<u64> = []
+        let device: Vec<u64> = []
+        let whole: Vec<u64> = []
+        s.sync()?
+        for i in 0u64..36u64 {
+            let a = std.perf.now_ns()
+            let values = decode(host, state.ids, 128)?
+            let b = std.perf.now_ns()
+            s.upload(w.emb.offset(), values)?
+            s.sync()?
+            let c = std.perf.now_ns()
+            execute(mut s, w, layer, mut state, n, x)?
+            s.sync()?
+            let d = std.perf.now_ns()
+            apply(mut s, w, layer, mut state, tokens, x)?
+            s.sync()?
+            let e = std.perf.now_ns()
+            if i >= 5 {
+                read.push(b - a)
+                upload.push(c - b)
+                device.push(d - c)
+                whole.push(e - d)
+            }
+        }
+        std.sys.Stdio.eprintln("PLE $n tokens, median us per call read+decode ${median_us(mut read)} upload+sync ${median_us(mut upload)} compute+sync ${median_us(mut device)} apply+sync ${median_us(mut whole)}")
+    }
+}
+
+test "synthetic warm host table and BF16 projection timings" {
+    provide { std.sys.Host, eng_gpu.Driver, std.Unsafe } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || (std.sys.Env.var("PLE_TIMING") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not set"); return }
+        let s = eng_gpu.new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        timing(mut s)?
+    }
+}

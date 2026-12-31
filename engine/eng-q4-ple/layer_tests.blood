@@ -1,0 +1,236 @@
+namespace q4_ple
+
+priv const OFFSETS: [u64; 16] = [0,100,200,300,400,500,600,700,800,900,1000,1100,1200,1300,1400,1500]
+priv const MODULI: [u64; 16] = [97; 16]
+priv const MULTIPLIERS: [u64; 3] = [1,2,4]
+
+@derive(Copy)
+priv struct Numbered { reject: Option<u64> = .None }
+
+impl RowReader for Numbered {
+    fn read_row(table: Numbered, index: u64, mut out: [f32]) fails { Error } {
+        if table.reject == .Some(index) { fail .Row { index } }
+        for j in 0..out.len() { out[j] = index.to_f32() + 0.5f32 * j.to_f32() }
+    }
+}
+
+test "bigram and trigram rows keep current EOS context and cut earlier history afterward" {
+    let c = Config { eos: 7, image: 9, multipliers: MULTIPLIERS, offsets: OFFSETS, sizes: MODULI }
+    let context = Context {}
+    let rows: [u64; 16] = [0; 16]
+    let ids: [u32; 6] = [3,5,7,2,9,3]
+    // 3 xor 14 = 13, then xor 28 = 17. EOS uses 7 xor 10 xor 12 = 1.
+    let pairs: [u64; 6] = [13,3,13,12,13,17]
+    let triples: [u64; 6] = [17,31,1,16,17,25]
+    for t in 0..ids.len() {
+        indices(c, mut context, ids[t], mut rows)
+        for h in 0..8 {
+            assert rows[h] == h * 100 + pairs[t]
+            assert rows[h + 8] == (h + 8) * 100 + triples[t]
+        }
+    }
+    let flat: [f32; 32] = [0.0; 32]
+    gather(Numbered {}, rows, mut flat)?
+    for h in 0..16 {
+        assert flat[2 * h] == rows[h].to_f32()
+        assert flat[2 * h + 1] == rows[h].to_f32() + 0.5
+    }
+}
+
+test "all three u64 products wrap before the per-head remainder" {
+    let m: [u64; 3] = [std.u64.MAX, 0x8000000000000000, 0x8000000000000001]
+    let c = Config { eos: 7, multipliers: m, offsets: OFFSETS, sizes: MODULI }
+    let rows: [u64; 16] = [0; 16]
+    let context = Context { last: .Some(6), older: .Some(4) }
+    indices(c, mut context, 2, mut rows)
+    // Products are 2^64 - 2, 0 and 4. Since 2^64 mod 97 = 61,
+    // the two remainders are 61 - 2 and 61 - 6.
+    assert rows[0] == 59
+    assert rows[15] == 1555
+}
+
+test "the signed root keeps zero neutral and clamps magnitudes below one millionth" {
+    assert gate(0.0) == 0.5
+    assert (gate(4.0) - 0.8807971).abs() < 1.0e-7
+    assert (gate(-4.0) - 0.11920292).abs() < 1.0e-7
+    assert (gate(1.0e-12) - 0.50025).abs() < 1.0e-7
+    assert (gate(-1.0e-12) - 0.49975).abs() < 1.0e-7
+}
+
+test "each channel takes taps at minus nine, six, three and zero before adding the residual" {
+    let state = State { history: Vec.filled(18, 0.0f32) }
+    let taps: [f32; 8] = [1.0,2.0,3.0,4.0,0.0,0.0,0.0,-1.0]
+    for t in 0u64..20u64 {
+        let x: [f32; 2] = [3.0,1.0]
+        let impulse: f32 = if t == 0 { 1.0 } else { 0.0 }
+        convolve(mut state, taps, [impulse,1.0], [2.0,-1.0], mut x)
+        let expected: f32 = match t {
+            0 => 3.9280552, 3 => 2.8577224, 6 => 1.7615942, 9 => 0.7310586, _ => 0.0,
+        }
+        assert (x[0] - (5.0 + expected)).abs() < 1.0e-6
+        assert (x[1] + 0.26894143).abs() < 1.0e-6
+    }
+}
+
+test "projected keys gate one shared value and normalize it separately in each stream" {
+    provide { std.tasks.PoolTasks } {
+        let key = Vec.filled(64 * 16, 0.0f32)
+        let value = Vec.filled(16 * 16, 0.0f32)
+        let norm = Vec.filled(64, 1.0f32)
+        let query = Vec.filled(64, 1.0f32)
+        let conv = Vec.filled(64, 1.0f32)
+        let taps = Vec.filled(256, 0.0f32)
+        // Token 3 gathers [13,113,...]. Project 113 - 8*13 = 9 for the
+        // shared value. Every key channel sees 13, -13, 0 or 26.
+        for i in 0..16 {
+            key[16 * i] = 1.0
+            key[16 * (16 + i)] = -1.0
+            key[16 * (48 + i)] = 2.0
+            value[16 * i] = -8.0
+            value[16 * i + 1] = 1.0
+            query[48 + i] = 0.25
+            conv[16 + i] = -2.0
+        }
+        let config = Config { eos: 7, image: 9, multipliers: MULTIPLIERS, offsets: OFFSETS, sizes: MODULI }
+        let layer = Layer {
+            config, key: forward.Dense { w: key, inputs: 16 }, value: forward.Dense { w: value, inputs: 16 },
+            norm_key: norm, norm_query: query, norm_conv: conv, conv1d: taps,
+        }
+        let state = State.new()
+        let x = Vec.filled(64, 10.0f32)
+        apply(layer, Numbered {}, mut state, [3], mut x)?
+        // Normalized dot / 4 gives +4,-4,0,+1 to float precision.
+        let gates: [f32; 4] = [0.8807971,0.11920292,0.5,0.7310586]
+        for i in 0..64 {
+            assert (x[i] - (10.0 + 9.0 * gates[i / 16])).abs() < 2.0e-6
+            let expected: f32 = if i / 16 == 1 { -2.0 } else { 1.0 }
+            assert (state.history[i] - expected).abs() < 2.0e-6
+        }
+    }
+}
+
+priv fn sequence(n: u64) -> Vec<f32> {
+    let x = Vec.filled(n, 0.0f32)
+    for i in 0..n { x[i] = ((i * 31 % 113).to_f32() - 54.0) / 128.0 }
+    x
+}
+
+priv fn sample(c: Config, weights: [f32]) -> Layer<forward.Dense> from { c, weights } {
+    Layer {
+        config: c, key: forward.Dense { w: weights[0..1024], inputs: 16 },
+        value: forward.Dense { w: weights[1024..1280], inputs: 16 }, norm_key: weights[1280..1344],
+        norm_query: weights[1344..1408], norm_conv: weights[1408..1472], conv1d: weights[1472..1728],
+    }
+}
+
+test "one-token decode, uneven chunks and one prefill agree across EOS, images and ring wrap" {
+    provide { std.tasks.PoolTasks } {
+        let c = Config { eos: 7, image: 9, multipliers: MULTIPLIERS, offsets: OFFSETS, sizes: MODULI }
+        let storage = sequence(1728)
+        let weights = storage.view_of()
+        let layer = sample(c, weights)
+        let ids: [u32; 21] = [3,5,7,2,9,3,4,1,7,7,2,5,9,1,0,1,7,0,8,5,6]
+        let full = State.new()
+        let one = State.new()
+        let chunk = State.new()
+        let x = sequence(ids.len() * 64)
+        let y = x.clone()
+        let z = x.clone()
+        apply(layer, Numbered {}, mut full, ids, mut x)?
+        for t in 0..ids.len() {
+            apply(layer, Numbered {}, mut one, ids[t..t + 1], mut y.slice_mut(64 * t, 64 * (t + 1)))?
+        }
+        let masked = ids
+        let mask: [bool; 21] = [false; 21]
+        for i in 0..ids.len() {
+            if ids[i] == 9 {
+                masked[i] = 0
+                mask[i] = true
+            }
+        }
+        let start: u64 = 0
+        let ends: [u64; 8] = [2,3,5,9,9,13,20,21]
+        for end in ends {
+            apply(layer, Numbered {}, mut chunk, masked[start..end], mut z.slice_mut(start * 64, end * 64), mask[start..end])?
+            start = end
+        }
+        assert x == y
+        assert x == z
+        assert full.history.len() == 9 * 64
+        assert full.oldest == 3
+        assert full.history == one.history
+        assert full.history == chunk.history
+        assert chunk.context.last == .Some(6)
+        assert chunk.context.older == .Some(5)
+    }
+}
+
+test "embedding without an image id hashes EOS and cuts the next token's context" {
+    provide { std.tasks.PoolTasks } {
+        let c = Config { eos: 7, multipliers: MULTIPLIERS, offsets: OFFSETS, sizes: MODULI }
+        let storage = sequence(1728)
+        let weights = storage.view_of()
+        let layer = sample(c, weights)
+        let image = State.new()
+        let text = State.new()
+        let x = sequence(3 * 64)
+        let y = x.clone()
+        apply(layer, Numbered {}, mut image, [1,0,3], mut x, [false,true,false])?
+        apply(layer, Numbered {}, mut text, [1,7,3], mut y)?
+        assert x == y
+        assert image.context.older == .Some(7)
+        assert image.history == text.history
+    }
+}
+
+test "failed rows and bad shapes leave state and residuals untouched" {
+    provide { std.tasks.PoolTasks } {
+        let c = Config { eos: 7, multipliers: MULTIPLIERS, offsets: OFFSETS, sizes: MODULI }
+        let storage = sequence(1728)
+        let weights = storage.view_of()
+        let layer = sample(c, weights)
+        let state = State.new()
+        let x = sequence(128)
+        let original = x.clone()
+        // Token 5 after 3 asks for row 3 of head zero, after 16 successful reads.
+        let bad = Numbered { reject: .Some(3) }
+        assert (try apply(layer, bad, mut state, [3,5], mut x)) == .Err(.Row { index: 3 })
+        assert (try apply(layer, bad, mut state, [3,5], mut x, [false])) == .Err(.InputShape)
+        assert (try apply(layer, bad, mut state, [3], mut x)) == .Err(.InputShape)
+        let short = Layer { value: forward.Dense { w: weights[0..240], inputs: 16 }, ..layer }
+        assert (try apply(short, bad, mut state, [3,5], mut x)) == .Err(.WeightShape)
+        let empty: [u64; 16] = [0; 16]
+        let no_sizes = Config { sizes: empty, ..c }
+        let invalid = sample(no_sizes, weights)
+        assert (try apply(invalid, bad, mut state, [3,5], mut x)) == .Err(.HashConfig)
+        assert state.context.last.is_none()
+        assert state.history.len() == 0
+        assert x == original
+    }
+}
+
+test "rollback over a full ring restores EOS context and every overwritten row" {
+    provide { std.tasks.PoolTasks } {
+        let c = Config { eos: 7, multipliers: MULTIPLIERS, offsets: OFFSETS, sizes: MODULI }
+        let storage = sequence(1728)
+        let layer = sample(c, storage)
+        let ids: [u32; 14] = [2,7,3,1,5,7,7,1,4,2,3,6,5,2]
+        for kept in [0u64, 2, 5, 14] {
+            let state = State.new()
+            let x = sequence(ids.len() * 64)
+            let y = x.clone()
+            state.begin_verify()
+            apply(layer, Numbered {}, mut state, ids, mut x)?
+            let m = state.finish_verify()
+            assert m.bytes() == ids.len() * (64 * 4 + std.mem.size_of<Context>())
+            state.keep(m, kept)?
+            let fresh = State.new()
+            apply(layer, Numbered {}, mut fresh, ids[0..kept], mut y.slice_mut(0, 64 * kept))?
+            let a = sequence(12 * 64)
+            let b = a.clone()
+            apply(layer, Numbered {}, mut state, ids[2..14], mut a)?
+            apply(layer, Numbered {}, mut fresh, ids[2..14], mut b)?
+            assert a == b && state.history == fresh.history
+        }
+    }
+}

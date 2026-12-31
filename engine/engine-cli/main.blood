@@ -1,0 +1,136 @@
+/// `engine MODEL.gguf --ids 1,2,3`, `--prompt TEXT` or `--chat TEXT`: generates tokens and writes
+/// them to stdout as they are chosen, ids for `--ids` and text for the other two.
+namespace engine_cli
+
+@derive(cli.Command)
+pub struct Cli {
+    @cli.Command(positional: true, value_name: "MODEL.gguf", help: "GGUF model file")
+    model: str,
+    @cli.Command(last_wins: true, value_name: "IDS", help: "prompt as comma-separated token ids; output is ids")
+    ids: Option<str>,
+    @cli.Command(last_wins: true, value_name: "TEXT", help: "prompt as text; output is text")
+    prompt: Option<str>,
+    @cli.Command(last_wins: true, value_name: "TEXT", help: "one user message, put through the model's chat template; output is text")
+    chat: Option<str>,
+    @cli.Command(last_wins: true, default: "64", value_name: "N", help: "most tokens to generate")
+    max_tokens: u64,
+    @cli.Command(last_wins: true, value_name: "IDS", help: "extra comma-separated token ids that end the run (the model's end token always does)")
+    stop: Option<str>,
+    @cli.Command(last_wins: true, default: "0", value_name: "T", help: "temperature; 0 picks the most likely token")
+    temperature: f64,
+    @cli.Command(last_wins: true, default: "0", value_name: "K", help: "keep the K most likely tokens; 0 keeps all")
+    top_k: u64,
+    @cli.Command(last_wins: true, default: "1", value_name: "P", help: "keep the most likely tokens reaching probability P")
+    top_p: f64,
+    @cli.Command(last_wins: true, default: "0", value_name: "P", help: "drop tokens less likely than P times the best")
+    min_p: f64,
+    @cli.Command(last_wins: true, default: "1", value_name: "R", help: "repetition penalty")
+    repeat_penalty: f64,
+    @cli.Command(last_wins: true, default: "64", value_name: "N", help: "how many recent tokens the penalty looks at")
+    repeat_last_n: u64,
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "random seed")
+    seed: u64,
+    @cli.Command(last_wins: true, default: "8", value_name: "N", help: "threads, 1 to 8")
+    threads: u64,
+    @cli.Command(help: "decode every weight to f32 in memory first, instead of multiplying from the engine.mapped file")
+    decode: bool,
+}
+
+pub fn Cli.options(c: Cli, stop: Vec<u32>) -> engine.Options {
+    engine.Options {
+        sampling: forward.Sampling {
+            temperature: c.temperature.to_f32(),
+            top_k: c.top_k,
+            top_p: c.top_p.to_f32(),
+            min_p: c.min_p.to_f32(),
+            repeat_penalty: c.repeat_penalty.to_f32(),
+            repeat_last_n: c.repeat_last_n,
+        },
+        max_tokens: c.max_tokens,
+        stop: stop.clone(),
+        seed: c.seed,
+    }
+}
+
+/// What to write for the newest of `seen`: its id, or with a tokenizer the text past the
+/// `written` bytes already out. A character can span tokens, so text that does not yet decode
+/// cleanly waits for the next token.
+priv fn fresh(words: Option<eng_tokens.Tokenizer>, seen: [u32], written: u64) -> str {
+    let .Some(w) = words else { return "${seen[seen.len() - 1]} " }
+    let text = w.decode(seen)
+    if text.len() > written && text.is_char_boundary(written) { text[written..text.len()].clone() } else { "" }
+}
+
+priv fn run(c: Cli) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, engine.Error, forward.BadToken, engine.BadIds } {
+    let file = engine.open(c.model)?
+    defer { file.close() ?? () }
+    let stop = if c.stop is .Some(s) { engine.parse_ids(s)? } else { [] }
+    if gguf.get_u32(file.bytes(), "tokenizer.ggml.eos_token_id") is .Some(eos) { stop.push(eos) }
+    let words: Option<eng_tokens.Tokenizer> = if c.prompt is .Some(_) || c.chat is .Some(_) {
+        .Some(eng_tokens.Tokenizer.from_gguf(file.bytes()) catch { _ => fail engine.Error.Tokenizer })
+    } else {
+        .None
+    }
+    let prompt = if c.chat is .Some(text) && words is .Some(t) {
+        engine.chat_ids(t, file.bytes(), text)?
+    } else if c.prompt is .Some(text) && words is .Some(t) {
+        t.encode(text, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    } else if c.ids is .Some(text) {
+        engine.parse_ids(text)?
+    } else {
+        fail engine.BadIds { text: "give --ids, --prompt or --chat" }
+    }
+    if prompt.len() == 0 { fail engine.BadIds { text: "the prompt has no tokens" } }
+
+    if c.decode {
+        let m = engine.model(file)?
+        m.workers = c.threads
+        speak(m, c, words, prompt, stop)?
+    } else {
+        let m = engine.mapped(file)?
+        m.workers = c.threads
+        speak(m, c, words, prompt, stop)?
+    }
+}
+
+priv fn speak<W: forward.Rows + forward.Weighted>(m: W, c: Cli, words: Option<eng_tokens.Tokenizer>, prompt: [u32], stop: Vec<u32>)
+    needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, forward.BadToken } {
+    let cache = forward.Cache.new(m.config().layers)
+    let seen: Vec<u32> = []
+    let written: u64 = 0
+    let start = std.perf.now_ns()
+    let first = start
+    let broken = false
+    let out = engine.generate(m, mut cache, prompt, c.options(stop)) { t =>
+        if seen.len() == 0 { first = std.perf.now_ns() }
+        seen.push(t)
+        let piece = fresh(words, seen, written)
+        if words is .Some(_) { written += piece.len() }
+        broken = !(try { std.sys.Stdio.write_out(piece)?; true } catch { std.sys.IoError { .. } => false })
+        !broken
+    }?
+    if broken { fail std.sys.IoError { path: "stdout", kind: .Other { code: 0 } } }
+    std.sys.Stdio.write_out("\n")?
+    let end = std.perf.now_ns()
+    let prompt_s = (first - start).to_f64() / 1.0e9
+    let rest = if out.len() > 1 { (out.len() - 1).to_f64() / ((end - first).to_f64() / 1.0e9) } else { 0.0 }
+    std.sys.Stdio.eprintln("prompt: ${prompt.len()} tokens in ${prompt_s} s (${prompt.len().to_f64() / prompt_s} tokens/s); generated ${out.len()} tokens at ${rest} tokens/s; threads ${std.num.clamp(c.threads, 1, forward.MAX_WORKERS)}")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let c = cli.parse<Cli>(std.os.args()) catch { u => return cli.report(u) }
+    let fault = provide { std.tasks.PoolTasks } {
+        try {
+            run(c)?
+            return 0
+        } catch {
+            std.sys.IoError { path, .. } => "cannot read $path",
+            forward.BadToken { token } => "token $token is outside the vocabulary",
+            engine.BadIds { text } => "bad token ids: $text",
+            e => "cannot use this model: $e",
+        }
+    }
+    std.sys.Stdio.eprintln("engine: $fault")
+    1
+}

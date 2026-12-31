@@ -1,0 +1,184 @@
+namespace q35
+
+priv fn tokens() -> Vec<u32> {
+    [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+}
+
+priv fn tap(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    assert bytes.len() % 4 == 0
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    out
+}
+
+priv fn compare(got: [f32], want: [f32]) -> f32 {
+    assert got.len() == want.len()
+    let peak: f32 = 0.0
+    for i in 0..got.len() {
+        let diff = (got[i] - want[i]).abs()
+        assert diff <= 0.0001
+        peak = std.f32.max(peak, diff)
+    }
+    peak
+}
+
+priv fn greedy_rows(got: [f32], want: [f32], v: u64) -> f32 {
+    let peak = compare(got, want)
+    for i in 0..got.len() / v {
+        let at = i * v
+        assert forward.greedy(got[at..at + v]) == forward.greedy(want[at..at + v])
+    }
+    peak
+}
+
+priv fn check_trace(trace: [f32], root: str, n: u64) -> f32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let peak: f32 = 0.0
+    for i in 0..8 {
+        let at = i * n * 64
+        peak = std.f32.max(peak, compare(trace[at..at + n * 64], tap("$root/l_out-$i.f32")?))
+    }
+    peak
+}
+
+priv fn cpu_oracle(m: Model, root: str) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.sys.IoError } {
+    let ids = tokens()
+    let st = State.new(m)?
+    let trace = Vec.filled(8 * 16 * 64, 0.0f32)
+    let x = pass(m, mut st, ids, 2, mut trace)?
+    let pre = check_trace(trace, "$root/prefill", 16)?
+    let all = Vec.filled(16 * 260, 0.0f32)
+    logits(m, x, 2, mut all)
+    let pre_logits = greedy_rows(all, tap("$root/prefill/logits.f32")?, 260)
+    assert st.len() == 16
+    st.reset()?
+    assert st.len() == 0
+    let steps = Vec.filled(16 * 260, 0.0f32)
+    let step_trace = Vec.filled(8 * 64, 0.0f32)
+    let decode: f32 = 0.0
+    for t in 0..16 {
+        let row = pass(m, mut st, [ids[t]], 1, mut step_trace)?
+        decode = std.f32.max(decode, check_trace(step_trace, "$root/step/$t", 1)?)
+        logits(m, row, 1, mut steps.slice_mut(t * 260, (t + 1) * 260))
+    }
+    let step_logits = greedy_rows(steps, tap("$root/step/logits.f32")?, 260)
+    assert all == steps
+    st.reset()?
+    let _ = m.eval(mut st, ids.view_of()[0..5])?
+    let snapshot = st.clone()
+    assert (try m.eval(mut st, [1, 260])).is_err()
+    assert (try m.eval(mut st, [])).is_err()
+    assert (try m.eval(mut st, Vec.filled(508, 1u32))).is_err()
+    assert st.len() == 5
+    let last = m.eval(mut st, ids.view_of()[5..16], 2)?
+    st.reset()?
+    assert snapshot.len() == 5
+    assert m.eval(mut snapshot, ids.view_of()[5..16])? == last
+    assert last.view_of() == all.view_of()[15 * 260..16 * 260]
+    let generated = std.sys.Fs.read("$root/greedy.u32")?
+    assert generated.len() == 48
+    let next = forward.greedy(m.eval(mut st, ids.view_of()[0..4])?)
+    for i in 0..12 {
+        assert next == std.bytes.load_u32_le(generated, i * 4)
+        if i < 11 { next = forward.greedy(m.eval(mut st, [next])?) }
+    }
+    std.sys.Stdio.eprintln("CPU prefill blocks $pre logits $pre_logits, step blocks $decode logits $step_logits, 16 greedy matches and 12 generated IDs")
+}
+
+test "target blocks and logits match the stock qwen35 graph" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let ids = tokens()
+        assert ids.len() == 16
+        let override = std.sys.Env.var("Q35_REF")
+        let root = override ?? "../models/ref-qwen35"
+        if override.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? {
+            std.test.skip("Set Q35_REF to run synthetic qwen35 parity")
+            return
+        }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let header = describe(file)?
+        assert header.bound == 124
+        assert header.target_bytes == 1482912 && header.draft_bytes == 198016
+        assert header.recurrent_layers == 6 && header.full_layers == 2
+        assert header.layout.layers[8].nextn
+        let m = load(file)?
+        assert m.config.layers == 8
+        cpu_oracle(m, root)?
+    }
+}
+
+priv fn check_real_header() needs { std.test.Asserts, std.sys.Env, std.sys.Stdio, std.sys.Fs }
+    fails { Error, weights.Error, arch.Error, std.sys.IoError } {
+    let .Some(path) = std.sys.Env.var("Q35_HEADER") else {
+        std.test.skip("Set Q35_HEADER to run the descriptor-only 27B check")
+        return
+    }
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let h = describe(file)?
+    assert h.bound == file.tensors().len() && h.bound == 866
+    assert h.target_bytes == 16536406016 && h.draft_bytes == 263313408
+    assert h.recurrent_layers == 48 && h.full_layers == 16
+    assert h.config.layers == 64 && h.layout.layers[64].nextn
+    assert h.config.vocab == 248320 && h.config.embed == 5120 && h.config.ffn == 17408
+    let counts = Vec.filled(15, 0u64)
+    for t in file.tensors() { counts[t.elem_type] += 1 }
+    assert counts[0] == 360 && counts[12] == 439 && counts[14] == 67
+    std.sys.Stdio.eprintln("Qwen35 27B header verified, ${h.bound} names and shapes including NextN, 0 unbound")
+}
+
+test "27B header binds each descriptor without reading weights" {
+    provide { std.sys.Host } { check_real_header()? }
+}
+
+test "unknown names and wrong shapes fail closed" {
+    provide { std.sys.Host } {
+        let override = std.sys.Env.var("Q35_REF")
+        let root = override ?? "../models/ref-qwen35"
+        if override.is_none() && !std.sys.Fs.exists("$root/tiny.gguf")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let size = file.bytes().len()
+        let a = arch.describe(file.metadata()?, file.tensors())?
+        let loc = a.names.get("output_norm.weight")?
+        a.names.insert("extra", loc)
+        assert (try validate(move a, size)) is .Err(.Extra { .. })
+        let b = arch.describe(file.metadata()?, file.tensors())?
+        b.names.insert("blk.8.nextn.eh_proj.weight", loc)
+        assert (try validate(move b, size)) is .Err(.Shape { .. })
+        let c = arch.describe(file.metadata()?, file.tensors())?
+        let _ = c.names.remove("blk.0.ssm_beta.weight")
+        assert (try validate(move c, size)) is .Err(.Missing { .. })
+    }
+}
+
+test "packed Q4_K and Q6_K target gives the same logits in chunks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let override = std.sys.Env.var("Q35_REF")
+        let root = override ?? "../models/ref-qwen35"
+        if override.is_none() && !std.sys.Fs.exists("$root/packed.gguf")? { std.test.skip("reference files are absent"); return }
+        let file = weights.open("$root/packed.gguf")?
+        defer { file.close() ?? () }
+        let h = describe(file)?
+        assert h.target_bytes == 1395320 && h.draft_bytes == 0
+        assert h.bound == 56 && h.recurrent_layers == 3 && h.full_layers == 1
+        assert h.config.delta.head_size == 128 && h.config.full.head_size == 256
+        let m = load(file)?
+        let st = State.new(m)?
+        let ids = tokens()
+        let last = m.eval(mut st, ids, 2)?
+        assert last.len() == 260 && last[0].abs() > 0.0
+        st.reset()?
+        let _ = m.eval(mut st, ids.view_of()[0..15])?
+        assert last == m.eval(mut st, [ids[15]])?
+        let other = load(file, .Ggml)?
+        let rounded = State.new(other)?
+        let q = other.eval(mut rounded, ids, 2)?
+        assert q != last
+        rounded.reset()?
+        let _ = other.eval(mut rounded, ids.view_of()[0..15])?
+        assert q == other.eval(mut rounded, [ids[15]])?
+    }
+}

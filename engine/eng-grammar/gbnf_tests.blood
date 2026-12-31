@@ -1,0 +1,135 @@
+/// Parser goldens ported from llama.cpp `tests/test-grammar-parser.cpp` (MIT, see NOTICE).
+namespace grammar
+
+test "llama.cpp parser golden 1" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"
+    "#)?
+    assert g.dump() == "root: CHAR 97 END 0\n"
+}
+
+test "llama.cpp parser golden 2" {
+    let g = Grammar.parse(r#"
+        root  ::= "a" | [bdx-z] | [^1-3]
+    "#)?
+    assert g.dump() == "root: CHAR 97 ALT 0 CHAR 98 CHAR_ALT 100 CHAR_ALT 120 CHAR_RNG_UPPER 122 ALT 0 CHAR_NOT 49 CHAR_RNG_UPPER 51 END 0\n"
+}
+
+test "llama.cpp parser golden 3" {
+    let g = Grammar.parse(r#"
+        root  ::= a+
+        a     ::= "a"
+    "#)?
+    assert g.dump() == "root: RULE_REF 1 RULE_REF 2 END 0\na: CHAR 97 END 0\nroot_2: RULE_REF 1 RULE_REF 2 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 4" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"+
+    "#)?
+    assert g.dump() == "root: CHAR 97 RULE_REF 1 END 0\nroot_1: CHAR 97 RULE_REF 1 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 5" {
+    let g = Grammar.parse(r#"
+        root  ::= a?
+        a     ::= "a"
+    "#)?
+    assert g.dump() == "root: RULE_REF 2 END 0\na: CHAR 97 END 0\nroot_2: RULE_REF 1 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 6" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"?
+    "#)?
+    assert g.dump() == "root: RULE_REF 1 END 0\nroot_1: CHAR 97 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 7" {
+    let g = Grammar.parse(r#"
+        root  ::= a*
+        a     ::= "a"
+    "#)?
+    assert g.dump() == "root: RULE_REF 2 END 0\na: CHAR 97 END 0\nroot_2: RULE_REF 1 RULE_REF 2 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 8" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"*
+    "#)?
+    assert g.dump() == "root: RULE_REF 1 END 0\nroot_1: CHAR 97 RULE_REF 1 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 9" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"{2}
+    "#)?
+    assert g.dump() == "root: CHAR 97 CHAR 97 END 0\n"
+}
+
+test "llama.cpp parser golden 10" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"{2,}
+    "#)?
+    assert g.dump() == "root: CHAR 97 CHAR 97 RULE_REF 1 END 0\nroot_1: CHAR 97 RULE_REF 1 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 11" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"{ 4}
+    "#)?
+    assert g.dump() == "root: CHAR 97 CHAR 97 CHAR 97 CHAR 97 END 0\n"
+}
+
+test "llama.cpp parser golden 12" {
+    let g = Grammar.parse(r#"
+        root  ::= "a"{2,4}
+    "#)?
+    assert g.dump() == "root: CHAR 97 CHAR 97 RULE_REF 2 END 0\nroot_1: CHAR 97 ALT 0 END 0\nroot_2: CHAR 97 RULE_REF 1 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 13" {
+    let g = Grammar.parse(r#"
+        root  ::= (expr "=" term "\n")+
+        expr  ::= term ([-+*/] term)*
+        term  ::= [0-9]+
+    "#)?
+    assert g.dump() == "root: RULE_REF 1 RULE_REF 4 END 0\nroot_1: RULE_REF 2 CHAR 61 RULE_REF 3 CHAR 10 END 0\nexpr: RULE_REF 3 RULE_REF 6 END 0\nterm: CHAR 48 CHAR_RNG_UPPER 57 RULE_REF 7 END 0\nroot_4: RULE_REF 1 RULE_REF 4 ALT 0 END 0\nexpr_5: CHAR 45 CHAR_ALT 43 CHAR_ALT 42 CHAR_ALT 47 RULE_REF 3 END 0\nexpr_6: RULE_REF 5 RULE_REF 6 ALT 0 END 0\nterm_7: CHAR 48 CHAR_RNG_UPPER 57 RULE_REF 7 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 14" {
+    let g = Grammar.parse(r#"
+        root  ::= (expr "=" ws term "\n")+
+        expr  ::= term ([-+*/] term)*
+        term  ::= ident | num | "(" ws expr ")" ws
+        ident ::= [a-z] [a-z0-9_]* ws
+        num   ::= [0-9]+ ws
+        ws    ::= [ \t\n]*
+    "#)?
+    assert g.dump() == "root: RULE_REF 1 RULE_REF 5 END 0\nroot_1: RULE_REF 2 CHAR 61 RULE_REF 3 RULE_REF 4 CHAR 10 END 0\nexpr: RULE_REF 4 RULE_REF 7 END 0\nws: RULE_REF 12 END 0\nterm: RULE_REF 8 ALT 0 RULE_REF 9 ALT 0 CHAR 40 RULE_REF 3 RULE_REF 2 CHAR 41 RULE_REF 3 END 0\nroot_5: RULE_REF 1 RULE_REF 5 ALT 0 END 0\nexpr_6: CHAR 45 CHAR_ALT 43 CHAR_ALT 42 CHAR_ALT 47 RULE_REF 4 END 0\nexpr_7: RULE_REF 6 RULE_REF 7 ALT 0 END 0\nident: CHAR 97 CHAR_RNG_UPPER 122 RULE_REF 10 RULE_REF 3 END 0\nnum: CHAR 48 CHAR_RNG_UPPER 57 RULE_REF 11 RULE_REF 3 END 0\nident_10: CHAR 97 CHAR_RNG_UPPER 122 CHAR_ALT 48 CHAR_RNG_UPPER 57 CHAR_ALT 95 RULE_REF 10 ALT 0 END 0\nnum_11: CHAR 48 CHAR_RNG_UPPER 57 RULE_REF 11 ALT 0 END 0\nws_12: CHAR 32 CHAR_ALT 9 CHAR_ALT 10 RULE_REF 12 ALT 0 END 0\n"
+}
+
+test "llama.cpp parser golden 15" {
+    let g = Grammar.parse(r#"
+        root  ::= <[1000]> !<[1001]> <[1001]>
+    "#)?
+    assert g.dump() == "root: TOKEN 1000 TOKEN_NOT 1001 TOKEN 1001 END 0\n"
+}
+
+test "llama.cpp parser refuses 1" {
+    assert (try Grammar.parse(r#"
+        root ::= "a"{,}"
+    "#)).is_err()
+}
+
+test "llama.cpp parser refuses 2" {
+    assert (try Grammar.parse(r#"
+        root ::= (((((([^x]*){0,99}){0,99}){0,99}){0,99}){0,99}){0,99}
+    "#)).is_err()
+}
+
+test "llama.cpp parser refuses 3" {
+    assert (try Grammar.parse(r#"
+        root ::= "a"{,10}"
+    "#)).is_err()
+}

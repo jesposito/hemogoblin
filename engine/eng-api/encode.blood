@@ -1,0 +1,449 @@
+namespace eng_api
+
+priv fn finish_text(reason: FinishReason) -> str {
+    match reason {
+        .Stop => "stop",
+        .Length => "length",
+        .ToolCalls => "tool_calls",
+        .ContentFilter => "content_filter",
+    }
+}
+
+priv fn anthropic_finish_text(reason: FinishReason) -> str {
+    match reason {
+        .Stop => "end_turn",
+        .Length => "max_tokens",
+        .ToolCalls => "tool_use",
+        .ContentFilter => "refusal",
+    }
+}
+
+@derive(std.Json)
+priv struct OpenAiFunction {
+    name: str,
+    arguments: str,
+}
+
+@derive(std.Json)
+priv struct OpenAiTool {
+    id: str,
+    @std.Json(rename: "type")
+    kind: str,
+    function: OpenAiFunction,
+}
+
+priv fn openai_tool(call: ToolCall) -> OpenAiTool {
+    OpenAiTool {
+        id: call.id.clone(),
+        kind: "function",
+        function: OpenAiFunction { name: call.name.clone(), arguments: call.arguments.encode() },
+    }
+}
+
+@derive(std.Json)
+priv struct ChatMessage {
+    role: str,
+    content: str,
+    @std.Json(omit_empty)
+    reasoning_content: str,
+    @std.Json(omit_empty)
+    tool_calls: Vec<OpenAiTool>,
+}
+
+@derive(std.Json)
+priv struct ChatChoice {
+    index: u64,
+    message: ChatMessage,
+    finish_reason: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ChatReply {
+    id: str,
+    object: str,
+    created: u64,
+    model: str,
+    choices: Vec<ChatChoice>,
+    usage: Usage,
+}
+
+priv fn chat_message(response: Response) -> ChatMessage {
+    let tools: Vec<OpenAiTool> = []
+    for call in response.tool_calls { tools.push(openai_tool(call)) }
+    ChatMessage {
+        role: "assistant",
+        content: response.content.clone(),
+        reasoning_content: response.reasoning.clone(),
+        tool_calls: tools,
+    }
+}
+
+pub fn chat_response(_request: Request, response: Response) -> str {
+    std.json.encode(ChatReply {
+        id: response.id.clone(),
+        object: "chat.completion",
+        created: response.created,
+        model: response.model.clone(),
+        choices: [ChatChoice { index: 0, message: chat_message(response), finish_reason: .Some(finish_text(response.finish_reason)) }],
+        usage: response.usage,
+    })
+}
+
+@derive(std.Json)
+priv struct CompletionChoice {
+    index: u64,
+    text: str,
+    logprobs: Option<bool>,
+    finish_reason: Option<str>,
+}
+
+@derive(std.Json)
+priv struct CompletionReply {
+    id: str,
+    object: str,
+    created: u64,
+    model: str,
+    choices: Vec<CompletionChoice>,
+    usage: Usage,
+}
+
+pub fn completion_response(_request: Request, response: Response) -> str {
+    std.json.encode(CompletionReply {
+        id: response.id.clone(),
+        object: "text_completion",
+        created: response.created,
+        model: response.model.clone(),
+        choices: [CompletionChoice { index: 0, text: response.content.clone(), logprobs: .None, finish_reason: .Some(finish_text(response.finish_reason)) }],
+        usage: response.usage,
+    })
+}
+
+@derive(std.Json)
+priv struct AnthropicBlock {
+    @std.Json(rename: "type")
+    kind: str,
+    @std.Json(omit_empty)
+    thinking: str,
+    @std.Json(omit_empty)
+    text: str,
+    @std.Json(omit_empty)
+    id: str,
+    @std.Json(omit_empty)
+    name: str,
+    @std.Json(omit_empty)
+    input: Option<std.json.Value>,
+}
+
+@derive(std.Json, Copy)
+priv struct AnthropicUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+}
+
+@derive(std.Json)
+priv struct AnthropicReply {
+    id: str,
+    @std.Json(rename: "type")
+    kind: str,
+    role: str,
+    model: str,
+    content: Vec<AnthropicBlock>,
+    stop_reason: Option<str>,
+    stop_sequence: Option<str>,
+    usage: AnthropicUsage,
+}
+
+pub fn anthropic_response(_request: Request, response: Response) -> str {
+    let blocks: Vec<AnthropicBlock> = []
+    if !response.reasoning.is_empty() {
+        blocks.push(AnthropicBlock { kind: "thinking", thinking: response.reasoning.clone(), text: "", id: "", name: "", input: .None })
+    }
+    if !response.content.is_empty() {
+        blocks.push(AnthropicBlock { kind: "text", thinking: "", text: response.content.clone(), id: "", name: "", input: .None })
+    }
+    for call in response.tool_calls {
+        blocks.push(AnthropicBlock { kind: "tool_use", thinking: "", text: "", id: call.id.clone(), name: call.name.clone(), input: .Some(call.arguments.clone()) })
+    }
+    std.json.encode(AnthropicReply {
+        id: response.id.clone(),
+        kind: "message",
+        role: "assistant",
+        model: response.model.clone(),
+        content: blocks,
+        stop_reason: .Some(anthropic_finish_text(response.finish_reason)),
+        stop_sequence: .None,
+        usage: AnthropicUsage { input_tokens: response.usage.prompt_tokens, output_tokens: response.usage.completion_tokens },
+    })
+}
+
+@derive(std.Json)
+priv struct OpenAiStreamTool {
+    index: u64,
+    id: str,
+    @std.Json(rename: "type")
+    kind: str,
+    function: OpenAiFunction,
+}
+
+@derive(std.Json)
+priv struct ChatDelta {
+    @std.Json(omit_empty)
+    role: Option<str>,
+    @std.Json(omit_empty)
+    content: Option<str>,
+    @std.Json(omit_empty)
+    reasoning_content: str,
+    @std.Json(omit_empty)
+    tool_calls: Vec<OpenAiStreamTool>,
+}
+
+@derive(std.Json)
+priv struct ChatChunkChoice {
+    index: u64,
+    delta: ChatDelta,
+    finish_reason: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ChatChunk {
+    id: str,
+    object: str,
+    created: u64,
+    model: str,
+    choices: Vec<ChatChunkChoice>,
+    usage: Option<Usage>,
+}
+
+pub fn sse_done() -> str { "data: [DONE]\n\n" }
+
+pub fn chat_sse(id: str, model: str, created: u64, delta: str, finish_reason: Option<FinishReason>, usage: Option<Usage> = .None, first: bool = false) -> str {
+    let final = finish_reason.is_some()
+    let reason = finish_reason.map { move value => finish_text(value) }
+    let json = std.json.encode(ChatChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        created,
+        model: model.clone(),
+        choices: [ChatChunkChoice {
+            index: 0,
+            delta: ChatDelta {
+                role: if first && !final { .Some("assistant") } else { .None },
+                content: if final && delta.is_empty() { .None } else { .Some(delta.clone()) },
+                reasoning_content: "",
+                tool_calls: [],
+            },
+            finish_reason: reason,
+        }],
+        usage,
+    })
+    "data: $json\n\n"
+}
+
+pub fn chat_event_sse(id: str, model: str, created: u64, event: StreamEvent) -> str {
+    let content: Option<str> = .None
+    let reasoning = ""
+    let tools: Vec<OpenAiStreamTool> = []
+    let finish: Option<str> = .None
+    let usage: Option<Usage> = .None
+    match event {
+        .Reasoning(text) => reasoning = text.clone(),
+        .Content(text) => content = .Some(text.clone()),
+        .ToolCall(call) => tools.push(OpenAiStreamTool {
+            index: 0,
+            id: call.id.clone(),
+            kind: "function",
+            function: OpenAiFunction { name: call.name.clone(), arguments: call.arguments.encode() },
+        }),
+        .Done { finish_reason, usage: final_usage } => {
+            finish = .Some(finish_text(finish_reason))
+            usage = .Some(final_usage)
+        },
+    }
+    let json = std.json.encode(ChatChunk {
+        id: id.clone(),
+        object: "chat.completion.chunk",
+        created,
+        model: model.clone(),
+        choices: [ChatChunkChoice {
+            index: 0,
+            delta: ChatDelta { role: .None, content, reasoning_content: reasoning, tool_calls: tools },
+            finish_reason: finish,
+        }],
+        usage,
+    })
+    "data: $json\n\n"
+}
+
+@derive(std.Json)
+priv struct CompletionChunk {
+    id: str,
+    object: str,
+    created: u64,
+    model: str,
+    choices: Vec<CompletionChoice>,
+    usage: Option<Usage>,
+}
+
+pub fn completion_sse(id: str, model: str, created: u64, delta: str, finish_reason: Option<FinishReason>, usage: Option<Usage> = .None) -> str {
+    let reason = finish_reason.map { move value => finish_text(value) }
+    let json = std.json.encode(CompletionChunk {
+        id: id.clone(),
+        object: "text_completion",
+        created,
+        model: model.clone(),
+        choices: [CompletionChoice { index: 0, text: delta.clone(), logprobs: .None, finish_reason: reason }],
+        usage,
+    })
+    "data: $json\n\n"
+}
+
+priv fn json_str(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn anthropic_event(name: str, data: std.json.Value) -> str {
+    "event: $name\ndata: ${data.encode()}\n\n"
+}
+
+priv fn message_start(id: str, model: str, input_tokens: u64) -> str {
+    let usage = std.json.object()
+    usage.push("input_tokens", std.json.Value.from_u64(input_tokens))
+    usage.push("output_tokens", std.json.Value.from_u64(0))
+    let message = std.json.object()
+    message.push("id", json_str(id))
+    message.push("type", json_str("message"))
+    message.push("role", json_str("assistant"))
+    message.push("model", json_str(model))
+    message.push("content", .List { items: std.buf.new<std.json.Value>() })
+    message.push("stop_reason", .Null)
+    message.push("stop_sequence", .Null)
+    message.push("usage", usage.finish())
+    let data = std.json.object()
+    data.push("type", json_str("message_start"))
+    data.push("message", message.finish())
+    anthropic_event("message_start", data.finish())
+}
+
+priv fn block_start(index: u64, block: std.json.Value) -> str {
+    let data = std.json.object()
+    data.push("type", json_str("content_block_start"))
+    data.push("index", std.json.Value.from_u64(index))
+    data.push("content_block", block)
+    anthropic_event("content_block_start", data.finish())
+}
+
+priv fn block_delta(index: u64, delta: std.json.Value) -> str {
+    let data = std.json.object()
+    data.push("type", json_str("content_block_delta"))
+    data.push("index", std.json.Value.from_u64(index))
+    data.push("delta", delta)
+    anthropic_event("content_block_delta", data.finish())
+}
+
+priv fn block_stop(index: u64) -> str {
+    let data = std.json.object()
+    data.push("type", json_str("content_block_stop"))
+    data.push("index", std.json.Value.from_u64(index))
+    anthropic_event("content_block_stop", data.finish())
+}
+
+priv fn start_message(mut stream: AnthropicStream, id: str, model: str) -> str {
+    if stream.started { return "" }
+    stream.started = true
+    message_start(id, model, stream.input_tokens)
+}
+
+priv fn close_block(mut stream: AnthropicStream) -> str {
+    if stream.block == .Closed { return "" }
+    let out = block_stop(stream.next_index)
+    stream.block = .Closed
+    stream.next_index += 1
+    out
+}
+
+priv fn start_text_block(mut stream: AnthropicStream, thinking: bool) -> str {
+    let out = close_block(mut stream)
+    let block = std.json.object()
+    if thinking {
+        block.push("type", json_str("thinking"))
+        block.push("thinking", json_str(""))
+        stream.block = .Thinking
+    } else {
+        block.push("type", json_str("text"))
+        block.push("text", json_str(""))
+        stream.block = .Text
+    }
+    out.push(block_start(stream.next_index, block.finish()))
+    out
+}
+
+priv fn anthropic_done(finish_reason: FinishReason, usage: Usage) -> str {
+    let delta = std.json.object()
+    delta.push("stop_reason", json_str(anthropic_finish_text(finish_reason)))
+    delta.push("stop_sequence", .Null)
+    let used = std.json.object()
+    used.push("output_tokens", std.json.Value.from_u64(usage.completion_tokens))
+    let data = std.json.object()
+    data.push("type", json_str("message_delta"))
+    data.push("delta", delta.finish())
+    data.push("usage", used.finish())
+    let out = anthropic_event("message_delta", data.finish())
+    let stopped = std.json.object()
+    stopped.push("type", json_str("message_stop"))
+    out.push(anthropic_event("message_stop", stopped.finish()))
+    out
+}
+
+pub fn anthropic_sse(id: str, model: str, event: StreamEvent, mut stream: AnthropicStream) -> str {
+    let out = start_message(mut stream, id, model)
+    match event {
+        .Reasoning(text) => {
+            if stream.block != .Thinking { out.push(start_text_block(mut stream, true)) }
+            let delta = std.json.object()
+            delta.push("type", json_str("thinking_delta"))
+            delta.push("thinking", json_str(text))
+            out.push(block_delta(stream.next_index, delta.finish()))
+        },
+        .Content(text) => {
+            if stream.block != .Text { out.push(start_text_block(mut stream, false)) }
+            let delta = std.json.object()
+            delta.push("type", json_str("text_delta"))
+            delta.push("text", json_str(text))
+            out.push(block_delta(stream.next_index, delta.finish()))
+        },
+        .ToolCall(call) => {
+            out.push(close_block(mut stream))
+            let block = std.json.object()
+            block.push("type", json_str("tool_use"))
+            block.push("id", json_str(call.id))
+            block.push("name", json_str(call.name))
+            block.push("input", std.json.object().finish())
+            out.push(block_start(stream.next_index, block.finish()))
+            stream.block = .Tool
+            let delta = std.json.object()
+            delta.push("type", json_str("input_json_delta"))
+            delta.push("partial_json", json_str(call.arguments.encode()))
+            out.push(block_delta(stream.next_index, delta.finish()))
+            out.push(close_block(mut stream))
+        },
+        .Done { finish_reason, usage } => {
+            out.push(close_block(mut stream))
+            out.push(anthropic_done(finish_reason, usage))
+        },
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Fault {
+    message: str,
+    @std.Json(rename: "type")
+    kind: str,
+}
+
+@derive(std.Json)
+priv struct ErrorEnvelope {
+    error: Fault,
+}
+
+pub fn error_body(message: str, kind: str) -> str {
+    std.json.encode(ErrorEnvelope { error: Fault { message: message.clone(), kind: kind.clone() } })
+}

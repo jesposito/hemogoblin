@@ -1,0 +1,139 @@
+/// Linux x86-64 CUDA driver. Discovery resolves only the two enumeration calls.
+namespace eng_gpu
+
+/// Private operations keep raw addresses inside this package.
+/// Each Device owns its handles exclusively. Calls attach the CUDA context
+/// to the calling thread for this operation and restore the previous context.
+pub shareable extern service Driver {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(handle: u64) -> i32 = "dlclose";
+    @indirect priv fn init(fp: u64, flags: u32) -> i32;
+    @indirect priv fn uuid(fp: u64, @ptr mut id: [u8], device: i32) -> i32;
+    @indirect priv fn memory(fp: u64, mut free: u64, mut total: u64) -> i32;
+    @indirect priv fn context_id(fp: u64, ctx: u64, mut id: u64) -> i32;
+    @indirect priv fn param_info(fp: u64, kernel: u64, index: u64, mut offset: u64, mut size: u64) -> i32;
+    @indirect priv fn upload_longs(fp: u64, dst: u64, @ptr src: [u64], bytes: u64) -> i32;
+    @indirect priv fn upload_words(fp: u64, dst: u64, @ptr src: [u32], bytes: u64) -> i32;
+    @indirect priv fn download_words(fp: u64, @ptr mut dst: [u32], src: u64, bytes: u64) -> i32;
+    @indirect priv fn download_bytes(fp: u64, @ptr mut dst: [u8], src: u64, bytes: u64) -> i32;
+    @indirect priv fn count(fp: u64, mut devices: i32) -> i32;
+    @indirect priv fn attribute(fp: u64, mut value: i32, attr: i32, device: i32) -> i32;
+    @indirect priv fn device(fp: u64, mut dev: i32, ordinal: i32) -> i32;
+    @indirect priv fn create(fp: u64, mut ctx: u64, flags: u32, dev: i32) -> i32;
+    @indirect priv fn push_context(fp: u64, ctx: u64) -> i32;
+    @indirect priv fn pop_context(fp: u64, mut ctx: u64) -> i32;
+    @indirect priv fn upload_half(fp: u64, dst: u64, @ptr src: [u16], bytes: u64) -> i32;
+    @indirect priv fn upload_bytes(fp: u64, dst: u64, @ptr src: [u8], bytes: u64) -> i32;
+    @indirect priv fn transfer(fp: u64, dst: u64, src: u64, bytes: u64) -> i32;
+    priv fn first(@ptr bytes: [u8], n: u64, @ptr needle: [u8], count: u64) -> u64 = "memmem";
+    priv fn advise(@ptr bytes: [u8], n: u64, advice: i32) -> i32 = "madvise";
+    priv fn stage(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
+    @indirect priv fn async_copy(fp: u64, dst: u64, src: u64, bytes: u64, stream: u64) -> i32;
+    @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
+    priv fn copy_prompt(dst: u64, @ptr src: [u32], bytes: u64) -> u64 = "memcpy";
+    priv fn copy_logits(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy";
+    priv fn copy_ids(@ptr mut dst: [u32], src: u64, bytes: u64) -> u64 = "memcpy";
+    @indirect priv fn release(fp: u64, handle: u64) -> i32;
+    @indirect priv fn alloc(fp: u64, mut device_ptr: u64, bytes: u64) -> i32;
+    @indirect priv fn upload(fp: u64, dst: u64, @ptr src: [f32], bytes: u64) -> i32;
+    @indirect priv fn download(fp: u64, @ptr mut dst: [f32], src: u64, bytes: u64) -> i32;
+    @indirect priv fn load(fp: u64, mut module: u64, image: std.ffi.CStr) -> i32;
+    @indirect priv fn lookup(fp: u64, mut func: u64, module: u64, name: std.ffi.CStr) -> i32;
+    @indirect priv fn launch(fp: u64, func: u64, gx: u32, gy: u32, gz: u32,
+        bx: u32, by: u32, bz: u32, shared_bytes: u32, stream: u64, @ptr params: [u64], extra: u64) -> i32;
+    @indirect priv fn sync(fp: u64) -> i32;
+    priv fn host_alloc(bytes: u64) -> u64 = "malloc";
+    priv fn host_free(address: u64) = "free";
+}
+
+pub struct Error {
+    pub message: str,
+}
+
+priv fn enumerate(init: u64, count: u64) -> i32 needs { std.Unsafe, Driver } fails { Error } {
+    if init == 0 { fail Error { message: "missing cuInit" } }
+    if count == 0 { fail Error { message: "missing cuDeviceGetCount" } }
+    let status = Driver.init(init, 0)
+    if status != 0 { fail Error { message: "cuInit returned $status" } }
+    let devices: i32 = 0
+    let result = Driver.count(count, mut devices)
+    if result != 0 { fail Error { message: "cuDeviceGetCount returned $result" } }
+    devices
+}
+
+priv const RTLD_NOW: i32 = 2
+
+priv fn probe(path: std.ffi.CStr) -> i32 needs { std.Unsafe, Driver } fails { Error } {
+    let handle = Driver.open(path, RTLD_NOW)
+    if handle == 0 { fail Error { message: "could not open libcuda.so.1" } }
+    defer { let _ = Driver.close(handle) }
+    enumerate(Driver.symbol(handle, c"cuInit"), Driver.symbol(handle, c"cuDeviceGetCount"))?
+}
+
+/// Initialise the driver and count visible devices. No context creation or compute.
+pub fn device_count() -> i32 needs { std.Unsafe, Driver } fails { Error } {
+    probe(c"libcuda.so.1")?
+}
+
+/// Resolve every destructor before acquiring any CUDA resource.
+priv struct Api {
+    init: u64,
+    count: u64,
+    attribute: u64,
+    device: u64,
+    memory: u64, uuid: u64,
+    create: u64,
+    push: u64,
+    pop: u64,
+    destroy: u64,
+    load: u64,
+    unload: u64,
+    lookup: u64,
+    pin: u64, unpin: u64,
+    alloc: u64,
+    free: u64,
+    upload: u64,
+    download: u64,
+    launch: u64,
+    sync: u64,
+}
+
+priv fn required(lib: u64, name: std.ffi.CStr) -> u64 needs { Driver } fails { Error } {
+    let fp = Driver.symbol(lib, name)
+    if fp == 0 {
+        let symbol = name.to_str() ?? "CUDA symbol"
+        fail Error { message: "missing $symbol" }
+    }
+    fp
+}
+
+priv fn resolve(lib: u64) -> Api needs { Driver } fails { Error } {
+    Api {
+        init: required(lib, c"cuInit")?,
+        count: required(lib, c"cuDeviceGetCount")?,
+        memory: required(lib, c"cuMemGetInfo_v2")?,
+        uuid: required(lib, c"cuDeviceGetUuid_v2")?,
+        attribute: required(lib, c"cuDeviceGetAttribute")?,
+        device: required(lib, c"cuDeviceGet")?,
+        create: required(lib, c"cuCtxCreate_v2")?,
+        push: required(lib, c"cuCtxPushCurrent_v2")?,
+        pop: required(lib, c"cuCtxPopCurrent_v2")?,
+        destroy: required(lib, c"cuCtxDestroy_v2")?,
+        load: required(lib, c"cuModuleLoadData")?,
+        unload: required(lib, c"cuModuleUnload")?,
+        lookup: required(lib, c"cuModuleGetFunction")?,
+        pin: required(lib, c"cuMemAllocHost_v2")?,
+        unpin: required(lib, c"cuMemFreeHost")?,
+        alloc: required(lib, c"cuMemAlloc_v2")?,
+        free: required(lib, c"cuMemFree_v2")?,
+        upload: required(lib, c"cuMemcpyHtoD_v2")?,
+        download: required(lib, c"cuMemcpyDtoH_v2")?,
+        launch: required(lib, c"cuLaunchKernel")?,
+        sync: required(lib, c"cuCtxSynchronize")?,
+    }
+}
+
+priv fn check_status(call: str, code: i32) fails { Error } {
+    if code != 0 { fail Error { message: "$call returned $code" } }
+}

@@ -1,0 +1,16 @@
+Package {
+    name: "nano"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env, .Stdio, .Scheduler]
+    deps: [
+        Dep { name: "arch", caps: [.Fs] }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "forward", caps: [] }
+        Dep { name: "nanoattn", caps: [] }
+        Dep { name: "nanomoe", caps: [] }
+        Dep { name: "routing", caps: [] }
+    ]
+}

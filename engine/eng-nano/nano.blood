@@ -1,0 +1,107 @@
+/// The Nano target graph. Mapped matrices borrow the original GGUF bytes.
+namespace nano
+
+@derive(Show)
+pub enum Error {
+    Family,
+    HeaderOnly,
+    UnexpectedTensor,
+    Tensor { name: str },
+    Token { token: u32 },
+    Context,
+    Empty,
+    StateMismatch,
+    Attention { cause: nanoattn.Error },
+}
+
+@derive(Copy)
+pub struct File {
+    pub bytes: [u8],
+    pub kernel: quant.Kernel = .Fused,
+    /// Check the mapping and record placement without reading any tensor values.
+    pub header_only: bool = false,
+}
+
+// The architecture pass checks ranks and dimensions. Flatten the bank's
+// expert axis into rows while keeping the full mapped payload borrowed.
+priv fn locate(n: Map<str, arch.Location>, name: str) -> arch.Location fails { Error } {
+    let .Some(t) = n.lookup(name) else { fail .Tensor { name: name.clone() } }
+    t
+}
+
+priv fn view_matrix(f: File, t: arch.Location) -> quant.Matrix from { f } fails { Error } {
+    if t.source != .First || t.offset > f.bytes.len() || t.byte_len > f.bytes.len() - t.offset { fail .Family }
+    let rows: u64 = 1
+    for i in 1..t.n_dims.to_u64() { rows = rows.checked_mul(t.dims[i]) catch { _ => fail .Family } }
+    quant.Matrix.from_bytes(f.bytes[t.offset..t.offset+t.byte_len], t.elem_type, t.dims[0], rows, f.kernel) catch { _ => fail .Family }
+}
+
+priv fn values(f: File, n: Map<str, arch.Location>, name: str) -> Vec<f32> fails { Error } {
+    let m = view_matrix(f, locate(n, name)?)?
+    let d = m.inputs()
+    let out = Vec.filled(d*m.outputs(), 0.0f32)
+    if f.header_only { return out }
+    for r in 0..m.outputs() {
+        m.row(r, mut out[r*d..(r+1)*d]) catch { _ => fail .Tensor { name: name.clone() } }
+    }
+    out
+}
+
+pub struct Connection {
+    pub read: Vec<f32>,
+    pub write: Vec<f32>,
+    pub mix: Vec<f32>,
+    pub norm: Vec<f32>,
+}
+
+priv fn connection(f: File, n: Map<str, arch.Location>, branch: str, norm: str) -> Connection fails { Error } {
+    Connection {
+        read: values(f,n,"${branch}_read.weight")?,
+        write: values(f,n,"${branch}_write.weight")?,
+        mix: values(f,n,"${branch}_mix.weight")?,
+        norm: values(f,n,norm)?,
+    }
+}
+
+// Strata stores the three coefficients directly and uses only the
+// diagonal of the retention matrix. The read precedes RMS normalization.
+pub fn read_streams(x: [f32], a: [f32], mut out: [f32]) {
+    let d = out.len()
+    for i in 0..d { out[i] = a[0]*x[i] + a[1]*x[d+i] + a[2]*x[2*d+i] }
+}
+
+pub fn write_streams(mut x: [f32], c: Connection, u: [f32]) {
+    let d = u.len()
+    for s in 0..3 {
+        let keep = c.mix[4*s]
+        let write = c.write[s]
+        for i in 0..d { x[s*d+i] = keep*x[s*d+i] + write*u[i] }
+    }
+}
+
+// Match the host oracle's left-to-right F32 reduction, including before
+// the BF16 and FP8 cache conversions in the sparse path.
+pub fn rms(x: [f32], weight: [f32], eps: f32, mut out: [f32]) {
+    let sum: f32 = 0.0
+    for i in 0..x.len() { sum += x[i]*x[i] }
+    let inv = 1.0f32 / (sum/x.len().to_f32()+eps).sqrt()
+    for i in 0..x.len() { out[i] = x[i]*inv*weight[i] }
+}
+
+pub fn activate(mut x: [f32]) {
+    for i in 0..x.len() {
+        let y = std.f32.max(0.0f32,16.0f32*(x[i]/16.0f32).tanh())
+        x[i] = y*y
+    }
+}
+
+pub struct Dense {
+    pub up: quant.Matrix,
+    pub down: quant.Matrix,
+}
+
+priv fn dense(m: Dense, x: [f32], mut h: [f32], mut out: [f32], workers: u64) needs { std.tasks.Tasks } {
+    forward.apply(m.up, x, 0, mut h, workers)
+    activate(mut h)
+    forward.apply(m.down, h, 0, mut out, workers)
+}

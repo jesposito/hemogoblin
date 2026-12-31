@@ -1,0 +1,167 @@
+namespace nextn
+
+priv fn floats(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.sys.Fs.read("$path.f32")?
+    assert b.len() % 4 == 0
+    let values = Vec.filled(b.len() / 4, 0.0f32)
+    for i in 0..values.len() { values[i] = std.f32.from_bits(std.bytes.load_u32_le(b, i * 4)) }
+    values
+}
+
+priv fn best(row: [f32]) -> u64 {
+    let id: u64 = 0
+    for i in 1..row.len() { if row[i] > row[id] { id = i } }
+    id
+}
+
+priv fn compare_drafts(layer: Layer<quant.Matrix>, table: quant.Matrix, dir: str, embeddings: [f32], incoming: [f32])
+    needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } fails { Error, attention.Error, std.sys.IoError, quant.Error } {
+    let c = attention.Config {
+        embed: 64, heads: 4, kv_heads: 2, head_size: 16, rope_dim: 8, rope_base: 1.0e7, norm_eps: 1.0e-6,
+    }
+    let n: u64 = 16
+    let hidden = incoming.to_vec()
+    let logits = Vec.filled(n * 260, 0.0f32)
+    let state = State.new(c, 1)?
+    project(layer, embeddings, incoming, mut hidden, 1)
+    let projected = difference(hidden, floats("$dir/prefill/mtp_eh_proj-4")?, 1.0e-4)
+    hidden = incoming.to_vec()
+    state.eval(layer, embeddings, mut hidden, mut logits, 4)?
+    assert state.len()? == n
+    let batch_h = difference(hidden, floats("$dir/prefill/hidden_out")?, 1.0e-4)
+    let expected = floats("$dir/prefill/logits")?
+    let batch_l = difference(logits, expected, 1.0e-4)
+    for t in 0..n {
+        let i = t * 260
+        assert best(logits.view_of()[i..i + 260]) == best(expected.view_of()[i..i + 260])
+    }
+
+    state.reset()?
+    let sequential = incoming.to_vec()
+    let scores = Vec.filled(n * 260, 0.0f32)
+    for t in 0..n {
+        state.eval(layer, embeddings[t * 64..(t + 1) * 64],
+            mut sequential.slice_mut(t * 256, (t + 1) * 256), mut scores.slice_mut(t * 260, (t + 1) * 260))?
+    }
+    let step_h = difference(sequential, floats("$dir/step/hidden_out")?, 1.0e-4)
+    let step_l = difference(scores, floats("$dir/step/logits")?, 1.0e-4)
+    assert sequential == hidden
+    assert scores == logits
+    // Stop partway through an indexer group. Its unfinished pool must
+    // survive catch-up as well as the complete KV rows.
+    state.reset()?
+    let split: u64 = 11
+    state.catch_up(layer, embeddings[0..split * 64], incoming[0..split * 256])?
+    assert state.len()? == split
+    let tail = incoming[split * 256..incoming.len()].to_vec()
+    let after = Vec.filled((n - split) * 260, 0.0f32)
+    state.eval(layer, embeddings[split * 64..embeddings.len()], mut tail, mut after)?
+    assert tail.view_of() == hidden.view_of()[split * 256..hidden.len()]
+    assert after.view_of() == logits.view_of()[split * 260..logits.len()]
+    let checkpoint = slots.State.snapshot(state)
+    assert !slots.State.truncate(mut state, n + 1)
+    assert slots.State.len(state) == n
+    assert slots.State.truncate(mut state, split)
+    assert slots.State.len(checkpoint) == n
+    state.truncate(split)?
+    assert state.len()? == split
+    tail = incoming[split * 256..incoming.len()].to_vec()
+    state.eval(layer, embeddings[split * 64..embeddings.len()], mut tail, mut after)?
+    assert tail.view_of() == hidden.view_of()[split * 256..hidden.len()]
+    assert after.view_of() == logits.view_of()[split * 260..logits.len()]
+    assert state.len()? == n
+    // The supplied dumps use target hidden rows. Exercise actual draft
+    // feedback too, with the greedy IDs printed by ref/greedy.cpp.
+    state.reset()?
+    let expected_ids: [u64; 16] = [106, 134, 181, 183, 180, 126, 187, 95, 108, 112, 126, 162, 111, 152, 176, 119]
+    let row = Vec.filled(64, 0.0f32)
+    let h = Vec.filled(256, 0.0f32)
+    let out = Vec.filled(260, 0.0f32)
+    let token: u64 = 257
+    for id in expected_ids {
+        table.row(token, mut row)?
+        state.eval(layer, row, mut h, mut out)?
+        token = best(out)
+        assert token == id
+    }
+    assert state.len()? == n
+    std.sys.Stdio.eprintln("NextN greedy draft chain matched all 16 IDs")
+    std.sys.Stdio.eprintln("NextN max abs projection $projected, prefill hidden $batch_h logits $batch_l, step hidden $step_h logits $step_l")
+}
+
+test "stock llama.cpp draft projections, hidden rows and logits match for prefill and decode" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let given = std.sys.Env.var("QWEN4_REF")
+        let root = given ?? (if std.sys.Fs.exists("models")? { "models/ref-qwen4" } else { "../models/ref-qwen4" })
+        let dir = "$root/mtp"
+        if given.is_none() && !std.sys.Fs.exists("$dir/hidden_in.f32")? {
+            std.test.skip("Set QWEN4_REF to the tiny model directory with mtp dumps to run draft parity")
+            return
+        }
+        let model = weights.open("$root/tiny.gguf")?
+        defer { model.close() ?? () }
+        let ids = std.sys.Fs.read("$dir/ids.i32")?
+        assert ids.len() == 16 * 4
+        let table = quant.matrix(model, "token_embd.weight")?
+        let embeddings = Vec.filled(16 * 64, 0.0f32)
+        for t in 0..ids.len() / 4 {
+            let token = std.bytes.load_u32_le(ids, 4 * t)
+            table.row(token.to_u64(), mut embeddings.slice_mut(t * 64, (t + 1) * 64))?
+        }
+        assert embeddings == floats("$dir/prefill/mtp_tok_embd-4")?
+        let incoming = floats("$dir/hidden_in")?
+        assert incoming.len() == 16 * 256
+
+        let hnorm = model.values("blk.4.nextn.hnorm.weight")?
+        let enorm = model.values("blk.4.nextn.enorm.weight")?
+        let a = model.values("blk.4.hc_attn_norm.weight")?
+        let f = model.values("blk.4.hc_ffn_norm.weight")?
+        let head = model.values("blk.4.nextn.hc_head_norm.weight")?
+        let q_norm = model.values("blk.4.attn_q_norm.weight")?
+        let k_norm = model.values("blk.4.attn_k_norm.weight")?
+        let iq_norm = model.values("blk.4.indexer.q_norm.weight")?
+        let ik_norm = model.values("blk.4.indexer.k_norm.weight")?
+        let q = quant.matrix(model, "blk.4.attn_q.weight")?
+        let k = quant.matrix(model, "blk.4.attn_k.weight")?
+        let v = quant.matrix(model, "blk.4.attn_v.weight")?
+        let o = quant.matrix(model, "blk.4.attn_output.weight")?
+        let iq = quant.matrix(model, "blk.4.indexer.q_proj.weight")?
+        let ik = quant.matrix(model, "blk.4.indexer.k_proj.weight")?
+        let gate = quant.experts(model, "blk.4.ffn_gate_exps.weight")?
+        let up = quant.experts(model, "blk.4.ffn_up_exps.weight")?
+        let down = quant.experts(model, "blk.4.ffn_down_exps.weight")?
+        let shared_router = model.values("blk.4.ffn_gate_inp_shexp.weight")?
+        let layer = Layer {
+            hnorm, enorm, eh_proj: quant.matrix(model, "blk.4.nextn.eh_proj.weight")?,
+            attn_mix: q4moe.Mixer {
+                norm: a, down: quant.matrix(model, "blk.4.hc_attn_down_inject.weight")?,
+                up: quant.matrix(model, "blk.4.hc_attn_up.weight")?,
+            },
+            attn: attention.Weights {
+                q, k, v, output: o, q_norm, k_norm,
+                indexer: .Some(attention.IndexerWeights {
+                    q: iq, k: ik, q_norm: iq_norm, k_norm: ik_norm,
+                    config: attention.Indexer { heads: 4, head_size: 16, top_k: 8 },
+                }),
+            },
+            ffn_mix: q4moe.Mixer {
+                norm: f, down: quant.matrix(model, "blk.4.hc_ffn_down_inject.weight")?,
+                up: quant.matrix(model, "blk.4.hc_ffn_up.weight")?,
+            },
+            experts: q4moe.Moe {
+                router: quant.matrix(model, "blk.4.ffn_gate_inp.weight")?,
+                gate: gate.folded(), up: up.folded(), down: down.folded(), shared_router,
+                shared_gate: quant.matrix(model, "blk.4.ffn_gate_shexp.weight")?,
+                shared_up: quant.matrix(model, "blk.4.ffn_up_shexp.weight")?,
+                shared_down: quant.matrix(model, "blk.4.ffn_down_shexp.weight")?,
+            },
+            used: 2,
+            head: q4moe.Mixer {
+                norm: head, down: quant.matrix(model, "blk.4.nextn.hc_head_down.weight")?,
+                up: quant.matrix(model, "blk.4.nextn.hc_head_up.weight")?,
+            },
+            output: quant.matrix(model, "output.weight")?,
+        }
+        compare_drafts(layer, table, dir, embeddings, incoming)?
+    }
+}

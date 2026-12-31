@@ -1,0 +1,61 @@
+/// One short streaming request over loopback. Measure the first SSE data,
+/// including queueing and model admission. No prompt or reply text is logged.
+namespace server
+
+/// The first output is sampled from prefill logits. A decode step evaluates
+/// that token for the next output and can run after the first event.
+priv fn stages(sse: str) -> str fails { std.json.Bad } {
+    for line in sse.lines() {
+        if !line.starts_with("data: {") || !line.contains("\"timings\"") { continue }
+        let bytes = std.bytes.of_str(line[6..line.len()])
+        let t = std.json.Cursor.new(bytes.view_of()).field("usage")?.field("timings")?
+        let load = t.field("load_us")?.as_u64()?
+        let prompt = t.field("prompt_us")?.as_u64()?
+        let sample = t.field("first_sample_us")?.as_u64()?
+        let step = t.field("first_decode_us")?.as_u64()?
+        return "acquire_us=$load prompt_us=$prompt first_sample_us=$sample first_decode_us=$step"
+    }
+    ""
+}
+
+priv fn timed(port: u16, name: str, require_gpu: bool) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    let body = "{\"model\":${std.json.encode(name)},\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}],\"stream\":true,\"temperature\":0,\"max_tokens\":3}"
+    let start = std.sys.Clock.now()
+    std.sys.Net.send(fd, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    let bytes = std.bytes.Bytes.new()
+    let first: Option<u64> = .None
+    while bytes.len() < 1048576 {
+        let n = std.sys.Net.recv_upto(fd, mut bytes, 4096)?
+        let now = std.sys.Clock.now()
+        let raw = std.text.from_utf8_lossy(bytes.view_of())
+        if first.is_none() && raw.contains("data: {") { first = .Some((now - start) / 1000) }
+        if raw.contains("data: [DONE]") {
+            let .Some(us) = first else { return "no data event from $name" }
+            let gpu = std.text.ascii_lower_str(raw).contains("x-engine-device: gpu")
+            if require_gpu && !gpu { return "$name did not run on the GPU" }
+            let device = if gpu { "gpu" } else { "cpu" }
+            let times = stages(raw) ?? ""
+            if times.is_empty() { return "missing timings from $name" }
+            std.sys.Stdio.eprintln("switch model=$name device=$device first_event_us=$us $times total_us=${(now - start) / 1000}")
+            return ""
+        }
+        if n == 0 {
+            if raw.contains("503") { return "admission refused for $name: $raw" }
+            return "incomplete stream for $name"
+        }
+    }
+    "oversized stream for $name"
+}
+
+pub fn probe(handle: http.ServerHandle, names: [str], require_gpu: bool) -> str
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    defer handle.shutdown()
+    for i in [0u64, 1u64, 0u64] {
+        let error = timed(handle.port(), names[i], require_gpu) catch { e => return "switch request failed: $e" }
+        if !error.is_empty() { return error }
+    }
+    ""
+}

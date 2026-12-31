@@ -1,0 +1,208 @@
+namespace q4_ple_gpu
+
+/// Keep the backing mapping open for Host. Only the chosen rows are decoded.
+@derive(Copy)
+pub enum Table {
+    Resident { matrix: eng_gpu.Matrix },
+    Host { matrix: quant.Matrix },
+}
+
+pub struct Layer {
+    pub config: q4_ple.Config,
+    pub table: Table,
+    pub key: eng_gpu.Matrix,
+    pub value: eng_gpu.Matrix,
+    pub norm_key: eng_gpu.DevicePtr<f32>,
+    pub norm_query: eng_gpu.DevicePtr<f32>,
+    pub norm_conv: eng_gpu.DevicePtr<f32>,
+    pub conv1d: eng_gpu.DevicePtr<f32>,
+}
+
+/// Allocate once per session. A single Work can serve several sequences in order.
+pub struct Work {
+    priv d: u64,
+    priv capacity: u64,
+    priv gate: eng_gpu.Kernel,
+    priv conv: eng_gpu.Kernel,
+    priv ids: eng_gpu.DevicePtr<u32>,
+    priv emb: eng_gpu.DevicePtr<f32>,
+    priv key: eng_gpu.DevicePtr<f32>,
+    priv value: eng_gpu.DevicePtr<f32>,
+    priv normalized: eng_gpu.DevicePtr<f32>,
+}
+
+pub struct State {
+    priv history: eng_gpu.DevicePtr<f32>,
+    priv context: q4_ple.Context,
+    priv ids: Vec<u32> = [],
+    priv oldest: u64 = 0,
+    priv fresh: bool = true,
+    priv pending: u64 = 0,
+    priv before: Vec<q4_ple.Context> = [],
+    priv undo: Option<eng_gpu.DevicePtr<f32>> = .None,
+    priv restore: Option<eng_gpu.Kernel> = .None,
+}
+
+priv fn check_size(d: u64, tokens: u64) fails { eng_gpu.Error } {
+    let limit = std.u32.MAX.to_u64()
+    if d == 0 || d > limit / 36 || tokens == 0 || tokens > limit / 512 || tokens > limit / (4 * d) {
+        fail eng_gpu.Error { message: "invalid PLE buffer size" }
+    }
+}
+
+pub fn Work.new(mut s: eng_gpu.Session, d: u64, capacity: u64, heads: u64 = 16) -> Work
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    check_size(d, capacity)?
+    if heads == 0 || heads % 2 != 0 || d % heads != 0 { fail eng_gpu.Error { message: "invalid PLE head count" } }
+    let module = s.load_module(ple_ptx())?
+    let n = d * capacity
+    Work {
+        d, capacity, gate: s.lookup(module, c"ple_gate")?, conv: s.lookup(module, c"ple_conv")?,
+        ids: s.alloc_u32(capacity * heads)?, emb: s.alloc_f32(n)?, key: s.alloc_f32(4 * n)?,
+        value: s.alloc_f32(n)?, normalized: s.alloc_f32(4 * n)?,
+    }
+}
+
+pub fn State.new(mut s: eng_gpu.Session, d: u64) -> State fails { eng_gpu.Error } {
+    check_size(d, 1)?
+    State { history: s.alloc_f32(36 * d)?, context: q4_ple.Context.new() }
+}
+
+pub fn State.reset(mut state: State) {
+    state.context = q4_ple.Context.new()
+    state.oldest = 0
+    state.fresh = true
+    state.before.clear()
+    state.pending = 0
+}
+
+/// Record the next apply. Reserve a reusable device journal on first use.
+pub fn State.begin_verify(mut state: State, mut s: eng_gpu.Session, n: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let width = state.history.len() / 9
+    check_size(width / 4, n)?
+    if state.pending != 0 || !s.owns(state.history) {
+        fail eng_gpu.Error { message: "PLE verification already active or wrong session" }
+    }
+    if state.restore.is_none() {
+        let module = s.load_module(ple_ptx())?
+        state.restore = .Some(s.lookup(module, c"ple_restore")?)
+    }
+    let have = if state.undo is .Some(buf) { buf.len() } else { 0u64 }
+    if have < n * width {
+        state.undo = .Some(s.alloc_f32(std.num.max(n * width, 2 * have))?)
+    }
+    state.before.clear()
+    state.pending = n
+}
+
+pub fn State.snapshot_bytes(state: State) -> u64 {
+    state.before.len() * (4 * (state.history.len() / 9) + std.mem.size_of<q4_ple.Context>())
+}
+
+/// Undo the rejected suffix without downloading history.
+pub fn State.keep(mut state: State, mut s: eng_gpu.Session, kept: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = state.pending
+    if n == 0 || kept > n || n != state.before.len() || !s.owns(state.history) {
+        fail eng_gpu.Error { message: "no matching PLE verification" }
+    }
+    if kept < n {
+        let .Some(kernel) = state.restore else { fail eng_gpu.Error { message: "no PLE restore kernel" } }
+        let .Some(undo) = state.undo else { fail eng_gpu.Error { message: "no PLE history journal" } }
+        let width = state.history.len() / 9
+        s.dispatch(kernel, [state.history.arg(), undo.arg(), scalar(width), scalar(n), scalar(kept), scalar(state.oldest)], width)?
+        state.oldest = (state.oldest + 9 - (n - kept) % 9) % 9
+        state.context = state.before[kept]
+    }
+    state.pending = 0
+    state.before.clear()
+}
+
+priv fn scalar(bits: u64) -> eng_gpu.Arg { .Value { bits } }
+
+priv fn decode(matrix: quant.Matrix, ids: [u32], k: u64) -> Vec<f32> fails { eng_gpu.Error } {
+    if matrix.inputs() != k { fail eng_gpu.Error { message: "invalid mapped PLE row width" } }
+    let values = Vec.filled(ids.len() * k, 0.0f32)
+    for i in 0..ids.len() {
+        matrix.row(ids[i].to_u64(), mut values.slice_mut(i * k, (i + 1) * k)) catch {
+            _ => fail eng_gpu.Error { message: "failed to read mapped PLE row" }
+        }
+    }
+    values
+}
+
+priv fn select_rows(mut s: eng_gpu.Session, w: Work, table: Table, ids: [u32], k: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    match table {
+        .Resident { matrix } => {
+            if matrix.k != k { fail eng_gpu.Error { message: "invalid PLE row width" } }
+            for id in ids {
+                if id.to_u64() >= matrix.rows { fail eng_gpu.Error { message: "PLE row outside resident table" } }
+            }
+            let selected = w.ids.slice(0, ids.len())?
+            s.upload_u32(selected.offset(), ids)?
+            s.lookup_rows(matrix.kind, matrix.data, selected, w.emb, matrix.rows, k)?
+        },
+        .Host { matrix } => {
+            let values = decode(matrix, ids, k)?
+            s.upload(w.emb.offset(), values)?
+        },
+    }
+}
+
+/// Add PLE to x in place. Use a separate state per sequence. Keep x
+/// disjoint from the weights and keep all buffers in the same session.
+pub fn apply(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, tokens: [u32],
+    x: eng_gpu.DevicePtr<f32>, embeddings: [bool] = [])
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let d = w.d
+    let width = 4 * d
+    let n = tokens.len()
+    let c = layer.config
+    let heads = c.offsets.len()
+    if n > w.capacity || x.len() < n * width || state.history.len() != 9 * width ||
+        (embeddings.len() != 0 && embeddings.len() != n) || heads != w.ids.len() / w.capacity ||
+        !s.owns(x) || !s.owns(w.emb) || !s.owns(state.history) {
+        fail eng_gpu.Error { message: "invalid PLE input, state or session" }
+    }
+    if layer.key.k != d || layer.key.rows != width || layer.value.k != d || layer.value.rows != d ||
+        layer.norm_key.len() != width || layer.norm_query.len() != width || layer.norm_conv.len() != width ||
+        layer.conv1d.len() != 4 * width || !c.norm_eps.is_finite() || c.norm_eps <= 0.0 {
+        fail eng_gpu.Error { message: "invalid PLE layer" }
+    }
+    if state.pending != 0 && (state.pending != n || state.before.len() != 0) {
+        fail eng_gpu.Error { message: "unexpected PLE verification batch" }
+    }
+    if n == 0 { return }
+    let context = state.context
+    state.ids.clear()
+    let rows = Vec.filled(heads, 0u64)
+    for t in 0..n {
+        if state.pending != 0 { state.before.push(context) }
+        context.rows(c, tokens[t], mut rows, embeddings.len() != 0 && embeddings[t]) catch {
+            _ => fail eng_gpu.Error { message: "invalid PLE hash metadata" }
+        }
+        for h in 0..heads { state.ids.push(rows[h].to_u32()) }
+    }
+    select_rows(mut s, w, layer.table, state.ids, d / heads)?
+    execute(mut s, w, layer, mut state, n, x)?
+    state.context = context
+}
+
+priv fn execute(mut s: eng_gpu.Session, w: Work, layer: Layer, mut state: State, n: u64, x: eng_gpu.DevicePtr<f32>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let d = w.d
+    let width = 4 * d
+    let c = layer.config
+    s.project_matrix(layer.key, w.emb, w.key, n)?
+    s.project_matrix(layer.value, w.emb, w.value, n)?
+    s.dispatch(w.gate, [w.key.arg(), w.value.arg(), x.arg(), layer.norm_key.arg(), layer.norm_query.arg(),
+        layer.norm_conv.arg(), w.normalized.arg(), scalar(d), scalar(c.norm_eps.to_bits().to_u64())], 128 * 4 * n)?
+    let journal = state.undo ?? state.history
+    s.dispatch(w.conv, [x.arg(), w.key.arg(), w.normalized.arg(), layer.conv1d.arg(), state.history.arg(),
+        scalar(width), scalar(n), scalar(state.oldest), scalar(if state.fresh { 1 } else { 0 }),
+        journal.arg(), scalar(if state.pending > 0 { 1 } else { 0 })], width)?
+    state.fresh = false
+    state.oldest = (state.oldest + n) % 9
+}

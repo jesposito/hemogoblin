@@ -1,0 +1,127 @@
+namespace q4_attn_gpu
+
+priv fn halo(mut s: eng_gpu.Session, values: [f32]) -> eng_gpu.DevicePtr<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_f32(values.len() + 2)?
+    let wrapped: Vec<f32> = [std.f32.NAN]
+    for x in values { wrapped.push(x) }
+    wrapped.push(std.f32.NAN)
+    s.upload(storage.offset(), wrapped)?
+    storage.slice(1, values.len())?
+}
+
+priv fn halo_words(mut s: eng_gpu.Session, values: [u32]) -> eng_gpu.DevicePtr<u32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let storage = s.alloc_u32(values.len() + 2)?
+    let wrapped: Vec<u32> = [0x7fc00000]
+    for x in values { wrapped.push(x) }
+    wrapped.push(0x7fc00000)
+    s.upload_u32(storage.offset(), wrapped)?
+    storage.slice(1, values.len())?
+}
+
+priv fn halo_checks(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(module())?
+    let raw = halo(mut s, [3.0, 4.0])?
+    let norm = halo(mut s, [1.0, 2.0])?
+    let out = halo(mut s, [0.0, 0.0])?
+    normalize(mut s, s.lookup(module, c"normalize_rope")?, raw, norm, out, 1, 2, 2, 2, 0, 0.0, 1.0)?
+    let _ = compare(s.download(out.offset(), 2)?, [0.8485281, 2.2627417])
+
+    let raw = halo(mut s, [1.0, 0.0, 0.0, 1.0, 3.0, 0.0, 0.0, 4.0])?
+    let pooled = halo(mut s, [0.0, 0.0])?
+    let pool_norm = halo(mut s, [1.0, 1.0])?
+    s.launch(module, c"pool_key", [raw.arg(), pool_norm.arg(), pooled.arg(), word(2), word(4), word(2), word(0), real(0.0), real(1.0)], 1)?
+    let _ = compare(s.download(pooled.offset(), 2)?, [0.8834522, 1.1043153])
+
+    let q = halo(mut s, [1.0, 0.0, -1.0, 0.0])?
+    let scores = halo(mut s, [0.0])?
+    let score_key = halo(mut s, [9.0, 9.0, 9.0, 9.0, 9.0, 9.0, 1.0, 1.0])?
+    s.launch(module, c"pool_scores", [q.arg(), score_key.arg(), scores.arg(), word(1), word(2), word(2), word(4), real(0.70710677)], 1)?
+    let _ = compare(s.download(scores.offset(), 1)?, [0.70710677])
+
+    let mask = halo_words(mut s, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])?
+    s.launch(module, c"fill_mask", [mask.arg(), word(12), word(0)], 12)?
+    let ranked = halo(mut s, [0.1, 0.5, 0.2])?
+    s.launch(module, c"select_pools", [ranked.arg(), mask.arg(), word(3), word(4), word(1), word(12)], 1)?
+    assert s.download_u32(mask.offset(), 12)? == [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0]
+    s.launch(module, c"fill_mask", [mask.arg(), word(12), word(1)], 12)?
+    assert s.download_u32(mask.offset(), 12)? == Vec.filled(12, 1)
+
+    let q = halo(mut s, [0.0, 0.0])?
+    let keys = halo(mut s, [1.0, 0.0, 0.0, 1.0])?
+    let values = halo(mut s, [2.0, 4.0, 6.0, 8.0])?
+    let mask = halo_words(mut s, [1, 1])?
+    let gates = halo(mut s, [9.0, 9.0, 0.0, 0.0])?
+    let probs = halo(mut s, [0.0, 0.0])?
+    let attended = halo(mut s, [0.0, 0.0])?
+    let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
+        word(1), word(1), word(2), word(2), real(1.0)]
+    s.launch(module, c"gated_attention", args, 1)?
+    let _ = compare(s.download(attended.offset(), 2)?, [2.0, 3.0])
+
+    // The block-per-head kernel and the wide rows, between the same guards.
+    let wide = s.load_module(attn_ptx())?
+    let probs = halo(mut s, [0.0, 0.0])?
+    let attended = halo(mut s, [0.0, 0.0])?
+    let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
+        word(1), word(1), word(2), word(1), word(1), real(1.0), word(0), word(2), word(1)]
+    s.launch(wide, c"attend", args, 128)?
+    let _ = compare(s.download(attended.offset(), 2)?, [2.0, 3.0])
+    let _ = compare(s.download(probs.offset(), 2)?, [0.5, 0.5])
+
+    // Equal scores: llama.cpp's heap keeps pools 0 1 3 4 5 7 of these ten, and the tail stays visible.
+    let tied = halo(mut s, [0.0, 3.0, 0.0, 2.0, 0.0, 2.0, 0.0, 2.0, 0.0, 0.0])?
+    let flags = halo_words(mut s, [7, 7, 7, 7, 7, 7, 7, 7, 7, 7])?
+    let heap = halo_words(mut s, [0, 0, 0, 0, 0, 0])?
+    s.launch(wide, c"keep_pools", [tied.arg(), flags.arg(), heap.arg(), word(10), word(6), word(2), word(20), word(1)], 1)?
+    assert s.download_u32(flags.offset(), 10)? == [1, 1, 0, 1, 1, 1, 0, 1, 0, 0]
+
+    // Norm and rotation of two tokens at once equal the one-token kernel's.
+    let pair_raw = halo(mut s, [3.0, 4.0, 4.0, 3.0])?
+    let pair_out = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
+    let one_out = halo(mut s, [0.0, 0.0])?
+    s.launch(wide, c"norm_rope", [pair_raw.arg(), norm.arg(), pair_out.arg(), word(1), word(2), word(2), word(2), word(5), word(2), real(0.0), real(1.0)], 2 * 128)?
+    normalize(mut s, s.lookup(module, c"normalize_rope")?, pair_raw.slice(2, 2)?, norm, one_out, 1, 2, 2, 2, 6, 0.0, 1.0)?
+    let _ = compare(s.download(pair_out.offset() + 8, 2)?, s.download(one_out.offset(), 2)?)
+
+    // Two tokens in one launch: the first sees one position, the second both.
+    let q = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
+    let gates = halo(mut s, [9.0, 9.0, 0.0, 0.0, 9.0, 9.0, 0.0, 0.0])?
+    let probs = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
+    let attended = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
+    let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
+        word(1), word(1), word(2), word(0), word(2), real(1.0), word(1), word(2), word(1)]
+    s.launch(wide, c"attend", args, 2 * 128)?
+    let _ = compare(s.download(attended.offset(), 4)?, [1.0, 2.0, 2.0, 3.0])
+
+    // A masked position's value must not reach the sum, whatever it holds.
+    let values = halo(mut s, [std.f32.NAN, std.f32.NAN, 6.0, 8.0])?
+    let mask = halo_words(mut s, [0, 1])?
+    let q = halo(mut s, [0.0, 0.0])?
+    let gates = halo(mut s, [9.0, 9.0, 0.0, 0.0])?
+    let probs = halo(mut s, [0.0, 0.0])?
+    let attended = halo(mut s, [0.0, 0.0])?
+    let args: Vec<eng_gpu.Arg> = [q.arg(), keys.arg(), values.arg(), mask.arg(), gates.arg(), probs.arg(), attended.arg(),
+        word(1), word(1), word(2), word(1), word(1), real(1.0), word(0), word(2), word(1)]
+    s.launch(wide, c"attend", args, 128)?
+    let _ = compare(s.download(attended.offset(), 2)?, [3.0, 4.0])
+
+    let x2 = halo(mut s, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])?
+    let a2 = eng_gpu.matrix(mut s, packed_f32([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 0, 2, 4)?
+    let b2 = eng_gpu.matrix(mut s, packed_f32([1.0, 1.0, 1.0, 1.0]), 0, 1, 4)?
+    let ya2 = halo(mut s, [0.0, 0.0, 0.0, 0.0])?
+    let yb2 = halo(mut s, [0.0, 0.0])?
+    project(mut s, s.lookup(wide, c"rows5")?, x2, [Target { m: a2, y: ya2 }, Target { m: b2, y: yb2 }], 2)?
+    let _ = compare(s.download(ya2.offset(), 4)?, [1.0, 2.0, 5.0, 6.0])
+    let _ = compare(s.download(yb2.offset(), 2)?, [10.0, 26.0])
+
+    let x = halo(mut s, [1.0, 2.0, 3.0, 4.0])?
+    let a = eng_gpu.matrix(mut s, packed_f32([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0]), 0, 2, 4)?
+    let b = eng_gpu.matrix(mut s, packed_f32([1.0, 1.0, 1.0, 1.0]), 0, 1, 4)?
+    let ya = halo(mut s, [0.0, 0.0])?
+    let yb = halo(mut s, [0.0])?
+    project(mut s, s.lookup(wide, c"rows5")?, x, [Target { m: a, y: ya }, Target { m: b, y: yb }])?
+    let _ = compare(s.download(ya.offset(), 2)?, [1.0, 2.0])
+    let _ = compare(s.download(yb.offset(), 1)?, [10.0])
+}

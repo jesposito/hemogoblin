@@ -1,0 +1,16 @@
+/// Qwen4Exp gated and indexed attention on an eng-gpu Session.
+Package {
+    name: "q4_attn_gpu"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Scheduler, .Env, .Fs, .Stdio, .Process]
+    deps: [
+        Dep { name: "attention", source: .Path { path: "../eng-q4-attn" }, caps: [] }
+        Dep { name: "eng_gpu", source: .Path { path: "../eng-gpu/driver" }, caps: [], allow_ffi: true }
+    ]
+    test_deps: [
+        Dep { name: "forward", source: .Path { path: "../eng-forward" }, caps: [] }
+        Dep { name: "weights", source: .Path { path: "../eng-weights" }, caps: [.Fs] }
+    ]
+    ffi: Ffi {}
+}

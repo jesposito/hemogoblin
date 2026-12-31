@@ -1,0 +1,257 @@
+/// Request-slot selection, prefix rollback, checkpoints, and persistence interfaces.
+namespace slots
+
+@derive(Copy)
+pub struct Config {
+    /// A non-empty common prefix must have `prefix / prompt` above this value.
+    pub min_similarity: f32,
+    /// Capture after at least this many new tokens; zero disables periodic snapshots.
+    pub checkpoint_interval: u64,
+    /// Oldest snapshots are evicted beyond this count; zero disables snapshots.
+    pub max_checkpoints: u64,
+}
+
+pub trait State {
+    fn len(state: Self) -> u64
+    fn snapshot(state: Self) -> Self from {}
+    /// Keep exactly len tokens. False means unchanged and unsupported.
+    fn truncate(mut state: Self, len: u64) -> bool
+}
+
+@derive(Copy)
+pub struct Checkpoint<S> {
+    pub len: u64,
+    pub state: S,
+}
+
+pub struct Saved<S> {
+    pub tokens: Vec<u32>,
+    pub state: S,
+    pub checkpoints: Vec<Checkpoint<S>>,
+}
+
+/// A file-backed implementation can map path to its serialized slot. The
+/// manager itself performs no file I/O or serialization.
+pub trait Store<S> {
+    fn save(mut store: Self, path: str, saved: Saved<S>) fails { std.sys.IoError }
+    fn restore(store: Self, path: str) -> Option<Saved<S>> fails { std.sys.IoError }
+}
+
+pub struct Slot<S> {
+    pub tokens: Vec<u32>,
+    pub state: S,
+    priv initial: S,
+    priv checkpoints: Vec<Checkpoint<S>>,
+    priv last_used: u64,
+}
+
+pub struct Manager<S> {
+    priv config: Config,
+    priv slots: Vec<Slot<S>>,
+    priv clock: u64,
+}
+
+@derive(Copy, Show)
+pub enum Error { BadConfig, EmptyPrompt, BadSlot, StateLength }
+
+@derive(Copy)
+pub struct Decision {
+    pub slot: u64,
+    /// Common prefix before applying the threshold.
+    pub common: u64,
+    /// Tokens whose model state is valid after prepare.
+    pub keep: u64,
+    /// Number of input tokens the caller must evaluate.
+    pub evaluate: u64,
+    pub evicted: bool,
+    pub restored: bool,
+}
+
+pub fn common_prefix(a: [u32], b: [u32]) -> u64 {
+    let n = std.num.min(a.len(), b.len())
+    let i: u64 = 0
+    while i < n && a[i] == b[i] { i += 1 }
+    i
+}
+
+pub fn Manager.new<S: State + std.Clone>(move states: Vec<S>, config: Config) -> Manager<S> fails { Error } {
+    if states.is_empty() || !config.min_similarity.is_finite() || config.min_similarity < 0.0 ||
+        config.min_similarity > 1.0 || config.checkpoint_interval > 0 && config.max_checkpoints == 0 {
+        fail .BadConfig
+    }
+    let slots: Vec<Slot<S>> = Vec.with_capacity(states.len())
+    for state in move states {
+        if state.len() != 0 { fail .StateLength }
+        let initial = state.snapshot()
+        slots.push(Slot { tokens: [], state, initial, checkpoints: [], last_used: 0 })
+    }
+    Manager { config, slots, clock: 1 }
+}
+
+priv fn Manager.touch<S>(mut manager: Manager<S>, slot: u64) {
+    manager.slots[slot].last_used = manager.clock
+    manager.clock += 1
+}
+
+@derive(Copy)
+priv struct Choice { slot: u64, common: u64, reused: bool }
+
+priv fn Manager.choose<S>(manager: Manager<S>, prompt: [u32]) -> Choice {
+    let found: Option<u64> = .None
+    let best: u64 = 0
+    for i in 0..manager.slots.len() {
+        let slot = manager.slots[i]
+        if slot.tokens.is_empty() { continue }
+        let common = common_prefix(slot.tokens, prompt)
+        if common == 0 { continue }
+        let similarity = common.to_f32() / prompt.len().to_f32()
+        if similarity > manager.config.min_similarity &&
+            (found.is_none() || common > best || common == best && slot.last_used < manager.slots[found ?? 0].last_used) {
+            found = .Some(i)
+            best = common
+        }
+    }
+    if found is .Some(i) { return Choice { slot: i, common: best, reused: true } }
+    let found: Option<u64> = .None
+    for i in 0..manager.slots.len() {
+        if manager.slots[i].tokens.is_empty() &&
+            (found.is_none() || manager.slots[i].last_used < manager.slots[found ?? 0].last_used) {
+            found = .Some(i)
+        }
+    }
+    if found is .Some(i) { return Choice { slot: i, common: 0, reused: false } }
+    let oldest: u64 = 0
+    for i in 1..manager.slots.len() {
+        if manager.slots[i].last_used < manager.slots[oldest].last_used { oldest = i }
+    }
+    Choice { slot: oldest, common: 0, reused: false }
+}
+
+priv fn Manager.rollback<S: State + std.Clone>(mut manager: Manager<S>, choice: Choice) -> u64 {
+    if choice.common == 0 {
+        if !manager.slots[choice.slot].tokens.is_empty() {
+            manager.slots[choice.slot].state = manager.slots[choice.slot].initial.snapshot()
+        }
+        return 0
+    }
+    if manager.slots[choice.slot].state.truncate(choice.common) { return choice.common }
+    let selected: Option<u64> = .None
+    for i in 0..manager.slots[choice.slot].checkpoints.len() {
+        if manager.slots[choice.slot].checkpoints[i].len <= choice.common { selected = .Some(i) }
+    }
+    if selected is .Some(i) {
+        let keep = manager.slots[choice.slot].checkpoints[i].len
+        let snapshot = manager.slots[choice.slot].checkpoints[i].state.snapshot()
+        manager.slots[choice.slot].state = snapshot
+        return keep
+    }
+    manager.slots[choice.slot].state = manager.slots[choice.slot].initial.snapshot()
+    0
+}
+
+/// Select a slot and make its state valid for the longest reusable prefix.
+/// The returned suffix is prompt[keep..]. A failed truncation uses the nearest
+/// checkpoint at or before the common prefix, or the slot's initial state.
+pub fn Manager.prepare<S: State + std.Clone>(mut manager: Manager<S>, prompt: [u32]) -> Decision fails { Error } {
+    if prompt.is_empty() { fail .EmptyPrompt }
+    let choice = manager.choose(prompt)
+    let was_occupied = !manager.slots[choice.slot].tokens.is_empty()
+    let keep = manager.rollback(choice)
+    if manager.slots[choice.slot].state.len() != keep { fail .StateLength }
+    manager.slots[choice.slot].tokens.truncate(keep)
+    let valid: u64 = 0
+    for checkpoint in manager.slots[choice.slot].checkpoints {
+        if checkpoint.len <= keep { valid += 1 }
+    }
+    manager.slots[choice.slot].checkpoints.truncate(valid)
+    manager.touch(choice.slot)
+    Decision {
+        slot: choice.slot, common: choice.common, keep, evaluate: prompt.len() - keep,
+        evicted: was_occupied && !choice.reused, restored: keep != choice.common || choice.common == 0 && was_occupied,
+    }
+}
+
+pub fn Manager.state<S>(manager: Manager<S>, slot: u64) -> view S from { manager } fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    manager.slots[slot].state
+}
+
+/// Run a state mutation without exposing the slot's bookkeeping fields.
+pub fn Manager.with_state<S, R>(mut manager: Manager<S>, slot: u64, f: (mut S) -> R) -> R fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    f(mut manager.slots[slot].state)
+}
+
+pub fn Manager.tokens<S>(manager: Manager<S>, slot: u64) -> [u32] from { manager } fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    manager.slots[slot].tokens
+}
+
+pub fn Manager.checkpoint_positions<S>(manager: Manager<S>, slot: u64) -> Vec<u64> fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    let out: Vec<u64> = []
+    for checkpoint in manager.slots[slot].checkpoints { out.push(checkpoint.len) }
+    out
+}
+
+/// Capture the current position, replacing no earlier snapshot. Bounded storage
+/// evicts the oldest position first.
+pub fn Manager.checkpoint<S: State + std.Clone>(mut manager: Manager<S>, slot: u64) fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    let len = manager.slots[slot].tokens.len()
+    if manager.slots[slot].state.len() != len { fail .StateLength }
+    if manager.config.max_checkpoints == 0 || len == 0 { return }
+    if manager.slots[slot].checkpoints.len() > 0 &&
+        manager.slots[slot].checkpoints[manager.slots[slot].checkpoints.len() - 1].len == len {
+        return
+    }
+    if manager.slots[slot].checkpoints.len() >= manager.config.max_checkpoints {
+        let _ = manager.slots[slot].checkpoints.remove(0) catch { std.NotFound { .. } => fail .StateLength }
+    }
+    manager.slots[slot].checkpoints.push(Checkpoint { len, state: manager.slots[slot].state.snapshot() })
+}
+
+/// Record tokens after the caller has evaluated them through state_mut.
+pub fn Manager.advance<S: State + std.Clone>(mut manager: Manager<S>, slot: u64, tokens: [u32]) fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    for token in tokens { manager.slots[slot].tokens.push(token) }
+    if manager.slots[slot].state.len() != manager.slots[slot].tokens.len() { fail .StateLength }
+    manager.touch(slot)
+    let interval = manager.config.checkpoint_interval
+    if interval > 0 && manager.slots[slot].tokens.len() > 0 {
+        let previous = if manager.slots[slot].checkpoints.is_empty() { 0 } else {
+            manager.slots[slot].checkpoints[manager.slots[slot].checkpoints.len() - 1].len
+        }
+        if manager.slots[slot].tokens.len() - previous >= interval { manager.checkpoint(slot)? }
+    }
+}
+
+pub fn Manager.save<S: State + std.Clone, T: Store<S>>(manager: Manager<S>, slot: u64, mut store: T, path: str)
+    fails { Error, std.sys.IoError } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    store.save(path, Saved {
+        tokens: manager.slots[slot].tokens.clone(), state: manager.slots[slot].state.snapshot(),
+        checkpoints: manager.slots[slot].checkpoints.clone(),
+    })?
+}
+
+/// Install a saved in-memory state after validating all token positions.
+pub fn Manager.install<S: State>(mut manager: Manager<S>, slot: u64, move saved: Saved<S>) fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    let Saved { tokens, state, checkpoints } = move saved
+    if state.len() != tokens.len() { fail .StateLength }
+    for checkpoint in checkpoints {
+        if checkpoint.len > tokens.len() || checkpoint.state.len() != checkpoint.len { fail .StateLength }
+    }
+    manager.slots[slot].tokens = tokens
+    manager.slots[slot].state = state
+    manager.slots[slot].checkpoints = checkpoints
+    manager.touch(slot)
+}
+
+pub fn Manager.restore<S: State + std.Clone, T: Store<S>>(mut manager: Manager<S>, slot: u64, store: T, path: str)
+    fails { Error, std.sys.IoError } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    let .Some(saved) = store.restore(path)? else { return }
+    manager.install(slot, move saved)?
+}

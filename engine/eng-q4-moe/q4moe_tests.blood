@@ -1,0 +1,252 @@
+namespace q4moe
+
+priv fn near(a: [f32], b: [f32], tol: f32) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !((a[i] - b[i]).abs() <= tol) { return false } }
+    true
+}
+
+/// The experts the last `moe` call ran, lowest id first.
+priv fn chosen(s: Scratch) -> Vec<u32> {
+    let ids = s.order.clone()
+    ids.sort()
+    ids
+}
+
+priv fn noise(n: u64, seed: u32) -> Vec<f32> {
+    let x: Vec<f32> = Vec.with_capacity(n)
+    let bits = seed
+    for _ in 0..n {
+        bits = bits.wrapping_mul(1664525).wrapping_add(1013904223)
+        x.push(bits.to_i32().to_f32() / 2147483648.0)
+    }
+    x
+}
+
+test "mix normalises each stream by its own root mean square" {
+    provide { std.tasks.PoolTasks } {
+        // Stream 0 is (3, 4), mean square 12.5; stream 1 is (6, 8), mean square 50. With its
+        // weights U = (0.8485281, 2.2627417 | 0.8485281, 1.1313708). One norm over all four
+        // values (mean square 31.25) would give (0.5366563, 1.4310835 | 1.0733126, 1.4310835).
+        // Zero projections leave every gate at sigmoid(0) = 1/2, so out = mean(U) / 2.
+        let zeros: Vec<f32> = Vec.filled(8, 0.0f32)
+        let m = Mixer { norm: [1.0, 2.0, 1.0, 1.0], down: forward.Dense { w: zeros.view_of()[0..4], inputs: 4 }, up: forward.Dense { w: zeros.view_of()[0..4], inputs: 1 } }
+        let s = Scratch.new()
+        let out: Vec<f32> = [0.0, 0.0]
+        let none: Vec<f32> = []
+        mix(m, [3.0, 4.0, 6.0, 8.0], mut s, mut out, mut none, 1)
+        assert near(out, [0.42426407, 0.8485281], 1.0e-6)
+    }
+}
+
+test "mix divides the projection by the stream count before the split, and the gated sum again" {
+    provide { std.tasks.PoolTasks } {
+        // Four streams of one value 1 with weight 1: U = 1 / sqrt(1 + 1e-6) = 0.9999995 each.
+        // Row 0 of down sums U, so L = 4U / 4 = U; rows 1..4 pick one stream each, so
+        // J = (2U, 4U, -4U, 8U) / 4.
+        let down: Vec<f32> = [1.0, 1.0, 1.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 0.0, -4.0, 0.0, 0.0, 0.0, 0.0, 8.0]
+        let m = Mixer { norm: [1.0, 1.0, 1.0, 1.0], down: forward.Dense { w: down, inputs: 4 }, up: forward.Dense { w: [1.0, 1.0, 1.0, 1.0], inputs: 1 } }
+        let s = Scratch.new()
+        let out: Vec<f32> = [0.0]
+        let logits: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        mix(m, [1.0, 1.0, 1.0, 1.0], mut s, mut out, mut logits, 1)
+        assert near(logits, [0.49999975, 0.9999995, -0.9999995, 1.999999], 1.0e-6)
+        // G = SiLU(L) = 0.7310581 for every stream, so out = 4 * U * sigmoid(G) / 4 = 0.6750371.
+        // Without the first 1/4, L = 4U and out = 0.9806975; without the second, out = 2.7001483.
+        assert near(out, [0.6750371], 1.0e-6)
+    }
+}
+
+test "inject adds the branch to each stream with weight 2 * sigmoid(logit)" {
+    // Logit 0 gives weight 1, a plain residual add; logit ln 3 gives 2 * 3/4 = 1.5.
+    let x: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    inject(mut x, [10.0, 20.0], [0.0, 1.0986123])
+    assert near(x, [11.0, 22.0, 18.0, 34.0], 1.0e-5)
+}
+
+test "head feeds the gated mean straight to the output rows" {
+    provide { std.tasks.PoolTasks } {
+        // The mixer of the first test gives (0.42426407, 0.8485281); the rows are x0 + x1, 2 x0, -x1.
+        let zeros: Vec<f32> = Vec.filled(4, 0.0f32)
+        let m = Mixer { norm: [1.0, 2.0, 1.0, 1.0], down: forward.Dense { w: zeros, inputs: 4 }, up: forward.Dense { w: zeros, inputs: 1 } }
+        let s = Scratch.new()
+        let logits: Vec<f32> = [0.0, 0.0, 0.0]
+        head(m, forward.Dense { w: [1.0, 1.0, 2.0, 0.0, 0.0, -1.0], inputs: 2 }, [3.0, 4.0, 6.0, 8.0], mut s, mut logits, 1)
+        assert near(logits, [1.2727922, 0.84852814, -0.8485281], 1.0e-6)
+    }
+}
+
+test "route keeps the likeliest experts and shares their probability" {
+    // Logits ln 1..ln 4 are probabilities 0.1, 0.2, 0.3, 0.4. The best two are 3 then 2.
+    let probs: Vec<f32> = [0.0, 0.6931472, 1.0986123, 1.3862944]
+    let order: Vec<u32> = [0, 0]
+    let weights: Vec<f32> = [0.0, 0.0]
+    route(mut probs, mut order, mut weights)
+    assert near(probs, [0.1, 0.2, 0.3, 0.4], 1.0e-6)
+    assert order == [3, 2]
+    assert near(weights, [0.5714286, 0.42857143], 1.0e-6)
+}
+
+test "shares divides by at least 6.103515625e-5" {
+    let weights: Vec<f32> = [0.0, 0.0]
+    // The sum 3e-5 is under the floor, so each share is p / 6.103515625e-5.
+    shares([1.0e-5, 0.5, 2.0e-5], [2, 0], mut weights)
+    assert near(weights, [0.32768, 0.16384], 1.0e-6)
+    // At or over the floor the shares add up to one.
+    shares([0.25, 0.5, 0.75], [2, 0], mut weights)
+    assert near(weights, [0.75, 0.25], 0.0)
+}
+
+/// Three experts over two inputs, one hidden value each, and a shared branch.
+priv fn small(router: [f32], gate: [f32], up: [f32], down: [f32], shared_router: [f32], shared: [f32]) -> Moe<forward.Dense> from { router, gate, up, down, shared_router, shared } {
+    Moe {
+        router: forward.Dense { w: router, inputs: 2 },
+        gate: forward.Dense { w: gate, inputs: 2 },
+        up: forward.Dense { w: up, inputs: 2 },
+        down: forward.Dense { w: down, inputs: 1 },
+        shared_router,
+        shared_gate: forward.Dense { w: shared[0..2], inputs: 2 },
+        shared_up: forward.Dense { w: shared[2..4], inputs: 2 },
+        shared_down: forward.Dense { w: shared[4..6], inputs: 1 },
+    }
+}
+
+test "moe weights two experts and the gated shared branch, and reroutes when the input changes" {
+    provide { std.tasks.PoolTasks } {
+        // Router rows 0, ln 2 * x0, (ln 5 / 2) * x1.
+        let router: Vec<f32> = [0.0, 0.0, 0.6931472, 0.0, 0.0, 0.804719]
+        let gate: Vec<f32> = [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+        let up: Vec<f32> = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0]
+        let down: Vec<f32> = [1.0, 1.0, 1.0, 0.0, 0.0, 1.0]
+        // Shared: gate x1 / 2, up 2 x0, down (1, 1), switched by sigmoid(x0).
+        let shared: Vec<f32> = [0.0, 0.5, 2.0, 0.0, 1.0, 1.0]
+        let m = small(router, gate, up, down, [1.0, 0.0], shared)
+        let s = Scratch.new()
+        let out: Vec<f32> = [0.0, 0.0]
+        // x = (1, 2): logits (0, ln 2, ln 5), probabilities (1, 2, 5) / 8. Experts 2 and 1 run
+        // with weights 5/7 and 2/7.
+        //   expert 1: SiLU(1) * 2 = 1.4621172 -> (1.4621172, 0)
+        //   expert 2: SiLU(2) * 3 = 5.2847824 -> (0, 5.2847824)
+        //   shared:   sigmoid(1) * SiLU(1) * 2 = 1.0688933 on both outputs
+        moe(m, 2, [1.0, 2.0], mut s, mut out, 1)
+        assert s.order == [2, 1]
+        assert near(s.weights, [0.71428573, 0.2857143], 1.0e-6)
+        assert near(out, [1.4866411, 4.8437379], 2.0e-6)
+        // x = (2, 0): logits (0, 2 ln 2, 0), probabilities (1, 4, 1) / 6. Experts 0 and 2 tie
+        // for second place and the lower id takes it; weights 4/5 and 1/5.
+        //   expert 0: SiLU(2) * 2 = 3.5231883 -> both outputs, times 1/5 = 0.7046377
+        //   expert 1: up is x1 = 0; the shared gate is x1 / 2 = 0. Expert 2 would add nothing.
+        moe(m, 2, [2.0, 0.0], mut s, mut out, 1)
+        assert s.order == [1, 0]
+        assert near(s.weights, [0.8, 0.2], 1.0e-6)
+        assert near(out, [0.7046377, 0.7046377], 1.0e-6)
+    }
+}
+
+test "moe reads expert e from rows e * ff of gate and up and rows e * d of down" {
+    provide { std.tasks.PoolTasks } {
+        let d: u64 = 4
+        let ff: u64 = 3
+        let n: u64 = 5
+        let gate = noise(n * ff * d, 1)
+        let up = noise(n * ff * d, 2)
+        let down = noise(n * d * ff, 3)
+        let x = noise(d, 4)
+        let zeros: Vec<f32> = Vec.filled(d * ff, 0.0f32)
+        let s = Scratch.new()
+        let out: Vec<f32> = Vec.filled(d, 0.0f32)
+        for e in 0..n {
+            // Only expert e's router row is along x, so it alone is chosen and its weight is 1.
+            let router: Vec<f32> = Vec.filled(n * d, 0.0f32)
+            for j in 0..d { router[e * d + j] = 40.0 * x[j] }
+            let m = Moe {
+                router: forward.Dense { w: router, inputs: d }, gate: forward.Dense { w: gate, inputs: d }, up: forward.Dense { w: up, inputs: d }, down: forward.Dense { w: down, inputs: ff },
+                shared_router: x, shared_gate: forward.Dense { w: zeros, inputs: d }, shared_up: forward.Dense { w: zeros, inputs: d }, shared_down: forward.Dense { w: zeros, inputs: ff },
+            }
+            moe(m, 1, x, mut s, mut out, 1)
+            assert chosen(s) == [e.to_u32()]
+            assert s.weights[0] == 1.0
+            // The same expert, straight from its own slices.
+            let h: Vec<f32> = Vec.filled(ff, 0.0f32)
+            for r in 0..ff {
+                let row = (e * ff + r) * d
+                h[r] = forward.silu(forward.dot(gate.view_of()[row..row + d], x)) * forward.dot(up.view_of()[row..row + d], x)
+            }
+            for j in 0..d {
+                let row = (e * d + j) * ff
+                assert (out[j] - forward.dot(down.view_of()[row..row + ff], h)).abs() <= 1.0e-6
+            }
+        }
+    }
+}
+
+test "head and moe give the same floats on 1 and 4 threads" {
+    provide { std.tasks.PoolTasks } {
+        // 2000 rows of 256 is past the size where a product is split.
+        let d: u64 = 256
+        let norm = noise(2 * d, 5)
+        let down = noise(8 * 2 * d, 6)
+        let up = noise(2 * d * 8, 7)
+        let output = noise(2000 * d, 8)
+        let m = Mixer { norm, down: forward.Dense { w: down, inputs: 2 * d }, up: forward.Dense { w: up, inputs: 8 } }
+        let x = noise(2 * d, 9)
+        let s = Scratch.new()
+        let a: Vec<f32> = Vec.filled(2000, 0.0f32)
+        let b: Vec<f32> = Vec.filled(2000, 0.0f32)
+        head(m, forward.Dense { w: output, inputs: d }, x, mut s, mut a, 1)
+        head(m, forward.Dense { w: output, inputs: d }, x, mut s, mut b, 4)
+        assert a == b
+        assert a[1999] != 0.0
+    }
+}
+
+test "the batch forms give the one-token floats on 1 and 4 threads" {
+    provide { std.tasks.PoolTasks } {
+        let d: u64 = 8
+        let wide: u64 = 32
+        let tokens: u64 = 7
+        let norm = noise(wide, 11)
+        let down = noise(9 * wide, 12)
+        let up = noise(wide * 5, 13)
+        let m = Mixer { norm, down: forward.Dense { w: down, inputs: wide }, up: forward.Dense { w: up, inputs: 5 } }
+        let top = Mixer { norm, down: forward.Dense { w: down.view_of()[0..5 * wide], inputs: wide }, up: forward.Dense { w: up, inputs: 5 } }
+        let router = noise(6 * d, 14)
+        let gate = noise(6 * 3 * d, 15)
+        let lift = noise(6 * 3 * d, 16)
+        let drop = noise(6 * d * 3, 17)
+        let shared = noise(3 * d, 18)
+        let output = noise(10 * d, 19)
+        let experts = Moe {
+            router: forward.Dense { w: router, inputs: d }, gate: forward.Dense { w: gate, inputs: d }, up: forward.Dense { w: lift, inputs: d }, down: forward.Dense { w: drop, inputs: 3 },
+            shared_router: norm.view_of()[0..d], shared_gate: forward.Dense { w: shared, inputs: d }, shared_up: forward.Dense { w: gate.view_of()[0..3 * d], inputs: d }, shared_down: forward.Dense { w: drop.view_of()[0..d * 3], inputs: 3 },
+        }
+        let x = noise(tokens * wide, 20)
+        // One token at a time.
+        let s = Scratch.new()
+        let mixed: Vec<f32> = Vec.filled(tokens * d, 0.0f32)
+        let logits: Vec<f32> = Vec.filled(tokens * 4, 0.0f32)
+        let fed: Vec<f32> = Vec.filled(tokens * d, 0.0f32)
+        let after = x.clone()
+        let scores: Vec<f32> = Vec.filled(tokens * 10, 0.0f32)
+        for t in 0..tokens {
+            mix(m, x.view_of()[t * wide..(t + 1) * wide], mut s, mut mixed.slice_mut(t * d, (t + 1) * d), mut logits.slice_mut(t * 4, (t + 1) * 4), 1)
+            moe(experts, 2, mixed.view_of()[t * d..(t + 1) * d], mut s, mut fed.slice_mut(t * d, (t + 1) * d), 1)
+            inject(mut after.slice_mut(t * wide, (t + 1) * wide), fed.view_of()[t * d..(t + 1) * d], logits.view_of()[t * 4..(t + 1) * 4])
+            head(top, forward.Dense { w: output, inputs: d }, after.view_of()[t * wide..(t + 1) * wide], mut s, mut scores.slice_mut(t * 10, (t + 1) * 10), 1)
+        }
+        let threads: Vec<u64> = [1, 4]
+        for workers in threads {
+            let mixed2: Vec<f32> = Vec.filled(tokens * d, 0.0f32)
+            let logits2: Vec<f32> = Vec.filled(tokens * 4, 0.0f32)
+            let fed2: Vec<f32> = Vec.filled(tokens * d, 0.0f32)
+            let after2 = x.clone()
+            let scores2: Vec<f32> = Vec.filled(tokens * 10, 0.0f32)
+            mix_all(m, x, mut s, mut mixed2, mut logits2, workers)
+            moe_all(experts, 2, mixed2, mut s, mut fed2, workers)
+            inject_all(mut after2, fed2, logits2, tokens)
+            head_all(top, forward.Dense { w: output, inputs: d }, after2, mut s, mut scores2, workers)
+            assert mixed2 == mixed && logits2 == logits && fed2 == fed && after2 == after && scores2 == scores
+        }
+        assert scores[69] != 0.0
+    }
+}

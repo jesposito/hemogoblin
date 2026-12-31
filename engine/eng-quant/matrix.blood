@@ -1,0 +1,109 @@
+/// Matrix views borrow the original GGUF mapping and never own decoded rows.
+namespace quant
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    Shape,
+    UnsupportedType { kind: u32 },
+    PayloadLength,
+    InputLength,
+    OutputLength,
+    RowRange,
+}
+
+/// Fused matches forward.dot with four SIMD FMA accumulators. Ordered uses
+/// SIMD products with left-to-right additions. Scalar uses neither vector operation.
+@derive(Copy, Eq, Show)
+pub enum Kernel { Fused, Ordered, Scalar, Ggml, Default }
+
+@derive(Copy)
+pub struct Matrix {
+    priv data: [u8],
+    priv inputs: u64,
+    priv outputs: u64,
+    priv stride: u64,
+    priv kind: u32,
+    priv kernel: Kernel = .Fused,
+}
+
+/// Borrow a rank-two tensor. Keep model open for the lifetime of the view.
+pub fn matrix(model: weights.Model, name: str) -> Matrix from { model } fails { weights.Error, Error } {
+    let t = model.tensor(name)?
+    if t.n_dims != 2 { fail .Shape }
+    Matrix.from_bytes(model.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, t.dims[0], t.dims[1])?
+}
+
+/// The slice must contain the exact little-endian tensor payload, excluding padding.
+pub fn Matrix.from_bytes(data: [u8], kind: u32, inputs: u64, outputs: u64, kernel: Kernel = .Fused) -> Matrix from { data } fails { Error } {
+    match kind {
+        0 | 1 | 2 | 3 | 6 | 7 | 8 | 12 | 13 | 14 | 16 | 17 | 18 | 22 | 20 | 21 | 23 | 30 | 10 | 11 | 34 | 35 | 41 | 42 => (),
+        _ => fail .UnsupportedType { kind },
+    }
+    let .Some(layout) = gguf.block_layout(kind) else { fail .UnsupportedType { kind } }
+    if inputs == 0 || outputs == 0 || inputs % layout.elements != 0 { fail .Shape }
+    let stride = (inputs / layout.elements).checked_mul(layout.bytes) catch { _ => fail .Shape }
+    if data.len() % stride != 0 || data.len() / stride != outputs { fail .PayloadLength }
+    Matrix { data, kind, inputs, outputs, stride, kernel }
+}
+
+pub fn Matrix.inputs(w: Matrix) -> u64 { w.inputs }
+pub fn Matrix.outputs(w: Matrix) -> u64 { w.outputs }
+
+pub fn Matrix.matvec(w: Matrix, x: [f32], mut out: [f32], kernel: Kernel = .Default) fails { Error } {
+    w.rows(x, 0, w.outputs, mut out, kernel)?
+}
+
+/// Write rows [first, first + count) into out[0..count]. Callers can partition
+/// the output among workers. The matrix and input are read-only.
+pub fn Matrix.rows(w: Matrix, x: [f32], first: u64, count: u64, mut out: [f32], kernel: Kernel = .Default) fails { Error } {
+    if first > w.outputs || count > w.outputs - first { fail .RowRange }
+    if x.len() != w.inputs { fail .InputLength }
+    if out.len() != count { fail .OutputLength }
+    let mode = if kernel == .Default { w.kernel } else { kernel }
+    if mode == .Ggml {
+        ggml_rows(w, x, first, mut out)
+        return
+    }
+    for j in 0..count {
+        let start = (first + j) * w.stride
+        let row = w.data[start..start + w.stride]
+        out[j] = match mode {
+            .Scalar => scalar(row, w.kind, x),
+            .Default | .Ggml | .Fused => vector(row, w.kind, x, true),
+            .Ordered => vector(row, w.kind, x, false),
+        }
+    }
+}
+
+/// Decode one zero-based embedding row into caller-owned storage.
+@budget(max_heap_allocs: 0)
+pub fn Matrix.row(w: Matrix, r: u64, mut out: [f32]) fails { Error } {
+    if r >= w.outputs { fail .RowRange }
+    if out.len() != w.inputs { fail .OutputLength }
+    let start = r * w.stride
+    let empty: [f32; 0] = []
+    let _ = unpack(w.data[start..start + w.stride], w.kind, empty, mut out)
+}
+
+/// Forward callers validate dimensions before dispatch. A failure here is
+/// a caller contract violation. Keep the checked public Matrix API available.
+impl forward.Mat for Matrix {
+    fn inputs(w: Matrix) -> u64 { w.inputs }
+    fn outputs(w: Matrix) -> u64 { w.outputs }
+    fn rows(w: Matrix, x: [f32], first: u64, mut out: [f32]) {
+        let result = try w.rows(x, first, out.len(), mut out)
+        assert result.is_ok()
+    }
+}
+
+/// Packed bytes in GGML row order. An expert slice exposes only its own rows.
+pub fn Matrix.bytes(w: Matrix) -> [u8] from { w } { w.data }
+
+/// GGML tensor type ID for the returned bytes.
+pub fn Matrix.kind(w: Matrix) -> u32 { w.kind }
+
+/// Return a view with the given default for matvec, rows and forward.Mat.
+/// Explicit kernel arguments override this choice. Embedding gathers stay exact.
+pub fn Matrix.with_kernel(w: Matrix, kernel: Kernel) -> Matrix from { w } {
+    Matrix { data: w.data, inputs: w.inputs, outputs: w.outputs, stride: w.stride, kind: w.kind, kernel }
+}

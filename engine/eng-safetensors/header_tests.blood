@@ -1,0 +1,65 @@
+namespace safetensors
+
+priv fn rejection(bytes: [u8]) -> Error needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    std.sys.Fs.write("/input", bytes.to_vec())?
+    let model = open("/input") catch {
+        Error.InvalidHeader => return .InvalidHeader,
+        Error.InvalidLayout => return .InvalidLayout,
+        Error.UnsupportedType { label } => return .UnsupportedType { label: label.clone() },
+        _ => ?,
+    }
+    model.close() ?? ()
+    assert false
+    Error.InvalidHeader
+}
+
+test "header bounds are checked before slicing the map" {
+    provide { std.sys.MemFs } {
+        assert rejection([])? == .InvalidHeader
+        assert rejection([255,255,255,255,255,255,255,255,123])? == .InvalidHeader
+        assert rejection([2,0,0,0,0,0,0,0,123])? == .InvalidHeader
+        assert rejection(file(" {}", []))? == .InvalidHeader
+        assert rejection(file("{} {}", []))? == .InvalidHeader
+        assert rejection(file("{", []))? == .InvalidHeader
+        assert rejection(file("{}", [1]))? == .InvalidLayout
+    }
+}
+
+test "duplicate names and descriptor fields and malformed metadata fail at open" {
+    provide { std.sys.MemFs } {
+        let invalid: Vec<str> = [
+            "{\"__metadata__\":{\"format\":1}}",
+            "{\"__metadata__\":{\"a\":\"x\",\"a\":\"y\"}}",
+            "{\"__metadata__\":{},\"__metadata__\":{}}",
+            "{\"x\":{\"shape\":[0],\"dtype\":\"U8\",\"data_offsets\":[0,0]},\"\\u0078\":{}}",
+            "{\"x\":{\"shape\":[0],\"shape\":[0],\"dtype\":\"U8\",\"data_offsets\":[0,0]}}",
+            "{\"x\":{\"shape\":[-1],\"dtype\":\"U8\",\"data_offsets\":[0,0]}}",
+            "{\"x\":{\"shape\":[1.5],\"dtype\":\"U8\",\"data_offsets\":[0,0]}}",
+            "{\"x\":{\"shape\":[0],\"dtype\":\"U8\"}}",
+            "{\"x\":{\"dtype\":\"U8\",\"data_offsets\":[0,0]}}",
+            "{\"x\":{\"shape\":[],\"data_offsets\":[0,0]}}",
+        ]
+        for h in invalid { assert rejection(file(h, []))? == .InvalidHeader }
+        let h = "{\"x\":{\"dtype\":\"F64\",\"shape\":[0],\"data_offsets\":[0,0]}}"
+        assert rejection(file(h, []))? == .UnsupportedType { label: "F64" }
+    }
+}
+
+test "truncation gaps overlaps and shape or byte count overflow are rejected" {
+    provide { std.sys.MemFs } {
+        let invalid: Vec<str> = [
+            "{\"x\":{\"shape\":[1],\"dtype\":\"F32\",\"data_offsets\":[0,4]}}",
+            "{\"x\":{\"shape\":[1],\"dtype\":\"F32\",\"data_offsets\":[0,2]}}",
+            "{\"x\":{\"shape\":[1],\"dtype\":\"U8\",\"data_offsets\":[1,2]}}",
+            "{\"x\":{\"shape\":[1],\"dtype\":\"U8\",\"data_offsets\":[1,0]}}",
+            "{\"x\":{\"shape\":[1],\"dtype\":\"U8\",\"data_offsets\":[0,1,2]}}",
+            "{\"x\":{\"shape\":[18446744073709551615,2],\"dtype\":\"I64\",\"data_offsets\":[0,2]}}",
+            "{\"x\":{\"shape\":[18446744073709551615],\"dtype\":\"F32\",\"data_offsets\":[0,2]}}",
+            """
+            {"x":{"shape":[2],"dtype":"U8","data_offsets":[0,2]},
+             "y":{"shape":[1],"dtype":"U8","data_offsets":[1,2]}}
+            """,
+        ]
+        for h in invalid { assert rejection(file(h, [0,0]))? == .InvalidLayout }
+    }
+}

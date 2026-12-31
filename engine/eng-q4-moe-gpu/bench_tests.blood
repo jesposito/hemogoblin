@@ -1,0 +1,164 @@
+/// Microseconds a token for the mixer, the experts and the head at the real Qwen4Exp shapes
+/// (4 x 2048 streams, rank 256, 256 experts x 512, top 8, 248320 logits) in the real file's
+/// encodings. Runs only with `HEMO_GPU_BENCH=1`: it holds about 1.2 GiB of arena.
+namespace q4moe_gpu
+
+priv const BENCH_D: u64 = 2048
+priv const BENCH_WIDE: u64 = 8192
+priv const BENCH_VOCAB: u64 = 248320
+priv const BENCH_TOKENS: u64 = 16
+
+@overflow(wrap)
+priv fn step(mut seed: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    seed >> 33
+}
+
+priv fn random_floats(n: u64, mut seed: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push((step(mut seed) % 2001).to_f32() / 1000.0 - 1.0) }
+    out
+}
+
+/// A matrix of the given encoding filled with one megabyte of noise, repeated.
+// ponytail: noise decodes to wild weights (some infinite); launch time does not depend on values.
+priv fn synthetic(mut s: eng_gpu.Session, chunk: [u8], kind: u64, rows: u64, k: u64) -> eng_gpu.Matrix
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let bytes = eng_gpu.row_bytes(kind, k)? * rows
+    let data = s.alloc_bytes(bytes)?
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(chunk.len(), bytes - at)
+        s.upload_bytes(data.offset() + at, chunk[0..n])?
+        at += n
+    }
+    eng_gpu.Matrix { data, kind, rows, k }
+}
+
+/// An F32 matrix of small random values, so routes are real and scattered.
+priv fn dense(mut s: eng_gpu.Session, rows: u64, k: u64, seed: u64) -> eng_gpu.Matrix needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let data = s.alloc_bytes(rows * k * 4)?
+    let from = seed
+    s.upload(data.offset(), random_floats(rows * k, mut from))?
+    eng_gpu.Matrix { data, kind: 0, rows, k }
+}
+
+priv fn report(what: str, tokens: u64, reps: u64, ns: u64) needs { std.sys.Stdio } {
+    let each = ns.to_f64() / 1000.0 / (reps * tokens).to_f64()
+    std.sys.Stdio.eprintln("bench $what: $tokens token(s) a call, $each us a token")
+}
+
+priv fn experts(mut s: eng_gpu.Session, chunk: [u8], kind: u64, router: eng_gpu.Matrix, shared_router: eng_gpu.Matrix) -> Moe
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    Moe {
+        router,
+        gate: synthetic(mut s, chunk, kind, 256 * 512, BENCH_D)?,
+        up: synthetic(mut s, chunk, kind, 256 * 512, BENCH_D)?,
+        down: synthetic(mut s, chunk, 12, 256 * BENCH_D, 512)?,
+        shared_router,
+        shared_gate: synthetic(mut s, chunk, 8, 512, BENCH_D)?,
+        shared_up: synthetic(mut s, chunk, 8, 512, BENCH_D)?,
+        shared_down: synthetic(mut s, chunk, 8, BENCH_D, 512)?,
+    }
+}
+
+priv fn measure(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let seed: u64 = 7
+    let chunk: Vec<u8> = Vec.with_capacity(1048576)
+    for _ in 0..1048576u64 { chunk.push((step(mut seed) % 256).to_u8()) }
+    let w = Work.new(mut s, Shape { d: BENCH_D, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: BENCH_TOKENS })?
+    let x = floats(mut s, random_floats(BENCH_TOKENS * BENCH_WIDE, mut seed))?
+    let thin = floats(mut s, random_floats(BENCH_TOKENS * BENCH_D, mut seed))?
+    let mixed = s.alloc_f32(BENCH_TOKENS * BENCH_D)?
+    let logits = floats(mut s, random_floats(BENCH_TOKENS * 4, mut seed))?
+    let scores = s.alloc_f32(BENCH_TOKENS * BENCH_VOCAB)?
+    // Blocks 0..39: Q8_0 mixers; expert gate and up IQ3_S (blocks 0..23) or IQ4_XS (24..39),
+    // down Q4_K; Q8_0 shared expert; F32 routers. Head: Q8_0 mixer, Q6_K output.
+    let norm = floats(mut s, random_floats(BENCH_WIDE, mut seed))?
+    let block = Mixer { norm, down: synthetic(mut s, chunk, 8, 260, BENCH_WIDE)?, up: synthetic(mut s, chunk, 8, BENCH_WIDE, 256)? }
+    let top = Mixer { norm, down: synthetic(mut s, chunk, 8, 256, BENCH_WIDE)?, up: block.up }
+    let router = dense(mut s, 256, BENCH_D, 11)?
+    let shared_router = dense(mut s, 1, BENCH_D, 13)?
+    let early = experts(mut s, chunk, 21, router, shared_router)?
+    let late = Moe {
+        router, gate: synthetic(mut s, chunk, 23, 256 * 512, BENCH_D)?, up: synthetic(mut s, chunk, 23, 256 * 512, BENCH_D)?, down: early.down,
+        shared_router, shared_gate: early.shared_gate, shared_up: early.shared_up, shared_down: early.shared_down,
+    }
+    let output = synthetic(mut s, chunk, 14, BENCH_VOCAB, BENCH_D)?
+    s.sync()?
+    std.sys.Stdio.eprintln("bench arena: ${s.used()} bytes resident")
+    for tokens in [1u64, BENCH_TOKENS] {
+        for old in [true, false] {
+            let path = if old { "5/11-launch" } else { "fused" }
+            let reps: u64 = if tokens == 1 { 200 } else { 30 }
+            if old { mix_tiled(mut s, w, block, x, mixed, logits, tokens)? } else { mix(mut s, w, block, x, mixed, logits, tokens)? }
+            s.sync()?
+            let start = std.perf.now_ns()
+            for _ in 0..reps { if old { mix_tiled(mut s, w, block, x, mixed, logits, tokens)? } else { mix(mut s, w, block, x, mixed, logits, tokens)? } }
+            s.sync()?
+            report("mix $path", tokens, reps, std.perf.now_ns() - start)
+
+            start = std.perf.now_ns()
+            for _ in 0..reps { inject(mut s, w, x, thin, logits, tokens)? }
+            s.sync()?
+            report("inject", tokens, reps, std.perf.now_ns() - start)
+
+            if old { moe_tiled(mut s, w, early, thin, mixed, tokens)? } else { moe(mut s, w, early, thin, mixed, tokens)? }
+            s.sync()?
+            start = std.perf.now_ns()
+            for _ in 0..reps { if old { moe_tiled(mut s, w, early, thin, mixed, tokens)? } else { moe(mut s, w, early, thin, mixed, tokens)? } }
+            s.sync()?
+            report("moe IQ3_S $path", tokens, reps, std.perf.now_ns() - start)
+
+            if old { moe_tiled(mut s, w, late, thin, mixed, tokens)? } else { moe(mut s, w, late, thin, mixed, tokens)? }
+            s.sync()?
+            start = std.perf.now_ns()
+            for _ in 0..reps { if old { moe_tiled(mut s, w, late, thin, mixed, tokens)? } else { moe(mut s, w, late, thin, mixed, tokens)? } }
+            s.sync()?
+            report("moe IQ4_XS $path", tokens, reps, std.perf.now_ns() - start)
+
+            if old { head_tiled(mut s, w, top, output, x, scores, tokens)? } else { head(mut s, w, top, output, x, scores, tokens)? }
+            s.sync()?
+            start = std.perf.now_ns()
+            for _ in 0..reps / 10 { if old { head_tiled(mut s, w, top, output, x, scores, tokens)? } else { head(mut s, w, top, output, x, scores, tokens)? } }
+            s.sync()?
+            report("head $path", tokens, reps / 10, std.perf.now_ns() - start)
+        }
+    }
+    // The routes really were scattered: token 0's experts.
+    let ids = s.download_u32(w.ids.offset(), 8)?
+    std.sys.Stdio.eprintln("bench routes of token 0: ${ids[0]} ${ids[1]} ${ids[2]} ${ids[3]} ${ids[4]} ${ids[5]} ${ids[6]} ${ids[7]}")
+    // Where one token's `moe` spends its time, launch by launch. Run last: the second launch
+    // repeats the softmax in place, so the routes it leaves mean nothing.
+    for part in 0u64..4u64 {
+        let start = std.perf.now_ns()
+        for _ in 0..200u64 {
+            match part {
+                0 => routed(mut s, w, early, thin, 1)?,
+                1 => picked(mut s, w, 1)?,
+                2 => hidden(mut s, w, early, thin, 1)?,
+                _ => summed(mut s, w, early, mixed, 1)?,
+            }
+        }
+        s.sync()?
+        report("moe IQ3_S launch $part", 1, 200, std.perf.now_ns() - start)
+    }
+}
+
+priv fn bench() needs { std.test.Asserts, eng_gpu.Driver, std.Unsafe, std.sys.Env, std.sys.Stdio } fails { eng_gpu.Error } {
+    if (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") != "1" {
+        std.test.skip("GPU timing skipped (HEMO_GPU_BENCH is not 1)")
+        return
+    }
+    let s = eng_gpu.new_session(1200 * 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try measure(mut s)
+    s.close()?
+    if result is .Err(e) {
+        std.sys.Stdio.eprintln("bench failed: ${e.message}")
+        fail eng_gpu.Error { message: e.message }
+    }
+}
+
+test "GPU timing at the real shapes on synthetic weights" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } { bench()? }
+}

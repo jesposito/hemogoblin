@@ -1,0 +1,87 @@
+namespace nano
+
+test "header binding maps real Nano targets and standalone MXFP4 draft without reading any payload" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ARCH_NANO").is_none() { std.test.skip("ARCH_NANO is not set"); return }
+        for key in ["ARCH_NANO","ARCH_NANO_STOCK","ARCH_NANO_MTP"] {
+            let .Some(path) = std.sys.Env.var(key) else { fail Error.Family }
+            let file = weights.open(path)?
+            defer { file.close() ?? () }
+            let a = arch.describe(file.metadata()?,file.tensors())?
+            let f = File { bytes: file.bytes(), header_only: true }
+            let m = bind(a,f)?
+            let h = m.header
+            let draft = key == "ARCH_NANO_MTP"
+            assert (try State.new(m)) is .Err(.HeaderOnly)
+            assert h.unbound == 0 && h.bound == file.tensors().len() && h.draft_only == draft
+            assert h.bound == (if draft { 29 } else { 1048 })
+            assert h.banks == (if draft { 2 } else { 56 })
+            assert h.bank_bytes == (if draft { 1711276032 } else { 32740737024 })
+            assert h.selected_bytes == h.bank_bytes/512*10
+            assert m.layers == (if draft { 0 } else { 40 })
+            let resident: u64 = match key {
+                "ARCH_NANO" => 4451637820,
+                "ARCH_NANO_STOCK" => 4249242172,
+                _ => 1800026112,
+            }
+            assert h.resident_bytes == resident
+            let late: u64 = 0
+            let small: u64 = 0
+            let decoded: u64 = 0
+            for t in file.tensors() {
+                if t.name.ends_with(".indexer.proj.weight") || t.name.ends_with(".indexer.attn_q_b.weight") { late += t.byte_len }
+                if t.n_dims == 1 || t.name.ends_with("_mix.weight") || t.name.ends_with(".ssm_conv1d.weight") {
+                    small += t.byte_len
+                    decoded += 4*t.dims[0]*t.dims[1]
+                }
+                let .Some(p) = h.placements.lookup(t.name) else { fail Error.Family }
+                assert p.tensor.offset == t.offset && p.tensor.byte_len == t.byte_len
+                if p.tier == .HostBank { assert p.stride * 512 == t.byte_len }
+                if t.elem_type == 39 {
+                    assert draft && p.tier == .HostBank
+                    let .Some(last) = p.expert_span(511) else { fail Error.Family }
+                    assert last.length == 1671168 && last.offset+last.length == t.offset+t.byte_len
+                }
+            }
+            std.sys.Stdio.eprintln("$key skipped_index=$late small=$small decoded=$decoded")
+            std.sys.Stdio.eprintln("$key bound=${h.bound} unbound=${h.unbound} resident=${h.resident_bytes} banks=${h.bank_bytes} selected=${h.selected_bytes} embedding=${h.embedding_bytes} output=${h.head_bytes}")
+            if key == "ARCH_NANO" {
+                for i in 0..40 {
+                    if h.placements.lookup("blk.$i.ffn_up_exps.weight") is .Some(up) {
+                        let .Some(down) = h.placements.lookup("blk.$i.ffn_down_exps.weight") else { fail Error.Family }
+                        std.sys.Stdio.eprintln("block $i ${up.tensor.elem_type}/${down.tensor.elem_type} bytes_per_expert=${up.stride+down.stride}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a header model cannot take a live state or bind unsupported payloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(root) = fixture()? else { return }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let a = arch.describe(file.metadata()?,file.tensors())?
+        let f = File { bytes: file.bytes() }
+        let only = File { bytes: file.bytes(), header_only: true }
+        let live = bind(a,f)?
+        let st = State.new(live)?
+        let h = bind(a,only)?
+        assert h.header.bound == 100 && h.header.banks == 4 && h.header.unbound == 0
+        let .Some(p) = h.header.placements.lookup("blk.2.ffn_up_exps.weight") else { fail Error.Family }
+        let .Some(first) = p.expert_span(0) else { fail Error.Family }
+        let .Some(last) = p.expert_span(7) else { fail Error.Family }
+        assert first.offset == p.tensor.offset && first.length == 32*64*4
+        assert last.offset+last.length == first.offset+p.tensor.byte_len
+        assert p.expert_span(8).is_none() && p.expert_span(std.u64.MAX).is_none()
+        let .Some(output) = h.header.placements.lookup("output.weight") else { fail Error.Family }
+        assert output.expert_span(0).is_none()
+        assert (try State.new(h)) is .Err(.HeaderOnly)
+        assert (try h.step(mut st,0)) is .Err(.HeaderOnly)
+        assert st.len() == 0
+        let t = locate(a.names,"output.weight")?
+        let _ = a.names.insert("extra",t)
+        assert (try bind(a,only)) is .Err(.UnexpectedTensor)
+    }
+}

@@ -1,0 +1,74 @@
+namespace q4_draft
+
+priv fn available() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/meminfo") ?? ""
+    for line in text.lines() {
+        if !line.starts_with("MemAvailable:") { continue }
+        for word in line.split(" ") {
+            let kb: Option<u64> = try std.num.parse_u64(word)
+            if kb is .Some(n) { return n / 1048576 }
+        }
+    }
+    0
+}
+
+priv fn sweep(model: q4.Model, layer: nextn.Layer<quant.Matrix>, prompt: [u32], steps: u64, workers: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error, q4.Error, nextn.Error, attention.Error } {
+    let baseline: Vec<u32> = []
+    let speed: f64 = 0.0
+    for depth in 0u64..5u64 {
+        assert available() >= 6
+        let state = q4.State.new(model, model.layers)?
+        let cache = nextn.State.new(model.softmax, 1)?
+        let opts = Options { limit: steps, lookahead: depth, workers }
+        let before = std.sys.Clock.wall().ns
+        let began = before
+        let result = drive(mut state, mut cache, prompt, opts, false,
+            { => began = std.sys.Clock.wall().ns },
+            { st, _dc, ids, picks, w => try evaluate(model, mut st, ids, mut picks, w) },
+            { st, _dc, move marks, kept => try commit(model, mut st, move marks, kept) },
+            { _st, dc, token, row, w => try proposal(layer, model, mut dc, token, mut row, w) },
+            { _st, dc, start, ids, rows, w => try catch_up(layer, model, mut dc, start, ids, rows, w) })?
+        let elapsed = (std.sys.Clock.wall().ns - began).to_f64() / 1.0e9
+        let prefill = (began - before).to_f64() / 1.0e9
+        let rate = steps.to_f64() / elapsed
+        if depth == 0 {
+            speed = rate
+            baseline = result.tokens.clone()
+            let text = ""
+            for id in baseline { text = "$text $id" }
+            std.sys.Stdio.eprintln("greedy IDs$text")
+        }
+        let stats = result.stats
+        let change = 100.0 * (rate / speed - 1.0)
+        std.sys.Stdio.eprintln("depth $depth prefill $prefill s decode $elapsed s $rate tok/s ($change%) accepted ${stats.accepted}/${stats.proposed} rollbacks ${stats.rollbacks} peak ${stats.peak_snapshot_bytes} B free ${available()} GiB")
+        assert result.tokens == baseline && result.tokens.len() == steps
+        assert available() >= 6
+    }
+}
+
+test "real weights CPU acceptance and throughput" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if (std.sys.Env.var("Q4_DRAFT_BENCH") ?? "") != "1" {
+            std.test.skip("Set Q4_DRAFT_BENCH=1 only in the assigned CPU slot")
+            return
+        }
+        assert available() >= 12
+        let first = weights.open(std.sys.Env.var("Q4_FIRST") ?? "")?
+        defer { first.close() ?? () }
+        let second = weights.open(std.sys.Env.var("Q4_SECOND") ?? "")?
+        defer { second.close() ?? () }
+        let a = arch.split(first, second)?
+        let model = q4.bind(a, q4.Files { first: first.bytes(), second: second.bytes() })?
+        let tokenizer = eng_tokens.Tokenizer.from_gguf(first.bytes())?
+        let text = "Explain why the sky looks blue in two sentences."
+        let rendered = tokenizer.render_chat([eng_tokens.Message { role: "user", content: text }],
+            eng_tokens.ChatOptions { add_generation_prompt: true, enable_thinking: .Some(false) })?
+        let prompt = tokenizer.encode(rendered, eng_tokens.EncodeOptions { parse_special: true })
+        let steps = std.num.parse_u64(std.sys.Env.var("Q4_DRAFT_STEPS") ?? "16")?
+        assert prompt.len() > 0 && steps > 0
+        std.sys.Stdio.eprintln("Qwen4 CPU draft, ${prompt.len()} prompt tokens, $steps decode positions")
+        with_layer(first, model, { layer => sweep(model, layer, prompt, steps, 8)? })?
+    }
+}

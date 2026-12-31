@@ -1,0 +1,108 @@
+namespace engine
+
+// CPU llama.cpp, no flash attention, F32 KV. The fixture has twice as many
+// query channels as residual channels. Compare both loaders and cache reuse.
+priv fn compare_heads(family: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, forward.BadToken } {
+    let root = rooted("engine/testdata/$family")?
+    let file = open("$root.gguf")?
+    defer { file.close() ?? () }
+    let ref = floats(std.sys.Fs.read("$root.f32")?)
+    let m = mapped(file)?
+    let dense = model(file)?
+    m.workers = 1
+    dense.workers = 1
+    let ids: Vec<u32> = [1, 7, 19, 4, 8, 13, 3, 27, 13, 25, 1, 29]
+    let c = m.config
+    assert c.qk_norm && c.rope_split && c.head_size == 8 && c.heads == 4 && c.kv_heads == 2
+    assert c.embed == 16 && c.vocab == 32 && ref.len() == ids.len()*c.vocab
+    let cache = forward.Cache.new(c.layers)
+    let peak: f32 = 0.0
+    for i in 0..ids.len() {
+        let row = forward.eval(m, mut cache, ids[i..i+1])?
+        for j in 0..c.vocab {
+            assert row[j].is_finite()
+            peak = std.f32.max(peak, (row[j]-ref[i*c.vocab+j]).abs())
+        }
+    }
+    assert cache.k[0].len() == ids.len()*16
+    cache.keep(2)
+    let tail = forward.eval(m, mut cache, ids[2..])?
+    let all = dense.eval(mut forward.Cache.new(c.layers), ids)?
+    for j in 0..c.vocab {
+        let last = ref[ref.len()-c.vocab+j]
+        assert (tail[j]-last).abs() < 1.0e-4 && (all[j]-last).abs() < 1.0e-4
+    }
+    std.sys.Stdio.eprintln("$family F32 maximum absolute logit error $peak")
+    assert peak < 1.0e-4
+}
+
+test "Qwen3 F32 uses per-head RMS gains before split RoPE" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } { compare_heads("qwen3")? }
+}
+
+// The public zoo files were locally expanded from Q4_K_M with testdata/to_f16.py.
+// Follow llama.cpp's tokens to keep the logits comparable even near ties.
+priv fn compare_f16(family: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.test.Asserts, std.sys.Env }
+    fails { Error, std.sys.IoError, forward.BadToken, BadIds, std.Malformed } {
+    if std.sys.Env.var("ZOO_F16").is_none() { std.test.skip("ZOO_F16 is not set"); return }
+    let path = rooted("models/zoo/f16/$family-f16.gguf")?
+    if !std.sys.Fs.exists(path)? {
+        std.test.skip("F16 zoo fixture missing")
+        return
+    }
+    let file = open(path)?
+    defer { file.close() ?? () }
+    let m = mapped_with(file, .Ggml)?
+    m.workers = 2
+    let dir = rooted("engine/testdata/$family")?
+    let lines = std.sys.Fs.read_text("${dir}_tokens.txt")?.lines()
+    let prompt = parse_ids(lines[0].trim().replace(" ", ","))?
+    let want = parse_ids(lines[1].trim().replace(" ", ","))?
+    let reference = floats(std.sys.Fs.read("${dir}_logits.f32")?)
+    let vocab = m.config.vocab
+    assert want.len() == 32 && reference.len() == 2*vocab
+    let cache = forward.Cache.new(m.config.layers)
+    let row = forward.eval(m, mut cache, prompt)?
+    let peak: f32 = 0.0
+    let agree: u64 = 0
+    for i in 0..32u64 {
+        if i == 0 || i == 31 {
+            let start = if i == 0 { 0 } else { vocab }
+            for j in 0..vocab {
+                assert row[j].is_finite()
+                peak = std.f32.max(peak, (row[j]-reference[start+j]).abs())
+            }
+        }
+        if forward.greedy(row) == want[i] { agree += 1 }
+        if i < 31 { row = forward.eval(m, mut cache, [want[i]])? }
+    }
+    std.sys.Stdio.eprintln("$family F16 greedy $agree/32, maximum absolute logit error $peak")
+    assert agree == 32 && peak < 0.1
+}
+
+test "Qwen3 F16 matches llama.cpp on the public zoo conversion" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.SystemEnv } { compare_f16("qwen3")? }
+}
+
+test "missing attention gains and incompatible dimensions name the unsupported feature" {
+    provide { std.sys.SystemFs } {
+        let file = open(rooted("engine/testdata/qwen3.gguf")?)?
+        defer { file.close() ?? () }
+        let meta = file.metadata()?
+        let tensors = file.tensors().to_vec()
+        for i in 0..tensors.len() {
+            if tensors[i].name == "blk.1.attn_k_norm.weight" { tensors[i].name = "output.weight" }
+        }
+        assert (try features(tensors, meta)) is .Err(.Feature { name: "blk.1.attn_k_norm.weight" })
+        tensors[0].name = "blk.1.unknown.weight"
+        assert (try features(tensors, meta)) is .Err(.Feature { name: "blk.1.unknown.weight" })
+        meta.value_length = .Some(4)
+        assert (try features(file.tensors(), meta)) is .Err(.Feature { name: "attention.value_length" })
+        meta.key_length = .Some(3)
+        assert (try features(file.tensors(), meta)) is .Err(.Feature { name: "attention.key_length" })
+        meta.key_length = .Some(4)
+        meta.rope_dimension_count = .Some(2)
+        assert (try features(file.tensors(), meta)) is .Err(.Feature { name: "rope.dimension_count" })
+    }
+}

@@ -1,0 +1,313 @@
+/// Decides what to load first: the core, then experts hottest first, with a queue jump for an
+/// expert the router wants now. Works on offsets only and never reads a model file.
+namespace stage
+
+/// One expert of one block. All its bank ranges are loaded together.
+@derive(Copy, Eq, Show)
+pub struct Unit { pub block: u64, pub expert: u64 }
+
+/// One expert tensor: expert `id` is `stride` bytes at `file_offset + id * stride`, and its
+/// default home is `dst_offset + id * stride`. A block has one Bank per role, in any file order.
+@derive(Copy, Eq, Show)
+pub struct Bank { pub block: u64, pub file_offset: u64, pub stride: u64, pub experts: u64, pub dst_offset: u64, pub role: u64 = UP }
+
+/// Bank roles, the same numbers eng-gpu's pool uses for its matrices.
+pub const UP: u64 = 0
+pub const DOWN: u64 = 1
+pub const GATE: u64 = 2
+
+/// `core` is every range needed to run a token apart from the banks.
+pub struct Layout { pub core: Vec<load.Span>, pub banks: Vec<Bank> }
+
+/// How often the router picked a unit.
+@derive(Copy, Eq, Show)
+pub struct Count { pub block: u64, pub expert: u64, pub count: u64 }
+
+/// One bank range of one unit. `role` says which matrix the bytes are (UP, DOWN or GATE) and
+/// `bank` indexes `Layout.banks`. `span.dst_offset` is the bank's own home; see `retarget`.
+@derive(Copy, Eq, Show)
+pub struct Part { pub unit: Unit, pub bank: u64, pub span: load.Span, pub role: u64 = UP }
+
+/// `parts` are in file order so that `load.plan` can merge neighbours.
+pub struct Stage { pub units: Vec<Unit>, pub parts: Vec<Part> }
+
+pub enum Demand {
+    Resident,
+    /// Already handed out and not yet reported as landed.
+    InFlight,
+    /// Load these now, one part per bank in layout order. The unit is in flight from this call on.
+    Load { parts: Vec<Part> },
+}
+
+pub struct Error { pub message: str }
+
+@derive(Copy, Eq)
+priv enum State { Waiting, InFlight, Resident }
+
+@derive(Copy)
+priv struct Block { id: u64, experts: u64, base: u64 }
+
+pub struct Tracker {
+    priv layout: Layout,
+    priv blocks: Vec<Block>,
+    priv state: Vec<State>,
+    priv order: Vec<u64>,
+    priv stage_bytes: u64,
+}
+
+// ponytail: linear scan, a model has a few dozen blocks.
+priv fn find(blocks: [Block], id: u64) -> Option<Block> {
+    for b in blocks { if b.id == id { return .Some(b) } }
+    .None
+}
+
+priv fn index(t: Tracker, block: u64, expert: u64) -> Option<u64> {
+    let .Some(b) = find(t.blocks, block) else { return .None }
+    if expert >= b.experts { return .None }
+    .Some(b.base + expert)
+}
+
+priv fn unit_at(t: Tracker, i: u64) -> Unit {
+    for b in t.blocks { if i < b.base + b.experts { return Unit { block: b.id, expert: i - b.base } } }
+    Unit { block: 0, expert: 0 }
+}
+
+priv fn push_parts(t: Tracker, u: Unit, mut out: Vec<Part>) {
+    for n in 0..t.layout.banks.len() {
+        let k = t.layout.banks[n]
+        if k.block == u.block {
+            let at = u.expert * k.stride
+            out.push(Part { unit: u, bank: n, role: k.role, span: load.Span { file_offset: k.file_offset + at, len: k.stride, dst_offset: k.dst_offset + at } })
+        }
+    }
+}
+
+priv fn by_offset(mut spans: Vec<load.Span>) {
+    spans.sort_by(|a: load.Span, b: load.Span| std.Ord.cmp(a.file_offset, b.file_offset))
+}
+
+/// Point every part at the place `dst` names for it, such as a pool slot's matrix for
+/// `part.role`. Use before `spans` when units do not go to their bank's own home.
+pub fn retarget(mut parts: Vec<Part>, dst: Part -> u64 from { dst } fails E) fails { E } {
+    for i in 0..parts.len() { parts[i].span.dst_offset = dst(parts[i])? }
+}
+
+/// The expert ids of `units` that belong to `block`, in the order given.
+pub fn ids(units: [Unit], block: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for u in units { if u.block == block { out.push(u.expert.to_u32()) } }
+    out
+}
+
+/// The spans of `parts`, ready for `load.plan`.
+pub fn spans(parts: [Part]) -> Vec<load.Span> {
+    let out: Vec<load.Span> = []
+    for p in parts { out.push(p.span) }
+    out
+}
+
+/// The core and the banks must not share a byte, or something would be loaded twice.
+priv fn disjoint(layout: Layout) fails { Error } {
+    let ranges: Vec<load.Span> = layout.core.clone()
+    for k in layout.banks {
+        if k.stride == 0 || k.experts == 0 || k.stride > (std.u64.MAX - k.file_offset) / k.experts {
+            fail Error { message: "bank of block ${k.block} has an empty or overflowing size" }
+        }
+        ranges.push(load.Span { file_offset: k.file_offset, len: k.stride * k.experts, dst_offset: 0 })
+    }
+    by_offset(mut ranges)
+    for i in 1..ranges.len() {
+        let a = ranges[i - 1]
+        if a.len > ranges[i].file_offset - a.file_offset {
+            fail Error { message: "layout ranges overlap at file offset ${ranges[i].file_offset}" }
+        }
+    }
+}
+
+/// `counts` may repeat units (summed) and name unknown ones (ignored). Waiting units are
+/// staged by count, highest first; equal counts keep layout order. `stage_bytes` caps a stage.
+pub fn Tracker.new(move layout: Layout, counts: [Count], stage_bytes: u64) -> Tracker fails { Error } {
+    if stage_bytes == 0 { fail Error { message: "stage_bytes must be positive" } }
+    disjoint(layout)?
+    let blocks: Vec<Block> = []
+    let total: u64 = 0
+    for k in layout.banks {
+        let twins: u64 = 0
+        for o in layout.banks { if o.block == k.block && o.role == k.role { twins = twins + 1 } }
+        if twins != 1 || k.role > GATE { fail Error { message: "block ${k.block} needs one bank per role (up 0, down 1, gate 2)" } }
+        if find(blocks, k.block) is .Some(b) {
+            if b.experts != k.experts { fail Error { message: "banks of block ${k.block} disagree on the expert count" } }
+        } else {
+            blocks.push(Block { id: k.block, experts: k.experts, base: total })
+            total = total + k.experts
+        }
+    }
+    let t = Tracker { layout: move layout, blocks, state: Vec.filled(total, State.Waiting), order: [], stage_bytes }
+    let heat: Vec<u64> = Vec.filled(total, 0u64)
+    for c in counts {
+        if index(t, c.block, c.expert) is .Some(i) { heat[i] = heat[i] + std.num.min(c.count, std.u64.MAX - heat[i]) }
+    }
+    for i in 0..total { t.order.push(i) }
+    t.order.sort_by(|a: u64, b: u64| if heat[a] != heat[b] { std.Ord.cmp(heat[b], heat[a]) } else { std.Ord.cmp(a, b) })
+    t
+}
+
+/// Stage 0: with these on the card the model runs any token, missing every expert.
+pub fn Tracker.core(t: Tracker) -> Vec<load.Span> { t.layout.core.clone() }
+
+/// The hottest waiting units, up to `stage_bytes`, now in flight. `.None` when nothing waits.
+pub fn Tracker.next_stage(mut t: Tracker) -> Option<Stage> {
+    let s = Stage { units: [], parts: [] }
+    let bytes: u64 = 0
+    // ponytail: rescans the order each call; keep a cursor if a model ever has millions of units.
+    for i in t.order {
+        if bytes >= t.stage_bytes { break }
+        if t.state[i] != .Waiting { continue }
+        t.state[i] = .InFlight
+        let u = unit_at(t, i)
+        let before = s.parts.len()
+        push_parts(t, u, mut s.parts)
+        for j in before..s.parts.len() { bytes = bytes + s.parts[j].span.len }
+        s.units.push(u)
+    }
+    if s.units.is_empty() { return .None }
+    s.parts.sort_by(|a: Part, b: Part| std.Ord.cmp(a.span.file_offset, b.span.file_offset))
+    .Some(s)
+}
+
+/// Prewarm for a pool of `per_block` slots: the hottest waiting units of each block, as many
+/// as its slots not already resident or in flight. `.None` when every pool is full.
+pub fn Tracker.hot_set(mut t: Tracker, per_block: u64) -> Option<Stage> {
+    let used: Vec<u64> = Vec.filled(t.blocks.len(), 0u64)
+    for n in 0..t.blocks.len() {
+        for i in t.blocks[n].base..t.blocks[n].base + t.blocks[n].experts {
+            if t.state[i] != .Waiting { used[n] = used[n] + 1 }
+        }
+    }
+    let s = Stage { units: [], parts: [] }
+    for i in t.order {
+        if t.state[i] != .Waiting { continue }
+        let u = unit_at(t, i)
+        for n in 0..t.blocks.len() {
+            if t.blocks[n].id == u.block && used[n] < per_block {
+                used[n] = used[n] + 1
+                t.state[i] = .InFlight
+                push_parts(t, u, mut s.parts)
+                s.units.push(u)
+            }
+        }
+    }
+    if s.units.is_empty() { return .None }
+    s.parts.sort_by(|a: Part, b: Part| std.Ord.cmp(a.span.file_offset, b.span.file_offset))
+    .Some(s)
+}
+
+/// The router wants this unit now. A waiting unit jumps the queue: its spans are returned
+/// here and no later stage contains it.
+pub fn Tracker.demand(mut t: Tracker, block: u64, expert: u64) -> Demand fails { Error } {
+    let .Some(i) = index(t, block, expert) else { fail Error { message: "no expert $expert in block $block" } }
+    match t.state[i] {
+        .Resident => .Resident,
+        .InFlight => .InFlight,
+        .Waiting => {
+            t.state[i] = .InFlight
+            let parts: Vec<Part> = []
+            push_parts(t, Unit { block, expert }, mut parts)
+            .Load { parts }
+        },
+    }
+}
+
+priv fn move_all(mut t: Tracker, units: [Unit], from: State, to: State) {
+    for u in units {
+        if index(t, u.block, u.expert) is .Some(i) { if t.state[i] == from { t.state[i] = to } }
+    }
+}
+
+/// The copies for these in-flight units have completed: they are resident.
+pub fn Tracker.landed(mut t: Tracker, units: [Unit]) { move_all(mut t, units, .InFlight, .Resident) }
+
+/// The load of these in-flight units failed or was cancelled: they wait again.
+pub fn Tracker.failed(mut t: Tracker, units: [Unit]) { move_all(mut t, units, .InFlight, .Waiting) }
+
+/// Someone else put these waiting units on the card (a pool filling a miss from host bytes).
+pub fn Tracker.taken(mut t: Tracker, units: [Unit]) { move_all(mut t, units, .Waiting, .Resident) }
+
+pub fn Tracker.is_resident(t: Tracker, block: u64, expert: u64) -> bool {
+    if index(t, block, expert) is .Some(i) { t.state[i] == .Resident } else { false }
+}
+
+/// The pool dropped a resident unit. It waits again, so stop staging once the pool is full.
+pub fn Tracker.evicted(mut t: Tracker, block: u64, expert: u64) {
+    if index(t, block, expert) is .Some(i) { if t.state[i] == .Resident { t.state[i] = .Waiting } }
+}
+
+/// Units neither resident nor in flight.
+pub fn Tracker.waiting(t: Tracker) -> u64 {
+    let n: u64 = 0
+    for s in t.state { if s == .Waiting { n = n + 1 } }
+    n
+}
+
+/// A tensor as a file header describes it. `experts > 0` marks a bank holding that many
+/// equal consecutive experts; its block number is read from a `blk.<n>.` name and its role
+/// from `ffn_up_exps`, `ffn_down_exps` or `ffn_gate_exps` in the name.
+pub struct Tensor { pub name: str, pub file_offset: u64, pub len: u64, pub experts: u64 = 0 }
+
+priv fn role_of(name: str) -> u64 fails { Error } {
+    if name.contains("ffn_up_exps") { return UP }
+    if name.contains("ffn_down_exps") { return DOWN }
+    if name.contains("ffn_gate_exps") { return GATE }
+    fail Error { message: "bank $name is not an up, down or gate expert tensor" }
+}
+
+priv fn block_of(name: str) -> u64 fails { Error } {
+    let bad = Error { message: "bank $name is not named blk.<n>.*" }
+    if !name.starts_with("blk.") { fail bad }
+    let rest: view str = name[4..name.len()]
+    let dot = rest.find(".") catch { _ => fail bad }
+    std.num.parse_u64(rest[0..dot]) catch { _ => fail bad }
+}
+
+/// Builds a layout from the tensors that should be on the card, in the order given.
+/// Destinations are packed in that order from 0; rewrite them if the arena places them elsewhere.
+pub fn layout(tensors: [Tensor]) -> Layout fails { Error } {
+    let out = Layout { core: [], banks: [] }
+    let dst: u64 = 0
+    for t in tensors {
+        if t.experts == 0 {
+            out.core.push(load.Span { file_offset: t.file_offset, len: t.len, dst_offset: dst })
+        } else {
+            if t.len % t.experts != 0 { fail Error { message: "bank ${t.name} does not divide into ${t.experts} experts" } }
+            out.banks.push(Bank { block: block_of(t.name)?, role: role_of(t.name)?, file_offset: t.file_offset, stride: t.len / t.experts, experts: t.experts, dst_offset: dst })
+        }
+        dst = dst + t.len
+    }
+    out
+}
+
+priv const HEADER: str = "hemo-routing 1"
+
+/// The routing histogram as text: a header line, then `<block> <expert> <count>` per line.
+pub fn write_counts(counts: [Count]) -> str {
+    let out = "$HEADER\n"
+    for c in counts { out.push("${c.block} ${c.expert} ${c.count}\n") }
+    out
+}
+
+/// Reads what `write_counts` wrote. Several files may be joined after one header; repeated
+/// units are left for `Tracker.new` to sum.
+pub fn read_counts(text: str) -> Vec<Count> fails { Error } {
+    let counts: Vec<Count> = []
+    let lines = text.lines()
+    if lines.len() == 0 || lines[0] != HEADER { fail Error { message: "not a hemo-routing 1 file" } }
+    for n in 1..lines.len() {
+        if lines[n].is_empty() { continue }
+        let f = lines[n].split(" ")
+        if f.len() != 3 { fail Error { message: "line ${n + 1}: expected block, expert and count" } }
+        let v: Vec<u64> = []
+        for x in f { v.push(std.num.parse_u64(x) catch { _ => fail Error { message: "line ${n + 1}: not a number" } }) }
+        counts.push(Count { block: v[0], expert: v[1], count: v[2] })
+    }
+    counts
+}
