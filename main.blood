@@ -34,6 +34,7 @@ priv struct Stop {
 /// The model server that holds the GPU.
 priv struct Live {
     idx: u64,
+    ready_ns: u64,
     child: std.sys.IoChild,
 }
 
@@ -94,7 +95,7 @@ priv fn Ctx.close(move ctx: Ctx) needs { std.sys.Process } {
     let _ = std.sync.Mutex.into_inner(move flights)
     let left = std.sync.Mutex.into_inner(move gpu)
     if move left is .Some(live) {
-        let Live { idx: _, child } = move live
+        let Live { idx: _, ready_ns: _, child } = move live
         child.abort()
     }
 }
@@ -176,7 +177,7 @@ priv fn end_child(move child: std.sys.IoChild, stop_s: u64) -> bool needs { std.
 
 /// Ends the model server that held the GPU.
 priv fn stop_live(move live: Live, cfg: Config) needs { std.sys.Process, std.sys.Stdio } {
-    let Live { idx, child } = move live
+    let Live { idx, ready_ns: _, child } = move live
     let name = cfg.models[idx].name.clone()
     log("stopping $name (pid ${child.pid()})")
     if !end_child(move child, cfg.models[idx].stop_s) { log("$name did not leave within ${cfg.models[idx].stop_s} s and was killed") }
@@ -211,8 +212,9 @@ priv fn start_live(cfg: Config, idx: u64) -> Result<Live, str>
             return .Err("${m.name} exited while loading ($exit)")
         }
         if healthy(m) {
-            log("${m.name} is ready after ${(std.sys.Clock.now() - start) / NS} s")
-            return .Ok(Live { idx, child: move child })
+            let ready_ns = std.sys.Clock.now()
+            log("${m.name} is ready after ${(ready_ns - start) / NS} s")
+            return .Ok(Live { idx, ready_ns, child: move child })
         }
         if (std.sys.Clock.now() - start) / NS >= m.start_s {
             let _ = end_child(move child, m.stop_s)
@@ -229,7 +231,7 @@ priv fn start_live(cfg: Config, idx: u64) -> Result<Live, str>
 priv fn hold(mut slot: Option<Live>, move live: Live) needs { std.sys.Process } {
     let old = std.mem.replace<Option<Live>>(mut slot, .Some(move live))
     if move old is .Some(stale) {
-        let Live { idx: _, child } = move stale
+        let Live { idx: _, ready_ns: _, child } = move stale
         child.abort()
     }
 }
@@ -238,10 +240,10 @@ priv fn hold(mut slot: Option<Live>, move live: Live) needs { std.sys.Process } 
 priv fn reap(ctx: Ctx, mut slot: Option<Live>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let held = std.mem.replace<Option<Live>>(mut slot, .None)
     let .Some(live) = move held else { return }
-    let Live { idx, child } = move live
+    let Live { idx, ready_ns, child } = move live
     let gone: Option<Option<std.sys.Exit>> = try child.try_wait()
     if !(gone is .Some(.Some(_))) {
-        hold(mut slot, Live { idx, child: move child })
+        hold(mut slot, Live { idx, ready_ns, child: move child })
         return
     }
     log("${ctx.cfg.models[idx].name} ended by itself")
@@ -288,7 +290,8 @@ priv fn swap_to(ctx: Ctx, mut slot: Option<Live>, want: u64) -> str
 
 priv fn holder_of(ctx: Ctx, slot: Option<Live>) -> Option<Holder> needs { std.sys.Clock } {
     let .Some(live) = slot else { return .None }
-    .Some(Holder { idx: live.idx, in_flight: ctx.in_flight(), idle_s: ctx.idle_s(), linger_s: ctx.cfg.models[live.idx].linger_s })
+    let held_s = (std.sys.Clock.now() - live.ready_ns) / NS
+    .Some(Holder { idx: live.idx, held_s, in_flight: ctx.in_flight(), idle_s: ctx.idle_s(), linger_s: ctx.cfg.models[live.idx].linger_s })
 }
 
 /// How one look at the GPU went for a waiting request.
@@ -307,9 +310,9 @@ priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
     let start = std.sys.Clock.now()
     loop {
         if ctx.stopping.load(std.sync.Ordering.Acquire) { return "hemogoblin is shutting down" }
-        let waited_s = (std.sys.Clock.now() - start) / NS
         let look: Look = ctx.gpu.with { mut slot =>
             reap(ctx, mut slot)
+            let waited_s = (std.sys.Clock.now() - start) / NS
             let look: Look = match decide(holder_of(ctx, slot), want, waited_s, ctx.cfg.models[want].drain_s) {
                 Step.Wait => Look.Again,
                 Step.Serve => Look.Admitted,

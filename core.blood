@@ -80,6 +80,8 @@ pub enum Step {
 @derive(Copy)
 pub struct Holder {
     pub idx: u64,
+    /// Seconds since this model became ready.
+    pub held_s: u64,
     /// Requests it is still answering.
     pub in_flight: u64,
     /// Seconds since its last request began or ended.
@@ -93,7 +95,8 @@ pub fn decide(holder: Option<Holder>, want: u64, waited_s: u64, drain_s: u64) ->
     let .Some(h) = holder else { return Step.Swap }
     if h.idx == want { return Step.Serve }
     let holding = h.in_flight > 0 || h.idle_s < h.linger_s
-    if holding && waited_s < drain_s { Step.Wait } else { Step.Swap }
+    // Time spent waiting for a previous holder does not count against this one.
+    if holding && std.num.min(waited_s, h.held_s) < drain_s { Step.Wait } else { Step.Swap }
 }
 
 /// What the background check does when no request is asking.

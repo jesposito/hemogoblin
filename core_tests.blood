@@ -22,8 +22,8 @@ priv fn two() -> Config {
     Config { listen: "127.0.0.1", port: 0, home: "nano", home_after_s: 20, vram_wait_s: 5, models: [model("nano", "voice"), model("coder", "loop")] }
 }
 
-priv fn holder(idx: u64, in_flight: u64, idle_s: u64, linger_s: u64) -> Option<Holder> {
-    .Some(Holder { idx, in_flight, idle_s, linger_s })
+priv fn holder(idx: u64, in_flight: u64, idle_s: u64, linger_s: u64, held_s: u64 = std.u64.MAX) -> Option<Holder> {
+    .Some(Holder { idx, in_flight, idle_s, linger_s, held_s })
 }
 
 test "find matches names and aliases only" {
@@ -54,6 +54,13 @@ test "a request for the loaded model is served, whatever else is going on" {
 
 test "an empty GPU swaps at once" {
     assert decide(.None, 0, 0, 10) == Step.Swap
+}
+
+test "waiting for a previous holder cannot use up the new holder's patience" {
+    assert decide(holder(1, 1, 0, 0, 2), 0, 40, 30) == Step.Wait
+    assert decide(holder(1, 1, 0, 0, 30), 0, 40, 30) == Step.Swap
+    assert decide(holder(1, 0, 1, 45, 2), 0, 40, 30) == Step.Wait
+    assert decide(holder(1, 1, 0, 0, 0), 0, 40, 0) == Step.Swap
 }
 
 test "a busy holder is waited for, then evicted when patience runs out" {
