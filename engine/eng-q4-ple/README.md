@@ -51,7 +51,7 @@ predecessor window. The convolution keeps the previous normalized rows.
 
 ## Checks
 
-Run these in eng-q4-ple with Blood 0.0.28 and the fabricated fixture
+Run these in eng-q4-ple with Blood 0.0.29 and the fabricated fixture
 described in `../models/ref-qwen4/README.md`. NumPy and the fixture's
 gguf-py are only used by the independent float64 test.
 

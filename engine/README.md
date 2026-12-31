@@ -11,7 +11,7 @@ This is in development. It has run on one machine: Linux, an Intel i9-10850K and
 
 For one walkthrough from download to first answer, use the [quick start](../README.md#quick-start).
 
-You need Blood 0.0.28 and Clang 16 or newer. The GPU path also needs an NVIDIA driver. The compiled
+You need Blood 0.0.29 and Clang 16 or newer. The GPU path also needs an NVIDIA driver. The compiled
 GPU code is in the repo, so you do not need the CUDA toolkit.
 
 ```sh

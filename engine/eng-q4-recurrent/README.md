@@ -32,7 +32,7 @@ The family controls the output gate and Q/K normalization independently of packi
 
 ## Checks
 
-Run in this directory with Blood 0.0.28.
+Run in this directory with Blood 0.0.29.
 
 ```sh
 export BLOOD_THREADS=4 BLOOD_JOBS=4

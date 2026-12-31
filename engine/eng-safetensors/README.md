@@ -1,6 +1,6 @@
 # safetensors
 
-Single-file, CPU-only reader for Blood 0.0.28. It uses the standard library
+Single-file, CPU-only reader for Blood 0.0.29. It uses the standard library
 to memory-map the file and parse its [safetensors header](https://github.com/safetensors/safetensors#format).
 No runtime packages or Python installation are required.
 

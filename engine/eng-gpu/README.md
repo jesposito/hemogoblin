@@ -1,4 +1,4 @@
-# NVIDIA compute from Blood 0.0.28
+# NVIDIA compute from Blood 0.0.29
 
 The [resident backend](driver/device.blood) runs LLaMA, dense Qwen2.5, dense Qwen3,
 Gemma 3 text and Phi-3 GGUF files

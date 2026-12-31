@@ -79,13 +79,13 @@ The manager is optional. Nothing here needs llama.cpp or Python.
 
 ### Build from source
 
-Use Linux with Git, curl, Clang 16 or newer and [Blood](https://blood-lang.org) 0.0.28.
-If you need Blood, download and read its [installer](https://github.com/anomalyco/blood/blob/v0.0.28/tools/install/install.sh)
+Use Linux with Git, curl, Clang 16 or newer and [Blood](https://blood-lang.org) 0.0.29.
+If you need Blood, download and read its [installer](https://github.com/anomalyco/blood/blob/v0.0.29/tools/install/install.sh)
 before running it. The version argument selects the compiler.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh -o install-blood.sh
-sh install-blood.sh --version 0.0.28
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.29/tools/install/install.sh -o install-blood.sh
+sh install-blood.sh --version 0.0.29
 export PATH="$HOME/.blood/bin:$PATH"
 ```
 

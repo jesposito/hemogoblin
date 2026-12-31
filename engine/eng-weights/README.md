@@ -1,6 +1,6 @@
 # weights
 
-Blood 0.0.28 library for reading little-endian GGUF v2 and v3 files on CPU.
+Blood 0.0.29 library for reading little-endian GGUF v2 and v3 files on CPU.
 It uses Blood’s `gguf` package for strict header, metadata and tensor layout
 validation. The only capability needed by the library is `std.sys.Fs`.
 
