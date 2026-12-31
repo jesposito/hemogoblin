@@ -17,9 +17,10 @@ ptx:
 	mv q4_ptx.wip q4_ptx.blood
 
 # Leaves its two intermediate files in OUT.
-OUT ?= /tmp
+OUT ?= build
 .PHONY: quick
 quick:
+	mkdir -p $(OUT)
 	$(NVCC) --ptx -arch=compute_80 -std=c++17 -I../eng-gpu/kernels kernels/quick.cu -o $(OUT)/quick.ptx
 	$(PTXAS) -v -arch=sm_86 $(OUT)/quick.ptx -o $(OUT)/quick.cubin
 	{ echo '/// Embedded PTX from kernels/quick.cu, with the tile of eng-gpu/kernels/hgemm.cuh (from exllamav3,'; \
