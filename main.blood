@@ -81,6 +81,8 @@ priv struct Ctx {
     home: std.sync.Atomic<u64>,
     /// When a request last began or ended, or the GPU last changed hands.
     touched_ns: std.sync.Atomic<u64>,
+    /// The loaded model answered a request with 503. The idle check then asks for its health.
+    doubted: std.sync.Atomic<bool>,
     stopping: std.sync.Atomic<bool>,
 }
 
@@ -91,7 +93,7 @@ priv fn Ctx.home_model(ctx: Ctx) -> Option<u64> {
 
 /// Gives the shared state up, killing a model server that is somehow still held.
 priv fn Ctx.close(move ctx: Ctx) needs { std.sys.Process } {
-    let Ctx { cfg: _, gpu, flights, loaded: _, loading: _, home: _, touched_ns: _, stopping: _ } = move ctx
+    let Ctx { cfg: _, gpu, flights, loaded: _, loading: _, home: _, touched_ns: _, doubted: _, stopping: _ } = move ctx
     let _ = std.sync.Mutex.into_inner(move flights)
     let left = std.sync.Mutex.into_inner(move gpu)
     if move left is .Some(live) {
@@ -150,20 +152,22 @@ priv fn await_free(need: u64, wait_s: u64) -> str needs { std.sys.Process, std.s
     }
 }
 
-/// Whether `GET path` on the model server answers `200`.
-priv fn healthy(m: Model) -> bool needs { std.sys.Net, std.tasks.Tasks } {
-    let .Some((host, port)) = host_port(m.upstream) else { return false }
-    let answer: Option<bool> = try { with_timeout(std.time.millis(3_000)) {
+/// The status the model server's health path answers with. `.None` when it gives no answer.
+priv fn health_status(m: Model) -> Option<u64> needs { std.sys.Net, std.tasks.Tasks } {
+    let .Some((host, port)) = host_port(m.upstream) else { return .None }
+    let answer: Option<Option<u64>> = try { with_timeout(std.time.millis(3_000)) {
         let addr = std.sys.SocketAddr.parse_ip(host, port)?
         let fd = std.sys.Net.connect(addr, .None)?
         defer std.sys.Net.close_quiet(move fd)
         std.sys.Net.send(fd, std.bytes.of_str("GET ${m.health} HTTP/1.0\r\nHost: $host\r\nConnection: close\r\n\r\n"))?
         let rx = std.bytes.Bytes.new()
         while rx.len() < 12 && std.sys.Net.recv_upto(fd, mut rx, 256)? > 0 {}
-        std.bytes.starts_with(rx.view_of(), b"HTTP/1.1 200") || std.bytes.starts_with(rx.view_of(), b"HTTP/1.0 200")
+        reply_status(rx.view_of())
     } }
-    answer ?? false
+    answer ?? .None
 }
+
+priv fn healthy(m: Model) -> bool needs { std.sys.Net, std.tasks.Tasks } { health_status(m) == Option<u64>.Some(200) }
 
 /// Sends SIGTERM, gives `child` up to `stop_s` to leave, then kills what is left of its process
 /// group. `true` when it left by itself.
@@ -338,13 +342,36 @@ priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
     }
 }
 
+/// Starts the loaded model server anew when it answered a request with 503 and its health path says
+/// 503 too: its process is still there, but it cannot answer any more, as after a GPU failure.
+/// Waits until nothing is being streamed. The caller holds the `gpu` lock.
+priv fn revive(ctx: Ctx, mut slot: Option<Live>, mut past: Revivals)
+    needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    let .Some(live) = slot else { return }
+    if ctx.in_flight() > 0 || !ctx.doubted.swap(false, std.sync.Ordering.AcqRel) { return }
+    let idx = live.idx
+    if past.gave_up(idx) { return }
+    let m = ctx.cfg.models[idx]
+    // A full queue also answers 503. Then the model is well.
+    if health_status(m) != Option<u64>.Some(503) { return }
+    if !past.allow(idx, std.sys.Clock.now() / NS) {
+        log("${m.name} still reports that it cannot answer after $MAX_REVIVALS restarts, so it is left as it is. Ask ${m.upstream}${m.health} for the reason, then restart hemogoblin.")
+        return
+    }
+    log("${m.name} reports that it cannot answer any more. Starting it again (${past.count} of $MAX_REVIVALS)")
+    let _ = swap_to(ctx, mut slot, idx)
+}
+
 /// Unloads a model past its `ttl_s` and brings the home model back to an empty GPU, until told to stop.
 priv fn idle_loop(ctx: Ctx) needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     // The home model loads at once on start, then only after the GPU has sat empty.
     let first = true
+    let past = Revivals {}
     while !ctx.stopping.load(std.sync.Ordering.Acquire) {
         ctx.gpu.with { mut slot =>
             reap(ctx, mut slot)
+            revive(ctx, mut slot, mut past)
             let holder = holder_of(ctx, slot)
             let home = ctx.home_model()
             let ttl_s: u64 = if holder is .Some(h) { ctx.cfg.models[h.idx].ttl_s } else { 0 }
@@ -436,6 +463,11 @@ priv layer Exchange.Front(ctx: Ctx): http.Exchange needs { std.sys.Clock } {
         if meta.route_id == ROUTE_MODELS { return http.Outcome.Reply(http.Response.json(200u16, model_list(ctx.cfg))) }
         if meta.route_id == ROUTE_RUNNING { return http.Outcome.Reply(http.Response.json(200u16, status(ctx))) }
         http.Outcome.Reply(http.Response.status(meta.match_status))
+    }
+
+    /// The head of every reply passes here. hemogoblin's own refusals are not being streamed.
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        if head.status == 503 && (ctx.flights.with { f => f.active.contains(meta.request_id) }) { ctx.doubted.store(true, std.sync.Ordering.Release) }
     }
 
     /// A streamed request ended, however it ended: it no longer holds the model.
@@ -592,6 +624,7 @@ priv fn run() -> u8
         loading: std.sync.Atomic.new<u64>(NONE),
         home: std.sync.Atomic.new<u64>(home),
         touched_ns: std.sync.Atomic.new<u64>(std.sys.Clock.now()),
+        doubted: std.sync.Atomic.new<bool>(false),
         stopping: std.sync.Atomic.new<bool>(false),
     }
     let outcome: Result<u8, Stop> = try serve(ctx)
@@ -618,3 +651,91 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
     }
 }
+
+/// Answers each health question with the next status on its list, and 200 when the list is empty.
+priv layer Exchange.StandIn(answers: std.sync.Mutex<Vec<u16>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(http.Method.Get, "/health", ROUTE_HEALTH, http.BodyPlan.Discard)?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let status: u16 = answers.with { mut list => list.remove(0) ?? 200u16 }
+        http.Outcome.Reply(http.Response.text(status, ""))
+    }
+}
+
+priv fn revivals(ctx: Ctx, answers: std.sync.Mutex<Vec<u16>>, move srv: http.BoundServer, handle: http.ServerHandle)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    provide { http.SseHub.None, Exchange.StandIn(answers), tls.Disabled, http.Ticker.None, http.WorkerLane.None, http.PipeLane.None } {
+        scope {
+            let asking = fork {
+                let past = Revivals {}
+                ctx.gpu.with { mut slot =>
+                    assert swap_to(ctx, mut slot, 0) == ""
+                    let first = pid_of(slot)
+                    // Nobody was refused: nothing is asked.
+                    answers.with { mut list => list = [503u16] }
+                    revive(ctx, mut slot, mut past)
+                    assert pid_of(slot) == first && answers.with { list => list.len() } == 1
+                    // A request was refused while its health is good, as with a full queue.
+                    answers.with { mut list => list = [200u16] }
+                    ctx.doubted.store(true, std.sync.Ordering.Release)
+                    revive(ctx, mut slot, mut past)
+                    assert pid_of(slot) == first && past.count == 0
+                    // 503 twice, once when asked and once while starting, then well again.
+                    for n in 1..4u64 {
+                        let before = pid_of(slot)
+                        answers.with { mut list => list = [503u16, 503] }
+                        ctx.doubted.store(true, std.sync.Ordering.Release)
+                        revive(ctx, mut slot, mut past)
+                        assert pid_of(slot) != before && pid_of(slot) != 0 && past.count == n
+                    }
+                    let last = pid_of(slot)
+                    answers.with { mut list => list = [503u16] }
+                    ctx.doubted.store(true, std.sync.Ordering.Release)
+                    revive(ctx, mut slot, mut past)
+                    assert pid_of(slot) == last && past.gave_up(0)
+                    // Given up: its health is not even asked, so nothing is logged again.
+                    answers.with { mut list => list = [503u16] }
+                    ctx.doubted.store(true, std.sync.Ordering.Release)
+                    revive(ctx, mut slot, mut past)
+                    assert pid_of(slot) == last && answers.with { list => list.len() } == 1
+                    unload(ctx, mut slot)
+                }
+                handle.shutdown()
+            }
+            let ran: Option<()> = try srv.run()
+            asking.join_ok()
+            assert ran.is_some()
+        }
+    }
+}
+
+test "a model server that says it cannot answer is started again, at most three times" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: 0x7f000001, port: 0 })?
+        defer handle.release()
+        let answers = std.sync.Mutex.new<Vec<u16>>([])
+        let port = srv.port()
+        let m = Model {
+            name: "voice", aliases: [], program: "sleep", args: ["60"], cwd: "", upstream: "http://127.0.0.1:$port", health: "/health",
+            needs_free_mib: 0, start_s: 5, stop_s: 2, ttl_s: 0, drain_s: 1, linger_s: 0,
+        }
+        let ctx = Ctx {
+            cfg: Config { listen: "127.0.0.1", port: 0, home: "", home_after_s: 20, vram_wait_s: 1, models: [m] },
+            gpu: std.sync.Mutex.new<Option<Live>>(.None),
+            flights: std.sync.Mutex.new<Flights>(Flights {}),
+            loaded: std.sync.Atomic.new<u64>(NONE),
+            loading: std.sync.Atomic.new<u64>(NONE),
+            home: std.sync.Atomic.new<u64>(NONE),
+            touched_ns: std.sync.Atomic.new<u64>(0),
+            doubted: std.sync.Atomic.new<bool>(false),
+            stopping: std.sync.Atomic.new<bool>(false),
+        }
+        revivals(ctx, answers, move srv, handle)
+        let _ = std.sync.Mutex.into_inner(move answers)
+        ctx.close()
+    }
+}
+
+priv fn pid_of(slot: Option<Live>) -> u64 { if slot is .Some(live) { live.child.pid().to_u64() } else { 0 } }

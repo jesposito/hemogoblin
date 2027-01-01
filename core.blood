@@ -117,6 +117,44 @@ pub fn idle_step(holder: Option<Holder>, ttl_s: u64, home: Option<u64>, empty_s:
     if home is .Some(_) && empty_s >= home_after_s { Idle.LoadHome } else { Idle.Keep }
 }
 
+/// Restarts of one model server whose own health check said it could no longer answer.
+@derive(Copy)
+pub struct Revivals {
+    pub idx: u64 = std.u64.MAX,
+    /// Restarts in a row. One more than `MAX_REVIVALS` means given up.
+    pub count: u64 = 0,
+    /// When the last one was, in seconds on any steady clock.
+    pub last_s: u64 = 0,
+}
+
+/// A model server that fails this often in a row stays as it is.
+pub const MAX_REVIVALS: u64 = 3
+/// A restart that held this long was a success. The next failure counts from zero.
+pub const REVIVED_S: u64 = 3_600
+
+/// Whether a restart of model `idx` was refused before.
+pub fn Revivals.gave_up(r: Revivals, idx: u64) -> bool { r.idx == idx && r.count > MAX_REVIVALS }
+
+/// Whether model `idx` may be restarted at `now_s`. Counts the restart when it may. After one refusal
+/// the answer stays no until hemogoblin starts again or another model fails.
+pub fn Revivals.allow(mut r: Revivals, idx: u64, now_s: u64) -> bool {
+    if r.idx != idx { r = Revivals { idx } }
+    if r.gave_up(idx) { return false }
+    if r.count > 0 && now_s - r.last_s >= REVIVED_S { r.count = 0 }
+    r.count += 1
+    r.last_s = now_s
+    !r.gave_up(idx)
+}
+
+/// The status code at the start of an HTTP/1 reply.
+pub fn reply_status(head: [u8]) -> Option<u64> {
+    if head.len() < 12 || !std.bytes.starts_with(head, b"HTTP/1.") { return .None }
+    let digits: Option<str> = try { std.bytes.to_str(head[9..12])? }
+    let .Some(text) = digits else { return .None }
+    let code: Option<u64> = try std.num.parse_u64(text)
+    code
+}
+
 /// The `model` a JSON request body names.
 pub fn requested_model(body: [u8]) -> Option<str> {
     let name: Option<str> = try { std.json.Cursor.new(body).field("model")?.as_str()? }

@@ -93,6 +93,32 @@ test "idle check brings the home model back to an empty GPU" {
     assert idle_step(.None, 0, .None, 999, 20) == Idle.Keep
 }
 
+test "a failing model is restarted three times in a row and then left alone" {
+    let r = Revivals {}
+    assert r.allow(0, 100) && r.allow(0, 110) && r.allow(0, 120)
+    assert !r.gave_up(0) && !r.allow(0, 130) && r.gave_up(0)
+    // Once refused it stays refused, however long ago that was.
+    assert !r.allow(0, 130 + 10 * REVIVED_S)
+    // Another model has its own count.
+    assert r.allow(1, 140) && r.count == 1 && !r.gave_up(1)
+}
+
+test "a restart that held for an hour does not count against the next" {
+    let r = Revivals {}
+    assert r.allow(0, 100) && r.allow(0, 110)
+    assert r.allow(0, 110 + REVIVED_S) && r.count == 1
+    // The third counts as a success too.
+    let third = Revivals {}
+    assert third.allow(0, 100) && third.allow(0, 110) && third.allow(0, 120)
+    assert third.allow(0, 120 + REVIVED_S) && third.count == 1
+}
+
+test "reply_status reads the code of a reply" {
+    assert reply_status(b"HTTP/1.1 503 Service Unavailable") == Option<u64>.Some(503)
+    assert reply_status(b"HTTP/1.0 200") == Option<u64>.Some(200)
+    assert reply_status(b"HTTP/1.1 50").is_none() && reply_status(b"garbage of some length").is_none()
+}
+
 test "requested_model reads the model field" {
     assert requested_model(b"{\"messages\":[],\"model\":\"coder\",\"stream\":true}") == Option<str>.Some("coder")
     assert requested_model(b"{\"messages\":[]}") is .None
