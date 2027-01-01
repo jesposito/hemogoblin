@@ -1,0 +1,125 @@
+namespace q35
+
+priv struct Walk { picks: Vec<u32>, loss: f64 }
+
+// One token a call over a known text. The loss is that of the text's own
+// next token, so it needs no second model.
+priv fn walk(mut s: eng_gpu.Session, mut g: Gpu, ids: [u32], prompt: u64, steps: u64) -> Walk
+    needs { eng_gpu.Driver, std.Unsafe } fails { Error, eng_gpu.Error } {
+    g.wipe(mut s)?
+    g.reset()?
+    let at: u64 = 0
+    while at < prompt {
+        let end = std.num.min(at + 512, prompt)
+        let _ = g.eval(mut s, ids[at..end])?
+        at = end
+    }
+    let picks: Vec<u32> = []
+    let loss = 0.0f64
+    for i in prompt..prompt + steps {
+        let row = g.eval(mut s, ids[i..i + 1])?
+        let best = forward.greedy(row)
+        picks.push(best)
+        let top = row[best.to_u64()]
+        let sum = 0.0f64
+        for v in row { sum += (v - top).exp().to_f64() }
+        loss += (top - row[ids[i + 1].to_u64()]).to_f64() + sum.ln()
+    }
+    Walk { picks, loss: loss / steps.to_f64() }
+}
+
+test "fast Qwen35 steps agree with exact steps over a long text" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let path = std.sys.Env.var("Q35_REPLAY_FILE") ?? ""
+        let text = std.sys.Env.var("Q35_AGREE_TEXT") ?? ""
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || path == "" || text == "" {
+            std.test.skip("Requires HEMO_GPU_TEST and the replay model and text")
+            return
+        }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let tokenizer = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+        let ids = tokenizer.encode(std.sys.Fs.read_text(text)?, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+        let prompt: u64 = 512
+        let steps: u64 = 1100
+        assert ids.len() > prompt + steps
+        let m = load(file)?
+        let bytes = m.gpu_bytes(2048, 512)?
+        let s = eng_gpu.new_session(bytes + 256)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let g = upload_bound(mut s, m, 2048, 512, false)?
+        let exact = walk(mut s, mut g, ids, prompt, steps)?
+        g.fast = true
+        let fast = walk(mut s, mut g, ids, prompt, steps)?
+        let same = 0u64
+        for i in 0..exact.picks.len() { if exact.picks[i] == fast.picks[i] { same += 1 } }
+        std.sys.Stdio.eprintln("agree $same of $steps loss exact ${exact.loss} fast ${fast.loss}")
+        // Before the row kernels three models gave 1038, 1057 and 1082 with a loss gap
+        // of at most 0.0021. Two standard deviations below the lowest, four times the gap.
+        assert same >= 1023 && (exact.loss - fast.loss).abs() < 0.0086
+    }
+}
+
+priv fn words(text: str) -> u64 {
+    let count = 0u64
+    let inside = false
+    for b in std.bytes.of_str(text) {
+        let space = b == 32u8 || (b >= 9u8 && b <= 13u8)
+        if !space && !inside { count += 1 }
+        inside = !space
+    }
+    count
+}
+
+// One upload a storage format, so that a large model needs the card once.
+priv fn walks(m: Model, ids: [u32], prompt: u64, steps: u64, history: History, exact: bool) -> Vec<Walk>
+    needs { eng_gpu.Driver, std.Unsafe } fails { Error, eng_gpu.Error } {
+    let context = prompt + steps + 1
+    let s = eng_gpu.new_session(m.gpu_bytes(context, 512, history == .F16)? + 256)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let g = upload_bound(mut s, m, context, 512, true, history)?
+    let out: Vec<Walk> = []
+    if exact {
+        g.fast = false
+        out.push(walk(mut s, mut g, ids, prompt, steps)?)
+        g.fast = true
+    }
+    out.push(walk(mut s, mut g, ids, prompt, steps)?)
+    move out
+}
+
+priv fn matches(a: Walk, b: Walk) -> u64 {
+    let same = 0u64
+    for i in 0..a.picks.len() { if a.picks[i] == b.picks[i] { same += 1 } }
+    same
+}
+
+// Judge F16 history by exact mode, beside fast F32 judged the same way.
+test "F16 history agrees with exact as F32 history does over 1000 words" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let path = std.sys.Env.var("Q35_REPLAY_FILE") ?? ""
+        let text = std.sys.Env.var("Q35_AGREE_TEXT") ?? ""
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || path == "" || text == "" {
+            std.test.skip("Requires HEMO_GPU_TEST and the replay model and text")
+            return
+        }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let tokenizer = eng_tokens.Tokenizer.from_gguf(file.bytes())?
+        let ids = tokenizer.encode(std.sys.Fs.read_text(text)?, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+        let prompt: u64 = 512
+        let steps: u64 = 1000
+        while words(tokenizer.decode(ids.view_of()[prompt..prompt + steps])) < 1000 { steps += 50 }
+        let m = load(file)?
+        let full = walks(m, ids, prompt, steps, .F32, true)?
+        let half = walks(m, ids, prompt, steps, .F16, false)?
+        let a = matches(full[0], full[1])
+        let b = matches(full[0], half[0])
+        std.sys.Stdio.eprintln("agree F16 steps=$steps words>=1000 exact/F32 $a exact/F16 $b F32/F16 ${matches(full[1], half[0])} loss ${full[0].loss} ${full[1].loss} ${half[0].loss}")
+        // Two standard deviations of a count, so that chance alone rarely fails it.
+        let p = a.to_f64() / steps.to_f64()
+        let slack = 2.0 * (steps.to_f64() * p * (1.0 - p)).sqrt()
+        assert b.to_f64() >= a.to_f64() - slack
+        assert (half[0].loss - full[0].loss).abs() < (full[1].loss - full[0].loss).abs() + 0.0086
+    }
+}

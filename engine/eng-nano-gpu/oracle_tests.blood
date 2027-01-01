@@ -116,6 +116,7 @@ priv fn compare(mut s: eng_gpu.Session, m: nano.Model, root: str, ids: [u32]) ne
     let best: u64 = 0
     for i in 0..g.vocab { if all[(n - 1) * g.vocab + i] > all[(n - 1) * g.vocab + best] { best = i } }
     assert pick.to_u64() == best
+    together(mut s, g, m, mut st, root, ids)?
     marks(mut s, g, m, mut st, root, ids)?
     forgotten(mut s, g, m, mut st, root, ids)?
 }
@@ -126,6 +127,26 @@ priv fn singly(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, i
     let bits: Vec<u32> = []
     for t in 0..ids.len() { for v in g.eval(mut s, m, mut st, ids[t..t + 1])? { bits.push(v.to_bits()) } }
     bits
+}
+
+// Several tokens in one step give each token the logits' bits of steps of one.
+priv fn together(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, root: str, ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    st.reset()?
+    let want = singly(mut s, g, m, mut st, ids)?
+    for n in [2u64, 3, 4, 8] {
+        st.reset()?
+        let other: u64 = 0
+        let at: u64 = 0
+        while at < ids.len() {
+            let some = std.num.min(n, ids.len() - at)
+            let rows = g.prefill(mut s, m, mut st, ids[at..at + some])?
+            for i in 0..rows.len() { if rows[i].to_bits() != want[at * g.vocab + i] { other += 1 } }
+            at += some
+        }
+        std.sys.Stdio.eprintln("GPU nano on $root: $n tokens a step, $other of ${want.len()} logits with other bits than one a step")
+        assert other == 0
+    }
 }
 
 // Marks every place in the prompt, strays from it into other tokens and comes back: the rest

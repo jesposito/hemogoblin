@@ -9,6 +9,8 @@ pub struct Stats {
     pub host_ns: u64 = 0,
     pub device_ns: u64 = 0,
     pub launches: u64 = 0,
+    /// Of `launches`, those on the second stream.
+    pub beside: u64 = 0,
     pub syncs: u64 = 0,
     pub uploads: u64 = 0,
     pub heads: u64 = 0,

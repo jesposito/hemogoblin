@@ -25,6 +25,18 @@ priv fn projection_fixture(mut s: eng_gpu.Session, kind: u64, rows: u64, k: u64)
     eng_gpu.Matrix { data, kind, rows, k }
 }
 
+priv fn near(got: [f32], want: [f32], bound: f32) needs { std.sys.Stdio } {
+    let peak = 0.0f32
+    let err = 0.0f32
+    for i in 0..want.len() {
+        assert got[i].is_finite()
+        peak = std.f32.max(peak, want[i].abs())
+        err = std.f32.max(err, (got[i] - want[i]).abs())
+    }
+    std.sys.Stdio.eprintln("single row against fast_rows ${err / peak} of the peak")
+    assert peak > 0.0 && err <= bound * peak
+}
+
 priv fn compare_projection(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>, targets: [Target], n: u64)
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
     let reps = if n == 1 { 32u64 } else { 3u64 }
@@ -56,6 +68,13 @@ priv fn compare_projection(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.Devi
                 let rel = (err / energy).sqrt()
                 std.sys.Stdio.eprintln("kind ${m.kind} ${m.rows} x ${m.k} tokens $n relative L2 $rel")
                 assert rel > 0.0 && rel < 0.03
+                if n == 1 {
+                    // A single row uses the row kernels, which add in another order.
+                    // Four times their largest measured distance, 2.2e-7 of the peak.
+                    near(actual, s.download(t.y.offset(), size)?, 8.8e-7)
+                    // Sharing one launch of codes must not change a target.
+                    assert s.fast_vectors(.None, x, [m], [t.y])?
+                }
             } else {
                 if n < 8 { project(mut s, cache.rows, x, targets[i..i+1], n)? }
                 else { s.batched_rows(m, x, t.y, 0, m.rows, n, 0, 0, .None, .Four)? }

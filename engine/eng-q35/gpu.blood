@@ -53,15 +53,16 @@ priv fn packed(m: quant.Matrix) -> recurrent_gpu.Packed from { m } {
 // Match Cache.new in recurrent_gpu and q4_attn_gpu. The upper bound
 // allows a full alignment gap per packed tensor and per scratch allocation.
 priv fn arena_bytes(h: Header, context: u64, batch: u64) -> u64 fails { Error } {
-    estimate(h.config, h.recurrent_layers, h.full_layers, h.target_bytes, h.bound, context, batch)?
+    estimate(h.config, h.recurrent_layers, h.full_layers, h.target_bytes, h.bound, context, batch, false)?
 }
 
-pub fn Model.gpu_bytes(m: Model, context: u64, batch: u64) -> u64 fails { Error } {
-    estimate(m.config, m.delta.len(), m.full.len(), m.target_bytes, m.bound, context, batch)?
+/// Pass `half` for a fast decoder with F16 attention history.
+pub fn Model.gpu_bytes(m: Model, context: u64, batch: u64, half: bool = false) -> u64 fails { Error } {
+    estimate(m.config, m.delta.len(), m.full.len(), m.target_bytes, m.bound, context, batch, half)?
 }
 
 priv fn estimate(c: Config, recurrent_layers: u64, full_layers: u64, target_bytes: u64, bound: u64,
-    context: u64, batch: u64) -> u64 fails { Error } {
+    context: u64, batch: u64, half: bool) -> u64 fails { Error } {
     let d = c.delta
     let a = c.full
     let limit = std.u32.MAX.to_u64()
@@ -80,9 +81,9 @@ priv fn estimate(c: Config, recurrent_layers: u64, full_layers: u64, target_byte
     let scratch = batch * (1 + 3*c.embed + 2*c.ffn) + c.vocab
     // Only K and V are per layer. Count the batch scratch once, including
     // the score and flag rows allocated even without an indexer.
-    let attention = q4_attn_gpu.cache_bytes(a, .None, context, 1, 1, batch)
+    let attention = q4_attn_gpu.cache_bytes(a, .None, context, 1, 1, batch, half)
     let fixed = delta + attention + 4*scratch + 16*(bound + 7)
-    let per_layer = 8*context*kv
+    let per_layer = (if half { 4u64 } else { 8u64 })*context*kv
     if target_bytes > std.u64.MAX - fixed || full - 1 > (std.u64.MAX - fixed - target_bytes) / per_layer {
         fail .Context
     }
@@ -108,12 +109,18 @@ pub fn upload(mut s: eng_gpu.Session, file: weights.Model, context: u64, batch: 
     upload_bound(mut s, m, context, batch, fast)?
 }
 
+/// How attention keeps its keys and values. F16 needs fast mode.
+@derive(Copy, Eq)
+pub enum History { F32, F16 }
+
 /// Upload from an existing CPU binding. No file handle or additional GGUF parse.
-pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64, fast: bool = false) -> Gpu
+pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64, fast: bool = false, history: History = .F32) -> Gpu
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    let half = history == .F16
+    if half && !fast { fail eng_gpu.Error { message: "F16 attention history needs fast mode" } }
     let e = m.config.embed
     let f = m.config.ffn
-    let required = m.gpu_bytes(context, batch)?
+    let required = m.gpu_bytes(context, batch, half)?
     if required > s.capacity() - s.used() {
         fail eng_gpu.Error { message: "Qwen35 requires a reservation of $required bytes" }
     }
@@ -148,7 +155,7 @@ pub fn upload_bound(mut s: eng_gpu.Session, m: Model, context: u64, batch: u64, 
     }
     let loan_end = s.used()
     let state = recurrent_gpu.Cache.new(mut s, m.config.delta, std.num.max(1u64, delta.len()), 1, batch)?
-    let kv = q4_attn_gpu.Cache.new(mut s, m.config.full, .None, context, std.num.max(1u64, full.len()), 1, batch)?
+    let kv = q4_attn_gpu.Cache.new(mut s, m.config.full, .None, context, std.num.max(1u64, full.len()), 1, batch, half)?
     Gpu {
         loan_end, fast, context, pos: 0, pending: false, blocks, delta, full, state, kv,
         embedding: matrix(mut s, m.embedding)?,
@@ -194,6 +201,28 @@ priv fn project_dense(mut s: eng_gpu.Session, fast: bool, m: eng_gpu.Matrix,
     }
 }
 
+// Normalize one row if asked, then project it. Each matrix that has no shared-code
+// kernel keeps its own path.
+priv fn vectors(mut s: eng_gpu.Session, norm: Option<eng_gpu.RowNorm>, read: eng_gpu.DevicePtr<f32>,
+    matrices: [eng_gpu.Matrix], outputs: [eng_gpu.DevicePtr<f32>])
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if s.fast_vectors(norm, read, matrices, outputs)? { return }
+    if norm is .Some(r) { s.row_norm(r, read)? }
+    for i in 0..matrices.len() { project_dense(mut s, true, matrices[i], read, outputs[i], 1)? }
+}
+
+priv fn single_ffn(mut s: eng_gpu.Session, g: Gpu, b: GpuBlock)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let row: Option<eng_gpu.RowNorm> = .Some(eng_gpu.RowNorm {
+        x: g.x, add: .Some(g.branch), gain: b.post_norm, eps: g.config.eps,
+    })
+    if !s.fast_vectors(row, g.input, [b.gate, b.up], [g.gate], true)? {
+        vectors(mut s, row, g.input, [b.gate, b.up], [g.gate, g.up])?
+        combine(mut s, g.gate, g.up, g.config.ffn, 2)?
+    }
+    vectors(mut s, .None, g.gate, [b.down], [g.branch])?
+}
+
 // Collect every residual and every logit only when the oracle supplies trace
 // storage. The public path projects the final row and reads back just that row.
 priv fn gpu_pass(mut g: Gpu, mut s: eng_gpu.Session, tokens: [u32], mut trace: [f32],
@@ -223,31 +252,48 @@ priv fn gpu_layers(mut g: Gpu, mut s: eng_gpu.Session, n: u64, mut trace: [f32],
     let ids = g.ids.slice(0, n)?
     let table = g.embedding
     s.lookup_rows(table.kind, table.data, ids, g.x, table.rows, table.k)?
+    // A fast single token leaves each branch for the next normalization to add.
+    let single = g.fast && n == 1
+    let pending: Option<eng_gpu.DevicePtr<f32>> = .None
     for i in 0..c.layers {
         let b = g.blocks[i]
-        norm(mut s, g.x, b.attn_norm, g.input, c.eps, n, g.fast)?
+        let row: Option<eng_gpu.RowNorm> = if single {
+            .Some(eng_gpu.RowNorm { x: g.x, add: pending, gain: b.attn_norm, eps: c.eps })
+        } else { .None }
+        if !single { norm(mut s, g.x, b.attn_norm, g.input, c.eps, n, g.fast)? }
         if b.recurrent {
-            g.state.eval(mut s, b.slot, 0, g.delta[b.slot], g.input, g.branch, n, g.fast)?
+            g.state.eval(mut s, b.slot, 0, g.delta[b.slot], g.input, g.branch, n, g.fast, row)?
         } else if recording {
-            g.kv.record_dense(mut s, b.slot, g.full[b.slot], g.input, g.branch, g.ids.slice(1, 1)?)?
+            g.kv.record_dense(mut s, b.slot, g.full[b.slot], g.input, g.branch, g.ids.slice(1, 1)?, row)?
         } else {
-            g.kv.eval(mut s, b.slot, 0, g.full[b.slot], g.input, g.branch, n, g.fast)?
+            g.kv.eval(mut s, b.slot, 0, g.full[b.slot], g.input, g.branch, n, g.fast, row)?
         }
-        combine(mut s, g.x, g.branch, n * c.embed, 0)?
-        norm(mut s, g.x, b.post_norm, g.input, c.eps, n, g.fast)?
-        if !(g.fast && n == 1 && s.fast_swiglu(b.gate, b.up, g.input, g.gate)?) {
+        if single {
+            single_ffn(mut s, g, b)?
+            pending = .Some(g.branch)
+        } else {
+            combine(mut s, g.x, g.branch, n * c.embed, 0)?
+            norm(mut s, g.x, b.post_norm, g.input, c.eps, n, g.fast)?
             project_dense(mut s, g.fast, b.gate, g.input, g.gate, n)?
             project_dense(mut s, g.fast, b.up, g.input, g.up, n)?
             combine(mut s, g.gate, g.up, n * c.ffn, 2)?
+            project_dense(mut s, g.fast, b.down, g.gate, g.branch, n)?
+            combine(mut s, g.x, g.branch, n * c.embed, 0)?
         }
-        project_dense(mut s, g.fast, b.down, g.gate, g.branch, n)?
-        combine(mut s, g.x, g.branch, n * c.embed, 0)?
         if !trace.is_empty() {
+            if pending is .Some(add) {
+                combine(mut s, g.x, add, c.embed, 0)?
+                pending = .None
+            }
             let row = s.download(g.x.offset(), n * c.embed)?
             for j in 0..row.len() { trace[i * row.len() + j] = row[j] }
         }
     }
     let rows = if trace.is_empty() { 1u64 } else { n }
+    if single {
+        let last = eng_gpu.RowNorm { x: g.x, add: pending, gain: g.output_norm, eps: c.eps }
+        return vectors(mut s, .Some(last), g.input, [g.output], [out])?
+    }
     let src = g.x.slice((n - rows) * c.embed, rows * c.embed)?
     norm(mut s, src, g.output_norm, g.input, c.eps, rows, g.fast)?
     project_dense(mut s, g.fast, g.output, g.input, out, rows)?

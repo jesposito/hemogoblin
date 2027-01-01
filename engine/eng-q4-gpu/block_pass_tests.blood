@@ -1,0 +1,28 @@
+namespace q4_gpu
+
+/// The body of `fn name` in `text`, without comments.
+priv fn body(text: str, name: str) -> str {
+    let out = ""
+    let inside = false
+    for line in text.split("\n") {
+        if line.contains("fn $name(") { inside = true }
+        if inside && !line.trim().starts_with("//") { out = "$out$line\n" }
+        if inside && line == "}" { return out }
+    }
+    out
+}
+
+// Losing the wide pass changes no result, only the time, and the tests that would show it need a
+// card. This one runs everywhere.
+test "the block pass asks joins_mix for both mixers and keeps attention in halves" {
+    provide { std.sys.SystemFs } {
+        let path = if std.sys.Fs.exists("workspace.blood")? { "eng-q4-gpu/q4_gpu.blood" } else { "q4_gpu.blood" }
+        let text = std.sys.Fs.read_text(path)?
+        let block = body(text, "Model.block")
+        assert block.contains("q4moe_gpu.joins_mix(g.work, b.attn, n)")
+        assert block.contains("q4moe_gpu.joins_mix(g.work, b.ffn, n)")
+        assert block.contains("std.num.min(n - at, batch)")
+        assert body(text, "before_experts").contains("attend_part(")
+        assert EXPERT_ROWS == 2 * PREFILL_ROWS
+    }
+}

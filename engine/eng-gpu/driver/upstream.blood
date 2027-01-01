@@ -16,6 +16,7 @@ priv struct Upstream {
     wide13: u64 = 0, wide_tail13: u64 = 0, wide23: u64 = 0, wide20: u64 = 0, fix128_nl: u64 = 0,
     half8: u64 = 0, wide8: u64 = 0, wide_tail8: u64 = 0,
     tail8: u64 = 0, tail12: u64 = 0, tail13: u64 = 0,
+    few: Vec<u64> = [],
 }
 
 // A failed opt-in affects only this entry. The 64-column tile stays available.
@@ -35,9 +36,9 @@ priv fn load_upstream(api: Api, mut owner: Resources, dev: i32) -> Upstream
     pair[13] = function(api, module, c"gg_pair_13")?
     pair[20] = function(api, module, c"gg_pair_20")?
     pair[23] = function(api, module, c"gg_pair_23")?
-    let single = Vec.filled(31, 0u64)
-    let eight = Vec.filled(31, 0u64)
-    let tile = Vec.filled(31, 0u64)
+    let single = Vec.filled(41, 0u64)
+    let eight = Vec.filled(41, 0u64)
+    let tile = Vec.filled(41, 0u64)
     tile[8] = function(api, module, c"gg_mm_8")?
     single[11] = function(api, module, c"gg_mv1_11")?
     tile[11] = function(api, module, c"gg_mm_11")?
@@ -61,6 +62,10 @@ priv fn load_upstream(api: Api, mut owner: Resources, dev: i32) -> Upstream
     single[23] = function(api, module, c"gg_mv1_23")?
     eight[23] = function(api, module, c"gg_mv8_23")?
     tile[23] = function(api, module, c"gg_mm_23")?
+    single[40] = function(api, module, c"gg_mv1_40")?
+    eight[40] = function(api, module, c"gg_mv8_40")?
+    tile[40] = function(api, module, c"gg_mm_40")?
+    let few = load_few(api, mut owner)?
     let sm: i32 = 0
     check_status("CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT", Driver.attribute(api.attribute, mut sm, 16, dev))?
     // Each 128-token kernel uses 57,856 bytes of dynamic shared memory.
@@ -86,7 +91,7 @@ priv fn load_upstream(api: Api, mut owner: Resources, dev: i32) -> Upstream
         tail8: function(api, module, c"gg_mm_tail_8")?,
         tail12: function(api, module, c"gg_mm_tail_12")?,
         tail13: function(api, module, c"gg_mm_tail_13")?,
-        single, eight, tile, pack_mv: function(api, module, c"pack_mv")?,
+        few, single, eight, tile, pack_mv: function(api, module, c"pack_mv")?,
         pack_mm: function(api, module, c"pack_mm")? }
     owner.gg.clone()
 }
@@ -129,9 +134,10 @@ priv fn gg_space(x: u64, k: u64, n: u64, bytes: u64) -> bool {
 // preserve alignment across all rows and banks. Q6_K, IQ3_XXS, IQ3_S
 // and IQ2_S have even block sizes of 210, 98, 110 and 82 bytes.
 // Q8_0, IQ4_NL and Q3_K use 34, 18 and 110 bytes. All seven loaders
-// accept two-byte alignment. The depth divisor counts stored blocks.
+// accept two-byte alignment. NVFP4 has 36-byte blocks of 64 values and
+// 32-bit loads. The depth divisor counts stored blocks.
 priv fn gg_blocks(kind: u64, k: u64) -> u64 {
-    if kind == 8 || kind == 20 { k / 32 } else { k / 256 }
+    if kind == 8 || kind == 20 { k / 32 } else if kind == 40 { k / 64 } else { k / 256 }
 }
 
 priv fn gg_shape(kind: u64, rows: u64, k: u64, n: u64, routed: bool, base: u64) -> bool {
@@ -143,13 +149,14 @@ priv fn gg_shape(kind: u64, rows: u64, k: u64, n: u64, routed: bool, base: u64) 
         } else if k % 256 != 128 || n != 512 { return false }
     }
     match kind {
-        12 | 13 | 23 => { if base % 4 != 0 { return false } },
+        12 | 13 | 23 | 40 => { if base % 4 != 0 { return false } },
         8 | 11 | 14 | 18 | 20 | 21 | 22 => { if base % 2 != 0 { return false } },
         _ => { return false },
     }
     // Below 64 columns a tile is part empty, and with few rows there are few blocks to share the
     // work: one warp for each output is quicker there.
-    if !routed && (n >= 64 || (n > 8 && rows >= 1024)) {
+    // NVFP4 has no other kernel between 8 and 64.
+    if !routed && (n >= 64 || (n > 8 && (rows >= 1024 || kind == 40))) {
         if rows % 128 != 0 && kind != 8 && !affine_group(kind) { return false }
         return ((rows + 127) / 128) * ((n + 31) / 32) * gg_blocks(kind, k) < 1073741824
     }
@@ -171,8 +178,8 @@ priv fn gg_packed(k: u64, n: u64) -> u64 { (k + 127) / 128 * n * 144 + 9216 }
 // For a validated matrix, return the stream-k grid width, or zero for
 // ordinary tiling. Follow llama.cpp's 90 percent rule for small grids.
 priv fn gg_split(sm: u64, kind: u64, rows: u64, k: u64, n: u64, bytes: u64) -> u64 {
-    // Dense Q3_K and IQ4_NL use one block per tile until their reductions are verified.
-    if kind == 11 || kind == 20 { return 0 }
+    // Dense Q3_K, IQ4_NL and NVFP4 use one block per tile until their reductions are verified.
+    if kind == 11 || kind == 20 || kind == 40 { return 0 }
     if sm == 0 || n <= 8 || k < 1024 || k % 256 != 0 { return 0 }
     let width = if kind == 22 { 32u64 } else { 64u64 }
     let tiles = ((rows + 127) / 128) * ((n + width - 1) / width)
@@ -221,7 +228,7 @@ priv fn gg_rows(api: Api, g: Upstream, q: u64, w: u64, x: u64, y: u64,
             gg_launch(api, g.eight[kind], [w, q, y, rows, k], rows / 2, 1, 32, 2)?
         } else {
             let limit: u64 = match kind {
-                11 | 13 => 8, 14 => 4, 22 | 23 => 16, _ => 0,
+                11 | 13 => 8, 14 => 4, 22 | 23 | 40 => 16, _ => 0,
             }
             let blocks = if k / 256 < limit && rows % 4 == 0 { rows / 4 } else { rows }
             gg_launch(api, g.single[kind], [w, q, y, rows, k, ids, banks, fan, stride], blocks, n * fan, 32, 4)?
@@ -230,7 +237,7 @@ priv fn gg_rows(api: Api, g: Upstream, q: u64, w: u64, x: u64, y: u64,
     }
     let sums: u64 = if affine_group(kind) { 1 } else { 0 }
     if !reuse { gg_launch(api, g.pack_mm, [x, q, k, n, sums], n, (k + 511) / 512, 128, 1)? }
-    let tile: u64 = if kind == 11 || kind == 22 { 32 } else { 64 }
+    let tile: u64 = if kind == 11 || kind == 22 || kind == 40 { 32 } else { 64 }
     let wide = if wide_override != 0 { wide_override } else { gg_wide_kernel(g, kind, rows, k, n, parts) }
     let cols = if wide != 0 { (n + 127) / 128 } else { (n + tile - 1) / tile }
     if kind == 8 && k % 256 != 0 {
@@ -238,7 +245,7 @@ priv fn gg_rows(api: Api, g: Upstream, q: u64, w: u64, x: u64, y: u64,
     }
     let (mul, shift) = gg_divisor(gg_blocks(kind, k))
     let (mx, sx) = gg_divisor(cols)
-    // mmq_get_nbytes_shared on sm_80. Q3_K and IQ2_S need 84 words per
+    // mmq_get_nbytes_shared on sm_80. Q3_K, IQ2_S and NVFP4 need 84 words per
     // weight row and a narrower activation tile to stay under 48 KiB.
     // Q8_0 uses 38,912 bytes for weights, 18,432 for 128 activation
     // columns and 512 for column indices.

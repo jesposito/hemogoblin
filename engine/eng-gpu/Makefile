@@ -33,6 +33,16 @@ routed:
 expert_mv:
 	NVCC="$(NVCC)" PTXAS="$(PTXAS)" python3 kernels/upstream.py "$(LLAMA_DIR)" expert_mv
 
+# Needs a tree which has b13707.
+.PHONY: single
+single:
+	NVCC="$(NVCC)" PTXAS="$(PTXAS)" python3 kernels/upstream.py "$(LLAMA_DIR)" single
+
+# Needs a tree which has b13707.
+.PHONY: few
+few:
+	NVCC="$(NVCC)" PTXAS="$(PTXAS)" python3 kernels/upstream.py "$(LLAMA_DIR)" few
+
 .PHONY: topk
 topk:
 	@set -eu; tmp=$$(mktemp -d); \

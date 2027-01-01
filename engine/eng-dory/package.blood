@@ -1,0 +1,16 @@
+/// Text decoder for Dory 2: gated delta product, attention and feed-forward layers whose middle
+/// block runs as many times as a sequence asks for.
+Package {
+    name: "dory"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [
+        Dep { name: "gguf", source: .Blood }
+        Dep { name: "weights", caps: [.Fs] }
+        Dep { name: "forward" }
+        Dep { name: "quant", caps: [.Fs] }
+        Dep { name: "eng_gpu", allow_ffi: true }
+    ]
+    ffi: Ffi {}
+    test_caps: [.Scheduler, .Stdio, .Env, .Fs]
+}

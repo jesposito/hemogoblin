@@ -62,9 +62,9 @@ priv fn timed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, to
     id
 }
 
-priv fn profile_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: [u32], slots: u64, fast: bool, margins: bool, workers: u64, ahead: bool, path: str, tensors: [weights.Tensor], cached: u64)
+priv fn profile_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: [u32], slots: u64, margins: bool, workers: u64, ahead: bool, path: str, tensors: [weights.Tensor], cached: u64)
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
-    let g = upload(mut s, m, std.num.max(prompt.len(), 1), prompt.len() + want.len() + 1, fast)?
+    let g = upload(mut s, m, std.num.max(prompt.len(), 1), prompt.len() + want.len() + 1)?
     // NANO_AHEAD=0: no read-ahead for missing experts, to time it against the default.
     if !ahead {
         if g.experts is .Some(w) {
@@ -73,7 +73,6 @@ priv fn profile_run(mut s: eng_gpu.Session, m: nano.Model, prompt: [u32], want: 
             g.experts = .Some(off)
         }
     }
-    if g.fast { std.sys.Stdio.eprintln("NANO_FAST=1: int8 activations (not exact) everywhere but the routers, attention K, V and indexer rows, and these types left exact: [${exact_kinds(m)}]") }
     let st = State.new(mut s, g, m, slots)?
     if g.experts is .Some(work) {
         let reuse: u64 = 0
@@ -180,11 +179,11 @@ priv fn profile() needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Task
     defer { file.close() ?? () }
     let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
     let capacity = std.num.max(prompt.len(), 1)
-    let arena = required(m, capacity) + state_bytes(m, capacity, prompt.len() + want.len() + 1, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1")? + 64 * 1024 * 1024
+    let arena = required(m, capacity) + state_bytes(m, capacity, prompt.len() + want.len() + 1, slots)? + 64 * 1024 * 1024
     let made: Result<eng_gpu.Session, eng_gpu.Error> = try eng_gpu.new_session(arena)
     if made is .Err(e) { std.sys.Stdio.eprintln("nano profile failed before upload: ${e.message}") }
     let s = made?
-    let result: Result<(), eng_gpu.Error> = try { profile_run(mut s, m, prompt, want, slots, (std.sys.Env.var("NANO_FAST") ?? "") == "1", (std.sys.Env.var("NANO_MARGINS") ?? "") == "1", workers, (std.sys.Env.var("NANO_AHEAD") ?? "") != "0", path, file.tensors(), held)? }
+    let result: Result<(), eng_gpu.Error> = try { profile_run(mut s, m, prompt, want, slots, (std.sys.Env.var("NANO_MARGINS") ?? "") == "1", workers, (std.sys.Env.var("NANO_AHEAD") ?? "") != "0", path, file.tensors(), held)? }
     s.close()?
     if result is .Err(e) { std.sys.Stdio.eprintln("nano profile failed: ${e.message}") }
     result?

@@ -41,6 +41,8 @@ pub struct Cache {
     // Half storage packs two values per arena word. The projection
     // scratch holds raw V and index keys until the conversion launch.
     priv half: bool,
+    // Halves in token order, read only by the fast dense kernels.
+    priv rowed: bool,
     priv narrow: eng_gpu.Kernel,
     priv compact: eng_gpu.Kernel,
     priv grouped: Option<Grouped> = .None,
@@ -59,8 +61,10 @@ pub struct Cache {
     priv step_values: eng_gpu.Kernel,
     priv norm: eng_gpu.Kernel,
     priv norm_fast: eng_gpu.Kernel,
+    priv norm_float: eng_gpu.Kernel,
     priv step_store: eng_gpu.Kernel,
     priv pool_keys: eng_gpu.Kernel,
+    priv pool_keys_fast: eng_gpu.Kernel,
     priv index_rows: eng_gpu.Kernel,
     priv score_tile: eng_gpu.Kernel,
     priv pool_scores: eng_gpu.Kernel,
@@ -133,11 +137,12 @@ pub fn Cache.new(mut s: eng_gpu.Session, c: attention.Config, indexer: Option<at
     let index_size = if indexer is .Some(i) { i.heads * i.head_size } else { 1 }
     let pools = std.num.max(capacity / attention.POOL_SIZE, 1)
     let rows = prompt_rows(c, indexer, capacity, batch, half, prompt)
+    let rowed = row_halves(c, half, indexer.is_some(), capacity, batch)
     let module = s.load_module(module())?
     let wide = s.load_module(attn_ptx())?
     Cache {
         config: c, indexer, capacity, batch, prompt: rows, slots, lens: Vec.filled(states, 0),
-        half, narrow: s.lookup(wide, c"narrow_cache")?, compact: s.lookup(wide, c"compact_pools")?,
+        half, rowed, narrow: s.lookup(wide, c"narrow_cache")?, compact: s.lookup(wide, c"compact_pools")?,
         transfer: s.lookup(wide, c"transfer_prefix")?,
         staging: if half { .Some(s.alloc_f32(rows * (kv + key))?) } else { .None },
         k: s.alloc_f32(states * capacity * kv / pack)?,
@@ -150,7 +155,8 @@ pub fn Cache.new(mut s: eng_gpu.Session, c: attention.Config, indexer: Option<at
         step_values: s.lookup(wide, c"step_values")?,
         norm: s.lookup(wide, c"norm_rope")?,
         norm_fast: s.lookup(wide, c"norm_fast")?, pool_keys: s.lookup(wide, c"pool_keys")?,
-        step_store: s.lookup(wide, c"dense_step_store")?,
+        norm_float: s.lookup(wide, c"norm_float")?, pool_keys_fast: s.lookup(wide, c"pool_keys_fast")?,
+        step_store: s.lookup(wide, if rowed { c"half_step_store" } else { c"dense_step_store" })?,
         index_rows: s.lookup(wide, c"index_bf16")?, score_tile: s.lookup(wide, c"pool_scores_tile")?,
         pool_scores: s.lookup(wide, c"pool_scores_all")?, threshold: s.lookup(wide, c"threshold_pools")?,
         radix: s.lookup(wide, c"select_rows")?,
@@ -280,13 +286,19 @@ priv fn project(mut s: eng_gpu.Session, kernel: eng_gpu.Kernel, x: eng_gpu.Devic
     s.dispatch(kernel, args, tokens * rows * 128)?
 }
 
+// Whether each key channel is stored across positions.
+priv fn channel_major(cache: Cache) -> bool {
+    !cache.rowed && (cache.half || (cache.config.head_size == 256 && cache.indexer.is_some()))
+}
+
 /// One launch of the batched norm and rotation: `heads` heads a token, read `stride` apart.
 priv fn Cache.normed(cache: Cache, mut s: eng_gpu.Session, raw: eng_gpu.DevicePtr<f32>, norm: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>,
-    heads: u64, d: u64, stride: u64, pos: u64, n: u64, pitch: u64 = 0, fast: bool = false) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    heads: u64, d: u64, stride: u64, pos: u64, n: u64, pitch: u64 = 0, fast: bool = false, packed: bool = false) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
     let args: Vec<eng_gpu.Arg> = [raw.arg(), norm.arg(), out.arg(), word(heads), word(d), word(stride), word(c.rope_dim), word(pos), word(n),
-        real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32())), word(pitch), word(if cache.half && pitch > 0 { 1 } else { 0 })]
-    s.dispatch(if fast { cache.norm_fast } else { cache.norm }, args, n * heads * 128)?
+        real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32())), word(pitch), word(if packed { 1 } else { 0 })]
+    let kernel = if !fast { cache.norm } else if cache.indexer.is_some() { cache.norm_float } else { cache.norm_fast }
+    s.dispatch(kernel, args, n * heads * 128)?
 }
 
 // The first three queries from position 2048 have exactly 512 whole
@@ -376,9 +388,9 @@ priv fn Cache.choose(cache: Cache, mut s: eng_gpu.Session, ic: attention.Indexer
 // Use one product for complete 512-row fast prompts. Partial prompts
 // keep the original Stream-K reduction order in 64-row pieces.
 priv fn project_slices(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>,
-    targets: [Target], tokens: u64, fast: bool) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    targets: [Target], tokens: u64, fast: bool, norm: Option<eng_gpu.RowNorm> = .None) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if tokens <= cache.batch || (fast && tokens == 512) {
-        return projected(mut s, cache, x, targets, tokens, fast)?
+        return projected(mut s, cache, x, targets, tokens, fast, norm)?
     }
     let at: u64 = 0
     let k = targets[0].m.k
@@ -395,7 +407,8 @@ priv fn project_slices(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePt
 
 /// Each query sees only its causal prefix,
 /// even when the key and value buffers already hold the following rows.
-priv fn run_piece(cache: Cache, mut s: eng_gpu.Session, state: u64, w: Weights, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, pos: u64, n: u64, all: bool, fast: bool, writing: bool)
+priv fn run_piece(cache: Cache, mut s: eng_gpu.Session, state: u64, w: Weights, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, pos: u64, n: u64, all: bool, fast: bool, writing: bool,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
     let d = c.head_size
@@ -419,14 +432,14 @@ priv fn run_piece(cache: Cache, mut s: eng_gpu.Session, state: u64, w: Weights, 
     }
     // Store each key channel across positions for coalesced score reads.
     // Use the same layout for every call, including decode and replay.
-    let pitch = if cache.half || (d == 256 && cache.indexer.is_some()) { cache.capacity } else { 0u64 }
-    project_slices(mut s, cache, x, targets, n, fast)?
+    let pitch = if channel_major(cache) { cache.capacity } else { 0u64 }
+    project_slices(mut s, cache, x, targets, n, fast, norm)?
     if cache.staging is .Some(tmp) {
         s.dispatch(cache.narrow, [tmp.arg(), v.arg(), raw_dst.arg(), word(n * kv), word(raw_count)], n * kv + raw_count)?
     }
     cache.normed(mut s, cache.q_full, w.q_norm, cache.q, c.heads, d, 2 * d, pos, n, 0, fast)?
-    let dest = if pitch > 0 { keys } else { keys.slice(pos * kv, n * kv)? }
-    cache.normed(mut s, cache.k_raw, w.k_norm, dest, c.kv_heads, d, d, pos, n, pitch, fast)?
+    let dest = if pitch > 0 { keys } else { keys.slice(pos * kv / pack, n * kv / pack)? }
+    cache.normed(mut s, cache.k_raw, w.k_norm, dest, c.kv_heads, d, d, pos, n, pitch, fast, cache.half)?
     let pooled: Option<eng_gpu.DevicePtr<f32>> = .None
     let half = word(if cache.half { 1 } else { 0 })
     if cache.indexer is .Some(ic) && w.indexer is .Some(iw) {
@@ -439,7 +452,7 @@ priv fn run_piece(cache: Cache, mut s: eng_gpu.Session, state: u64, w: Weights, 
         pooled = .Some(slot)
         let args: Vec<eng_gpu.Arg> = [raw.arg(), iw.k_norm.arg(), slot.arg(), word(id), word(attention.POOL_SIZE), word(c.rope_dim), word(pos), word(n),
             real(c.norm_eps), real(c.rope_base.pow(-2.0f32 / c.rope_dim.to_f32())), half]
-        s.dispatch(cache.pool_keys, args, n * 128)?
+        s.dispatch(if fast && id <= 256 { cache.pool_keys_fast } else { cache.pool_keys }, args, n * 128)?
     }
     let first: u64 = 0
     while first < n {
@@ -467,7 +480,7 @@ priv fn Cache.single_piece(cache: Cache, mut s: eng_gpu.Session, keys: eng_gpu.D
     pitch: u64, pos: u64, n: u64, stride: u64, kept: u64, all: bool, fast: bool, writing: bool)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
-    if fast && all && dense_fits(c, cache.probs.len(), pos + n, n) && cache.dense is .Some(dense) {
+    if fast && all && (cache.rowed || dense_fits(c, cache.probs.len(), pos + n, n)) && cache.dense is .Some(dense) {
         return dense_attend(dense, mut s, c, cache.q, keys, values, cache.q_full, cache.probs, cache.attended, pos + n, n)?
     }
     let d = c.head_size
@@ -496,7 +509,8 @@ priv fn Cache.single_piece(cache: Cache, mut s: eng_gpu.Session, keys: eng_gpu.D
 /// Evaluate one contiguous batch between device input and output buffers.
 /// All histories and selection state remain on the device.
 pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Weights,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool = false)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool = false,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let state = cache.state(slot, sequence)?
     let c = cache.config
@@ -507,6 +521,8 @@ pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence:
         !s.owns(x) || !s.owns(out) || !s.owns(cache.k) || !s.owns(w.q.data) {
         fail fault("invalid attention session, batch, buffers or cache capacity")
     }
+    if norm.is_some() && (tokens != 1 || !fast) { fail fault("a row to normalize needs one fast token") }
+    if cache.rowed && !fast { fail fault("half dense history needs fast mode") }
     // A cache and weights must agree on the indexer before anything is appended, or a later
     // call would read index rows that were never written.
     if cache.indexer is .Some(ic) {
@@ -524,8 +540,8 @@ pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence:
     // A short piece of a larger batch keeps its existing reduction order,
     // independent of which kernels a previous evaluation loaded.
     let writing = tokens == 1
-    if fast && !cache.half && cache.indexer.is_none() && dense_shape(c) && cache.dense.is_none() {
-        cache.dense = .Some(load_dense(mut s, c)?)
+    if fast && (!cache.half || cache.rowed) && cache.indexer.is_none() && dense_shape(c) && cache.dense.is_none() {
+        cache.dense = .Some(load_dense(mut s, c, cache.rowed)?)
     }
     if fast && (writing || tokens >= 8) && grouped_shape(cache) && cache.grouped.is_none() {
         cache.grouped = .Some(load_grouped(mut s)?)
@@ -536,7 +552,7 @@ pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence:
         let all = pos < last
         let left = if all { std.num.min(tokens - done, last - pos) } else { tokens - done }
         let n = staged_rows(cache.batch, cache.prompt, left, fast)
-        run_piece(cache, mut s, state, w, x.slice(done * c.embed, n * c.embed)?, out.slice(done * c.embed, n * c.embed)?, pos, n, all, fast, writing)?
+        run_piece(cache, mut s, state, w, x.slice(done * c.embed, n * c.embed)?, out.slice(done * c.embed, n * c.embed)?, pos, n, all, fast, writing, norm)?
         done += n
     }
     cache.lens[state] += tokens

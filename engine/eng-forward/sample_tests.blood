@@ -219,3 +219,15 @@ test "without a k limit the shortcut gives the full sort's tokens, or says it ca
     }
     assert short > 40 && long > 10
 }
+
+test "the top of a row is the start of the sorted row, ties included" {
+    // 13 values over 500 tokens, so most of them tie.
+    let logits: Vec<f32> = []
+    for i in 0..500u64 { logits.push((i * 7919 % 13).to_f32() - 6.0) }
+    let all = candidates(logits)
+    for k in [0u64, 1, 2, 40, 499, 500, 600] {
+        let c = top(logits, k)
+        assert c.len() == std.num.min(k, 500)
+        for i in 0..c.len() { assert c[i].token == all[i].token && c[i].logit == all[i].logit }
+    }
+}

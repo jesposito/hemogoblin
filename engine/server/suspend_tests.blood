@@ -129,6 +129,29 @@ priv fn edited_turn(mut c: Card, models: [eng_model.Model], switch: bool)
     std.sys.Stdio.eprintln("branch verified cache=${c.formats[0]} switched=$switch marks=2 bytes=$bytes first_diff=16 reused=12 new=4")
 }
 
+/// The next turn leaves the prompt two tokens before its end, where the reply started.
+priv fn growing_chat(mut c: Card, m: eng_model.Model)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let first = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42]
+    let second = [12u32, 34, 11, 9, 22, 43, 67, 12, 21, 23, 24, 25, 3, 42]
+    let _ = enter_chat(mut c, m, 0, 64, second)?
+    let _ = c.read(0, m, second[0..8], 0, 0)?
+    let expected = c.read(0, m, second[8..14], 8, 0, 12)?
+    c.finish(0, false)?
+    let _ = enter_chat(mut c, m, 0, 64, first)?
+    let _ = c.read(0, m, first, 0, 0, 8)?
+    let _ = c.eval(0, m, [21, 23])?
+    c.finish(0, true)?
+    let next = enter_chat(mut c, m, 0, 64, second)?
+    assert next.fed == 8
+    let got = c.read(0, m, second[8..14], 8, 0, 12)?
+    assert got.len() == m.vocab && expected.len() == m.vocab
+    for j in 0..got.len() { assert got[j].to_bits() == expected[j].to_bits() }
+    assert c.marks.nearest(0, 14) == 12
+    c.finish(0, false)?
+    std.sys.Stdio.eprintln("growing chat verified reused=8 new=6")
+}
+
 /// One turn, read like the server reads it. Returns its admission and the last logits.
 priv fn said(mut c: Card, m: eng_model.Model, prompt: [u32], system: u64) -> (Admission, Vec<f32>)
     needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
@@ -144,6 +167,42 @@ priv fn opened(m: eng_model.Model, date: u32, time: u32, words: [u32]) -> Vec<u3
     for id in m.text.user_marker() { ids.push(id) }
     for id in words { ids.push(id) }
     ids
+}
+
+/// The two beginnings differ after ten tokens. Compare each with a full read
+/// using the same call boundaries, including after another model took the card.
+priv fn alternating_starts(mut c: Card, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let m = models[0]
+    let expected: Vec<Vec<f32>> = []
+    for kind in [21u32, 22] {
+        let _ = c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+        let prompt = opened(m, kind, 7, [37, 35])
+        let _ = enter_chat(mut c, m, 0, 64, prompt)?
+        let _ = c.eval(0, m, prompt[0..10])?
+        let _ = c.eval(0, m, prompt[10..12])?
+        expected.push(c.eval(0, m, prompt[12..prompt.len()])?)
+        c.finish(0, true)?
+    }
+    let _ = c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+    for word in [31u32, 33] {
+        for kind in [21u32, 22] {
+            let _ = said(mut c, m, opened(m, kind, 7, [word, 35]), 12)?
+        }
+    }
+    assert c.starts[0].fits(opened(m, 21, 7, [37, 35])) == 12
+    assert c.starts[0].fits(opened(m, 22, 7, [37, 35])) == 12
+    let _ = enter_chat(mut c, models[1], 1, 64, [2, 4])?
+    c.finish(1, true)?
+    assert !c.session.contains(0)
+    for i in 0..2 {
+        let (turn, got) = said(mut c, m, opened(m, 21 + i.to_u32(), 7, [37, 35]), 12)?
+        assert turn.fresh && turn.fed == 12 && got.len() == expected[i].len()
+        for j in 0..got.len() { assert got[j].to_bits() == expected[i][j].to_bits() }
+    }
+    assert c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+    assert c.starts[0].bytes() == 0
+    std.sys.Stdio.eprintln("Nano alternating starts verified after model switch")
 }
 
 priv fn saved_start(mut c: Card, models: [eng_model.Model])
@@ -265,6 +324,7 @@ test "GPU Nano saves a chat across a coder turn and forgets it on request" {
                     c.suspended.clear()
                     c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
                     edited_turn(mut c, models, true)?
+                    growing_chat(mut c, models[0])?
                     let _ = enter_chat(mut c, models[0], 0, 64, [7,8])?
                     let _ = c.read(0, models[0], [7,8], 0, 0)?
                     c.finish(0, true)?
@@ -278,6 +338,7 @@ test "GPU Nano saves a chat across a coder turn and forgets it on request" {
                     c.finish(0, false)?
                     std.sys.Stdio.eprintln("Nano eviction forget verified")
                     saved_start(mut c, models)?
+                    alternating_starts(mut c, models)?
                 }
                 c.close()?
                 result?

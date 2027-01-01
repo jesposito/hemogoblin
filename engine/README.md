@@ -51,6 +51,7 @@ On the card the server allows 512 tokens for the prompt and answer together unle
 | `eng-load`, `eng-stage`, `eng-routing` | Fast loading from disk, load order, and expert-routing traces |
 | `eng-gemma4` | Gemma 4 and Muse Glimmer |
 | `eng-inkling` | Inkling 2 |
+| `eng-dory` | Dory 2, several chats in one step on the processor or the card |
 | `eng-tier` | Keeps experts in memory when they do not all fit on the card |
 | `eng-q35` | Qwen3.5, Qwen3.6, Qwen3.8 and Ornith |
 | `eng-q4*` | Qwen4, one package per part, with `-gpu` twins |

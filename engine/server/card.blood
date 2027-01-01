@@ -279,7 +279,7 @@ pub fn Card.open(models: [eng_model.Model], limits: [u64], policy: Policy, forma
     }
     let targets = if requested.len() == models.len() { requested.to_vec() } else { Vec.filled(models.len(), policy.nano_slots.to_u64()) }
     let ahead: Vec<Ahead> = []
-    for model in models { ahead.push(Ahead { reader: model.warmer() }) }
+    for model in models { ahead.push(Ahead { reader: model.warmer(), checking: model.family() == .Nano }) }
     let (sizes, fast_sizes, total) = asked(models, limits, targets)
     let session = eng_gpu.new_session(total, .Index { index: 0 }, true, policy.headroom_mib.to_u64() * 1048576)?
     let capacity = session.capacity()
@@ -408,6 +408,9 @@ priv fn Card.plan(mut c: Card, models: [eng_model.Model], limits: [u64]) needs {
     let exact_slots = plan_cache(models, limits, sizes, c.targets, capacity, target, floor, false)
     let fast_slots = plan_cache(models, limits, sizes, c.targets, capacity, target, floor, true)
     for i in 0..models.len() {
+        if models[i].family() == .Qwen35 {
+            c.fast_sizes[i] = models[i].device_bytes(limits[i], true, target, eng_model.Q4_BATCH, c.formats[i]) ?? 0
+        }
         if models[i].family() == .Nano {
             sizes[i] = models[i].device_bytes(limits[i], false, std.num.min(exact_slots, c.targets[i])) ?? 0
             c.fast_sizes[i] = models[i].device_bytes(limits[i], true, std.num.min(fast_slots, c.targets[i])) ?? 0
@@ -706,7 +709,7 @@ priv fn Card.load(mut c: Card, i: u64, m: eng_model.Model, limit: u64, now: u64,
     }
     errdefer { c.session.drop_model(i) ?? (); c.unlink(i) }
     let start = std.perf.now_ns()
-    let device = m.upload(mut c.session, limit, fast, eng_model.UploadOptions { lock_experts: c.policy.lock_experts, expert_pool: c.pools[i].slots, pool_layout: c.pools[i].layout, expert_slots: slots, cache: c.formats[i], trace: c.policy.trace, q4_rows: c.q4_rows })?
+    let device = m.upload(mut c.session, limit, fast, eng_model.UploadOptions { lock_experts: c.policy.lock_experts, expert_pool: c.pools[i].slots, pool_layout: c.pools[i].layout, expert_slots: slots, cache: c.formats[i], trace: c.policy.trace, q4_rows: c.q4_rows }, c.books[i].slots)?
     errdefer { device.close_tier(mut c.session) ?? () }
     let bound = std.perf.now_ns()
     // All decode buffers belong to this sequence and are allocated at upload.
@@ -716,6 +719,7 @@ priv fn Card.load(mut c: Card, i: u64, m: eng_model.Model, limit: u64, now: u64,
         std.sys.Stdio.eprintln("switch family=${m.family()} upload_us=${(bound - start) / 1000} trim_us=${(end - bound) / 1000} plan_bytes=$bytes used_bytes=$actual released_bytes=${aligned(bytes) - actual}")
     }
     c.holders[i] = .Idle { device: move device, last: now }
+    if m.family() != .Nano { c.ahead[i].restart() }
     true
 }
 
@@ -1008,6 +1012,17 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
             c.report(ctx, models, limits)
             return
         }
+    }
+    // After tiers with fixed lists, before those that grow from use. A coder's weights are looked through
+    // once after each load and once after it left the card, since the next model may have pushed them
+    // out of the page cache. Only what is missing is read.
+    for i in 0..models.len() {
+        if c.pressure || models[i].family() == .Nano || !c.ahead[i].checking { continue }
+        if spare_bytes(eng_model.host_available_kib()) < 16 * 1048576 { continue }
+        if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
+        c.ahead[i].checking = c.ahead[i].reader.step()
+        c.restocking = c.ahead[i].checking
+        if c.restocking { return }
     }
     let .Some(since) = c.timer.since else { return }
     if (ns - since) / 1000000000 < c.policy.idle_after_s { return }

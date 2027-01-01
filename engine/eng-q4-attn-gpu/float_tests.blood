@@ -1,0 +1,108 @@
+/// The float norms of indexed attention's fast mode against exact mode's kernels.
+namespace q4_attn_gpu
+
+priv fn worst(got: [f32], want: [f32]) -> f32 {
+    assert got.len() == want.len()
+    let gap: f32 = 0.0
+    let most: f32 = 0.0
+    for i in 0..got.len() {
+        assert got[i].is_finite()
+        gap = std.num.max(gap, (got[i] - want[i]).abs())
+        most = std.num.max(most, want[i].abs())
+    }
+    assert most > 0.0
+    gap / most
+}
+
+priv fn float_norms(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let wide = s.load_module(attn_ptx())?
+    let exact = s.lookup(wide, c"norm_rope")?
+    let new = s.lookup(wide, c"norm_float")?
+    let pool_old = s.lookup(wide, c"pool_keys")?
+    let pool_new = s.lookup(wide, c"pool_keys_fast")?
+    let rng = std.rand.seeded(80)
+    let n: u64 = 512
+    let rows: Vec<f32> = Vec.with_capacity(n * 16 * 512)
+    // Rows of very different sizes, and values that span three powers of ten within a row.
+    for i in 0..n * 16 * 512 {
+        let size = if i / 512 % 5 == 0 { 30.0f32 } else if i / 512 % 5 == 1 { 0.01 } else { 1.0 }
+        let v = rng.range_i32(-1000, 1000).to_f32() / 1000.0f32
+        rows.push(size * v * v * v)
+    }
+    let gain: Vec<f32> = []
+    for _ in 0..256 { gain.push(0.5f32 + rng.range_i32(0, 1000).to_f32() / 1000.0f32) }
+    let x = floats(mut s, rows)?
+    let w = floats(mut s, gain)?
+    let cap: u64 = 4608
+    let y = s.alloc_f32(std.num.max(n * 16 * 256, 2 * 256 * cap))?
+    let step = 1.0e7f32.pow(-2.0f32 / 64.0)
+    // Queries, then keys into a half-precision cache with its own pitch, then index queries.
+    for (heads, d, stride, pitch, name) in [(16u64, 256u64, 512u64, 0u64, "queries"), (2, 256, 256, cap, "keys"), (4, 128, 128, 0, "index queries")] {
+        let size = if pitch > 0 { heads * d * cap / 2 } else { n * heads * d }
+        for pos in [0u64, 2048, 4096] {
+            let args: Vec<eng_gpu.Arg> = [x.arg(), w.arg(), y.arg(), word(heads), word(d), word(stride), word(64), word(pos), word(n),
+                real(1.0e-6), real(step), word(pitch), word(if pitch > 0 { 1 } else { 0 })]
+            if pitch > 0 && pos + n > cap { continue }
+            let sides: Vec<Vec<f32>> = []
+            for kernel in [exact.clone(), new.clone()] {
+                s.wipe(y)?
+                s.dispatch(kernel, args, n * heads * 128)?
+                if pitch > 0 {
+                    let out: Vec<f32> = []
+                    for bits in s.download_u32(y.offset(), size)? {
+                        out.push(half_float(bits % 65536))
+                        out.push(half_float(bits / 65536))
+                    }
+                    sides.push(move out)
+                } else { sides.push(s.download(y.offset(), size)?) }
+            }
+            let floats_gap = worst(sides[1], sides[0])
+            std.sys.Stdio.eprintln("float norm, $name from $pos: against exact $floats_gap")
+            assert floats_gap < (if pitch > 0 { 1.0e-3f32 } else { 1.0e-6 })
+        }
+    }
+    // Pooled keys read raw index keys from the same half-precision rows.
+    let raw: Vec<u32> = []
+    for _ in 0..cap * 64 { raw.push(half_bits(mut rng) + 65536 * half_bits(mut rng)) }
+    s.upload_u32(x.offset(), raw)?
+    for pos in [0u64, 2048, 4096] {
+        let args: Vec<eng_gpu.Arg> = [x.arg(), w.arg(), y.arg(), word(128), word(4), word(64), word(pos), word(n), real(1.0e-6), real(step), word(1)]
+        let sides: Vec<Vec<f32>> = []
+        for kernel in [pool_old.clone(), pool_new.clone()] {
+            s.wipe(y)?
+            s.dispatch(kernel, args, n * 128)?
+            let out: Vec<f32> = []
+            for bits in s.download_u32(y.offset(), cap / 4 * 64)? {
+                out.push(half_float(bits % 65536))
+                out.push(half_float(bits / 65536))
+            }
+            sides.push(move out)
+        }
+        let gap = worst(sides[1], sides[0])
+        std.sys.Stdio.eprintln("float norm, pooled keys from $pos: against exact $gap")
+        assert gap < 1.0e-3
+    }
+}
+
+/// A normal half between 1/8 and 4 of either sign, as bits.
+priv fn half_bits(mut rng: std.rand.Rng) -> u32 {
+    (rng.range_i32(12, 17).to_u32() * 1024 + rng.range_i32(0, 1024).to_u32()) + 32768 * rng.range_i32(0, 2).to_u32()
+}
+
+/// The value of a half that is zero or normal; smaller ones count as zero.
+priv fn half_float(bits: u32) -> f32 {
+    let power = bits / 1024 % 32
+    if power == 0 { return 0.0 }
+    let size = (1.0f32 + (bits % 1024).to_f32() / 1024.0) * 2.0f32.pow(power.to_f32() - 15.0)
+    if bits >= 32768 { -size } else { size }
+}
+
+test "GPU float norms of indexed attention against exact" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(512 * 1024 * 1024)?
+        let result: Result<(), eng_gpu.Error> = try float_norms(mut s)
+        s.close()?
+        result?
+    }
+}

@@ -61,7 +61,15 @@ priv fn filled(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weigh
     assert last.slot_fillers.len() == 0 && !last.fill_step(mut s)?
     assert singly(mut s, g, m, mut last, ids)? == want
     st.close_tier(mut s)?
-    std.sys.Stdio.eprintln("GPU nano filled slots: $steps steps, nothing pushed out, the same logits")
+    // Blocks with unequal shares of the same memory: the same logits, empty or filled by use.
+    let uneven = State.new(mut s, g, m, FEW, ranked)?
+    let rooms: Vec<u64> = []
+    for p in uneven.pools { rooms.push(p.slots) }
+    assert rooms[0] > FEW && rooms[rooms.len() - 1] < FEW
+    assert singly(mut s, g, m, mut uneven, ids)? == want
+    uneven.reset()?
+    assert singly(mut s, g, m, mut uneven, ids)? == want
+    std.sys.Stdio.eprintln("GPU nano filled slots: $steps steps, nothing pushed out, the same logits, also with $rooms slots")
 }
 
 test "GPU Nano: empty card slots are filled in order of use and nothing is pushed out" {
@@ -76,10 +84,59 @@ test "GPU Nano: empty card slots are filled in order of use and nothing is pushe
         let file = weights.open("$root/tiny.gguf")?
         defer { file.close() ?? () }
         let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
-        let s = eng_gpu.new_session(3 * (required(m, 3) + state_bytes(m, 3, 64, 16)?) + 4 * 1048576)?
+        let s = eng_gpu.new_session(4 * (required(m, 3) + state_bytes(m, 3, 64, 16)?) + 4 * 1048576)?
         let done: Result<(), eng_gpu.Error> = try filled(mut s, m, "$root/tiny.gguf", file.tensors(), ids)
         s.close()?
         if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano filled slots failed: ${e.message}") }
         done?
+    }
+}
+
+priv fn rooms_bytes(c: nanomoe_gpu.Shape, kinds: [(u64, u64)], rooms: [u64]) -> u64 fails { eng_gpu.Error } {
+    let n: u64 = 0
+    for k in 0..rooms.len() { n += nanomoe_gpu.pool_bytes(c, rooms[k], kinds[k].0, kinds[k].1)? }
+    n
+}
+
+test "blocks share the card by need, in no more memory than equal slots" {
+    provide { std.sys.Host, std.Unsafe, load.Memory } {
+        // Started in the package's folder or in the one above it.
+        let near = "${std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"}/tiny.gguf"
+        let path = if std.sys.Fs.exists(near)? { near } else { "models/ref-nano-quant/tiny.gguf" }
+        if !std.sys.Fs.exists(path)? { std.test.skip("the small reference model is not here"); return }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        // A caller that wants the last row only keeps room for one row of logits.
+        assert required(m, 32) - required(m, 32, 1) == 31 * 4 * m.vocab && required(m, 3, 99) == required(m, 3)
+        let blocks: Vec<u64> = []
+        let kinds: Vec<(u64, u64)> = []
+        let shape: Option<nanomoe_gpu.Shape> = .None
+        for i in 0..m.blocks.len() {
+            if m.blocks[i].ffn is .Experts { w, .. } {
+                blocks.push(i)
+                kinds.push((w.up.kind().to_u64(), w.down.kind().to_u64()))
+                let count = w.router.outputs()
+                shape = .Some(nanomoe_gpu.Shape { d: m.embed, experts: count, used: m.route.used, latent: w.latent_down.outputs(),
+                    ff: w.up.outputs() / count, shared_ff: w.shared_up.outputs(), tokens: 3 })
+            }
+        }
+        let .Some(c) = shape else { fail fault("the tiny model has no experts") }
+        let slots = c.used + 2
+        assert blocks.len() > 1 && slots < c.experts
+        assert shares(m, c, slots, [])? == Vec.filled(blocks.len(), slots)
+        // Every expert of the last block is wanted before any other's.
+        let last = blocks.len() - 1
+        let ranked: Vec<(u64, u64)> = [(999, 0)]
+        for k in 0..blocks.len() { for e in 0..c.experts { ranked.push((blocks[last - k], e)) } }
+        let rooms = shares(m, c, slots, ranked)?
+        let (now, before) = (rooms_bytes(c, kinds, rooms)?, rooms_bytes(c, kinds, Vec.filled(blocks.len(), slots))?)
+        std.sys.Stdio.eprintln("nano shares: $rooms of ${c.experts}, $slots each otherwise, $now bytes of $before")
+        assert rooms[last] > slots && now <= before
+        for r in rooms { assert r >= c.used && r <= c.experts }
+        // A list that wants all blocks alike leaves them alike, as far as the sizes allow.
+        let even: Vec<(u64, u64)> = []
+        for e in 0..slots { for b in blocks { even.push((b, e)) } }
+        assert shares(m, c, slots, even)? == Vec.filled(blocks.len(), slots)
     }
 }

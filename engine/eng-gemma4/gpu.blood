@@ -261,6 +261,17 @@ priv fn paired_gain(gain: [f32]) -> Vec<f32> {
     out
 }
 
+/// Tasks that fetch the matrices `paired` reorders.
+priv const READERS: u64 = 8
+
+/// The file's bytes of every matrix `upload` reorders on the host. They are copied from the mapping, so
+/// the caller's reader never sees them, and one task alone waits for the drive a few pages at a time.
+priv fn reordered(m: Model) -> Vec<[u8]> from { m } {
+    let out: Vec<[u8]> = []
+    if m.config.kind == .Gemma { for i in 0..m.layers.len() { out.push(m.layers[i].q.bytes()); out.push(m.layers[i].k.bytes()) } }
+    out
+}
+
 /// The head size and base every layer of one kind has. Layers without rotation have base zero.
 priv fn turn(m: Model, windowed: bool, p: Plan, mut s: eng_gpu.Session, fast: bool) -> Turn needs { std.Unsafe, eng_gpu.Driver } fails { Error, eng_gpu.Error } {
     let head: u64 = 0
@@ -276,12 +287,13 @@ priv fn turn(m: Model, windowed: bool, p: Plan, mut s: eng_gpu.Session, fast: bo
 
 /// Copies the weights to the session and reserves the keys, values and working buffers.
 pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, batch: u64, fast: bool = false) -> Gpu
-    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
+    needs { std.Unsafe, eng_gpu.Driver, std.tasks.Tasks } fails { eng_gpu.Error, Error } {
     let need = m.gpu_bytes(context, batch)?
     if need > s.capacity() - s.used() { fail eng_gpu.Error { message: "Gemma 4 needs $need bytes of the session" } }
     let p = m.plan(context, batch)?
     let c = m.config
     let gemma = c.kind == .Gemma
+    eng_gpu.ahead_all(reordered(m), READERS)
     let turned: Vec<(eng_gpu.Matrix, eng_gpu.Matrix)> = []
     if gemma { for l in m.layers { turned.push((paired(mut s, l.q, l.head)?, paired(mut s, l.k, l.head)?)) } }
     let loan_start = s.used()

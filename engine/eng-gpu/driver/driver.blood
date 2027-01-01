@@ -38,6 +38,9 @@ pub shareable extern service Driver {
     @indirect priv fn instantiate(fp: u64, mut run: u64, graph: u64, flags: u64) -> i32;
     @indirect priv fn replay(fp: u64, run: u64, stream: u64) -> i32;
     @indirect priv fn stream_create(fp: u64, mut stream: u64, flags: u32) -> i32;
+    @indirect priv fn event_create(fp: u64, mut event: u64, flags: u32) -> i32;
+    @indirect priv fn event_record(fp: u64, event: u64, stream: u64) -> i32;
+    @indirect priv fn stream_wait(fp: u64, stream: u64, event: u64, flags: u32) -> i32;
     priv fn copy_prompt(dst: u64, @ptr src: [u32], bytes: u64) -> u64 = "memcpy";
     priv fn copy_logits(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy";
     priv fn copy_ids(@ptr mut dst: [u32], src: u64, bytes: u64) -> u64 = "memcpy";

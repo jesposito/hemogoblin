@@ -39,3 +39,62 @@ test "GPU dense prompt polls between tiles and reads one vocabulary row" {
         assert done?
     }
 }
+
+test "GPU Qwen4 prompt scores its last call only and stops after the call it is in" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/ref-qwen4/tiny.gguf"])?)
+        files.push_linear(open(["$root/ref-qwen4/tiny.gguf", "$root/ref-qwen4/loop.gguf"], 2)?)
+        let done: Result<bool, eng_gpu.Error> = with_models(files.view_linear(), 2) { models =>
+            try {
+                let ids: Vec<u32> = []
+                for i in 0..20u32 { ids.push(12 + i * 7) }
+                for m in models {
+                    for fast in [false, true] {
+                        let bytes = m.device_bytes(64, fast, EXPERT_SLOTS, 8)?
+                        let s = eng_gpu.new_session(bytes)?
+                        defer { let _ = try s.close() }
+                        let _ = s.reserve(0, bytes)?
+                        let d = m.upload(mut s, 64, fast, UploadOptions { q4_rows: 8 })?
+                        // The same three calls asked for one at a time score three times.
+                        let before = s.stats()
+                        d.eval(m, mut s, ids[0..8])?
+                        let one = s.stats()
+                        d.eval(m, mut s, ids[8..16])?
+                        let want = d.eval(m, mut s, ids[16..20])?
+                        let apart = s.stats()
+                        d.erase(mut s)?
+
+                        let start = s.stats()
+                        let polls: u64 = 0
+                        let stop = try d.eval_checked(m, mut s, ids, true) { => polls += 1; true }
+                        let stopped = s.stats()
+                        assert stop is .Err(eng_gpu.Error { message }) && message == "prompt cancelled"
+                        assert polls == 1 && d.retained().0 == 0
+                        // One call ran, without its row of scores, and the card had finished it.
+                        assert stopped.downloads - start.downloads == one.downloads - before.downloads - 1
+                        assert stopped.launches - start.launches < one.launches - before.launches && stopped.syncs > start.syncs
+                        d.erase(mut s)?
+
+                        let again = s.stats()
+                        polls = 0
+                        let got = d.eval_checked(m, mut s, ids, true) { => polls += 1; false }?
+                        let whole = s.stats()
+                        assert polls == 2 && got == want && got.len() == m.vocab
+                        assert whole.downloads - again.downloads == apart.downloads - before.downloads - 2
+                        assert d.retained().0 == ids.len()
+                    }
+                }
+                true
+            }
+        }?
+        assert done?
+    }
+}

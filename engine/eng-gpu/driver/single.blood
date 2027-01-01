@@ -1,0 +1,140 @@
+namespace eng_gpu
+
+/// One row to normalize before its products. add joins x in place first.
+pub struct RowNorm {
+    pub x: DevicePtr<f32>,
+    pub add: Option<DevicePtr<f32>>,
+    pub gain: DevicePtr<f32>,
+    pub eps: f32,
+}
+
+@derive(Copy)
+priv struct Single { norm: u64, q8: u64, q3: u64, q4: u64, nl: u64 }
+
+// b13707 rows for the types which 050ee92 rows lack or run slower.
+priv fn Single.kernel(g: Single, kind: u64) -> u64 {
+    match kind { 8 => g.q8, 11 => g.q3, 12 => g.q4, 20 => g.nl, _ => 0 }
+}
+
+priv fn single_kernels(mut s: Session) -> Single needs { Driver, std.Unsafe } fails { Error } {
+    if s.single is .Some(g) { return g }
+    let norms = s.load_module(norm_pack_ptx())?
+    let rows = s.load_module(single_ptx())?
+    let g = Single {
+        norm: s.lookup(norms, c"add_norm_pack")?.handle,
+        q8: s.lookup(rows, c"one_8")?.handle, q3: s.lookup(rows, c"one_11")?.handle,
+        q4: s.lookup(rows, c"one_12")?.handle, nl: s.lookup(rows, c"one_20")?.handle,
+    }
+    s.single = .Some(g)
+    g
+}
+
+// Q3_K computes two rows a block and would read past an odd last row.
+priv fn single_kind(kind: u64, rows: u64) -> bool {
+    match kind { 11 => rows % 2 == 0, 8 | 12 | 13 | 14 | 18 | 20 | 21 | 22 | 23 => true, _ => false }
+}
+
+/// The same add and normalization for a row whose products need other kernels.
+pub fn Session.row_norm(mut s: Session, r: RowNorm, read: DevicePtr<f32>)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let k = r.gain.len()
+    if r.add is .Some(a) {
+        s.core(c"combine", [r.x.arg(), a.arg(), .Value { bits: k }, .Value { bits: 0 }], k)?
+    }
+    s.fast_rms(r.x, r.gain, read, r.eps, 1)?
+}
+
+/// Multiply one vector by several matrices, writing its activation codes once.
+/// With norm, read receives the normalized row. With swiglu the matrices are the
+/// gate and up pair of one output. False leaves every buffer untouched.
+pub fn Session.fast_vectors(mut s: Session, norm: Option<RowNorm>, read: DevicePtr<f32>,
+    matrices: [Matrix], outputs: [DevicePtr<f32>], swiglu: bool = false)
+    -> bool needs { Driver, std.Unsafe } fails { Error } {
+    let n = matrices.len()
+    if n == 0 { return false }
+    let k = matrices[0].k
+    if k == 0 || k % 256 != 0 || k > (if norm.is_some() { 8192u64 } else { MV_LIMIT }) { return false }
+    for m in matrices {
+        // Q8_0, Q3_K and Q6_K blocks are read as shorts, the rest as words.
+        let align: u64 = if m.kind == 12 || m.kind == 13 || affine_group(m.kind) { 4 } else { 2 }
+        if m.k != k || !single_kind(m.kind, m.rows) || (s.base + m.data.start) % align != 0 { return false }
+    }
+    if swiglu {
+        if n != 2 || k < 4096 || matrices[0].kind != matrices[1].kind || matrices[0].rows != matrices[1].rows { return false }
+        match matrices[0].kind { 12 | 13 | 20 | 23 => {}, _ => { return false } }
+    }
+    let width = k * 4
+    if outputs.len() != (if swiglu { 1u64 } else { n }) || !fits(s, read, width) {
+        fail Error { message: "invalid vector product buffers" }
+    }
+    if norm is .Some(r) {
+        if !fits(s, r.x, width) || !fits(s, r.gain, width) || overlaps(read.start, width, r.x.start, width) ||
+            overlaps(read.start, width, r.gain.start, width) || overlaps(r.x.start, width, r.gain.start, width) {
+            fail Error { message: "invalid normalized row" }
+        }
+        if r.add is .Some(a) {
+            if !fits(s, a, width) || overlaps(a.start, width, r.x.start, width) || overlaps(a.start, width, read.start, width) {
+                fail Error { message: "invalid residual branch" }
+            }
+        }
+    }
+    for i in 0..n {
+        let m = matrices[i]
+        check_dims(m.rows, k, 1)?
+        let size = row_bytes(m.kind, k)? * m.rows
+        if !fits(s, m.data, size) || overlaps(m.data.start, size, read.start, width) {
+            fail Error { message: "invalid vector product weights" }
+        }
+        for j in 0..outputs.len() {
+            let y = outputs[j].start
+            let amount = matrices[j].rows * 4
+            if !fits(s, outputs[j], amount) || overlaps(y, amount, m.data.start, size) || overlaps(y, amount, read.start, width) ||
+                (j < i && i < outputs.len() && overlaps(y, amount, outputs[i].start, m.rows * 4)) {
+                fail Error { message: "invalid vector product output" }
+            }
+            // The branch may be an output: the add finishes before any product.
+            if norm is .Some(r) {
+                if overlaps(y, amount, r.x.start, width) || overlaps(y, amount, r.gain.start, width) {
+                    fail Error { message: "invalid vector product output" }
+                }
+            }
+        }
+    }
+    let g = single_kernels(mut s)?
+    enter(s)?
+    let result = try {
+        prepare_fast_rows(mut s)?
+        if s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api, mut s.owner, s.adapter)? }
+        let q = s.owner.b
+        let base = s.base
+        if norm is .Some(r) {
+            let add = if r.add is .Some(a) { base + a.start } else { 0u64 }
+            gg_launch(s.api, g.norm, [base + r.x.start, add, base + r.gain.start, base + read.start, k,
+                r.eps.to_bits().to_u64(), q], 1, 1, if k < 3584 { 512 } else { 1024 }, 1)?
+        } else {
+            gg_launch(s.api, s.owner.gg.pack_mv, [base + read.start, q, k, 1], k / 256, 1, 256, 1)?
+        }
+        s.counts.launches += 1
+        if swiglu {
+            let m = matrices[0]
+            gg_launch(s.api, s.owner.gg.pair[m.kind], [base + m.data.start, base + matrices[1].data.start, q,
+                base + outputs[0].start, m.rows, k], m.rows, 1, 32, 4)?
+            s.counts.launches += 1
+        } else {
+            for i in 0..n {
+                let m = matrices[i]
+                let w = base + m.data.start
+                let y = base + outputs[i].start
+                let kernel = g.kernel(m.kind)
+                if kernel != 0 {
+                    gg_launch(s.api, kernel, [w, q, y, m.rows, k], if m.kind == 11 { m.rows / 2 } else { m.rows }, 1, 32, 4)?
+                } else {
+                    gg_rows(s.api, s.owner.gg, q, w, base + read.start, y, m.kind, m.rows, k, 1, true)?
+                }
+                s.counts.launches += 1
+            }
+        }
+    }
+    leave(s, move result)?
+    true
+}

@@ -19,6 +19,8 @@ priv fn gg_fixture(mut s: Session, w: DevicePtr<u8>, kind: u64, rows: u64, k: u6
         for j in 0..stride {
             if j == d || (affine_group(kind) && j == 2) { chunk.push(0) }
             else if j == d + 1 || (affine_group(kind) && j == 3) { chunk.push(4) }
+            // NVFP4 scales have four exponent and three mantissa bits. 0x38 is one.
+            else if kind == 40 && j % 36 < 4 { chunk.push((0x38 + gg_random(mut seed) % 4 * 8).to_u8()) }
             else { chunk.push((gg_random(mut seed) % 256).to_u8()) }
         }
     }

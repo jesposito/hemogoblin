@@ -14,14 +14,14 @@ pub fn opening(prompt: [u32], system: u64, marker: u64) -> Vec<u32> {
 
 /// How many tokens of `prompt` to read before saving a start, or 0 for none. `last` is the
 /// previous chat's `opening`, `fed` what is already restored, `have` the length of a saved start
-/// that fits. If all of `last` matches, this may be the same chat again, whose beginning only one
-/// chat has used. A start that fits gives way only to one twice as long: a little more is a date.
+/// that fits. A repeated message alone does not establish a shared beginning.
+/// A complete system prefix can improve a shorter match even by a few tokens.
 pub fn start_at(last: [u32], prompt: [u32], system: u64, fed: u64, have: u64 = 0) -> u64 {
     if last.is_empty() || system == 0 || system >= prompt.len() { return 0 }
     let shared = slots.common_prefix(last, prompt)
     if shared == last.len() { return 0 }
     let at = std.num.min(shared, system)
-    if at < SHORTEST_START || at <= fed || at / 2 < have { 0 } else { at }
+    if at < SHORTEST_START || at <= fed || at <= have || (at < system && at / 2 < have) { 0 } else { at }
 }
 
 /// Whether a saved start can begin `prompt`. One token must remain to be read for fresh logits.
@@ -29,20 +29,21 @@ pub fn starts(start: [u32], prompt: [u32]) -> bool {
     !start.is_empty() && start.len() < prompt.len() && slots.common_prefix(start, prompt) == start.len()
 }
 
-/// One model's saved start and what the next chat is compared with. In host memory only. The
+/// Two saved starts and the two openings used to recognise them. In host memory only. The
 /// owner wipes it with the model's checkpoints.
 pub struct Start<T> {
     /// What made `last` and `saved`; nothing is used under another key.
     priv key: SequenceKey = SequenceKey {},
-    priv last: Vec<u32> = [],
-    /// At most one.
+    priv last: Vec<Vec<u32>> = [],
+    /// Oldest first.
     priv saved: Vec<Saved<T>> = [],
 }
 
 pub fn Start.new<T>() -> Start<T> { Start {} }
 
 pub fn Start.bytes<T: Image>(start: Start<T>) -> u64 {
-    let size = 4 * start.last.len()
+    let size: u64 = 0
+    for ids in start.last { size += 4 * ids.len() }
     for kept in start.saved { size += kept.image.bytes() + 4 * kept.ids.len() }
     size
 }
@@ -53,7 +54,7 @@ priv fn Start.drop<T: Image>(mut start: Start<T>) {
 }
 
 pub fn Start.wipe<T: Image>(mut start: Start<T>) {
-    std.mem.volatile_zero_slice(mut start.last)
+    for i in 0..start.last.len() { std.mem.volatile_zero_slice(mut start.last[i]) }
     start.last.clear()
     start.drop()
 }
@@ -68,27 +69,78 @@ pub fn Start.bind<T: Image>(mut start: Start<T>, key: SequenceKey, current: bool
     start.key = key.clone()
 }
 
-/// Tokens of `prompt` the saved start holds, 0 if it does not fit.
-pub fn Start.fits<T>(start: Start<T>, prompt: [u32]) -> u64 {
-    for kept in start.saved { if starts(kept.ids, prompt) { return kept.ids.len() } }
-    0
+/// Use the longest exact match. A shorter shared prefix can also match.
+pub fn Start.best<T>(start: Start<T>, prompt: [u32]) -> Option<u64> {
+    let best: Option<u64> = .None
+    let length: u64 = 0
+    for i in 0..start.saved.len() {
+        let ids = start.saved[i].ids
+        if ids.len() > length && starts(ids, prompt) { best = .Some(i); length = ids.len() }
+    }
+    best
 }
 
-/// Where to stop while reading `prompt` and save a start, or 0. The next chat is then compared
-/// with this one, if its opening fits into `room` free bytes and those of the one before.
+pub fn Start.fits<T>(start: Start<T>, prompt: [u32]) -> u64 {
+    if start.best(prompt) is .Some(i) { start.saved[i].ids.len() } else { 0 }
+}
+
+/// Compare both openings so alternating tool and ordinary requests learn independently.
+/// Keep only one opening per system text. Count comparison tokens against the limit too.
 pub fn Start.follow<T>(mut start: Start<T>, prompt: [u32], system: u64, marker: u64, fed: u64, room: u64 = std.u64.MAX) -> u64 {
     let next = opening(prompt, system, marker)
-    // Without a message this is no chat to share with.
-    let at = if next.is_empty() { 0u64 } else { start_at(start.last, prompt, system, fed, start.fits(prompt)) }
-    let fits = 4 * next.len() <= room.saturating_add(4 * start.last.len())
-    std.mem.volatile_zero_slice(mut start.last)
-    start.last.clear()
-    if fits { start.last = move next } else { std.mem.volatile_zero_slice(mut next) }
+    if next.is_empty() {
+        for i in 0..start.last.len() { std.mem.volatile_zero_slice(mut start.last[i]) }
+        start.last.clear()
+        return 0
+    }
+    let have = start.fits(prompt)
+    let at: u64 = 0
+    let replace: Option<u64> = .None
+    for i in 0..start.last.len() {
+        let ids = start.last[i]
+        let same = ids.len() == next.len() && slots.common_prefix(ids, next) >= next.len() - 1
+        if same { replace = .Some(i) }
+        let candidate = start_at(ids, prompt, system, fed, have)
+        if same { at = candidate; break }
+        at = std.num.max(at, candidate)
+    }
+    let need = 4 * next.len()
+    if replace.is_none() && !start.last.is_empty() && (start.last.len() == 2 || need > room) { replace = .Some(0) }
+    if replace is .Some(i) {
+        if need > room.saturating_add(4 * start.last[i].len()) {
+            std.mem.volatile_zero_slice(mut next)
+            return at
+        }
+        let old = start.last.remove(i) catch { std.NotFound { .. } => return 0 }
+        std.mem.volatile_zero_slice(mut old)
+    } else if need > room {
+        std.mem.volatile_zero_slice(mut next)
+        return at
+    }
+    start.last.push(move next)
     at
 }
 
+priv fn Start.oldest<T: Image>(mut start: Start<T>) {
+    let old = start.saved.remove(0) catch { std.NotFound { .. } => return }
+    old.wipe()
+}
+
+/// Release only as many old images as the new one requires, before copying it.
+pub fn Start.reserve<T: Image>(mut start: Start<T>, bytes: u64, room: u64) -> bool {
+    let available = room
+    for kept in start.saved { available = available.saturating_add(kept.image.bytes() + 4 * kept.ids.len()) }
+    if bytes > available { return false }
+    let free = room
+    while start.saved.len() == 2 || free < bytes {
+        free = free.saturating_add(start.saved[0].image.bytes() + 4 * start.saved[0].ids.len())
+        start.oldest()
+    }
+    true
+}
+
 pub fn Start.put<T: Image>(mut start: Start<T>, owner: u64, ids: [u32], move image: T) {
-    start.drop()
+    if start.saved.len() == 2 { start.oldest() }
     start.saved.push(Saved { owner, key: start.key.clone(), ids: ids.to_vec(), image: move image })
 }
 
@@ -139,9 +191,9 @@ test "a start serves only prompts that begin with all of it" {
     assert !starts([1, 2, 3, 4, 5, 6, 7, 99], chat(40, 50, [70]))
 }
 
-test "a start that fits stays when two chats share their date, and gives way to a much longer one" {
+test "a complete system text improves even a close match" {
     let first = opening(chat(40, 50, [70]), 12, 2)
-    assert start_at(first, chat(40, 50, [80]), 12, 0, 10) == 0
+    assert start_at(first, chat(40, 50, [80]), 12, 0, 10) == 12
     assert start_at(first, chat(40, 50, [80]), 12, 0, 6) == 12
 }
 
@@ -153,8 +205,8 @@ test "a saved start is kept after use, fits every such chat and is gone after a 
     assert start.follow(one, 12, 2, 0) == 0
     assert start.follow(two, 12, 2, 0) == 10
     start.put(0, two[0..10], Example { data: [99] })
-    // Ten ids and one value saved, fifteen ids to compare with.
-    assert start.tokens() == 10 && start.bytes() == 44 + 60
+    // Ten ids and one value saved, two openings of fifteen ids each.
+    assert start.tokens() == 10 && start.bytes() == 44 + 120
     for _ in 0..2 { assert start.fits(three) == 10 }
     for id in start.saved[0].ids { assert id <= 10 }
     start.wipe()
@@ -192,4 +244,31 @@ test "a prompt without a message makes no start" {
     let start = Start.new<Example>()
     let _ = start.follow(chat(40, 50, [70]), 12, 2, 0)
     assert start.follow(chat(41, 50, []), 12, 2, 0) == 0 && start.bytes() == 0
+}
+
+test "alternating system texts learn two starts and restore the longest exact match" {
+    let start = Start.new<Example>()
+    let a = chat(40, 50, [70])
+    let b = chat(41, 50, [71])
+    let aa = chat(40, 50, [72])
+    let bb = chat(41, 50, [73])
+    assert start.follow(a, 12, 2, 0) == 0
+    assert start.follow(b, 12, 2, 0) == 10
+    start.put(0, b[0..10], Example { data: [10] })
+    assert start.follow(aa, 12, 2, 10) == 12
+    start.put(0, aa[0..12], Example { data: [40] })
+    assert start.fits(a) == 12 && start.fits(b) == 10
+    assert start.follow(bb, 12, 2, 10) == 12
+    start.put(0, bb[0..12], Example { data: [41] })
+    for _ in 0..3 {
+        assert start.fits(a) == 12 && start.fits(b) == 12
+        assert start.follow(a, 12, 2, 12) == 0 && start.follow(b, 12, 2, 12) == 0
+    }
+    assert start.fits(chat(42, 50, [74])) == 0
+    assert start.bytes() == 120 + 104
+    assert !start.reserve(105, 0) && start.bytes() == 224
+    assert start.reserve(52, 0) && start.fits(a) == 0 && start.fits(b) == 12
+    start.put(0, aa[0..12], Example { data: [40] })
+    start.wipe()
+    assert start.bytes() == 0 && start.fits(a) == 0 && start.fits(b) == 0
 }

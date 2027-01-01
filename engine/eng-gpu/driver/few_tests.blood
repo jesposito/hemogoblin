@@ -1,0 +1,97 @@
+namespace eng_gpu
+
+test "the few-row kernel takes 4 to 24 vectors of whole aligned units" {
+    let room = gg_packed(15360, 24)
+    for kind in [12u64, 13, 14, 40] {
+        for n in [4u64, 8, 9, 24] { assert few_fits(kind, 2560, n, 4096, 4096, room) }
+        for n in [1u64, 3, 25, 64] { assert !few_fits(kind, 2560, n, 4096, 4096, room) }
+        assert !few_fits(kind, 1792, 14, 4096, 4096, room)
+        assert !few_fits(kind, 2176, 14, 4096, 4096, room)
+        assert !few_fits(kind, 2560, 14, 4096, 4104, room)
+        assert !few_fits(kind, 2560, 14, 4097, 4096, room)
+        assert !few_fits(kind, 15360, 17, 4096, 4096, room - 1)
+    }
+    for kind in [0u64, 1, 8, 11, 18, 20, 23] { assert !few_fits(kind, 2560, 14, 4096, 4096, room) }
+    // Only Q6_K rows may start off a 16 byte boundary.
+    assert few_fits(14, 2560, 14, 4098, 4096, room)
+    assert !few_fits(12, 2560, 14, 4104, 4096, room)
+}
+
+test "few-row tiles follow the row width, the groups and the height" {
+    assert few_groups(4) == 1 && few_groups(8) == 1 && few_groups(9) == 2 && few_groups(17) == 3 && few_groups(24) == 3
+    for kind in [12u64, 13] {
+        assert few_tiles(82, kind, 2624, 2560, 1) == 1
+        assert few_tiles(82, kind, 2625, 2560, 1) == 2
+        assert few_tiles(82, kind, 5248, 2560, 1) == 2
+        assert few_tiles(82, kind, 9728, 3840, 1) == 2
+        assert few_tiles(82, kind, 2460, 2560, 2) == 2
+        assert few_tiles(82, kind, 2459, 2560, 2) == 1
+        assert few_tiles(82, kind, 1024, 3840, 2) == 2
+        assert few_tiles(82, kind, 9728, 3840, 3) == 1
+    }
+    assert few_tiles(82, 12, 5249, 2560, 1) == 1 && few_tiles(82, 13, 5249, 2560, 1) == 2
+    for groups in [1u64, 2, 3] { assert few_tiles(82, 14, 9728, 3840, groups) == 1 }
+    let seen: Vec<u64> = []
+    for kind in [12u64, 13, 14, 40] { for groups in [1u64, 2, 3] { for tiles in [1u64, 2] {
+        let slot = few_slot(kind, groups, tiles)
+        assert slot < 24
+        for other in seen { assert other != slot }
+        seen.push(slot)
+    } } }
+}
+
+test "gpu few-row products against exact, at every length and partial tile" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(256 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let seed = 20127u64
+        let input: Vec<f32> = []
+        for _ in 0..25 * 3840 { input.push((gg_random(mut seed) % 200001).to_f32() / 100000.0f32 - 1.0f32) }
+        let x = s.alloc_f32(25 * 3840)?
+        s.upload(x.offset(), input)?
+        let y = s.alloc_f32(25 * 2656 + 1)?
+        let (worst, wrong) = (0.0f32, 0u64)
+        for kind in [12u64, 13, 14, 40] { for (rows, k) in [(1000u64, 2560u64), (1023, 3840), (2656, 2048)] {
+            let m = varied_matrix(mut s, kind, rows, k, gg_random(mut seed))?
+            for n in 3..26 {
+                s.project_matrix(m, x, y, n)?
+                let exact = s.download(y.offset(), n * rows)?
+                // The output must be written in full and not one value further.
+                s.upload_u32(y.offset(), Vec.filled(n * rows + 1, 0x7fc00000u32))?
+                s.fast_rows(m, x, y, n)?
+                let got = s.download(y.offset(), n * rows + 1)?
+                let guard = got[n * rows].to_bits() == 0x7fc00000u32
+                let (peak, off, at, finite) = (0.0f32, 0.0f32, 0u64, true)
+                for j in 0..n * rows {
+                    let e = (got[j] - exact[j]).abs()
+                    if !e.is_finite() { finite = false }
+                    peak = std.f32.max(peak, exact[j].abs())
+                    if e > off { off = e; at = j }
+                }
+                // `fast_rows` has to reach the kernel, and the vectors after the n-th must not matter.
+                let (other, first, apart) = (0u64, 0u64, 0.0f32)
+                let few = n >= 4 && n <= 24
+                if few {
+                    let (q, w) = (s.owner.b, s.base + m.data.offset())
+                    enter(s)?
+                    let result = try { few_rows(s.api, s.owner.gg, q, w, s.base + x.offset(), s.base + y.offset(), kind, rows, k, few_groups(n) * 8, false)? }
+                    leave(s, move result)?
+                    let full = s.download(y.offset(), n * rows)?
+                    for j in 0..n * rows { if full[j].to_bits() != got[j].to_bits() {
+                        if other == 0 { first = j }
+                        other += 1
+                        apart = std.f32.max(apart, (full[j] - got[j]).abs())
+                    } }
+                }
+                if !guard || !finite || peak == 0.0 || off > 0.02f32 * peak || other > 0 {
+                    wrong += 1
+                    std.sys.Stdio.eprintln("few-row WRONG kind=$kind rows=$rows k=$k tokens=$n guard=$guard finite=$finite peak=$peak off=$off at token ${at / rows} row ${at % rows}, unlike the full group: $other values from token ${first / rows} row ${first % rows}, by $apart")
+                }
+                worst = std.f32.max(worst, off / peak)
+            }
+        } }
+        std.sys.Stdio.eprintln("few-row products, largest distance from exact $worst of the peak, wrong=$wrong")
+        assert wrong == 0
+    }
+}

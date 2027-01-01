@@ -1,0 +1,50 @@
+/// The stream read against the same sums on the host, bit for bit, at Nano's width and at one that
+/// is no multiple of the block. Runs with `HEMO_GPU_TEST=1`.
+namespace nano_gpu
+
+test "GPU Nano: a stream read has the bits of its sums on the host" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = eng_gpu.new_session(4 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let kernel = s.lookup(s.load_module(nano_ptx())?, c"read_norm")?
+        let (a, eps, tokens): ([f32; 3], f32, u64) = ([0.7, -0.4, 0.9], 1.0e-5, 3)
+        for d in [3072u64, 200] {
+            let (x, w): (Vec<f32>, Vec<f32>) = ([], [])
+            for i in 0..tokens * 3 * d { x.push(((i * 7919 + 13) % 10007).to_f32() / 1003.0 - 4.9) }
+            for i in 0..d { w.push(((i * 37 + 5) % 101).to_f32() / 60.0) }
+            let (gx, gw) = (s.alloc_f32(x.len())?, s.alloc_f32(d)?)
+            let (mixed, out) = (s.alloc_f32(tokens * d)?, s.alloc_f32(tokens * d)?)
+            s.upload(gx.offset(), x)?
+            s.upload(gw.offset(), w)?
+            let args: Vec<eng_gpu.Arg> = [gx.arg(), mixed.arg(), out.arg(), gw.arg(), real(a[0]), real(a[1]), real(a[2]), word(d), word(tokens), real(eps)]
+            s.dispatch(kernel, args, tokens * 128)?
+            let (sums, got) = (s.download(mixed.offset(), tokens * d)?, s.download(out.offset(), tokens * d)?)
+            for t in 0..tokens {
+                let part: Vec<f32> = Vec.filled(128, 0.0f32)
+                let want: Vec<f32> = []
+                for j in 0..d {
+                    let at = t * 3 * d + j
+                    let v = a[0] * x[at] + a[1] * x[at + d] + a[2] * x[at + 2 * d]
+                    want.push(v)
+                    part[j % 128] += v * v
+                }
+                for half in [64u64, 32, 16, 8, 4, 2, 1] { for i in 0..half { part[i] += part[i + half] } }
+                let inv = 1.0f32 / (part[0] / d.to_f32() + eps).sqrt()
+                for j in 0..d {
+                    assert sums[t * d + j].to_bits() == want[j].to_bits()
+                    assert got[t * d + j].to_bits() == (want[j] * inv * w[j]).to_bits()
+                }
+            }
+            for _ in 0..200 { s.dispatch(kernel, args, 128)? }
+            s.sync()?
+            let at = std.perf.now_ns()
+            for _ in 0..200 { s.dispatch(kernel, args, 128)? }
+            s.sync()?
+            std.sys.Stdio.eprintln("nano stream read, width $d, one token: ${(std.perf.now_ns() - at).to_f64() / 2.0e5} us")
+        }
+    }
+}

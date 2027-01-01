@@ -86,7 +86,7 @@ impl std.Json for Precision {
 }
 
 /// Per-request server timings. Rates count only tokens evaluated during this request.
-@derive(std.Json, Copy, Eq)
+@derive(std.Json, Eq)
 pub struct Timings {
     pub device: Device,
     pub resident_hit: bool,
@@ -102,6 +102,10 @@ pub struct Timings {
     pub class: Option<Precision> = .None,
     @std.Json(omit_empty)
     pub substituted_experts: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub prompt_tier_reads: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub prompt_ram_hits: Option<u64> = .None,
 }
 
 @derive(std.Json, Eq)

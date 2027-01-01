@@ -20,7 +20,23 @@ Calls append a nonempty batch and return the final row of logits. The worker cou
 
 GPU decoding defaults to floating-point activations. Pass a final `true` to `q35.upload` or `q35.upload_bound` to use int8 activations for supported recurrent, attention, feed-forward and vocabulary projections. Other products keep floating-point activations. The choice applies to the whole cache and can change token selection. Read `g.fast` to check the requested mode.
 
-Fast mode can replay a single token after one eager step has loaded the kernels. This requires a batch capacity of at least two IDs and dense F32 attention with 256 channels per head, four or six query heads per KV head and at least 512 visible positions including the new token. The graph reads the current token and position from the existing ID buffer. The host advances all attention lengths together after reading the logits. Batches, shorter prefixes, unsupported shapes, declined captures and replaced graphs use eager execution. A driver error propagates to the caller.
+In fast mode a single token adds the residual, normalizes the row and writes its int8 codes
+in one launch, and every matrix that reads the row shares those codes. On an RTX 3090, 300
+steps each way in one process, a step of Qwen3.8 27B took 0.53 ms less after 1,124 tokens
+(standard error 0.13) and 0.60 ms less after 4,096 (0.11), about 2.5 percent. For Qwen3.5 9B
+and Ornith 1.5 9B the difference was within the noise. Exact mode is unchanged.
+
+In fast mode `q35.upload_bound` also takes `.F16` as its last argument and keeps keys and values in half precision. Exact mode refuses it and always keeps F32. In 300 steps each way on an RTX 3090, F16 saved these milliseconds a step (standard error in brackets):
+
+| model | after 1,124 tokens | after 4,096 tokens |
+|---|---:|---:|
+| Qwen3.5 9B | 0.06 (0.06) | 0.17 (0.03) |
+| Ornith 1.5 9B | 0.11 (0.13) | 0.20 (0.05) |
+| Qwen3.8 27B | 0.02 (0.08) | 0.35 (0.04) |
+
+The gain at 1,124 tokens is within the noise. Over 2,000 steps of a text of more than 1,000 words, fast mode picked the same token as exact mode 1,934 times with F32 and 1,933 with F16 on the 9B, 1,903 and 1,904 on Ornith, and 1,968 and 1,971 on the 27B.
+
+Fast mode can replay a single token after one eager step has loaded the kernels. This requires a batch capacity of at least two IDs and dense attention, F32 or F16, with 256 channels per head, four or six query heads per KV head and at least 512 visible positions including the new token. The graph reads the current token and position from the existing ID buffer. The host advances all attention lengths together after reading the logits. Batches, shorter prefixes, unsupported shapes, declined captures and replaced graphs use eager execution. A driver error propagates to the caller.
 
 GPU inference takes an existing `eng_gpu.Session`. Choose a context limit for the KV cache and a maximum batch for activation buffers. Use `q35.gpu_bytes(file, context, batch)?` before upload to reserve an upper bound for the packed target, state, scratch and alignment. This header-only calculation excludes CUDA context and module overhead. Upload copies the target's packed projections once. Use the same session for the lifetime of the decoder.
 

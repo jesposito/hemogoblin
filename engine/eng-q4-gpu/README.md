@@ -21,13 +21,14 @@ let logits = g.eval(mut s, m, mut st, tokens, workers)?      // or g.greedy(...)
   embedding where the block has one, attention mixer, recurrent or indexed attention,
   injection, feed-forward mixer, experts, injection. `g.logits(mut s, n, count)` leaves the
   last `count` tokens' logits in `g.scores`.
-- `g.eval` returns the last token's logits; `g.greedy` picks the next token on the device and
+- `g.feed` runs `g.start_from` and every block, and leaves scoring to its caller.
+- `g.eval` is `g.feed` and the last token's logits; `g.greedy` picks the next token on the device and
   brings back one `u32` instead of `vocab` floats.
 - `upload_loop(mut s, g, m, q4.bind_loop(..)?)` and `g.looped(mut s, m, loop, mut st, tokens,
   workers)` repeat the core as the loop add-on says, with `g.enter` and `g.steer` as in `q4`
   and their kernels in `kernels/q4.cu` (`make ptx` refreshes `q4_ptx.blood`). `State.new` then
   takes `loop.runs(g.layers)`.
-- In fast mode with device attention and all experts resident, `g.looped` warms up on
+- In fast mode with device attention and all experts resident, `g.feed` and `g.looped` warm up on
   one single-token call. Later single tokens automatically replay runs of recurrent
   blocks, including the mixers, steering and experts. Each pass uses its own state
   slots. Block zero, the host n-gram lookup and indexed attention stay eager.

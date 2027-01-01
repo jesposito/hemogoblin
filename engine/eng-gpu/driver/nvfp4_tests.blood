@@ -1,0 +1,103 @@
+namespace eng_gpu
+
+test "NVFP4 launch shapes" {
+    assert gg_blocks(40, 3072) == 48
+    for n in [1u64, 2, 7, 8, 9, 16, 64, 512] {
+        assert supports_fast_rows(40, 3072, n) && !supports_fast_rows(40, 3104, n)
+        assert gg_shape(40, 512, 3072, n, false, 4) && !gg_shape(40, 512, 3072, n, false, 2)
+        assert gg_split(82, 40, 512, 3072, n, 8388608) == 0
+    }
+    let at = nvfp4_small_input()
+    assert at < 12288 && at % 64 > 32 && at % 64 < 40
+    // An odd last row has no eight-vector kernel and an incomplete tile none at all.
+    assert !gg_shape(40, 511, 3072, 8, false, 0) && !gg_shape(40, 500, 3072, 16, false, 0)
+}
+
+// The fixture's terms are multiples of 2^-15, which a float adds exactly up to 512. Rows of 3072
+// stay below that. Longer ones stay below 1024, where an addition rounds by at most 2^-15: one for
+// each 256 values in a tile, and nine to join the lanes of the exact product.
+priv fn nvfp4_room(k: u64) -> f32 { if k <= 3072 { 0.0 } else { (k / 256 + 9).to_f32() / 32768.0 } }
+
+/// The first input of 1/128 whose weight is the low half of a byte in its block's third group. That
+/// group's scale is never one of the fixture's two small ones.
+priv fn nvfp4_small_input() -> u64 {
+    let x = gg_inputs(12288)
+    for i in 0..x.len() { if i % 64 / 8 == 4 && x[i].abs() == 1.0 / 128.0 { return i } }
+    x.len()
+}
+
+// The widths and row counts of a 4B model: its delta product, attention and feed-forward layers.
+test "fast NVFP4 products match exact on representable groups and leave the guards" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(96 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let w = s.alloc_bytes(24 * 1024 * 1024)?
+        let x = s.alloc_f32(12288 * 65)?
+        s.upload(x.offset(), gg_inputs(x.len()))?
+        let guarded = s.alloc_f32(12288 * 65 + 2)?
+        let bad: u64 = 0
+        for (rows, k) in [(512u64, 3072u64), (3072, 3072), (12288, 3072), (3072, 4096), (3072, 8192), (3072, 12288), (500, 3072), (127, 768)] {
+            let m = gg_fixture(mut s, w, 40, rows, k)?
+            for n in [1u64, 2, 7, 8, 9, 16, 33, 65] {
+                let y = guarded.slice(1, n * rows)?
+                s.project_matrix(m, x, y, n)?
+                let want = s.download(y.offset(), y.len())?
+                s.upload(guarded.offset(), Vec.filled(y.len() + 2, -99.0f32))?
+                let before = s.stats().launches
+                s.fast_rows(m, x, y, n)?
+                // A packer and a product: the row kernels, whole tiles, or the few-row kernel. Anything else is exact.
+                let few = k >= 2048 && n >= 4 && n <= 24
+                assert (s.stats().launches - before == 2) == (few || n < 8 || rows % 128 == 0 || (n == 8 && rows % 2 == 0))
+                let got = s.download(guarded.offset(), y.len() + 2)?
+                assert got[0] == -99.0 && got[got.len()-1] == -99.0
+                let delta = gg_delta(want, got[1..got.len()-1])
+                std.sys.Stdio.eprintln("NVFP4 rows=$rows k=$k n=$n max error $delta")
+                if delta <= nvfp4_room(k) { continue }
+                bad += 1
+                let shown: u64 = 0
+                let count: u64 = 0
+                for i in 0..want.len() {
+                    if want[i] == got[i + 1] { continue }
+                    count += 1
+                    if shown < 6 { shown += 1; std.sys.Stdio.eprintln("  output ${i / rows} row ${i % rows}: exact ${want[i]}, fast ${got[i + 1]}") }
+                }
+                std.sys.Stdio.eprintln("  $count of ${want.len()} differ")
+            }
+        }
+        assert bad == 0
+        // One weight off by its smallest step, 1/2, where the input is 1/128, must not pass.
+        let long = gg_fixture(mut s, w, 40, 3072, 12288)?
+        let at = nvfp4_small_input()
+        for n in [1u64, 16] {
+            let y = guarded.slice(1, n * 3072)?
+            s.project_matrix(long, x, y, n)?
+            let want = s.download(y.offset(), y.len())?
+            let place = long.data.offset() + at / 64 * 36 + 20 + at % 8
+            let code = s.download_bytes(place, 1)?
+            s.upload_bytes(place, [code[0] ^ 1])?
+            s.fast_rows(long, x, y, n)?
+            let delta = gg_delta(want, s.download(y.offset(), y.len())?)
+            s.upload_bytes(place, code)?
+            std.sys.Stdio.eprintln("NVFP4 one wrong weight, n=$n: $delta against ${nvfp4_room(12288)}")
+            assert delta > nvfp4_room(12288)
+        }
+        // Ordinary inputs lose something to 8 bits, but little.
+        let m = gg_fixture(mut s, w, 40, 3072, 3072)?
+        let seed = 417u64
+        let ordinary: Vec<f32> = Vec.with_capacity(16 * 3072)
+        for _ in 0..16 * 3072 { ordinary.push((gg_random(mut seed) % 200001).to_f32() / 100000.0f32 - 1.0f32) }
+        s.upload(x.offset(), ordinary)?
+        for n in [1u64, 8, 16] {
+            let y = guarded.slice(1, n * 3072)?
+            s.project_matrix(m, x, y, n)?
+            let want = s.download(y.offset(), y.len())?
+            s.fast_rows(m, x, y, n)?
+            let peak = 0.0f32
+            for v in want { peak = std.f32.max(peak, v.abs()) }
+            let delta = gg_delta(want, s.download(y.offset(), y.len())?)
+            std.sys.Stdio.eprintln("NVFP4 ordinary n=$n max error over peak ${delta / peak}")
+            assert delta > 0.0 && delta < 0.02 * peak
+        }
+    }
+}

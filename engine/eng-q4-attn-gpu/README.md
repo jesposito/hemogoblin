@@ -4,7 +4,7 @@ The attention cache stores keys, values and, when enabled, raw index keys and on
 
 ## Recording a dense step
 
-For a warmed single sequence, `cache.can_replay(pos)` checks that all layers have reached the same prefix and can use paired dense attention. Record `cache.record_dense` once per layer. Before replay, supply the validated zero-based position through the device cursor. The grid covers the maximum prefix. Both kernels lay out the partial results using the current partition count. After a successful step call `cache.commit_replay(pos)?` once for the whole cache. Indexed and half-precision histories use the ordinary path.
+For a warmed single sequence, `cache.can_replay(pos)` checks that all layers have reached the same prefix and can use paired dense attention. Record `cache.record_dense` once per layer. Before replay, supply the validated zero-based position through the device cursor. The grid covers the maximum prefix. Both kernels lay out the partial results using the current partition count. After a successful step call `cache.commit_replay(pos)?` once for the whole cache. Indexed histories and half-precision ones in the channel layout use the ordinary path.
 
 ## Suspending a sequence
 
@@ -30,11 +30,11 @@ In this test the engine's F16 cache changed fewer decisions and moved logits les
 
 ## Dense attention with 256 channels per head
 
-Fast mode handles four or six query heads per KV head with a row-major F32 cache. For batches of at least 16 tokens, it converts the visible keys and values into temporary F16 panels and accumulates in F32. A single token with at least 65 visible positions splits the prefix into up to 128 parts, combines the softmax results and applies the gate once. Both paths reuse the probability buffer. Calls that need more space use the original attention kernel.
+Fast mode handles four or six query heads per KV head with a row-major cache in F32 or F16. A dense F16 cache with 256 channels per head is row-major when batch times capacity is at least 258. A snapshot restores only into the same layout, and exact evaluation refuses a row-major F16 cache. For batches of at least 16 tokens, it converts visible F32 keys and values into temporary F16 panels, or reads F16 ones where they are, and accumulates in F32. A single token with at least 65 visible positions splits the prefix into up to 128 parts, combines the softmax results and applies the gate once. Both paths reuse the probability buffer. Calls that need more space use the original attention kernel.
 
 From 512 visible positions, single-token attention shares each key and value read between two query heads in the same KV group. Each head keeps its own accumulator and reduction order.
 
-The cache retains its F32 values. Fast mode can change close token choices. On a synthetic 512-token batch following 4,096 cached positions, one attention layer took 0.55 ms with 16 query heads and 0.86 ms with 24. The corresponding single-token calls took 53 and 62 µs. These measurements exclude projection time.
+An F32 cache retains its F32 values. Fast mode can change close token choices. On a synthetic 512-token batch following 4,096 cached positions, one attention layer took 0.55 ms with 16 query heads and 0.86 ms with 24. The corresponding single-token calls took 53 and 62 µs. These measurements exclude projection time.
 
 ## Indexed attention
 

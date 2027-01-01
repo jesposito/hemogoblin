@@ -40,12 +40,13 @@ pub struct Device {
     priv decoder: Resident,
 }
 
+/// The mode this device was loaded for. `Model.rounds` says whether it changes the arithmetic.
 pub fn Device.fast(d: Device) -> bool {
     match d.decoder {
         .Qwen35(model) => model.fast,
         .Gemma4(model) => model.fast,
         .Qwen4 { .. } => d.key.fast,
-        .Nano { model, .. } => model.fast,
+        .Nano { .. } => d.key.fast,
         .Llama(model) => model.mode() == .Fast,
         _ => false,
     }
@@ -109,15 +110,19 @@ priv fn Model.placement(m: Model, count: u64, pool_layout: PoolLayout) -> q4_gpu
     q4_gpu.Overflow { slots: count, core_start: m.loops[0].start, core_end: m.loops[0].end }
 }
 
+/// Whether the F16 cache setting applies. Qwen3.5 uses it in fast mode only.
+/// Its exact mode keeps F32 history whatever the setting.
+pub fn Model.half_cache(m: Model) -> bool { m.family() == .Qwen4 || m.family() == .Qwen35 }
+
 pub fn Model.device_bytes(m: Model, context: u64, fast: bool = false, expert_slots: u64 = EXPERT_SLOTS, q4_rows: u64 = Q4_BATCH, cache: Cache = .F32, pool: u64 = 0, pool_layout: PoolLayout = .Standard) -> u64 fails { eng_gpu.Error } {
     let placement = m.placement(pool, pool_layout)?
-    if cache == .F16 && m.family() != .Qwen4 { fail eng_gpu.Error { message: "f16 cache unavailable for this model" } }
+    if cache == .F16 && !m.half_cache() { fail eng_gpu.Error { message: "f16 cache unavailable for this model" } }
     match m.decoder {
         .Llama(host) => eng_gpu.plan_gguf(m.bytes, host.config, context, if fast { .Fast } else { .Exact })?,
         .Gemma4(host) => host.gpu_bytes(context, m.batch_rows(context, q4_rows)) catch {
             e => fail eng_gpu.Error { message: "$e" },
         },
-        .Qwen35(host) => host.gpu_bytes(context, m.batch_rows(context, q4_rows)) catch {
+        .Qwen35(host) => host.gpu_bytes(context, m.batch_rows(context, q4_rows), fast && cache == .F16) catch {
             e => fail eng_gpu.Error { message: "$e" },
         },
         .Qwen4(host) => {
@@ -133,12 +138,13 @@ pub fn Model.device_bytes(m: Model, context: u64, fast: bool = false, expert_slo
         },
         .Nano(host) => {
             let batch = std.num.min(context, BATCH)
-            nano_gpu.required(host, batch) + nano_gpu.state_bytes(host, batch, context, expert_slots, fast)?
+            nano_gpu.required(host, batch, 1) + nano_gpu.state_bytes(host, batch, context, expert_slots)?
         },
         .Inkling(host) => {
             if fast { fail eng_gpu.Error { message: "Inkling 2 has no fast mode" } }
             host.gpu_bytes(context, m.batch_rows(context, q4_rows)) catch { e => fail eng_gpu.Error { message: "$e" } }
         },
+        .Dory(_) => fail eng_gpu.Error { message: "Dory 2 runs on the card as a swarm only" },
     }
 }
 
@@ -153,10 +159,11 @@ pub struct UploadOptions {
     pub cache: Cache = .F32,
 }
 
-pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool = false, options: UploadOptions = UploadOptions {}) -> Device
+/// `experts`: a Nano model's most used ones as (block, expert). Its blocks share the card by them.
+pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool = false, options: UploadOptions = UploadOptions {}, experts: [(u64, u64)] = []) -> Device
     needs { std.sys.Fs, load.Disk, std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, std.sys.Stdio } fails { eng_gpu.Error } {
     let placement = m.placement(options.expert_pool, options.pool_layout)?
-    if options.cache == .F16 && m.family() != .Qwen4 { fail eng_gpu.Error { message: "f16 cache unavailable for this model" } }
+    if options.cache == .F16 && !m.half_cache() { fail eng_gpu.Error { message: "f16 cache unavailable for this model" } }
     let batch = m.batch_rows(context, options.q4_rows)
     match m.decoder {
         .Llama(host) => {
@@ -178,13 +185,13 @@ pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool =
         },
         .Qwen35(host) => {
             s.begin_upload(m.bytes)?
-            let g = q35.upload_bound(mut s, host, context, batch, fast) catch {
+            let g = q35.upload_bound(mut s, host, context, batch, fast, if fast && options.cache == .F16 { .F16 } else { .F32 }) catch {
                 eng_gpu.Error { message } => fail eng_gpu.Error { message },
                 e => fail eng_gpu.Error { message: "$e" },
             }
             let parts = s.upload_plan(m.bytes)?
             let _ = fill_weights(mut s, m.source, m.bytes, parts, "qwen35", options.trace)?
-            Device { rows: batch, spans: weight_spans(parts, 0, g.loan_end), decoder: .Qwen35(move g) }
+            Device { rows: batch, cache: options.cache, spans: weight_spans(parts, 0, g.loan_end), decoder: .Qwen35(move g) }
         },
         .Qwen4(host) => {
             if !m.source.unchanged() { fail eng_gpu.Error { message: "first shard changed before upload" } }
@@ -222,10 +229,10 @@ pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool =
         },
         .Nano(host) => {
             s.begin_upload(m.bytes)?
-            let g = nano_gpu.upload(mut s, host, batch, context, fast)?
+            let g = nano_gpu.upload(mut s, host, batch, context, 1)?
             let parts = s.upload_plan(m.bytes)?
             let _ = fill_weights(mut s, m.source, m.bytes, parts, "voice", options.trace)?
-            let st = nano_gpu.State.new(mut s, g, host, options.expert_slots)?
+            let st = nano_gpu.State.new(mut s, g, host, options.expert_slots, experts)?
             Device { key: m.sequence_key(options.cache, fast), slots: m.cache_slots(options.expert_slots), spans: weight_spans(parts, g.loan_start, g.loan_end), decoder: .Nano { model: move g, state: move st } }
         },
         .Inkling(host) => {
@@ -239,6 +246,7 @@ pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool =
             let _ = fill_weights(mut s, m.source, m.bytes, parts, "inkling", options.trace)?
             Device { rows: batch, spans: weight_spans(parts, g.loan_start, g.loan_end), decoder: .Inkling(move g) }
         },
+        .Dory(_) => fail eng_gpu.Error { message: "Dory 2 runs on the card as a swarm only" },
     }
 }
 
@@ -340,7 +348,9 @@ pub fn Device.prepare(mut d: Device, prompt: [u32]) -> u64 fails { eng_gpu.Error
     keep
 }
 
-priv fn Device.batch(mut d: Device, m: Model, mut s: eng_gpu.Session, ids: [u32], interruptible: bool, cancelled: || -> bool) -> Vec<f32>
+/// `more` says another call of the same prompt follows: Qwen4 then returns no scores, and waits for
+/// the card so that a cancelled prompt stops after the call it is in.
+priv fn Device.batch(mut d: Device, m: Model, mut s: eng_gpu.Session, ids: [u32], more: bool, interruptible: bool, cancelled: || -> bool) -> Vec<f32>
     needs { std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } fails { eng_gpu.Error } {
     let old = std.mem.replace(mut d.decoder, Resident.Empty)
     let (decoder, logits) = match move old {
@@ -385,11 +395,15 @@ priv fn Device.batch(mut d: Device, m: Model, mut s: eng_gpu.Session, ids: [u32]
         .Qwen4 { model, state, plan } => {
             let .Qwen4(host) = m.decoder else { fail eng_gpu.Error { message: "wrong decoder" } }
             let scores = try {
-                if plan is .Some(l) {
-                    model.looped(mut s, host, l, mut state, ids, m.workers)?
+                if plan is .Some(l) { model.looped(mut s, host, l, mut state, ids, m.workers)? }
+                else { model.feed(mut s, host, mut state, ids, m.workers)? }
+                if more {
+                    s.sync()?
+                    Vec.new<f32>()
+                } else {
                     model.logits(mut s, ids.len(), 1)?
                     s.download(model.scores.offset(), m.vocab)?
-                } else { model.eval(mut s, host, mut state, ids, m.workers)? }
+                }
             } catch { eng_gpu.Error { message } => {
                 d.decoder = Resident.Qwen4 { model: move model, state: move state, plan }
                 fail eng_gpu.Error { message }
@@ -415,7 +429,7 @@ pub fn Device.eval_checked(mut d: Device, m: Model, mut s: eng_gpu.Session, ids:
     let at: u64 = 0
     while at < ids.len() {
         let end = std.num.min(ids.len(), at + d.rows)
-        logits = d.batch(m, mut s, ids[at..end], interruptible, cancelled)?
+        logits = d.batch(m, mut s, ids[at..end], end < ids.len(), interruptible, cancelled)?
         if interruptible && end < ids.len() && cancelled() { fail eng_gpu.Error { message: "prompt cancelled" } }
         at = end
     }

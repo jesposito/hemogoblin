@@ -82,6 +82,8 @@ priv fn fixed_cache(mut c: Card, ctx: Context, models: [eng_model.Model])
         b.stats[0].host_tier_mib = 4
         b.stats[0].host_tier_auto = false
     }
+    // A coder that nobody has used is not read.
+    assert !c.ahead[1].checking
     let _ = enter_chat(mut c, models[1], 1, 64, [4, 5])?
     let _ = c.eval(1, models[1], [4, 5])?
     c.finish(1, true)?
@@ -106,6 +108,14 @@ priv fn fixed_cache(mut c: Card, ctx: Context, models: [eng_model.Model])
     }
     assert !c.books[0].filling && c.caches[0].occupancy().0 > 0
     assert !c.ahead[0].checking
+    // The coder's file waits until the voice's tier is full, and for a request.
+    assert c.ahead[1].checking
+    ctx.board.with { mut b => b.flights.insert(44, Flight { model: 0 }) }
+    c.idle(ctx, models, limits)?
+    assert c.ahead[1].checking
+    ctx.board.with { mut b => let _ = b.flights.remove(44) }
+    for _ in 0..32 { c.idle(ctx, models, limits)? }
+    assert !c.ahead[1].checking && c.session.contains(1)
     assert !c.session.contains(0) && c.session.contains(1)
     let want = cached_turn(mut c, models[0], 4)?
     assert c.caches[0].budget() == 0 && c.host_usage(0).0 > 0
@@ -162,6 +172,66 @@ test "GPU fixed expert lists begin immediately, pause for another model and pres
                 let rank = Ranking { track: false, fixed: ids.clone(), slots: ids }
                 let c = Card.open(models, [64, 64], Policy { idle_after_s: 3600 }, [.F32, .F32], [false, false], [move rank, Ranking {}])?
                 let result: Result<(), eng_gpu.Error> = try fixed_cache(mut c, ctx, models)
+                c.close()?
+                result?
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}
+
+priv fn waiting_piece(c: Card) -> u64 { if c.holders[0] is .Idle { device, .. } { device.next_piece() } else { 0 } }
+
+priv fn growing_cache(mut c: Card, ctx: Context, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let limits = [64u64, 64]
+    ctx.board.with { mut b =>
+        b.stats[0].host_tier_mib = 4
+        b.stats[0].host_tier_auto = false
+    }
+    let _ = enter_chat(mut c, models[1], 1, 64, [4, 5])?
+    let _ = c.eval(1, models[1], [4, 5])?
+    c.finish(1, true)?
+    let want = cached_turn(mut c, models[0], 4)?
+    // Both have work left: the coder's file to look through, the tier to grow.
+    assert c.ahead[1].checking && waiting_piece(c) > 0
+    // Reading the coder's file only comes first. The tier still grows to its full budget.
+    for _ in 0..4096 {
+        if waiting_piece(c) == 0 { break }
+        c.idle(ctx, models, limits)?
+        assert !c.ahead[1].checking || waiting_piece(c) > 0
+    }
+    assert !c.ahead[1].checking && waiting_piece(c) == 0
+    assert cached_turn(mut c, models[0], 4)? == want
+    // One more look after the coder left the card, and one after its next load. No third.
+    if c.session.contains(1) { c.evict(1)? }
+    assert c.ahead[1].checking
+    for _ in 0..32 { c.idle(ctx, models, limits)? }
+    assert !c.ahead[1].checking && !c.session.contains(1)
+    let _ = enter_chat(mut c, models[1], 1, 64, [4, 5])?
+    let _ = c.eval(1, models[1], [4, 5])?
+    c.finish(1, true)?
+    assert c.ahead[1].checking
+    for _ in 0..32 { c.idle(ctx, models, limits)? }
+    assert !c.ahead[1].checking
+    std.sys.Stdio.eprintln("tier grew to its budget after the coder's file")
+}
+
+test "GPU a tier without lists still grows to its budget after the coder's file is read" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu) catch { Bad { message } => fail eng_gpu.Error { message } }
+                defer ctx.close()
+                let c = Card.open(models, [64, 64], Policy { idle_after_s: 0 }, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try growing_cache(mut c, ctx, models)
                 c.close()?
                 result?
             }

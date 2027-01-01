@@ -1,0 +1,78 @@
+/// A second stream, for launches that share no buffer with what stream zero runs meanwhile.
+/// Stream zero waits for every blocking stream by itself, so this one is non-blocking:
+/// https://docs.nvidia.com/cuda/cuda-driver-api/stream-sync-behavior.html
+namespace eng_gpu
+
+@derive(Copy)
+priv struct Aside { stream: u64 = 0, fork: u64 = 0, join: u64 = 0, record: u64 = 0, wait: u64 = 0, settle: u64 = 0, destroy: u64 = 0, forget: u64 = 0 }
+
+priv fn close_aside(a: Aside, mut errors: str) needs { Driver, std.Unsafe } {
+    release_one(a.forget, a.fork, "cuEventDestroy(fork)", mut errors)
+    release_one(a.forget, a.join, "cuEventDestroy(join)", mut errors)
+    release_one(a.destroy, a.stream, "destroy second stream", mut errors)
+}
+
+priv fn open_aside(lib: u64) -> Aside needs { Driver, std.Unsafe } fails { Error } {
+    let create = required(lib, c"cuStreamCreate")?
+    let begin = required(lib, c"cuEventCreate")?
+    let a = Aside { record: required(lib, c"cuEventRecord")?, wait: required(lib, c"cuStreamWaitEvent")?,
+        settle: required(lib, c"cuStreamSynchronize")?, destroy: required(lib, c"cuStreamDestroy_v2")?, forget: required(lib, c"cuEventDestroy_v2")? }
+    errdefer { let ignored = ""; close_aside(a, mut ignored) }
+    // CU_STREAM_NON_BLOCKING, CU_EVENT_DISABLE_TIMING.
+    check_status("create second stream", Driver.stream_create(create, mut a.stream, 1))?
+    check_status("cuEventCreate(fork)", Driver.event_create(begin, mut a.fork, 2))?
+    check_status("cuEventCreate(join)", Driver.event_create(begin, mut a.join, 2))?
+    a
+}
+
+/// What the second stream runs from here on waits for all that is queued so far.
+pub fn Session.fork_aside(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    if s.owner.aside.stream == 0 {
+        enter(s)?
+        s.owner.aside = leave(s, try open_aside(s.lib))?
+    }
+    let a = s.owner.aside
+    enter(s)?
+    leave(s, try {
+        check_status("cuEventRecord(fork)", Driver.event_record(a.record, a.fork, s.api.stream))?
+        check_status("cuStreamWaitEvent(fork)", Driver.stream_wait(a.wait, a.stream, a.fork, 0))?
+    })?
+}
+
+/// Runs `body`'s launches on the second stream. It may not copy, wait or allocate. Failing, it
+/// waits for both streams, so that nothing is left running.
+@inline
+pub fn Session.launch_aside(mut s: Session, body: (mut Session) -> Result<(), Error> from { body }) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    if s.owner.aside.stream == 0 { fail Error { message: "fork before launching beside" } }
+    let before = s.counts.launches
+    s.api.stream = s.owner.aside.stream
+    let result = body(mut s)
+    s.api.stream = 0
+    s.counts.beside += s.counts.launches - before
+    errdefer { let _ = try s.sync() }
+    result?
+}
+
+/// What stream zero runs from here on waits for all that the second stream was given.
+pub fn Session.join_aside(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    outside_capture(s)?
+    let a = s.owner.aside
+    if a.stream == 0 { fail Error { message: "nothing was launched beside" } }
+    enter(s)?
+    leave(s, try {
+        check_status("cuEventRecord(join)", Driver.event_record(a.record, a.join, a.stream))?
+        check_status("cuStreamWaitEvent(join)", Driver.stream_wait(a.wait, s.api.stream, a.join, 0))?
+    })?
+}
+
+/// `sync` for stream zero alone. It may clear the tiers' wait marks because every expert copy is
+/// queued there: a pool refuses the second stream. Copies on a stream of their own would need it too.
+pub fn Session.settle(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    if s.owner.aside.stream == 0 { return s.sync()? }
+    enter_wipe(s)?
+    leave(s, try check_status("cuStreamSynchronize", Driver.release(s.owner.aside.settle, s.api.stream)))?
+    for i in 0..s.owner.tiers.len() { s.owner.tiers[i].wait = 0 }
+    s.counts.syncs += 1
+}

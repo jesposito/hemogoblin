@@ -18,7 +18,7 @@ cache.eval(mut s, slot, sequence, layer, x, out, batch)?
 
 The final optional argument to `cache.eval` is `fast`, defaulting to false. Fast Qwen4Exp prefill uses the driver's Q8_0 activation quantization for supported input and output products, including the 64 control rows. This can alter both logits and the stored matrix. Unsupported products retain floating-point activations.
 
-On Qwen35, fast mode checks each packed group of input rows and the output matrix separately with `eng_gpu.supports_fast_rows`. It uses quantized activations for supported products during both prefill and decode on compute capability 8.0 or later. F32 parameters and unsupported matrices keep their usual precision. The delta update and the state layout are unchanged.
+On Qwen35, fast mode checks each packed group of input rows and the output matrix separately with `eng_gpu.supports_fast_rows`. It uses quantized activations for supported products during both prefill and decode on compute capability 8.0 or later. F32 parameters and unsupported matrices keep their usual precision. The state layout is unchanged. Fast prefill can change how the delta update rounds.
 
 ## Suspending a sequence
 
@@ -39,6 +39,12 @@ In the single-kernel path, one 128-thread block owns a value head. At width 128 
 For at least three tokens with 128-wide heads and at least twice as many value heads as key heads, normal prefill uses three state kernels. The first normalizes Q and K into the gated buffer and calculates both scalar controls. The second keeps the matrix in registers across the whole chunk, with eight lanes per value row. It replaces each V sample with that row's readout after the convolution has consumed the sample. The last kernel writes the final three Q/K samples and normalizes and gates the readout. Checkpoint capture still uses the original fused kernel.
 
 Fast Qwen4Exp prefill with 16 key heads, 32 value heads, width 128 and at least 64 tokens advances in chunks of 16. Each 256-thread block owns 32 value channels. Four warps form the Gram products while four project Q and K onto the state. The block prefetches the first eight rows of the next chunk, solves the lower triangular system for the corrections and writes the resulting F32 state. Products use a BF16 high part and the BF16 residual with F32 accumulation. The last chunk masks missing rows. Decode, speculative capture and the default mode retain the sequential update.
+
+Fast Qwen35 prefill uses the same 16-token solve for 16 key heads, 32 or 48 value heads, width 128 and at least 64 tokens. The convolution, normalization and SiLU gate use the same formulas as sequential prefill. Summing the corrections in groups changes the rounding of the matrix and can change the next token.
+
+With synthetic inputs and F32 projections, the update alone averaged 185 µs per 512 positions with 32 value heads and 319 µs with 48 on an RTX 3090. The sequential update took 703 and 933 µs respectively. Both shapes used blocks of 32 value channels. At 30,000 positions, relative RMS error against the sequential update was at most 1.10e-5 for the projected output and 1.63e-5 for the stored matrix. The raw convolution history matched bit for bit.
+
+In a 4,096-token prompt measured on the same card, fast prefill fell from 939 to 839 ms on Qwen3.5 9B, 938 to 840 ms on Ornith 9B and 2,869 to 2,627 ms on Qwen3.8 27B. The new update matched 248, 228 and 248 of 256 exact-mode choices respectively. The previous fast path matched 247, 236 and 249. A separate run fed both paths the same 256 continuation tokens from each of six public files. Agreement with exact mode held at 1,507 of 1,536 for Qwen3.5 9B and rose from 1,486 to 1,491 for Ornith. These counts measure agreement with exact mode.
 
 For the four-tap V convolution, each warp handles two adjacent positions.
 It loads the next pair and its three predecessors before the current readout
@@ -75,7 +81,7 @@ blood lint .
 HEMO_GPU_TEST=0 BLOOD_NO_VERDICT_CACHE=1 blood test . --show-output
 ```
 
-On a shared card, check free memory before the hardware command. The fixture test uses an 8 MiB arena and the synthetic 16-token kernel test uses a 32 MiB arena. The latter requires compute capability 8.0 or newer. The fixture path comes from `RECURRENT_REF`, then `QWEN4_REF`, then the default path shown below.
+On a shared card, check free memory before the hardware command. The fixture test uses an 8 MiB arena and the synthetic 16-token kernel test uses a 32 MiB arena. The long Qwen35 test reserves 160 MiB and compares 4,096 and 30,000 positions, a partial tile and one decode step. Both chunk tests require compute capability 8.0 or newer. The fixture path comes from `RECURRENT_REF`, then `QWEN4_REF`, then the default path shown below.
 
 ```sh
 free=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader) &&

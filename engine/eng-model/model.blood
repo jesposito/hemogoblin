@@ -35,10 +35,10 @@ pub fn Files.close(move files: Files) {
 
 /// `Gemma4` is also Muse Glimmer, which shares its decoder.
 @derive(Copy, Eq, Show)
-pub enum Family { Llama, Qwen4, Qwen35, Nano, Gemma4, Inkling }
+pub enum Family { Llama, Qwen4, Qwen35, Nano, Gemma4, Inkling, Dory }
 
 /// Weights borrow from the open mappings.
-priv enum Decoder { Llama(engine.Mapped), Qwen4(q4.Model), Qwen35(q35.Model), Nano(nano.Model), Gemma4(gemma4.Model), Inkling(inkling.Model) }
+priv enum Decoder { Llama(engine.Mapped), Qwen4(q4.Model), Qwen35(q35.Model), Nano(nano.Model), Gemma4(gemma4.Model), Inkling(inkling.Model), Dory(dory.Model) }
 
 pub fn Model.identity(m: Model) -> u64 { m.source.identity() }
 
@@ -50,6 +50,9 @@ pub fn Model.sequence_key(m: Model, cache: Cache, fast: bool) -> SequenceKey {
     SequenceKey { sources: m.sources.clone(), passes, cache, fast, ggml: host.ggml }
 }
 
+/// Whether fast mode rounds this model's activations. Nano takes the setting and stays exact.
+pub fn Model.rounds(m: Model) -> bool { !(m.decoder is .Nano(_)) }
+
 pub fn Model.family(m: Model) -> Family {
     match m.decoder {
         .Llama(_) => .Llama,
@@ -58,6 +61,7 @@ pub fn Model.family(m: Model) -> Family {
         .Nano(_) => .Nano,
         .Gemma4(_) => .Gemma4,
         .Inkling(_) => .Inkling,
+        .Dory(_) => .Dory,
     }
 }
 
@@ -106,8 +110,8 @@ pub fn with_models<R>(files: [Files], threads: u64, ggml: bool = false, limit: u
         inputs.push(nano.File { bytes: parts[0].bytes() })
         let meta = parts[0].metadata() catch { e => fail Error { message: "$e" } }
         if looping && meta.architecture != "qwen4exp" { fail Error { message: "only Qwen4Exp accepts a loop add-on" } }
-        // These two loaders read the file themselves, so they need no layout either.
-        let generic = parts.len() == 1 && (meta.architecture == "muse-glimmer" || inkling_file(meta.architecture) || (try engine.config(parts[0])).is_ok())
+        // These loaders read the file themselves, so they need no layout either.
+        let generic = parts.len() == 1 && (meta.architecture == "muse-glimmer" || inkling_file(meta.architecture) || meta.architecture == "dory2" || (try engine.config(parts[0])).is_ok())
         standard.push(generic)
         index.push(layouts.len())
         if n == 2 {
@@ -148,6 +152,11 @@ priv fn with_raw<R>(files: [Files], raw: [q4.Files], layouts: [arch.Arch], index
         if standard[i] && inkling_file(meta.architecture) {
             let m = inkling.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Inkling 2 tensors" } }
             models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Inkling(move m) })
+            continue
+        }
+        if standard[i] && meta.architecture == "dory2" {
+            let m = dory.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Dory 2 tensors" } }
+            models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Dory(move m) })
             continue
         }
         if standard[i] {
@@ -252,7 +261,7 @@ pub struct State {
     priv history: History,
 }
 
-priv enum History { Empty, Llama(forward.Cache), Qwen4(q4.State), Nano(nano.State), Qwen35(q35.State), Gemma4(gemma4.State), Inkling(inkling.State) }
+priv enum History { Empty, Llama(forward.Cache), Qwen4(q4.State), Nano(nano.State), Qwen35(q35.State), Gemma4(gemma4.State), Inkling(inkling.State), Dory(dory.State) }
 
 impl slots.State for State {
     fn len(s: State) -> u64 { s.pos }
@@ -273,7 +282,8 @@ impl slots.State for State {
     }
 }
 
-pub fn Model.new_state(m: Model) -> State fails { Error } {
+/// `loops` counts only for a model with a `loop_range`; 0 takes the file's number.
+pub fn Model.new_state(m: Model, loops: u64 = 0) -> State fails { Error } {
     let history: History = match m.decoder {
         .Llama(ll) => .Llama(forward.Cache.new(ll.config.layers)),
         .Qwen4(q) => .Qwen4(q4.State.new(q, if m.loops.is_empty() { q.layers } else { m.loops[0].slots }) catch { e => fail Error { message: "$e" } }),
@@ -281,6 +291,7 @@ pub fn Model.new_state(m: Model) -> State fails { Error } {
         .Qwen35(q) => .Qwen35(q35.State.new(q) catch { e => fail Error { message: "$e" } }),
         .Gemma4(g) => .Gemma4(gemma4.State.new(g)),
         .Inkling(k) => .Inkling(inkling.State.new(k)),
+        .Dory(d) => .Dory(dory.State.new(d, loops) catch { e => fail Error { message: "$e" } }),
     }
     State { history: move history }
 }
@@ -326,6 +337,11 @@ pub fn Model.eval(m: Model, mut s: State, ids: [u32]) -> Vec<f32> needs { std.ta
             let scores = k.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
             (History.Inkling(move st), move scores)
         },
+        .Dory(st) => {
+            let .Dory(d) = m.decoder else { s.history = .Dory(move st); fail Error { message: "wrong decoder state" } }
+            let scores = d.eval(mut st, ids, m.workers) catch { e => fail Error { message: "$e" } }
+            (History.Dory(move st), move scores)
+        },
         other => { s.history = move other; fail Error { message: "wrong decoder state" } },
     }
     s.history = move history
@@ -339,6 +355,7 @@ pub fn State.bytes(s: State) -> u64 {
         .Qwen35(st) => st.bytes(),
         .Gemma4(st) => st.bytes(),
         .Inkling(st) => st.bytes(),
+        .Dory(st) => st.bytes(),
         .Nano(st) => st.bytes(),
         .Llama(st) => st.bytes(),
         .Empty => 0,
@@ -352,6 +369,7 @@ pub fn State.wipe(mut s: State) {
         .Qwen35(st) => st.wipe(),
         .Gemma4(st) => st.wipe(),
         .Inkling(st) => st.wipe(),
+        .Dory(st) => st.wipe(),
         .Nano(st) => st.wipe(),
         .Llama(st) => st.wipe(),
         .Empty => {},

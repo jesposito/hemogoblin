@@ -76,3 +76,22 @@ test "without rounding, dense Qwen2.5 and Qwen3 stay close to llama.cpp" {
         }
     }
 }
+
+test "attention biases reach every token when a long prompt is cut into pieces" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        // 33 tokens through 256 x 256 and 256 x 128 matrices: pieces of whole tokens on 4 threads, rows on one.
+        let file = open("${rooted("engine/testdata/dense_qwen25_packed")?}.gguf")?
+        defer { file.close() ?? () }
+        let m = mapped_with(file, .Ggml)?
+        assert m.config.attn_bias
+        let ids: Vec<u32> = []
+        for i in 0..33 { ids.push((i * 7 % 60 + 1).to_u32()) }
+        let one = forward.Cache.new(m.config.layers)
+        m.workers = 1
+        let want = forward.eval(m, mut one, ids)?
+        let many = forward.Cache.new(m.config.layers)
+        m.workers = 4
+        assert forward.eval(m, mut many, ids)? == want
+        for l in 0..m.config.layers { assert many.k[l] == one.k[l] && many.v[l] == one.v[l] }
+    }
+}

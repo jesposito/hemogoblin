@@ -21,10 +21,6 @@ pub struct Shape {
     /// codes stored for a given input are the reference's. Off, the rows use the faster
     /// regrouped sum and a code can land one step away.
     pub ordered: bool = false,
-    /// Do the query and output projections with `eng_gpu`'s int8 rows where they read the
-    /// matrix's kind: close to, not equal to, the exact result. Keys, values and the indexer
-    /// stay exact.
-    pub fast: bool = false,
 }
 
 /// One block's attention weights. The four norm buffers are the indexer's LayerNorm weights
@@ -123,6 +119,16 @@ pub fn Cache.flips(c: Cache, mut s: eng_gpu.Session, keys: [f32], values: [f32],
     out
 }
 
+/// The look back over the stored cells, spread over the card: the same floats as the one-block kernels.
+priv struct Lookback { score: eng_gpu.Kernel, select: eng_gpu.Kernel, dots: eng_gpu.Kernel, blend: eng_gpu.Kernel }
+
+priv fn lookback(mut s: eng_gpu.Session, c: Shape) -> Option<Lookback> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if c.index_heads != 4 || c.heads % 4 != 0 || c.head_size != 256 || c.index_size % 16 != 0 || c.top_k > 2048 { return .None }
+    let module = s.load_module(lookback_ptx())?
+    .Some(Lookback { score: s.lookup(module, c"look_score")?, select: s.lookup(module, c"look_select")?, dots: s.lookup(module, c"look_dots")?,
+        blend: s.lookup(module, c"look_blend")? })
+}
+
 /// The kernels and the working buffers, made once per session and shape.
 pub struct Work {
     pub shape: Shape,
@@ -132,6 +138,7 @@ pub struct Work {
     priv score: eng_gpu.Kernel,
     priv select: eng_gpu.Kernel,
     priv attend: eng_gpu.Kernel,
+    priv spread: Option<Lookback>,
     priv xn: eng_gpu.DevicePtr<f32>,
     priv q: eng_gpu.DevicePtr<f32>,
     priv raw: eng_gpu.DevicePtr<f32>,
@@ -162,6 +169,7 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
         score: s.lookup(module, c"nattn_score")?,
         select: s.lookup(module, c"nattn_select")?,
         attend: s.lookup(module, c"nattn_attend")?,
+        spread: lookback(mut s, c)?,
         xn: s.alloc_f32(t * c.embed)?,
         q: s.alloc_f32(t * c.heads * c.head_size)?,
         raw: s.alloc_f32(t * c.index_size)?,
@@ -205,25 +213,6 @@ priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
 /// How many pieces a row of `k` values is cut into, one a warp: four when a quarter row is a
 /// whole number of stored blocks in every one of `kinds`, else one.
 // The rule `q4moe_gpu` uses; it is private there.
-/// The most input floats one `fast_rows` call takes.
-priv const FAST_LIMIT: u64 = 262144
-
-/// Whether `eng_gpu`'s int8 rows take this matrix.
-priv fn quick(m: eng_gpu.Matrix) -> bool {
-    eng_gpu.supports_fast_rows(m.kind, m.k, 1)
-}
-
-/// y = m x for `tokens` inputs through the int8 rows, as many a call as they take.
-priv fn dense(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let at: u64 = 0
-    while at < tokens {
-        let n = std.num.min(FAST_LIMIT / m.k, tokens - at)
-        s.fast_rows(m, x.slice(at * m.k, n * m.k)?, y.slice(at * m.rows, n * m.rows)?, n)?
-        at += n
-    }
-}
-
 priv fn split(k: u64, kinds: [u64]) -> u64 {
     for kind in kinds {
         let block: u64 = match kind {
@@ -240,7 +229,7 @@ priv fn fits(m: eng_gpu.Matrix, inputs: u64, outputs: u64) -> bool { m.k == inpu
 
 /// `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` (`embed` floats each) join `cache`
 /// and `out` gets one `attn_output` row a token. A row sees itself and every earlier cell.
-/// Six launches and two matrix products. `x` and `out` may not overlap, and `x` must be 16-byte
+/// Six or seven launches and two matrix products. `x` and `out` may not overlap, and `x` must be 16-byte
 /// aligned: then a token gets the same floats in any batch.
 pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
@@ -263,8 +252,37 @@ pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: en
         w.q.arg(), cache.keys.arg(), cache.values.arg(), w.raw.arg(), w.iq.arg(), w.head.arg(), value(c.embed), value(c.heads), value(c.head_size), value(c.index_heads),
         value(c.index_size), value(tokens), value(base), value(pieces), real(head_scale), value(m.q.kind), value(m.k.kind), value(m.v.kind), value(m.index_k.kind),
         value(m.index_q.kind), value(m.index_proj.kind), value(if c.ordered { 1 } else { 0 }), value(1)], tokens * (nq + 2 * c.head_size + c.index_size + niq + c.index_heads) * 128)?
-    if c.fast && quick(m.q) { dense(mut s, m.q, x, w.q, tokens)? } else { s.vector_rows(m.q, x, w.q, tokens)? }
+    s.vector_rows(m.q, x, w.q, tokens)?
     s.dispatch(w.key, [w.raw.arg(), m.index_k_norm.arg(), m.index_k_bias.arg(), cache.index.arg(), value(c.index_size), value(tokens), value(base), real(c.ln_eps)], tokens * 128)?
+    look(mut s, w, cache, tokens, base)?
+    s.vector_rows(m.output, w.attended, out, tokens)?
+    cache.len = span
+}
+
+/// Up to this many cells the one-block kernels are quicker: one launch fewer and little to share out.
+priv const NEAR: u64 = 24
+
+/// Chooses the cells each token attends and sums their values into `attended`. The cache holds the
+/// call's own cells already.
+priv fn look(mut s: eng_gpu.Session, w: Work, cache: Cache, tokens: u64, base: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let span = base + tokens
+    let scale = 1.0f32 / c.head_size.to_f32().sqrt()
+    if span > NEAR {
+        if w.spread is .Some(k) {
+            if span > c.top_k {
+                s.dispatch(k.score, [w.iq.arg(), w.head.arg(), cache.index.arg(), w.scores.arg(), value(c.index_size), value(tokens), value(base), value(span),
+                    value(c.top_k)], tokens * span)?
+            }
+            s.dispatch(k.select, [w.scores.arg(), w.selected.arg(), w.count.arg(), value(tokens), value(base), value(span), value(c.top_k)], tokens * 128)?
+            let most = std.num.min(span, c.top_k)
+            s.dispatch(k.dots, [w.q.arg(), cache.keys.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), value(c.heads), value(c.head_size), value(tokens),
+                value(c.top_k), value(most), real(scale)], tokens * (c.heads / 4) * most)?
+            s.dispatch(k.blend, [cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(c.heads), value(c.head_size),
+                value(tokens), value(c.top_k)], tokens * c.heads * 128)?
+            return
+        }
+    }
     // Scores are only needed once some token of the call sees more than top_k cells.
     if span > c.top_k {
         s.dispatch(w.score, [w.iq.arg(), w.head.arg(), cache.index.arg(), w.scores.arg(), value(c.index_heads), value(c.index_size), value(tokens), value(base),
@@ -272,9 +290,7 @@ pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: en
     }
     s.dispatch(w.select, [w.scores.arg(), w.selected.arg(), w.count.arg(), value(tokens), value(base), value(span), value(c.top_k)], tokens * 128)?
     s.dispatch(w.attend, [w.q.arg(), cache.keys.arg(), cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(c.heads),
-        value(c.head_size), value(tokens), value(c.top_k), real(1.0f32 / c.head_size.to_f32().sqrt())], tokens * c.heads * 128)?
-    if c.fast && quick(m.output) { dense(mut s, m.output, w.attended, out, tokens)? } else { s.vector_rows(m.output, w.attended, out, tokens)? }
-    cache.len = span
+        value(c.head_size), value(tokens), value(c.top_k), real(scale)], tokens * c.heads * 128)?
 }
 
 /// The cells token `t` of the last `eval` attended, lowest first.

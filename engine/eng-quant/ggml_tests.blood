@@ -257,3 +257,29 @@ test "wide GGML rows preserve accumulation across tiles and embedding gathers" {
     w.row(1, mut x)?
     for v in x { assert v == 1.0 }
 }
+
+test "K-quant sums are exact at the largest codes activations and scales" {
+    for code in [0u8, 1, 15, 31, 63] {
+        for a in [-127i8, -1, 0, 127] {
+            for b in [-127i8, 127] {
+                for s in [-128i32, -1, 0, 63, 127] {
+                    let codes = std.simd.i8x32.from_u8_bits(std.simd.u8x32.splat(code))
+                    let got = scaled(codes, std.simd.i16x16.splat(a.to_i16()), std.simd.i16x16.splat(b.to_i16()), std.simd.i32x8.splat(s)).to_array()
+                    let want = code.to_i32() * 2 * (a.to_i32() + b.to_i32()) * s
+                    for v in got { assert v == want }
+                }
+            }
+        }
+    }
+}
+
+test "byte sums are exact at the largest signed codes and activations" {
+    for code in [-128i8, -127, -16, -1, 0, 15, 127] {
+        for a in [-127i8, -1, 0, 127] {
+            for b in [-127i8, 127] {
+                let got = summed(std.simd.i8x32.splat(code), std.simd.i16x16.splat(a.to_i16()), std.simd.i16x16.splat(b.to_i16())).to_array()
+                for v in got { assert v == code.to_i32() * 2 * (a.to_i32() + b.to_i32()) }
+            }
+        }
+    }
+}

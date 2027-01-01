@@ -22,11 +22,6 @@ pub struct Shape {
     /// Decode IQ3_XXS and IQ2_S expert rows a 32-weight unit at a time and give the norm its
     /// own launch. Off, every weight is decoded on its own, in `dot`'s order.
     pub units: bool = true,
-    /// Do every product but the router's with `eng_gpu`'s int8 rows where they read the
-    /// matrix's kind: inputs are rounded to 8 bits a group of 32 first, so the result is close
-    /// to, not equal to, the exact one. The router stays exact, so the experts chosen for a
-    /// given input do not change. Needs a card that has those rows.
-    pub fast: bool = false,
     /// Ask the system to read every missing expert of a round before the first is copied.
     /// Changes timing only.
     pub ahead: bool = true,
@@ -86,6 +81,8 @@ pub struct Moe {
 pub struct Config {
     pub scale: f32,
     pub eps: f32,
+    /// `start` and, on the second stream, `shared` have run for this call's tokens.
+    pub aside: bool = false,
 }
 
 /// The kernels and the working buffers, made once per session and shape.
@@ -122,6 +119,7 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
     if c.d == 0 || c.experts == 0 || c.used == 0 || c.used > c.experts || c.latent == 0 || c.ff == 0 || c.shared_ff == 0 || c.tokens == 0 {
         fail eng_gpu.Error { message: "empty nanomoe shape" }
     }
+    if c.experts > 1024 || c.used > 128 { fail eng_gpu.Error { message: "too many experts for the expert choice" } }
     let module = s.load_module(nanomoe_ptx())?
     let t = c.tokens
     Work {
@@ -138,8 +136,8 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
         cols: s.lookup(module, c"nmoe_cols")?,
         add: s.lookup(module, c"nmoe_add")?,
         sigmoid: s.lookup(module, c"nmoe_sigmoid")?,
-        tmp: s.alloc_f32(if c.fast || c.units { 2 * t * c.d } else { 1 })?,
-        parts: s.alloc_f32(if c.fast || c.units { t * c.used * c.latent } else { 1 })?,
+        tmp: s.alloc_f32(if c.units { 2 * t * c.d } else { 1 })?,
+        parts: s.alloc_f32(if c.units { t * c.used * c.latent } else { 1 })?,
         probs: s.alloc_f32(t * c.experts)?,
         z: s.alloc_f32(t * c.latent)?,
         shared: s.alloc_f32(t * c.shared_ff)?,
@@ -164,7 +162,7 @@ priv fn padded(n: u64) -> u64 { (n + 15) / 16 * 16 }
 /// The most arena bytes `Work.new(shape)` takes. No session needed.
 pub fn work_bytes(c: Shape) -> u64 {
     let t = c.tokens
-    padded(4 * (if c.fast || c.units { t * c.used * c.latent } else { 1 })) + padded(4 * (if c.fast || c.units { 2 * t * c.d } else { 1 })) + padded(4 * t * c.experts) + 2 * padded(4 * t * c.latent) + padded(4 * t * c.shared_ff) + padded(4 * t * c.used * c.ff) + 3 * padded(4 * t * c.used)
+    padded(4 * (if c.units { t * c.used * c.latent } else { 1 })) + padded(4 * (if c.units { 2 * t * c.d } else { 1 })) + padded(4 * t * c.experts) + 2 * padded(4 * t * c.latent) + padded(4 * t * c.shared_ff) + padded(4 * t * c.used * c.ff) + 3 * padded(4 * t * c.used)
 }
 
 /// The most arena bytes `pool` with these arguments takes. No session needed.
@@ -185,29 +183,6 @@ priv fn real(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
 /// How many pieces a row of `k` values is cut into, one a warp: four when a quarter row is a
 /// whole number of stored blocks in every one of `kinds`, else one.
 // The rule `q4moe_gpu` uses; it is private there.
-/// The most input floats one `fast_rows` call takes.
-priv const FAST_LIMIT: u64 = 262144
-
-/// Whether `eng_gpu`'s int8 rows take this matrix.
-priv fn quick(m: eng_gpu.Matrix) -> bool {
-    eng_gpu.supports_fast_rows(m.kind, m.k, 1)
-}
-
-/// Whether a bank of this type, its rows picked by expert, can take the int8 rows that `dense`
-/// says its type has: Q3_K has them only without ids.
-pub fn fast_bank(kind: u64, dense: bool) -> bool { dense && kind != 11 }
-
-/// y = m x for `tokens` inputs through the int8 rows, as many a call as they take.
-priv fn dense(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
-    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let at: u64 = 0
-    while at < tokens {
-        let n = std.num.min(FAST_LIMIT / m.k, tokens - at)
-        s.fast_rows(m, x.slice(at * m.k, n * m.k)?, y.slice(at * m.rows, n * m.rows)?, n)?
-        at += n
-    }
-}
-
 /// Whether a row of `k` weights of this kind can be decoded a 32-weight unit at a time.
 priv fn unit(kind: u64, k: u64) -> bool { (kind == 16 || kind == 17 || kind == 18 || kind == 21 || kind == 22) && k % 256 == 0 && k <= 4096 }
 
@@ -235,24 +210,26 @@ priv fn split(k: u64, kinds: [u64]) -> u64 {
 // experts and download only then, once the table lives on the device.
 priv fn route(mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>, tokens: u64) -> Vec<u32>
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    first_pick(mut s, w, m, c, x_sc, x_sh, tokens)?
+    if !c.aside { first_pick(mut s, w, m, c, x_sc, x_sh, tokens)? }
     s.download_u32(w.ids.offset(), tokens * w.shape.used)?
+}
+
+/// probs = router . x_sc. Up to four tokens take the driver's one-warp-a-row launch each, which has
+/// the bits of `vector_rows`.
+priv fn router(mut s: eng_gpu.Session, w: Work, m: Moe, x_sc: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let (d, n) = (m.router.k, m.router.rows)
+    let done: u64 = 0
+    while done < tokens && tokens <= 4 && s.fast_router(m.router, x_sc.slice(done * d, d)?, w.probs.slice(done * n, n)?)? { done += 1 }
+    if done == tokens { return }
+    s.vector_rows(m.router, x_sc, w.probs, tokens)?
 }
 
 priv fn first_pick(mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
-    if n.fast && quick(m.latent_down) && quick(m.shared_up) {
-        // The router's rows alone, exactly; the other two through the int8 rows.
-        s.dispatch(w.first, [m.router.data.arg(), m.latent_down.data.arg(), m.shared_up.data.arg(), x_sc.arg(), x_sh.arg(), w.probs.arg(), w.z.arg(), w.shared.arg(),
-            value(n.d), value(n.experts), value(0), value(0), value(tokens), value(split(n.d, [m.router.kind])),
-            value(m.router.kind), value(m.latent_down.kind), value(m.shared_up.kind)], tokens * n.experts * 128)?
-        dense(mut s, m.latent_down, x_sc, w.z, tokens)?
-        dense(mut s, m.shared_up, x_sh, w.shared, tokens)?
-        s.dispatch(w.act, [w.shared.arg(), value(tokens * n.shared_ff)], tokens * n.shared_ff)?
-    } else if n.units {
+    if n.units {
         // The driver's row kernels, which are faster than the sum compiled in here.
-        s.vector_rows(m.router, x_sc, w.probs, tokens)?
+        router(mut s, w, m, x_sc, tokens)?
         s.dispatch(w.sigmoid, [w.probs.arg(), value(tokens * n.experts)], tokens * n.experts)?
         s.vector_rows(m.latent_down, x_sc, w.z, tokens)?
         s.vector_rows(m.shared_up, x_sh, w.shared, tokens)?
@@ -279,6 +256,8 @@ priv fn cols(mut s: eng_gpu.Session, w: Work, m: eng_gpu.Matrix, stride: u64, x:
     fan: u64, act: bool) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
     let rows = if act { n.ff } else { n.latent }
+    // The kernel loads four floats at a time.
+    if x.offset() % 16 != 0 { fail eng_gpu.Error { message: "nanomoe_gpu: an expert input is not on a 16-byte boundary" } }
     let size = (128 / (m.k / 32)) * 8
     s.dispatch(w.cols, [m.data.arg(), x.arg(), w.slots.slice(first * n.used, count * n.used)?.arg(), y.arg(), value(m.k), value(rows), value(count * n.used),
         value(fan), value(m.kind), value(stride), flag(act)], count * n.used * ((rows + size - 1) / size) * 128)?
@@ -287,18 +266,6 @@ priv fn cols(mut s: eng_gpu.Session, w: Work, m: eng_gpu.Matrix, stride: u64, x:
 priv fn hidden(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
     let (up_stride, _) = pool.strides()
-    if n.fast && fast_bank(pool.up.kind, quick(pool.up)) {
-        let h = w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?
-        let at: u64 = 0
-        while at < count {
-            let some = std.num.min(std.num.max(1, FAST_LIMIT / n.latent), count - at)
-            s.fast_rows(pool.up, w.z.slice((first + at) * n.latent, some * n.latent)?, h.slice(at * n.used * n.ff, some * n.used * n.ff)?, some,
-                .Some(w.slots.slice((first + at) * n.used, some * n.used)?), pool.slots, n.used)?
-            at += some
-        }
-        s.dispatch(w.act, [h.arg(), value(count * n.used * n.ff)], count * n.used * n.ff)?
-        return
-    }
     if n.units && unit(pool.up.kind, n.latent) {
         cols(mut s, w, pool.up, up_stride, w.z.slice(first * n.latent, count * n.latent)?, w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?, first, count, n.used, true)?
         return
@@ -309,7 +276,7 @@ priv fn hidden(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first:
 }
 
 /// Whether each expert's latent row is kept, to be summed by a launch of its own.
-priv fn parted(n: Shape, pool: eng_gpu.ExpertPool) -> bool { (n.fast && fast_bank(pool.down.kind, quick(pool.down))) || (n.units && unit(pool.down.kind, n.ff)) }
+priv fn parted(n: Shape, pool: eng_gpu.ExpertPool) -> bool { n.units && unit(pool.down.kind, n.ff) }
 
 /// Each route's latent row, where its slot is not missing. Needs `parted`.
 priv fn downs(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
@@ -317,17 +284,7 @@ priv fn downs(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: 
     let (_, down_stride) = pool.strides()
     let h = w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?
     let parts = w.parts.slice(first * n.used * n.latent, count * n.used * n.latent)?
-    if !(n.fast && fast_bank(pool.down.kind, quick(pool.down))) {
-        cols(mut s, w, pool.down, down_stride, h, parts, first, count, 1, false)?
-        return
-    }
-    let at: u64 = 0
-    while at < count * n.used {
-        let some = std.num.min(std.num.max(1, FAST_LIMIT / n.ff), count * n.used - at)
-        s.fast_rows(pool.down, h.slice(at * n.ff, some * n.ff)?, parts.slice(at * n.latent, some * n.latent)?, some,
-            .Some(w.slots.slice(first * n.used + at, some)?), pool.slots, 1)?
-        at += some
-    }
+    cols(mut s, w, pool.down, down_stride, h, parts, first, count, 1, false)?
 }
 
 /// The weighted sum of the rows `downs` left.
@@ -354,23 +311,14 @@ priv fn latent(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first:
 priv fn output(mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, out: eng_gpu.DevicePtr<f32>, first: u64, count: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
-    if n.fast && quick(m.latent_up) && quick(m.shared_down) {
-        let sum = w.sum.slice(first * n.latent, count * n.latent)?
-        s.dispatch(w.norm, [sum.arg(), m.routed_norm.arg(), value(n.latent), value(count), real(c.eps)], count * 128)?
-        let a = w.tmp.slice(0, count * n.d)?
-        let b = w.tmp.slice(count * n.d, count * n.d)?
-        dense(mut s, m.latent_up, sum, a, count)?
-        dense(mut s, m.shared_down, w.shared.slice(first * n.shared_ff, count * n.shared_ff)?, b, count)?
-        s.dispatch(w.add, [a.arg(), b.arg(), out.slice(first * n.d, count * n.d)?.arg(), value(count * n.d)], count * n.d)?
-        return
-    }
     if n.units {
         let sum = w.sum.slice(first * n.latent, count * n.latent)?
         s.dispatch(w.norm, [sum.arg(), m.routed_norm.arg(), value(n.latent), value(count), real(c.eps)], count * 128)?
-        let a = w.tmp.slice(0, count * n.d)?
-        let b = w.tmp.slice(count * n.d, count * n.d)?
+        let a = w.tmp.slice(first * n.d, count * n.d)?
+        let b = w.tmp.slice((n.tokens + first) * n.d, count * n.d)?
         s.vector_rows(m.latent_up, sum, a, count)?
-        s.vector_rows(m.shared_down, w.shared.slice(first * n.shared_ff, count * n.shared_ff)?, b, count)?
+        if !c.aside { s.vector_rows(m.shared_down, w.shared.slice(first * n.shared_ff, count * n.shared_ff)?, b, count)? }
+        else if first == 0 { s.join_aside()? }
         s.dispatch(w.add, [a.arg(), b.arg(), out.slice(first * n.d, count * n.d)?.arg(), value(count * n.d)], count * n.d)?
         return
     }
@@ -477,10 +425,8 @@ priv fn batches(mut s: eng_gpu.Session, mut pool: eng_gpu.ExpertPool, up: [u8], 
     }
 }
 
-/// Checks the call and routes its tokens.
-priv fn chosen(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>,
-    out: eng_gpu.DevicePtr<f32>, tokens: u64, mut p: Profile, timed: bool) -> Vec<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let n = w.shape
+priv fn matched(n: Shape, m: Moe, pool: eng_gpu.ExpertPool, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    fails { eng_gpu.Error } {
     let bad = m.router.rows != n.experts || m.router.k != n.d || m.bias.len() < n.experts || m.latent_down.rows != n.latent || m.latent_down.k != n.d
         || m.latent_up.rows != n.d || m.latent_up.k != n.latent || m.routed_norm.len() < n.latent || m.shared_up.rows != n.shared_ff || m.shared_up.k != n.d
         || m.shared_down.rows != n.d || m.shared_down.k != n.shared_ff || pool.up.k != n.latent || pool.up.rows != pool.slots * n.ff
@@ -488,6 +434,33 @@ priv fn chosen(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool
     if bad || tokens == 0 || tokens > n.tokens || x_sc.len() < tokens * n.d || x_sh.len() < tokens * n.d || out.len() < tokens * n.d {
         fail eng_gpu.Error { message: "experts do not match the nanomoe shape" }
     }
+}
+
+/// The first launches of a call that need only the shortcut input: router, `latent_down`, pick.
+pub fn start(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = w.shape
+    if !n.units { fail eng_gpu.Error { message: "nanomoe_gpu: this shape computes the shared branch with the router" } }
+    matched(n, m, pool, x_sc, x_sh, out, tokens)?
+    router(mut s, w, m, x_sc, tokens)?
+    s.dispatch(w.sigmoid, [w.probs.arg(), value(tokens * n.experts)], tokens * n.experts)?
+    s.vector_rows(m.latent_down, x_sc, w.z, tokens)?
+    s.dispatch(w.pick, [w.probs.arg(), m.bias.arg(), w.ids.arg(), w.weights.arg(), value(n.experts), value(n.used), value(tokens), real(c.scale)], tokens * 128)?
+}
+
+/// The shared branch up to its rows for `output`. Shares no buffer with `start` or the experts.
+pub fn shared(mut s: eng_gpu.Session, w: Work, m: Moe, x_sh: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = w.shape
+    s.vector_rows(m.shared_up, x_sh, w.shared, tokens)?
+    s.dispatch(w.act, [w.shared.arg(), value(tokens * n.shared_ff)], tokens * n.shared_ff)?
+    s.vector_rows(m.shared_down, w.shared, w.tmp.slice(n.tokens * n.d, tokens * n.d)?, tokens)?
+}
+
+/// Checks the call and routes its tokens.
+priv fn chosen(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, tokens: u64, mut p: Profile, timed: bool) -> Vec<u32> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = w.shape
+    matched(n, m, pool, x_sc, x_sh, out, tokens)?
     if timed { s.sync()? }
     let mark = std.perf.now_ns()
     let ids = route(mut s, w, m, c, x_sc, x_sh, tokens)?
@@ -616,7 +589,7 @@ pub fn moe_tiered(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.Exp
     let t = begun(w.shape, pool, ids)
     // Copies the last call queued are done: reading the ids back emptied the stream. After this
     // only a further fetch waits, so the first one overlaps the launches of the first round.
-    s.sync()?
+    s.settle()?
     let queued = false
     while opened(mut t, w.shape, mut pool, ids, mut missing) {
         if timed { s.sync()? }
@@ -625,8 +598,8 @@ pub fn moe_tiered(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.Exp
         while at < missing.len() {
             // One call may not ask for more than the tier holds, and it may write over what the
             // last one delivered, so those copies must be done.
-            if queued { s.sync()? }
-            let batch = missing[at..std.num.min(missing.len(), at + std.num.max(1, host.slots()))]
+            if queued { s.settle()? }
+            let batch = missing[at..std.num.min(missing.len(), at + std.num.max(1, host.room_for(tier.slot_bytes(up_stride, down_stride), missing.len() - at)))]
             let wants: Vec<tier.Want> = Vec.with_capacity(batch.len())
             for id in batch {
                 let e = id.to_u64()

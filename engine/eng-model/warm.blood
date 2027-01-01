@@ -1,7 +1,9 @@
-/// Keeps the Nano weights that go to the card at every load in the page cache, so that the next
-/// load copies them from memory. The kernel counts such pages as available memory and takes them
-/// back when it needs them; nothing is locked. Left out is what a load does not send: the expert banks,
-/// which the host tier has, and the word table, which stays on the host.
+/// Keeps the weights that go to the card at every load of a Nano or Qwen4 model in the page cache,
+/// so that the next load copies them from memory. A load itself reads past the cache and never puts
+/// them back. The kernel counts such pages as available memory and takes them back when it needs
+/// them; nothing is locked. Left out is what a load does not send from the first file: the word table,
+/// Nano's expert banks, which the host tier has, and Qwen4's draft block and per-layer lookup table.
+/// With an expert pool a Qwen4 load sends only some experts; all of them are kept here all the same.
 namespace eng_model
 
 /// Bytes one read asks for.
@@ -17,11 +19,22 @@ pub struct Warmer {
 /// Has nothing to do for a model of another family.
 pub fn Model.warmer(m: Model) -> Warmer {
     let parts: Vec<eng_gpu.UploadSpan> = []
-    if m.decoder is .Nano(_) { for t in m.tensors { if resident(t.name) { parts.push(piece(t.offset, 0, t.byte_len)) } } }
+    for t in m.tensors {
+        let sent = match m.decoder {
+            .Nano(_) => resident(t.name),
+            .Qwen4(host) => coder_sends(t.name, host.layers),
+            _ => false,
+        }
+        if sent { parts.push(piece(t.offset, 0, t.byte_len)) }
+    }
     warmer(m.source, parts)
 }
 
 priv fn resident(name: str) -> bool { !name.contains("_exps.") && name != "token_embd.weight" }
+
+priv fn coder_sends(name: str, layers: u64) -> bool {
+    name != "token_embd.weight" && !name.starts_with("per_layer_token_embd") && !name.starts_with("blk.$layers.")
+}
 
 priv fn warmer(source: Source, parts: [eng_gpu.UploadSpan]) -> Warmer {
     // The same cut as at loading, which takes a piece from memory only when all of it is there.
@@ -107,9 +120,13 @@ test "only the tensors that a load sends to the card are kept warm" {
     assert !resident("blk.3.ffn_up_exps.weight") && !resident("blk.3.ffn_down_exps.weight")
     assert !resident("token_embd.weight")
     assert resident("blk.3.ffn_gate_inp.weight") && resident("output.weight")
+    // The coder has no host tier: its experts are sent, its draft block after the last layer is not.
+    assert coder_sends("blk.3.ffn_up_exps.weight", 48) && coder_sends("output.weight", 48) && coder_sends("blk.4.attn_q.weight", 48)
+    assert coder_sends("blk.3.ple_key.weight", 48)
+    assert !coder_sends("blk.48.attn_q.weight", 48) && !coder_sends("token_embd.weight", 48) && !coder_sends("per_layer_token_embd.weight", 48)
 }
 
-test "a Nano file gives what its load sends to the card, a coder nothing" {
+test "a Nano or coder file gives what its load sends to the card" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let paths = ["$root/ref-nano/chat.gguf", "$root/ref-qwen4/tiny.gguf"]
@@ -120,7 +137,13 @@ test "a Nano file gives what its load sends to the card, a coder nothing" {
         let ok = with_models(files.view_linear(), 1) { models =>
             let .Nano(m) = models[0].decoder else { return false }
             let h = m.header
-            h.embedding_bytes > 0 && h.bank_bytes > 0 && models[1].warmer().pieces.is_empty() &&
+            let .Qwen4(host) = models[1].decoder else { return false }
+            // Everything in the coder's first file but three things.
+            let sent: u64 = 0
+            for t in models[1].tensors {
+                if t.name != "token_embd.weight" && t.name != "per_layer_token_embd.weight" && !t.name.starts_with("blk.${host.layers}.") { sent += t.byte_len }
+            }
+            h.embedding_bytes > 0 && h.bank_bytes > 0 && sent > 0 && total(models[1].warmer().pieces) == sent &&
                 total(models[0].warmer().pieces) == h.resident_bytes - h.embedding_bytes
         }?
         assert ok

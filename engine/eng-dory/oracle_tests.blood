@@ -1,0 +1,129 @@
+namespace dory
+
+priv const PROMPT: [u32; 16] = [257, 49, 87, 31, 125, 12, 66, 87, 256, 49, 87, 31, 23, 11, 15, 209]
+
+/// The small files, from the workspace or from the package.
+priv fn testdata() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("workspace.blood")? { "eng-dory/testdata" } else { "testdata" }
+}
+
+priv fn tap(path: str) -> Vec<f32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    let out: Vec<f32> = Vec.with_capacity(bytes.len() / 4)
+    for i in 0..bytes.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }
+    out
+}
+
+/// Values whose bits differ. With `say`, prints how many, the first one and the largest gap.
+priv fn differ(what: str, got: [f32], want: [f32], say: bool = true) -> u64 needs { std.sys.Stdio } {
+    if got.len() != want.len() {
+        std.sys.Stdio.eprintln("$what: ${got.len()} values against ${want.len()}")
+        return got.len() + 1
+    }
+    let count: u64 = 0
+    let first: u64 = 0
+    let peak: f32 = 0.0
+    for i in 0..got.len() {
+        if got[i].to_bits() == want[i].to_bits() { continue }
+        if count == 0 { first = i }
+        count += 1
+        peak = std.f32.max(peak, (got[i] - want[i]).abs())
+    }
+    if count > 0 && say { std.sys.Stdio.eprintln("$what: $count of ${got.len()} differ from value $first on, by up to $peak") }
+    count
+}
+
+/// Differing values over the stages the pass kept, in the order it computed them. Prints the first
+/// stage that differs, because the later ones follow from it. The reference names a shared cache's
+/// kqv_out by layer, so later loops have none to compare.
+priv fn stages(what: str, trace: Trace, dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let bad: u64 = 0
+    for s in trace.stages {
+        let there = std.sys.Fs.exists("$dir/${s.name}.f32")?
+        assert there || s.name.starts_with("kqv_out-")
+        if there { bad += differ("$what ${s.name}", s.rows, tap("$dir/${s.name}.f32")?, bad == 0) }
+    }
+    bad
+}
+
+// The reference is the draft at c7a2009584dc. 15 tokens go in one call, then one. The loops files
+// hold the same weights, so one of them runs at all four counts.
+test "every stage and logit has the reference's bits at each loop count" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = testdata()?
+        let bad: u64 = 0
+        for (name, of, loops) in [("loops2", "loops2", 0u64), ("loops2", "loops1", 1), ("loops2", "loops3", 3), ("loops2", "loops4", 4),
+            ("per_loop", "per_loop", 0), ("plain", "plain", 0)] {
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file, .Ggml)?
+            for workers in [1u64, 2] {
+                let st = State.new(m, loops)?
+                for (way, from, to) in [("prefill", 0u64, 15u64), ("step", 15, 16)] {
+                    let trace = Trace { on: true, stages: [] }
+                    let x = pass(m, mut st, PROMPT[from..to], workers, mut trace)?
+                    bad += stages("$name as $of $way", trace, "$root/$of/$way")?
+                    bad += differ("$name as $of $way result_norm", x, tap("$root/$of/$way/result_norm.f32")?)
+                    // The reference scored every row at once, which sets the order of its sums.
+                    let rows = times(m.head, x, workers)
+                    bad += differ("$name as $of $way logits", rows[rows.len() - m.config.vocab..rows.len()], tap("$root/$of/$way/logits.f32")?)
+                }
+            }
+        }
+        std.sys.Stdio.eprintln("$bad values differ")
+        assert bad == 0
+    }
+}
+
+// DORY_REAL names a file and DORY_REAL_REF a folder with loops1 to loops4, whichever were saved.
+test "a real file's stages and logits have the reference's bits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(path) = std.sys.Env.var("DORY_REAL") else { std.test.skip("DORY_REAL is not set"); return }
+        let root = std.sys.Env.var("DORY_REAL_REF") ?? "."
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file, .Ggml)?
+        let bad: u64 = 0
+        let runs: u64 = 0
+        for loops in 1..5u64 {
+            let dir = "$root/loops$loops"
+            if !std.sys.Fs.exists("$dir/step/logits.f32")? { continue }
+            let raw = std.sys.Fs.read("$dir/prompt.u32")?
+            let ids: Vec<u32> = []
+            for i in 0..raw.len() / 4 { ids.push(std.bytes.load_u32_le(raw, i * 4)) }
+            let st = State.new(m, loops)?
+            for (way, from, to) in [("prefill", 0u64, ids.len() - 1), ("step", ids.len() - 1, ids.len())] {
+                let trace = Trace { on: true, stages: [] }
+                let x = pass(m, mut st, ids.view_of()[from..to], 2, mut trace)?
+                bad += stages("$loops loops $way", trace, "$dir/$way")?
+                bad += differ("$loops loops $way result_norm", x, tap("$dir/$way/result_norm.f32")?)
+                let rows = times(m.head, x, 2)
+                let last = rows[rows.len() - m.config.vocab..rows.len()]
+                bad += differ("$loops loops $way logits", last, tap("$dir/$way/logits.f32")?)
+                std.sys.Stdio.eprintln("$loops loops $way: next token ${forward.greedy(last)}, $bad values differ so far")
+            }
+            runs += 1
+        }
+        assert runs > 0 && bad == 0
+    }
+}
+
+// DORY_LONG names a folder with a longer text's ids and the logits after all but its last token, and
+// after that one. Uses the call and the loop count a server would.
+test "a longer text on a real file ends in the reference's logits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(root) = std.sys.Env.var("DORY_LONG") else { std.test.skip("DORY_LONG is not set"); return }
+        let file = weights.open(std.sys.Env.var("DORY_REAL") ?? "")?
+        defer { file.close() ?? () }
+        let m = load(file, .Ggml)?
+        let raw = std.sys.Fs.read("$root/prompt.u32")?
+        let ids: Vec<u32> = []
+        for i in 0..raw.len() / 4 { ids.push(std.bytes.load_u32_le(raw, i * 4)) }
+        let last = ids.len() - 1
+        let st = State.new(m)?
+        let first = m.eval(mut st, ids.view_of()[0..last], 2)?
+        let bad = differ("${ids.len()} tokens, prefill", first, tap("$root/prefill/logits.f32")?)
+        bad += differ("${ids.len()} tokens, step", m.eval(mut st, ids.view_of()[last..last + 1], 2)?, tap("$root/step/logits.f32")?)
+        assert ids.len() > 200 && bad == 0
+    }
+}

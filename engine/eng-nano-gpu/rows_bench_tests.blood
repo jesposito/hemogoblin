@@ -1,0 +1,64 @@
+/// The products `Model.rows` runs, at Nano's real shapes on made-up weights: the driver's general
+/// product against `vector_rows` at 1 to 32 tokens a call. Runs with `NANO_ROWS=1`; needs about
+/// 800 MB on the card and the card to itself.
+namespace nano_gpu
+
+priv fn rows_bench(mut s: eng_gpu.Session, name: str, kind: u64, rows: u64, k: u64) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.test.Asserts } fails { eng_gpu.Error } {
+    let bytes: Vec<u8> = Vec.with_capacity(rows * eng_gpu.row_bytes(kind, k)?)
+    let block: u64 = if kind == 8 { 34 } else { 136 }
+    let seed: u64 = 88172645463325252
+    for i in 0..rows * eng_gpu.row_bytes(kind, k)? {
+        seed = seed ^ (seed << 13)
+        seed = seed ^ (seed >> 7)
+        seed = seed ^ (seed << 17)
+        // Byte 1 of a block is the high half of its scale: small and finite.
+        bytes.push((if i % block == 1 { 0x20u64 + (seed & 3) } else { seed & 255 }).to_u8())
+    }
+    let m = eng_gpu.matrix(mut s, bytes, kind, rows, k)?
+    let most: u64 = 32
+    let input: Vec<f32> = Vec.with_capacity(most * k)
+    for i in 0..most * k { input.push(((i * 37) % 101).to_f32() / 50.0 - 1.0) }
+    let x = s.alloc_f32(most * k)?
+    s.upload(x.offset(), input)?
+    let y = s.alloc_f32(most * rows)?
+    let single: Vec<f32> = []
+    for t in 0u64..4 {
+        s.vector_rows(m, x.slice(t * k, k)?, y, 1)?
+        single.append_copy(s.download(y.offset(), rows)?)
+    }
+    let reps: u64 = 10
+    for n in [1u64, 2, 3, 4, 8, 16, 32] {
+        s.project_matrix(m, x, y, n)?
+        s.sync()?
+        let at = std.perf.now_ns()
+        for _ in 0..reps { s.project_matrix(m, x, y, n)? }
+        s.sync()?
+        let general = ms_each(at, reps)
+        s.vector_rows(m, x, y, n)?
+        s.sync()?
+        at = std.perf.now_ns()
+        for _ in 0..reps { s.vector_rows(m, x, y, n)? }
+        s.sync()?
+        let vector = ms_each(at, reps)
+        let got = s.download(y.offset(), std.num.min(n, 4) * rows)?
+        let other: u64 = 0
+        for i in 0..got.len() { if got[i].to_bits() != single[i].to_bits() { other += 1 } }
+        std.sys.Stdio.eprintln("nano rows bench, $name, $n tokens a call: general $general ms, vector rows $vector ms, $other values with other bits than one token's")
+        assert other == 0
+    }
+}
+
+test "GPU Nano head and dense products by tokens a call" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("NANO_ROWS") ?? "") != "1" {
+            std.test.skip("NANO_ROWS is not 1")
+            return
+        }
+        for (name, kind, rows, k) in [("head IQ4_XS", 23u64, 262144u64, 3072u64), ("dense up Q8_0", 8, 12288, 3072), ("dense down Q8_0", 8, 3072, 12288)] {
+            let s = eng_gpu.new_session(640 * 1024 * 1024)?
+            let result: Result<(), eng_gpu.Error> = try { rows_bench(mut s, name, kind, rows, k)? }
+            s.close()?
+            result?
+        }
+    }
+}

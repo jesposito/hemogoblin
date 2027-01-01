@@ -1,0 +1,108 @@
+/// Several chats on one copy of the weights, each with its own position and number of loops.
+namespace dory
+
+pub struct Swarm {
+    /// A closed place has no loops and no slots.
+    priv chats: Vec<State>,
+    priv context: u64,
+    priv batch: u64,
+}
+
+/// Room for `chats` chats of `context` tokens, and for `batch` tokens a step over all of them.
+pub fn Swarm.new(m: Model, chats: u64, context: u64, batch: u64) -> Swarm fails { Error } {
+    if chats == 0 || batch == 0 || context == 0 || context > m.config.context { fail .Context }
+    let places: Vec<State> = []
+    for _ in 0..chats { places.push(State { loops: 0, slots: [], len: 0 }) }
+    Swarm { chats: places, context, batch }
+}
+
+/// Empties place `chat` and fixes its loops until the next `open`. 0 takes the file's number.
+pub fn Swarm.open(mut s: Swarm, m: Model, chat: u64, loops: u64 = 0) fails { Error } {
+    if chat >= s.chats.len() { fail .Chat { chat } }
+    let fresh = State.new(m, loops, s.context)?
+    s.close(chat)?
+    s.chats[chat] = fresh
+}
+
+/// Zeroes what the chat left. Its place takes no tokens until it is opened again.
+pub fn Swarm.close(mut s: Swarm, chat: u64) fails { Error } {
+    if chat >= s.chats.len() { fail .Chat { chat } }
+    s.chats[chat].wipe()
+    s.chats[chat] = State { loops: 0, slots: [], len: 0 }
+}
+
+/// Tokens the chat has taken.
+pub fn Swarm.len(s: Swarm, chat: u64) -> u64 fails { Error } {
+    if chat >= s.chats.len() || s.chats[chat].loops == 0 { fail .Chat { chat } }
+    s.chats[chat].len
+}
+
+/// Everything that can be wrong with a step, checked before any chat changes. `held` is the length
+/// of each open chat.
+priv fn check(parts: [forward.Turn], held: [Option<u64>], vocab: u64, context: u64, batch: u64) fails { Error } {
+    let total: u64 = 0
+    let seen = Vec.filled(held.len(), false)
+    for p in parts {
+        if p.chat >= held.len() || seen[p.chat] { fail .Chat { chat: p.chat } }
+        let .Some(len) = held[p.chat] else { fail .Chat { chat: p.chat } }
+        seen[p.chat] = true
+        if p.ids.is_empty() || p.ids.len() > batch - total { fail .Batch }
+        total += p.ids.len()
+        if p.ids.len() > context - len { fail .Context }
+        for id in p.ids { if id.to_u64() >= vocab { fail .InvalidToken { id } } }
+        if p.want is .Best(k) { if k == 0 || k > vocab { fail .Batch } }
+    }
+}
+
+priv fn answer(move row: Vec<f32>, want: forward.Want) -> Option<forward.Prediction> {
+    match want {
+        .Nothing => .None,
+        .Row => .Some(.Row(row)),
+        .Best(k) => .Some(.Top(forward.top(row, k))),
+    }
+}
+
+/// Appends every part to its chat, at most one part a chat, and answers in the order of the parts.
+/// A refused step changes no chat. Each chat gets the bits it would get alone.
+// ponytail: one chat after the other, since a processor gains little from joining their rows.
+pub fn Swarm.step(mut s: Swarm, m: Model, parts: [forward.Turn], workers: u64 = 1) -> Vec<Option<forward.Prediction>>
+    needs { std.tasks.Tasks } fails { Error } {
+    let held: Vec<Option<u64>> = []
+    for c in s.chats { held.push(if c.loops == 0 { .None } else { .Some(c.len) }) }
+    check(parts, held, m.config.vocab, s.context, s.batch)?
+    let threads = std.num.clamp(workers, 1, forward.MAX_WORKERS)
+    let e = m.config.embed
+    let none = Trace { on: false, stages: [] }
+    let out: Vec<Option<forward.Prediction>> = []
+    for p in parts {
+        let x = pass(m, mut s.chats[p.chat], p.ids, threads, mut none)?
+        out.push(if p.want is .Nothing { .None } else { answer(times(m.head, x[x.len() - e..x.len()], threads), p.want) })
+    }
+    out
+}
+
+/// Bytes of one chat's state with `loops` loops and `context` tokens.
+priv fn state_bytes(m: Model, loops: u64, context: u64) -> u64 {
+    let c = m.config
+    let n: u64 = 0
+    for i in 0..c.layers {
+        let looped = i >= c.start && i < c.end
+        let visits = if looped { loops } else { 1 }
+        n += match m.layers[i].mixer {
+            .Delta(_) => visits * ((c.taps - 1) * c.channels() + c.values() * c.key),
+            .Attention(_) => (if c.shared_cache { 1 } else { visits }) * 2 * c.kv_heads * c.head * context,
+            .Dense(_) => 0,
+        }
+    }
+    4 * n
+}
+
+/// The most memory a swarm of this size takes beside the weights: every chat full and at the most
+/// loops, and the widest layer's rows for one step.
+pub fn swarm_bytes(m: Model, chats: u64, context: u64, batch: u64) -> u64 {
+    let c = m.config
+    let width: u64 = 0
+    for l in m.layers { if l.mixer is .Dense(d) { width = std.num.max(width, d.up.m.outputs()) } }
+    let row = 6 * c.embed + std.num.max(width, 2 * c.channels() + 3 * c.values())
+    chats * state_bytes(m, c.max_loops, context) + 4 * (batch * row + std.num.min(chats, batch) * c.vocab)
+}

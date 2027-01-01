@@ -29,7 +29,7 @@ mmq.cuh,mma.cuh,quantize.cu,quantize.cuh,common.cuh,unary.cuh} and
 their transitive ggml headers, including ggml/src/ggml-common.h.
 The single-vector SwiGLU kernels use the fusion branch of mul_mat_vec_q.
 The single-vector Q3_K and Q5_K kernels and the 128-column Q4_K, Q5_K and IQ4_XS kernels
-instantiate mul_mat_vec_q and mul_mat_q from the same sources.
+instantiate mul_mat_vec_q and mul_mat_q from the same sources, as do the NVFP4 kernels.
 The dense stream-k product and fixup use mul_mat_q and
 mul_mat_q_stream_k_fixup from mmq.cuh at the same revision. The driver
 adapts the grid selection in launch_mul_mat_q to bounded scratch space.
@@ -55,4 +55,17 @@ from ggml/src/ggml-cuda/mmvq.cu at llama.cpp 050ee92d04c2. The Q8_1
 sum and the decision to process four rows at once follow quantize.cu
 and mmvq.cu at llama.cpp b13707 (6db905fd7). GELU and the second Q8_1
 pack run in one kernel before the down projection.
+Copyright (c) 2023-2026 The ggml authors. MIT, see kernels/LICENSE-ggml.
+
+kernels/single.cu and driver/single_ptx.blood use mul_mat_vec_q from
+ggml/src/ggml-cuda/{mmvq.cu,vecdotq.cuh} and their transitive headers at
+llama.cpp b13707 (6db905fd7330a1684474c418282effaf8f418a6a), for Q8_0, Q3_K,
+Q4_K and IQ4_NL. kernels/upstream.py extracts the device body unchanged.
+Copyright (c) 2023-2026 The ggml authors. MIT, see kernels/LICENSE-ggml.
+
+kernels/few.cu and driver/few_ptx.blood use mul_mat_q_few from mmq-few.cu and
+quantize_mmq_few_q8_1 from quantize.cu in ggml/src/ggml-cuda, with their
+headers, at llama.cpp b13707, for Q4_K, Q5_K, Q6_K and NVFP4. kernels/upstream.py
+extracts the device bodies unchanged. driver/few.blood follows the launch code
+there, with its own choice of 32-row blocks.
 Copyright (c) 2023-2026 The ggml authors. MIT, see kernels/LICENSE-ggml.

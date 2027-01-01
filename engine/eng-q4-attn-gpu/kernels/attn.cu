@@ -224,7 +224,8 @@ extern "C" __global__ void norm_rope(const float *x, const float *w, float *out,
     }
 }
 
-// Split the sum of squares across four warps in fast mode.
+// Split the sum of squares across four warps in fast mode, added as `Sum`.
+template <typename Sum>
 static __device__ __forceinline__ void norm_fast_row(unsigned row, const float *x, const float *w, float *out, unsigned heads, unsigned d, unsigned stride,
                                      unsigned rope, unsigned pos0, unsigned tokens, float eps, float step, unsigned pitch, unsigned packed16) {
     const unsigned t = row / heads;
@@ -232,16 +233,16 @@ static __device__ __forceinline__ void norm_fast_row(unsigned row, const float *
     const float *in = x + (unsigned long long) row * stride;
     const unsigned step_out = pitch ? pitch : 1;
     const unsigned start = pitch ? (row % heads) * d * pitch + pos0 + t : row * d;
-    double sum = 0.0;
-    for (unsigned i = threadIdx.x; i < d; i += BLOCK) sum += (double) (in[i] * in[i]);
+    Sum sum = 0;
+    for (unsigned i = threadIdx.x; i < d; i += BLOCK) sum += (Sum) (in[i] * in[i]);
     #pragma unroll
     for (unsigned delta = 16; delta; delta >>= 1)
         sum += __shfl_xor_sync(0xffffffffu, sum, delta);
-    __shared__ double partial[4];
+    __shared__ Sum partial[4];
     if (threadIdx.x % 32 == 0) partial[threadIdx.x / 32] = sum;
     __syncthreads();
     sum = (partial[0] + partial[1]) + (partial[2] + partial[3]);
-    const float scale = 1.0f / sqrtf((float) (sum / (double) d) + eps);
+    const float scale = 1.0f / sqrtf((float) (sum / (Sum) d) + eps);
     const unsigned half = rope / 2;
     for (unsigned j = threadIdx.x; j < d; j += blockDim.x) {
         if (j >= rope) { store_cache(out, start + j * step_out, in[j] * scale * w[j], packed16); continue; }
@@ -257,27 +258,45 @@ static __device__ __forceinline__ void norm_fast_row(unsigned row, const float *
 
 extern "C" __global__ void norm_fast(const float *x, const float *w, float *out, unsigned heads, unsigned d, unsigned stride,
                                      unsigned rope, unsigned pos0, unsigned tokens, float eps, float step, unsigned pitch, unsigned packed16) {
-    norm_fast_row(blockIdx.x, x, w, out, heads, d, stride, rope, pos0, tokens, eps, step, pitch, packed16);
+    norm_fast_row<double>(blockIdx.x, x, w, out, heads, d, stride, rope, pos0, tokens, eps, step, pitch, packed16);
 }
 
-// One dense F32 step. The current token and position arrive before replay.
+// The same for indexed attention, added as floats. Dense attention keeps norm_fast, whose bits
+// its recorded step repeats.
+extern "C" __global__ void norm_float(const float *x, const float *w, float *out, unsigned heads, unsigned d, unsigned stride,
+                                      unsigned rope, unsigned pos0, unsigned tokens, float eps, float step, unsigned pitch, unsigned packed16) {
+    norm_fast_row<float>(blockIdx.x, x, w, out, heads, d, stride, rope, pos0, tokens, eps, step, pitch, packed16);
+}
+
+// One dense step. The current token and position arrive before replay.
 // V occupies the attention output buffer until this launch stores the row.
-extern "C" __global__ void dense_step_store(const float *q, const float *k, const float *v,
+static __device__ __forceinline__ void step_store(const float *q, const float *k, const float *v,
         const float *qw, const float *kw, float *queries, float *keys, float *values,
         const unsigned *cursor, unsigned capacity, unsigned heads, unsigned banks,
-        unsigned rope, float eps, float step) {
+        unsigned rope, float eps, float step, unsigned packed16) {
     const unsigned pos = *cursor, row = blockIdx.x;
     if (pos >= capacity) return;
     if (row < heads) {
-        norm_fast_row(row, q, qw, queries, heads, 256, 512, rope, pos, 1, eps, step, 0, 0);
+        norm_fast_row<double>(row, q, qw, queries, heads, 256, 512, rope, pos, 1, eps, step, 0, 0);
     } else {
         const unsigned start = pos * banks * 256;
         const unsigned bank = row - heads;
         for (unsigned i = threadIdx.x; i < 256; i += blockDim.x)
-            values[start + bank * 256 + i] = v[bank * 256 + i];
-        norm_fast_row(bank, k, kw, keys + start, banks, 256, 256, rope, pos, 1, eps, step, 0, 0);
+            store_cache(values, start + bank * 256 + i, v[bank * 256 + i], packed16);
+        float *dst = packed16 ? reinterpret_cast<float *>(reinterpret_cast<unsigned short *>(keys) + start) : keys + start;
+        norm_fast_row<double>(bank, k, kw, dst, banks, 256, 256, rope, pos, 1, eps, step, 0, packed16);
     }
 }
+
+#define STEP_STORE(NAME, PACKED) \
+extern "C" __global__ void NAME(const float *q, const float *k, const float *v, \
+        const float *qw, const float *kw, float *queries, float *keys, float *values, \
+        const unsigned *cursor, unsigned capacity, unsigned heads, unsigned banks, \
+        unsigned rope, float eps, float step) { \
+    step_store(q, k, v, qw, kw, queries, keys, values, cursor, capacity, heads, banks, rope, eps, step, PACKED); \
+}
+STEP_STORE(dense_step_store, 0)
+STEP_STORE(half_step_store, 1)
 
 // The pooled index key of each pool a token of this call completes, a block a token: the mean
 // of the pool's raw keys, normed and turned for the pool's first position, written at the
@@ -309,6 +328,36 @@ extern "C" __global__ void pool_keys(const float *raw, const float *w, float *po
         b = b / (float) pool * scale * w[j + half];
         float theta = (float) first;
         for (unsigned i = 0; i < j; ++i) theta *= step;
+        const float c = cosf(theta), s = sinf(theta);
+        store_cache(pooled, start + j, a * c - b * s, packed16);
+        store_cache(pooled, start + j + half, a * s + b * c, packed16);
+    }
+}
+
+// `pool_keys` with the sum of squares split over the block's threads and added as floats.
+extern "C" __global__ void pool_keys_fast(const float *raw, const float *w, float *pooled, unsigned d, unsigned pool, unsigned rope,
+                                          unsigned pos0, unsigned tokens, float eps, float step, unsigned packed16) {
+    const unsigned seen = pos0 + blockIdx.x + 1;
+    if (blockIdx.x >= tokens || seen % pool != 0) return;
+    const unsigned first = seen - pool, half = rope / 2, start = (seen / pool - 1) * d;
+    __shared__ float mean[256], part[BLOCK];
+    float sum = 0.0f;
+    for (unsigned j = threadIdx.x; j < d; j += BLOCK) {
+        float a = 0.0f;
+        for (unsigned m = 0; m < pool; ++m) a += cached(raw, (first + m) * d + j, packed16);
+        a /= (float) pool;
+        mean[j] = a;
+        sum += a * a;
+    }
+    sum = block_add(sum, part);
+    __syncthreads();
+    const float scale = 1.0f / sqrtf(sum / (float) d + eps);
+    for (unsigned j = threadIdx.x; j < d; j += BLOCK) {
+        if (j >= rope) { store_cache(pooled, start + j, mean[j] * scale * w[j], packed16); continue; }
+        if (j >= half) continue;
+        float theta = (float) first;
+        for (unsigned i = 0; i < j; ++i) theta *= step;
+        const float a = mean[j] * scale * w[j], b = mean[j + half] * scale * w[j + half];
         const float c = cosf(theta), s = sinf(theta);
         store_cache(pooled, start + j, a * c - b * s, packed16);
         store_cache(pooled, start + j + half, a * s + b * c, packed16);

@@ -189,6 +189,11 @@ test "GPU reservation covers both cache allocations for a batched chat" {
             let bytes = gpu_bytes(file, context, batch)?
             assert bytes >= h.target_bytes + delta + attention + scratch
             assert bytes == m.gpu_bytes(context, batch)?
+            // Each full layer keeps K and V at half the size.
+            let half = m.gpu_bytes(context, batch, true)?
+            let layers = std.num.max(1u64, h.full_layers)
+            let row = 4 * context * c.full.kv_heads * c.full.head_size
+            assert half < bytes && bytes - half <= layers * row && bytes - half >= (layers - 1) * row
         }
     }
 }

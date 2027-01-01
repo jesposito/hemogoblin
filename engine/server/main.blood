@@ -22,8 +22,8 @@ pub struct Cli {
     top_k: u64,
     @cli.Command(default: "0.05", help: "default minimum probability relative to the best")
     min_p: f64,
-    @cli.Command(default: "f32", help: "GPU cache storage for compatible models (f32 or f16)")
-    cache: str,
+    @cli.Command(help: "GPU cache storage for compatible models (f32 or f16), default f16 for Qwen3.5 in fast mode and f32 for others")
+    cache: Option<str>,
     @cli.Command(default: "swap", help: "GPU overflow policy (swap or ram)")
     overflow: str,
     @cli.Command(help: "try page-locked host weights for Qwen4 RAM overflow")
@@ -155,6 +155,7 @@ priv fn listen(c: Cli, names: [str], models: [eng_model.Model])
     }
     defer handle.release()
     std.sys.Stdio.eprintln("server: ${std.text.join(names.to_vec(), ", ")} on 127.0.0.1:${handle.port()}")
+    for line in ctx.cache_lines(c.cache.is_some()) { std.sys.Stdio.eprintln(line) }
     provide { Ticker.Signals(signals) } {
         if c.switch_probe {
             scope {

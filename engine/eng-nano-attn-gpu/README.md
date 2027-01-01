@@ -40,7 +40,7 @@ the cache must have room for them (`cache.len() + tokens <= cells`); more is ref
 
 `eval` is `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` join the cache and `out` gets
 one `attn_output` row a token. A cell costs `4 * head_size + index_size` bytes (1,152 at the
-real shape). One call is six launches and two matrix products. `x` must be 16-byte
+real shape). One call is six or seven launches and two matrix products. `x` must be 16-byte
 aligned, as whole session allocations are; a token then gets the same floats, bit for bit, alone
 or in any batch:
 
@@ -56,6 +56,13 @@ or in any batch:
 6. `nattn_attend`: per token and query head, softmax over the chosen cells and the weighted sum
    of values.
 7. `attn_output` through `vector_rows`.
+
+Once a call sees more than 24 cells, steps 4 to 6 run in `kernels/lookback.cu`, which spreads them
+over the whole card and adds every sum in the same order, so the floats are the same bits:
+`look_score` and `look_dots` take a thread for each cell, `look_select` shares the choice between
+all threads of a block, and `look_blend` loads the next 32 cells while it adds the current ones. It
+takes 4 indexer heads, heads in fours of 256 values, an indexer size in sixteens and `top_k` up to
+2,048. Other shapes keep the one-block kernels.
 
 Scratch per token of a call: `4 * cells` bytes of scores and `4 * heads * top_k` of
 probabilities dominate, about 0.4 MB a token at 16 heads, `top_k` 2,048 and 65,536 cells. Keep
@@ -95,6 +102,10 @@ four); real weights over a long context may, rarely.
   (`models/ref-build-eng-nano-sparse/boundary`), 64 tokens a call, the last 24 tokens' `u_mix`
   and selected cells against the oracle.
 
+- `lookback_tests.blood`: the spread kernels against the one-block ones at Nano's real shape, every
+  bit, over 1 to 4,096 stored cells (16,384 with `HEMO_GPU_BENCH=1`) and 1, 2 and 33 tokens a call,
+  with tied scores, with all scores equal, and with one stored value changed as a negative control.
+
 Every scratch, output and cache buffer sits between guards (NaN floats, 0xa5 bytes) that are
 checked afterwards.
 
@@ -107,22 +118,19 @@ Observed on an RTX 3090, one run, 31 December 2026: all pass; largest difference
 CPU package and 9.3e-9 from the oracle on the two fixtures, 1.6e-9 on the boundary fixture;
 selected cells identical everywhere; guards intact; 266 MiB peak for the process.
 
-Regenerate the embedded PTX with `make ptx` (needs `nvcc`; compile only).
+Regenerate the embedded PTX with `make ptx` and `make lookback` (needs `nvcc`; compile only).
 
 ## Not tested
 
-- More than 2,060 cells.
-- `nattn_select` lists the chosen cells on one thread and `nattn_attend` walks the cells once
-  per value channel; both are plain on purpose and are the first places to look in a profile.
+- More than 2,060 cells against the oracle; more than 16,384 at all.
 - Several sequences or blocks sharing one work area (it should work: the cache is a parameter).
 
 ## Speed
 
+The look back alone, eight blocks of made-up cells, one token a call, medians on an RTX 3090
+(1 January 2027), one-block kernels against spread: 0.17 and 0.15 ms after 32 cells, 2.68 and 0.49
+after 1,024, 8.11 and 1.15 after 4,096, 17.1 and 1.74 after 16,384. A whole step of the real model,
+one token: 11.5 and 9.1 ms after 1,024 cells, 17.7 and 9.5 after 4,096.
+
 On an RTX 3090 on 31 December 2026, at the real widths with made-up weights, one block and one
 token with the cache growing to 400 cells: 168 microseconds with `Shape.ordered`, 144 without.
-
-## Int8 mode
-
-`Shape.fast` (default false) sends the query and output projections through `eng_gpu`'s int8
-rows where they take the matrix's kind. Keys, values and the indexer stay exact, because their
-results are stored as rounded codes. This package's card tests run the exact mode only.

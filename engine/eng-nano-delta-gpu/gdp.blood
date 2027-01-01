@@ -102,14 +102,10 @@ pub fn Cache.new(mut s: eng_gpu.Session, shape: nano.Shape, eps: f32, slots: u64
     }
 }
 
-// GDP has no BF16 K/V cache. Apply reduced precision only to supported
-// projections. The state, convolution, gates and normalization stay F32.
 priv fn project(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>,
-    out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool)
+    out: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    if fast && eng_gpu.supports_fast_rows(m.kind, m.k, tokens) {
-        s.fast_rows(m, x, out, tokens)?
-    } else if !fast && tokens > 1 {
+    if tokens > 1 {
         // Match the single-token reduction for exact replay.
         if x.offset() % 16 != 0 {
             s.batched_rows(m, x, out, 0, m.rows, tokens)?
@@ -122,7 +118,7 @@ priv fn project(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<
 }
 
 priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, trace: Option<eng_gpu.DevicePtr<f32>>, fast: bool = false)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, trace: Option<eng_gpu.DevicePtr<f32>>)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     let change = cache.history.prepare(s, slot, sequence, batch)?
     let c = cache.shape
@@ -147,14 +143,14 @@ priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, 
     // The resident matrices can use different GGML encodings. Decode all
     // their rows against this token in one launch without repacking.
     let grouped = w.inputs.len() > 1 && w.inputs.len() <= 5
-    let combined = !fast && batch == 1 && grouped
+    let combined = batch == 1 && grouped
     if combined {
         if x.offset() % 16 == 0 { s.vector_many(w.inputs, x, cache.projected)? }
         else { s.project_many(w.inputs, x, cache.projected)? }
     }
     for m in w.inputs {
         let dest = cache.projected.slice(first*batch, m.rows*batch)?
-        if !combined { project(mut s, m, x, dest, batch, fast)? }
+        if !combined { project(mut s, m, x, dest, batch)? }
         for row in [0u64, q, 4*q, channels, channels+v, channels+v+c.heads] {
             if row >= first && row < first+m.rows {
                 args.push(dest.slice(row-first, 1)?.arg())
@@ -174,15 +170,13 @@ priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, 
     } else {
         s.dispatch(cache.delta, args, 128*c.heads)?
     }
-    let result = try project(mut s, w.output, cache.gated, out, batch, fast)
+    let result = try project(mut s, w.output, cache.gated, out, batch)
     cache.history.commit(slot, sequence, result.is_ok())?
     result?
 }
 
-/// Fast mode requests Q8_1 activations on supported projections and needs
-/// compute capability 8.0 or later. It can change model outputs.
 pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64,
-    layer: Layer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool = false)
+    layer: Layer, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    run(mut cache, mut s, slot, sequence, layer, x, out, tokens, .None, fast)?
+    run(mut cache, mut s, slot, sequence, layer, x, out, tokens, .None)?
 }

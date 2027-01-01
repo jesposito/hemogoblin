@@ -18,9 +18,11 @@ pub fn next_boundary(pos: u64, end: u64, system: u64) -> (u64, Boundary) require
 
 /// A later tool result may replace the entire assistant header. Take the
 /// checkpoint before it, even if the first token of both headers is equal.
+/// Nano has no header, but the next turn leaves out the empty thinking block of effort off.
 pub fn Text.reply_start(text: Text, ids: [u32]) -> u64 {
-    if !text.qwen { return ids.len() }
-    for tail in ["<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>", "<|im_start|>assistant\n"] {
+    let tails = if text.qwen { ["<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>", "<|im_start|>assistant\n"].to_vec() }
+        else { ["[THINK][/THINK]"].to_vec() }
+    for tail in tails {
         let tag = text.words.encode(tail, eng_tokens.EncodeOptions { parse_special: true })
         if tag.is_empty() || tag.len() >= ids.len() { continue }
         let start = ids.len() - tag.len()

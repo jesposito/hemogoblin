@@ -192,8 +192,8 @@ priv fn grown(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weight
     if !why.is_empty() { fail fault("no tier: $why") }
     st.tiers[0].peek = false
     let opened = st.tier_bytes()
-    let slots = st.tiers[0].slots()
-    assert st.tier_slots() == (0, slots)
+    let (none, slots) = st.tier_slots()
+    assert none == 0 && slots > 0
     let (want, _, cold) = turn(mut s, g, m, mut st, ids)?
     assert cold > 0
     let asked = st.asked()
@@ -208,8 +208,9 @@ priv fn grown(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weight
         pieces += 1
     }
     assert pieces > 1 && st.next_piece() == 0
-    assert st.tiers[0].slots() == slots + pieces * PIECE
-    assert st.tier_slots() == (used, slots + pieces * PIECE)
+    // What is cut already may be smaller than the largest expert, so there can be more slots.
+    let (still, all) = st.tier_slots()
+    assert still == used && all >= slots + pieces * PIECE
     // Growing asks for nothing, and what was held is still there.
     assert st.asked() == asked && st.tier_counts() == counts
     st.reset()?

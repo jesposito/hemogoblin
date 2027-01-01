@@ -4,8 +4,10 @@ Experts of a mixture-of-experts model kept in one region of host memory, so that
 card is missing comes from the drive at most once while it stays in use.
 
 The caller owns the region (for the card, page-locked memory) and passes its address. The tier
-cuts it into equal slots, reads a missing expert's two ranges from the model file straight into
-the least recently used slot with direct I/O, and hands back the addresses. Nothing is copied
+cuts a slot from it when an expert first needs one, as large as that expert. Once the memory is
+used up, a missing expert takes the least recently used slot that is large enough,
+or one joined from neighbouring slots when none is. Its two ranges
+are read from the model file straight into the slot with direct I/O, and the caller gets the addresses. Nothing is copied
 twice on the host. A piece the page cache already holds in full is copied from there instead
 (`peek`, on by default). Size is only a setting: a region with room for one call's misses is a
 plain read buffer, a larger one also remembers.
@@ -23,18 +25,19 @@ let got = t.fetch(wants, 4)?   // one Want per missing expert of this call
   calling thread: experts already held first, then the others, in the order of `wants`. It may
   fail with an error of its own. `fetch` is the same without the overlap.
 - `Want` offsets are absolute offsets in the file. `key` names the expert, below `keys`.
-- `Got` addresses hold until the next `fetch`, `fetch_each`, `keep` or filling step, also when a
+- `Got` addresses hold until the next `fetch`, `fetch_each` or filling step, also when a
   later read of the same call failed.
-- One call may want at most `slots()` different experts; cut a larger set into several calls and
-  upload between them. Ask again before each call: `grow` raises it and `keep` lowers it.
-- `keep(wants, workers)` reads popular experts and holds them until `loosen()` or until the tier closes; the
-  other slots stay least recently used. `loosen` goes before each new ranking.
+- `room_for(slot_bytes(up_len, down_len), most)` says how many different experts of that size one
+  call may want, counted up to `most`. Cut a larger set into several calls and upload between
+  them. Ask again before each call: smaller experts may have taken slots meanwhile.
 - `grow(base, bytes)` adds memory, so a large region can be registered in steps while serving.
-  `taken()` gives the slots that hold an expert and all slots.
+  `taken()` gives the slots that hold an expert and all slots, uncut memory counted in slots for
+  the largest expert.
 - A call that fails keeps none of its new experts.
-- `Filler.new(ranked)` and `step(tier, count, workers)` fill a tier with popular experts, three
-  quarters kept. Each step reads at most `count` experts and returns, so a request can cut in
-  between two steps: check for one before every step and before every `grow`.
+- `Filler.new(ranked)` and `step(tier, count, workers)` put popular experts into empty slots.
+  Nothing is pushed out for them, and they leave by use like any other. A full tier takes no new
+  ranking. Each step reads at most `count` experts and returns, so a request can cut in between
+  two steps: check for one before every step and before every `grow`.
 - `split` (2 MiB) is the largest single read; longer ranges are read by several tasks at once.
   Measured on one NVMe drive, 2.2 MB experts, ten a call, one run each: 128 KiB pieces 0.8 to
   1.4 GB/s, 512 KiB 2.1 to 3.1, 2 MiB 2.8 to 3.4. Four tasks were enough at 2 MiB (3.36 GB/s);

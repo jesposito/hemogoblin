@@ -1,0 +1,154 @@
+namespace eng_gpu
+
+// The same launch sequence one step at a time: add, norm, codes, products.
+priv fn compare_vectors(mut s: Session, k: u64, kinds: [u64], pass: u64)
+    needs { Driver, std.Unsafe, std.sys.Stdio } fails { Error } {
+    let x = s.alloc_f32(k)?
+    let add = s.alloc_f32(k)?
+    let gain = s.alloc_f32(k)?
+    let read = s.alloc_f32(k)?
+    let seed = 90017u64 + pass
+    let a: Vec<f32> = []
+    let b: Vec<f32> = []
+    let c: Vec<f32> = []
+    for i in 0..k {
+        // Pass 1 leaves whole groups at zero.
+        let live = pass != 1 || (i / 32) % 3 != 0
+        a.push(if live { (gg_random(mut seed) % 20001).to_f32() * 0.0001f32 - 1.0f32 } else { 0.0 })
+        b.push(if live { (gg_random(mut seed) % 20001).to_f32() * 0.0003f32 - 3.0f32 } else { 0.0 })
+        c.push((gg_random(mut seed) % 30001).to_f32() * 0.0001f32 - 1.5f32)
+    }
+    let weights: Vec<Matrix> = []
+    let outputs: Vec<DevicePtr<f32>> = []
+    let fences: Vec<DevicePtr<f32>> = []
+    let hold = -811.25f32
+    for i in 0..kinds.len() {
+        let rows = 1024u64 - i * 128
+        let w = s.alloc_bytes(row_bytes(kinds[i], k)? * rows)?
+        weights.push(gg_fixture(mut s, w, kinds[i], rows, k)?)
+        let y = s.alloc_f32(rows + 2)?
+        s.upload(y.offset(), Vec.filled(rows + 2, hold))?
+        fences.push(y)
+        outputs.push(y.slice(1, rows)?)
+    }
+    let eps = 0.000001f32
+    let branch: Option<DevicePtr<f32>> = if pass == 2 { .None } else { .Some(add) }
+    s.upload(gain.offset(), c)?
+    s.upload(x.offset(), a)?
+    s.upload(add.offset(), b)?
+    if pass != 2 {
+        s.core(c"combine", [x.arg(), add.arg(), .Value { bits: k }, .Value { bits: 0 }], k)?
+    }
+    s.fast_rms(x, gain, read, eps, 1)?
+    let sum = s.download(x.offset(), k)?
+    let row = s.download(read.offset(), k)?
+    // Plain rows of the same types, from the same normalized input.
+    assert s.fast_vectors(.None, read, weights, outputs)?
+    let want: Vec<Vec<f32>> = []
+    for y in outputs {
+        want.push(s.download(y.offset(), y.len())?)
+        s.upload(y.offset(), Vec.filled(y.len(), hold))?
+    }
+    let old: Vec<Vec<f32>> = []
+    for i in 0..weights.len() {
+        s.fast_rows(weights[i], read, outputs[i], 1)?
+        old.push(s.download(outputs[i].offset(), outputs[i].len())?)
+        s.upload(outputs[i].offset(), Vec.filled(outputs[i].len(), hold))?
+    }
+    s.upload(x.offset(), a)?
+    s.upload(read.offset(), Vec.filled(k, hold))?
+    let before = s.stats().launches
+    assert s.fast_vectors(.Some(RowNorm { x, add: branch, gain, eps }), read, weights, outputs)?
+    assert s.stats().launches == before + 1 + weights.len()
+    let sum2 = s.download(x.offset(), k)?
+    let row2 = s.download(read.offset(), k)?
+    for i in 0..k {
+        assert sum[i].to_bits() == sum2[i].to_bits() && row[i].to_bits() == row2[i].to_bits()
+    }
+    for i in 0..weights.len() {
+        let got = s.download(fences[i].offset(), fences[i].len())?
+        assert got[0] == hold && got[got.len() - 1] == hold
+        let changed = 0u64
+        let moved = 0u64
+        let peak = 0.0f32
+        for j in 0..want[i].len() {
+            peak = std.f32.max(peak, old[i][j].abs())
+            if want[i][j].to_bits() != got[j + 1].to_bits() { changed += 1 }
+            if old[i][j].to_bits() != got[j + 1].to_bits() { moved += 1 }
+        }
+        let err = gg_delta(old[i], got[1..got.len() - 1])
+        std.sys.Stdio.eprintln("vectors k=$k pass=$pass kind=${kinds[i]} against plain=$changed against fast_rows=$moved of ${want[i].len()} fraction=${err / peak}")
+        assert changed == 0 && peak > 0.0 && err < 0.0001f32 * peak
+    }
+}
+
+test "one launch adds, normalizes and packs for every row kernel" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        for k in [2048u64, 4096, 5120, 8192] {
+            let s = new_session(128 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            for pass in 0..3 {
+                compare_vectors(mut s, k, [13, 12, 8, 20], pass)?
+                compare_vectors(mut s, k, [11, 14, 23, 21], pass)?
+            }
+        }
+    }
+}
+
+test "vector products refuse shapes before touching a buffer" {
+    assert single_kind(11, 4096) && !single_kind(11, 4097)
+    assert single_kind(12, 4097) && !single_kind(0, 4096) && !single_kind(30, 4096)
+}
+
+test "a normalized gate and up pair matches the separate launches" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(128 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let k: u64 = 5120
+        let rows: u64 = 2048
+        let x = s.alloc_f32(k)?
+        let add = s.alloc_f32(k)?
+        let gain = s.alloc_f32(k)?
+        let read = s.alloc_f32(k)?
+        let y = s.alloc_f32(rows)?
+        let wa = s.alloc_bytes(16 * 1024 * 1024)?
+        let wb = s.alloc_bytes(16 * 1024 * 1024)?
+        let seed = 4411u64
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        for _ in 0..k {
+            a.push((gg_random(mut seed) % 20001).to_f32() * 0.0001f32 - 1.0f32)
+            b.push((gg_random(mut seed) % 20001).to_f32() * 0.0001f32 - 1.0f32)
+        }
+        s.upload(gain.offset(), b)?
+        s.upload(add.offset(), b)?
+        for kind in [12u64, 13, 20, 23] {
+            let gate = gg_fixture(mut s, wa, kind, rows, k)?
+            let all = gg_fixture(mut s, wb, kind, rows + 1, k)?
+            let stride = row_bytes(kind, k)?
+            let up = Matrix { data: all.data.slice(stride, rows * stride)?, rows, k, kind }
+            s.upload(x.offset(), a)?
+            s.row_norm(RowNorm { x, add: .Some(add), gain, eps: 0.000001 }, read)?
+            assert s.fast_swiglu(gate, up, read, y)?
+            let want = s.download(y.offset(), rows)?
+            s.upload(x.offset(), a)?
+            s.upload(y.offset(), Vec.filled(rows, -7.5f32))?
+            let row: Option<RowNorm> = .Some(RowNorm { x, add: .Some(add), gain, eps: 0.000001 })
+            let before = s.stats().launches
+            // Refusals and errors come before the first launch.
+            assert !s.fast_vectors(row, read, [gate, all], [y], true)?
+            assert (try s.fast_vectors(row, x, [gate], [y])) is .Err(_)
+            assert (try s.fast_vectors(row, read, [gate], [read])) is .Err(_)
+            assert (try s.fast_vectors(row, read, [gate, up], [y, y])) is .Err(_)
+            assert (try s.fast_vectors(row, read, [gate, up], [y])) is .Err(_)
+            assert s.stats().launches == before
+            assert s.fast_vectors(row, read, [gate, up], [y], true)?
+            assert s.stats().launches == before + 2
+            let got = s.download(y.offset(), rows)?
+            for i in 0..rows { assert want[i].to_bits() == got[i].to_bits() }
+        }
+        std.sys.Stdio.eprintln("vectors pair verified 4 types")
+    }
+}

@@ -93,16 +93,18 @@ priv fn compatible(a: recurrent.Config, b: recurrent.Config) -> bool {
 /// Enqueue one contiguous batch for a single sequence. Input and output
 /// are device buffers with at least batch * embed elements. No readback.
 pub fn Cache.eval(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, fast: bool = false)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, fast: bool = false,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    evaluate(mut cache, mut s, slot, sequence, w, x, out, batch, true, fast)?
+    evaluate(mut cache, mut s, slot, sequence, w, x, out, batch, true, fast, norm)?
 }
 
 // With the 64 beta and alpha rows appended, the 12,288-row QKVZ matrix
 // misses the driver's 128-output tile. Split the resident span at the
 // original tensor boundary only when a full tile can run.
 priv fn evaluate(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, prefill: bool, fast: bool = false)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, prefill: bool, fast: bool = false,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     let c = cache.config
     if !(fast && w.inputs.len() == 1 && w.inputs[0].kind == 8) && prefill && c.family == .Qwen4Exp && batch >= 64 && batch % 64 == 0 &&
@@ -118,9 +120,9 @@ priv fn evaluate(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: 
                 Projection { kind: p.kind, rows: p.rows-rows, data: p.data.slice(at, p.data.len()-at)? },
             ],
         }
-        advance(mut cache, mut s, slot, sequence, split, x, out, batch, prefill, fast)?
+        advance(mut cache, mut s, slot, sequence, split, x, out, batch, prefill, fast, norm)?
     } else {
-        advance(mut cache, mut s, slot, sequence, w, x, out, batch, prefill, fast)?
+        advance(mut cache, mut s, slot, sequence, w, x, out, batch, prefill, fast, norm)?
     }
 }
 
@@ -135,7 +137,8 @@ priv fn fast_projection(s: eng_gpu.Session, family: recurrent.Family, m: eng_gpu
 }
 
 priv fn advance(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, w: Layer,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, prefill: bool, fast: bool = false)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, batch: u64, prefill: bool, fast: bool = false,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     let change = cache.history.prepare(s, slot, sequence, batch)?
     let c = cache.config
@@ -145,8 +148,23 @@ priv fn advance(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u
         !s.owns(w.params) || !s.owns(x) || !s.owns(out) {
         fail eng_gpu.Error { message: "invalid recurrent layer, session, batch or buffers" }
     }
+    let ready = false
+    if norm is .Some(r) {
+        if batch != 1 || !fast { fail eng_gpu.Error { message: "a row to normalize needs one fast token" } }
+        let matrices: Vec<eng_gpu.Matrix> = []
+        let targets: Vec<eng_gpu.DevicePtr<f32>> = []
+        let at: u64 = 0
+        for p in w.inputs {
+            matrices.push(eng_gpu.Matrix { data: p.data, kind: p.kind, rows: p.rows, k: c.embed })
+            targets.push(cache.projected.slice(at, p.rows)?)
+            at += p.rows
+        }
+        ready = s.fast_vectors(norm, x, matrices, targets)?
+        if !ready { s.row_norm(r, x)? }
+    }
     let start: u64 = 0
     for p in w.inputs {
+        if ready { break }
         let target = cache.projected.slice(start, batch * p.rows)?
         let m = eng_gpu.Matrix { data: p.data, kind: p.kind, rows: p.rows, k: c.embed }
         if fast && fast_projection(s, c.family, m, x, batch) {
@@ -165,8 +183,11 @@ priv fn advance(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u
     if c.family == .Qwen35 { flags += 2 }
     // Chunked prefill reads log decay. Checkpoint capture and the
     // register loop consume the exponential and stay on the old path.
+    // Both Qwen35 shapes share Q and K by value head modulo key_heads.
+    // The family flag still selects their normalization and SiLU gate.
     let chunked = fast && prefill && batch >= 64 && change.saved.is_none() &&
-        c.family == .Qwen4Exp && c.head_size == 128 && c.key_heads == 16 && c.value_heads == 32
+        c.head_size == 128 && c.key_heads == 16 &&
+        (c.value_heads == 32 || (c.family == .Qwen35 && c.value_heads == 48))
     if chunked {
         flags += 4
         if cache.chunk.is_none() {
@@ -198,7 +219,7 @@ priv fn advance(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u
     } else {
         s.dispatch(cache.delta, args, 128 * c.value_heads)?
     }
-    let result = try output(mut s, w.output, cache.gated, out, dims.inner, batch, prefill, c.family, fast)
+    let result = try output(mut s, w.output, cache.gated, out, dims.inner, batch, prefill, c.family, fast, norm.is_some())
     cache.history.commit(slot, sequence, result.is_ok())?
     result?
 }
@@ -206,9 +227,10 @@ priv fn advance(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u
 // At 128 tokens the 128 x 64 tile would only launch 32 blocks for
 // ssm_out. Use the shared warp product there and the larger tile at 512.
 priv fn output(mut s: eng_gpu.Session, p: Projection, gated: eng_gpu.DevicePtr<f32>,
-    out: eng_gpu.DevicePtr<f32>, k: u64, batch: u64, prefill: bool, family: recurrent.Family, fast: bool)
+    out: eng_gpu.DevicePtr<f32>, k: u64, batch: u64, prefill: bool, family: recurrent.Family, fast: bool, single: bool = false)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     let whole = eng_gpu.Matrix { data: p.data, kind: p.kind, rows: p.rows, k }
+    if single && s.fast_vectors(.None, gated, [whole], [out])? { return }
     if fast && fast_projection(s, family, whole, gated, batch) {
         return s.fast_rows(whole, gated, out, batch)?
     }

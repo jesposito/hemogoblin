@@ -24,6 +24,12 @@ a token uses and all of them. A token routes to 10 experts in each of 28 blocks 
 model, so a small pool evicts and refetches on every token: at 16 slots the real model ran at
 2.5 tokens/s, at 224 slots the same sequence fetched nothing on its second pass.
 
+`State.new(..., slots, ranked)` shares the same card memory among the blocks by need. `ranked`
+names experts as (block, expert), most used first. Each block starts with half of `slots` and gets
+one more for every expert the list names beyond that, until the memory of `slots` each is used up.
+The results keep every bit. On the real model with 288 slots, 12 short answers missed 6.0 experts a
+token where equal blocks missed 10.2, and a token took 12.21 ms where it took 12.66.
+
 ## Where each step runs
 
 | Step | Runs |
@@ -35,6 +41,11 @@ model, so a small pool evicts and refetches on every token: at 16 slots the real
 | Dense feed-forward: up, squared clamped activation, down | device |
 | Experts: routing, chosen experts, shared expert | device (`nanomoe_gpu`); the chosen ids are read back each block to fetch absent experts |
 | Head read, norm, logits, argmax | device |
+
+In calls of up to 32 tokens an expert block runs on two streams. Its routed experts read the
+state from before the mixer, so the mixer, its write, the second read and the shared expert run on
+a second stream beside the router, the ids and the chosen experts. They join before the two
+branches are added. The logits keep every bit. `State.aside` switches it off.
 
 Kernels of this package are in `kernels/nano.cu`; `make ptx` rebuilds the embedded
 `nano_ptx.blood`.
@@ -77,22 +88,20 @@ All need a card and `HEMO_GPU_TEST=1`; without it they print that they skipped.
   card's next id is the CPU's at every step. Seen: 18 of 18.
 - `profile_tests.blood` (`NANO_GPU_PROFILE=1`, a window only): the same sequence twice without
   clearing the pools, timed by block kind with a sync after each, with the driver's fetch,
-  launch and sync counts. `NANO_FAST=1` runs the int8 mode; `NANO_MARGINS=1` prints the three
+  launch and sync counts. `NANO_MARGINS=1` prints the three
   largest logits at every step.
+- `aside_tests.blood`: both small models with 1, 2, 3, 8 and 12 tokens a call, few card slots, with
+  and without a host tier, 20 times each. Asserts the bits of one stream, and that every expert
+  block of every call used the second one.
 - `head_bench_tests.blood` (`NANO_GPU_BENCH=1`): the head's product at the real shape on made-up
   weights, exact and int8, with the difference.
 
-## The int8-activation mode
+## No int8 mode
 
-`upload(..., fast = true)` and `state_bytes(..., fast = true)` choose it for the whole model; it
-is off by default and cannot be switched after upload, because the expert and attention work
-areas are built for one mode. With it, the head, the dense feed-forward, the GDP matrices, the
-expert products and the attention's `q` and output use the driver's `fast_rows` wherever it has
-a kernel for the matrix type. The routers and the attention's K, V and indexer rows stay exact,
-so the experts chosen for a given input and the stored codes for a given input do not change.
-`exact_kinds(m)` names the types left exact for lack of a kernel (on the real file: the GDP's
-BF16 `alpha` and `beta`). This mode is not exact: see the measured ids below. Without it,
-attention sums K and V in the reference's order.
+There was one, with inputs rounded to 8 bits. It was removed: once the exact rows shared their
+decoding, a prompt step of 32 tokens cost 1.042 times one of 31 with rounding and 1.039 times
+without (31 is below the size at which it rounded), so no gain was left. Of 450 words after three
+public texts it chose 446 as the exact mode did. One run, RTX 3090.
 
 ## Other hooks
 
@@ -117,23 +126,40 @@ ids, with every expert already on the card. The first two rows have no added syn
 come from the profile, which adds two a block, so they sum to more. Milliseconds a token, the
 better of two runs.
 
-| | exact | int8 activations |
-|---|---|---|
-| ms a token | 18.9 | 14.5 |
-| tokens/s | 52.8 | 68.8 |
-| greedy ids equal to the CPU's | 18 of 18 | 17 of 18 |
-| experts (28 blocks) | 9.6 | 9.1 |
-| GDP (32 blocks) | 6.5 | 4.0 |
-| head | 1.7 | 0.8 |
-| attention (8 blocks) | 1.2 | 1.2 |
-| dense (4 blocks) | 0.7 | 0.5 |
-
-The int8 mode's one different id is a near tie: the exact logits of its two candidates are 0.17
-apart, and the mode moved logits by up to 0.31 in the steps looked at (`NANO_MARGINS=1` prints
-them).
+| | exact |
+|---|---|
+| ms a token | 18.9 |
+| tokens/s | 52.8 |
+| greedy ids equal to the CPU's | 18 of 18 |
+| experts (28 blocks) | 9.6 |
+| GDP (32 blocks) | 6.5 |
+| head | 1.7 |
+| attention (8 blocks) | 1.2 |
+| dense (4 blocks) | 0.7 |
 
 A cold first pass over the same 18 calls fetches 1,863 experts, 4.18 GB. From a file not in the
 page cache that took 7.9 s with read-ahead and 11.7 s without, one run each.
+
+### Two streams
+
+Real file, RTX 3090, 224 slots a pool, a host tier of 8 GiB, two public texts, 100 calls of each
+size a pass, six passes each way in alternating order. Milliseconds a call, means:
+
+| | one stream | two streams | saved |
+|---|---|---|---|
+| one token | 18.06 | 15.56 | 13.9 % |
+| two tokens | 27.57 | 24.08 | 12.7 % |
+
+Reading both texts, 640 tokens in all, medians of six passes each way, in milliseconds:
+
+| | one stream | two streams | saved |
+|---|---|---|---|
+| 16 tokens a call | 5,453 | 5,010 | 8.1 % |
+| 32 tokens a call | 5,026 | 4,634 | 7.8 % |
+
+Two streams were faster in every neighbouring pair of passes at all four sizes, and every logit
+compared had the same bits: 78,643,200 at one and two tokens, 335,544,320 at 16 and 32. Calls of
+more than 32 tokens run on one stream and have not been compared.
 
 ### On real text, with experts missing
 
@@ -182,7 +208,7 @@ it. It is never written to disk. `saved.wipe()` zeroes it.
 
 The test saves after 7 of 12 tokens, closes the session and continues twice in a new one with
 another batch size and slot count: the logits and the state are the same bit for bit, on the float
-and the quantised reference model, exact and fast. It was not run on the real model, and no test
+and the quantised reference model. It was not run on the real model, and no test
 makes a transfer fail halfway. It needs `HEMO_GPU_TEST=1`.
 
 ## Filling empty card slots while idle
@@ -242,6 +268,5 @@ of either left in any buffer shows. It needs `HEMO_GPU_TEST=1`.
 
 - One sequence a state, and the pools belong to the state: a second sequence would hold its own.
 - Speculative decoding hooks.
-- Per-package choice of the int8 mode, to find which part moves the logits.
 - The gathered copy (`State.workers` above zero) has not been timed in the whole model.
 - A long prompt has not been timed.

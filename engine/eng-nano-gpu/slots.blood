@@ -11,6 +11,39 @@ priv struct SlotWant { pool: u64, expert: u64, from: tier.Want }
 /// Experts read in one step.
 priv const STEP: u64 = 8
 
+/// Slots for each expert block, in no more memory than `slots` each. A block starts with half of
+/// them and gets one more for every expert that `ranked` names beyond that.
+priv fn shares(m: nano.Model, shape: nanomoe_gpu.Shape, slots: u64, ranked: [(u64, u64)]) -> Vec<u64> fails { eng_gpu.Error } {
+    let blocks: Vec<u64> = []
+    let kinds: Vec<(u64, u64)> = []
+    for i in 0..m.blocks.len() {
+        if m.blocks[i].ffn is .Experts { w, .. } {
+            blocks.push(i)
+            kinds.push((w.up.kind().to_u64(), w.down.kind().to_u64()))
+        }
+    }
+    if ranked.is_empty() { return Vec.filled(blocks.len(), slots) }
+    let low = std.num.max(shape.used, slots / 2)
+    let free: u64 = 0
+    for (up, down) in kinds { free += nanomoe_gpu.pool_bytes(shape, slots, up, down)? - nanomoe_gpu.pool_bytes(shape, low, up, down)? }
+    let out = Vec.filled(blocks.len(), low)
+    let named = Vec.filled(blocks.len(), 0u64)
+    for (block, expert) in ranked {
+        if expert >= shape.experts { continue }
+        for k in 0..blocks.len() {
+            if blocks[k] != block { continue }
+            named[k] += 1
+            if named[k] <= out[k] || out[k] == shape.experts { continue }
+            let (up, down) = kinds[k]
+            let more = nanomoe_gpu.pool_bytes(shape, out[k] + 1, up, down)? - nanomoe_gpu.pool_bytes(shape, out[k], up, down)?
+            if more > free { return out }
+            free -= more
+            out[k] += 1
+        }
+    }
+    out
+}
+
 /// Sets out to put experts named as (block, expert), most used first, into empty card slots;
 /// `fill_step` does the work, before it goes on with the host tier. No expert is pushed out for
 /// it. Needs an open host tier and the model file at `path`. Returns "" or why it can not.
@@ -27,7 +60,8 @@ pub fn State.fill_slots(mut st: State, mut s: eng_gpu.Session, path: str, ranked
             if b.block == block { wants.push(SlotWant { pool: p, expert, from: bank_want(b, expert, experts) }) }
         }
     }
-    let bytes = STEP * st.slot + 4096
+    // Experts differ in size: with this much any eight find places (see `room_for`).
+    let bytes = (2 * STEP - 1) * st.slot + 4096
     let made: Result<eng_gpu.HostRegion, eng_gpu.Error> = try s.open_tier(bytes, bytes)
     let memory = match made { .Ok(r) => r, .Err(e) => { return e.message.clone() } }
     let keys = (st.banks[st.banks.len() - 1].block + 1) * experts

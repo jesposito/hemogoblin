@@ -1,0 +1,99 @@
+/// Several chats in one step on one copy of the weights, for the families that can.
+namespace eng_model
+
+priv const ALONE: str = "this model takes one chat at a time"
+
+/// Places on the processor. A chat keeps the loops it was opened with.
+pub struct Swarm { priv places: dory.Swarm }
+
+/// The loops a file asks for and the most a request may ask for. `None` if a request has no say.
+pub fn Model.loop_range(m: Model) -> Option<(u64, u64)> {
+    if m.decoder is .Dory(d) { .Some((d.config.loops, d.config.max_loops)) } else { .None }
+}
+
+/// Bytes for `chats` chats of `context` tokens and `batch` tokens a step, beside the weights.
+/// `None` for a family that takes one chat at a time.
+pub fn Model.swarm_bytes(m: Model, chats: u64, context: u64, batch: u64) -> Option<u64> {
+    if m.decoder is .Dory(d) { .Some(dory.swarm_bytes(d, chats, context, batch)) } else { .None }
+}
+
+pub fn Swarm.new(m: Model, chats: u64, context: u64, batch: u64) -> Swarm fails { Error } {
+    if context > m.context { fail Error { message: "invalid state or context length" } }
+    let .Dory(d) = m.decoder else { fail Error { message: ALONE } }
+    Swarm { places: dory.Swarm.new(d, chats, context, batch) catch { e => fail Error { message: "$e" } } }
+}
+
+/// Empties a place and fixes its loops. 0 takes the file's number.
+pub fn Swarm.open(mut s: Swarm, m: Model, chat: u64, loops: u64 = 0) fails { Error } {
+    let .Dory(d) = m.decoder else { fail Error { message: ALONE } }
+    s.places.open(d, chat, loops) catch { e => fail Error { message: "$e" } }
+}
+
+/// Zeroes what the chat left. Its place refuses tokens until it is opened again.
+pub fn Swarm.close(mut s: Swarm, chat: u64) fails { Error } {
+    s.places.close(chat) catch { e => fail Error { message: "$e" } }
+}
+
+/// Tokens the chat has taken.
+pub fn Swarm.len(s: Swarm, chat: u64) -> u64 fails { Error } {
+    s.places.len(chat) catch { e => fail Error { message: "$e" } }
+}
+
+/// Appends every part to its chat, at most one part a chat, and answers in the order of the parts.
+/// A refused step changes no chat.
+pub fn Swarm.step(mut s: Swarm, m: Model, parts: [forward.Turn]) -> Vec<Option<forward.Prediction>>
+    needs { std.tasks.Tasks } fails { Error } {
+    let .Dory(d) = m.decoder else { fail Error { message: ALONE } }
+    s.places.step(d, parts, m.workers) catch { e => fail Error { message: "$e" } }
+}
+
+/// The same places on a GPU session. One chat alone is a swarm of one.
+pub struct CardSwarm { priv places: dory.Gpu }
+
+priv fn card_error(e: dory.Error) -> eng_gpu.Error { eng_gpu.Error { message: "$e" } }
+
+/// Bytes `upload_swarm` takes from the session, weights included.
+pub fn Model.card_swarm_bytes(m: Model, chats: u64, context: u64, batch: u64, cache: Cache = .F32) -> u64 fails { eng_gpu.Error } {
+    let .Dory(d) = m.decoder else { fail eng_gpu.Error { message: ALONE } }
+    d.gpu_bytes(chats, context, batch, cache == .F16) catch { e => fail card_error(e) }
+}
+
+pub fn Model.upload_swarm(m: Model, mut s: eng_gpu.Session, chats: u64, context: u64, batch: u64, cache: Cache = .F32, trace: bool = false) -> CardSwarm
+    needs { std.sys.Fs, load.Disk, std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, std.sys.Stdio } fails { eng_gpu.Error } {
+    if context > m.context { fail eng_gpu.Error { message: "invalid state or context length" } }
+    let .Dory(d) = m.decoder else { fail eng_gpu.Error { message: ALONE } }
+    s.begin_upload(m.bytes)?
+    let places = d.upload(mut s, chats, context, batch, dory.Mode { half: cache == .F16 }) catch {
+        eng_gpu.Error { message } => fail eng_gpu.Error { message },
+        e => fail eng_gpu.Error { message: "$e" },
+    }
+    let parts = s.upload_plan(m.bytes)?
+    let _ = fill_weights(mut s, m.source, m.bytes, parts, "dory", trace)?
+    CardSwarm { places }
+}
+
+/// Empties a place and fixes its loops. 0 takes the file's number.
+pub fn CardSwarm.open(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64, loops: u64 = 0) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    c.places.open(mut s, chat, loops) catch { eng_gpu.Error { message } => fail eng_gpu.Error { message }, e => fail eng_gpu.Error { message: "$e" } }
+}
+
+/// Zeroes what the chat left. Its place refuses tokens until it is opened again.
+pub fn CardSwarm.close(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    c.places.close(mut s, chat) catch { eng_gpu.Error { message } => fail eng_gpu.Error { message }, e => fail eng_gpu.Error { message: "$e" } }
+}
+
+/// Closes every place and zeroes the working buffers.
+pub fn CardSwarm.wipe(mut c: CardSwarm, mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    c.places.wipe(mut s) catch { eng_gpu.Error { message } => fail eng_gpu.Error { message }, e => fail eng_gpu.Error { message: "$e" } }
+}
+
+/// Tokens the chat has taken.
+pub fn CardSwarm.len(c: CardSwarm, chat: u64) -> u64 fails { eng_gpu.Error } {
+    c.places.len(chat) catch { e => fail card_error(e) }
+}
+
+/// As `Swarm.step`. After a failure on the card its chats take nothing until `open`.
+pub fn CardSwarm.step(mut c: CardSwarm, mut s: eng_gpu.Session, parts: [forward.Turn]) -> Vec<Option<forward.Prediction>>
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    c.places.step(mut s, parts) catch { eng_gpu.Error { message } => fail eng_gpu.Error { message }, e => fail eng_gpu.Error { message: "$e" } }
+}

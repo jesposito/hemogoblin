@@ -5,9 +5,9 @@ namespace nano_gpu
 priv const READ: u64 = 7
 
 // Marks after four tokens, saves after seven, and goes on without a break.
-priv fn before(mut s: eng_gpu.Session, m: nano.Model, ids: [u32], fast: bool) -> (Snapshot, Snapshot, Mark, Vec<u32>)
+priv fn before(mut s: eng_gpu.Session, m: nano.Model, ids: [u32]) -> (Snapshot, Snapshot, Mark, Vec<u32>)
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
-    let g = upload(mut s, m, ids.len(), 64, fast)?
+    let g = upload(mut s, m, ids.len(), 64)?
     let st = State.new(mut s, g, m, 16)?
     let empty = st.save(mut s)?
     assert empty.bytes() == 0 && st.save_bytes() == 0
@@ -27,17 +27,17 @@ priv fn before(mut s: eng_gpu.Session, m: nano.Model, ids: [u32], fast: bool) ->
 }
 
 // Goes on from `saved` with another batch size, fewer expert slots and just enough room.
-priv fn after(mut s: eng_gpu.Session, m: nano.Model, ids: [u32], fast: bool, saved: Snapshot, last: Snapshot, mark: Mark, want: [u32])
+priv fn after(mut s: eng_gpu.Session, m: nano.Model, ids: [u32], saved: Snapshot, last: Snapshot, mark: Mark, want: [u32])
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     let n = ids.len()
     // One token too few is refused, and what the state held stays.
-    let tight = upload(mut s, m, 3, READ - 1, fast)?
+    let tight = upload(mut s, m, 3, READ - 1)?
     let small = State.new(mut s, tight, m, 1)?
     let _ = singly(mut s, tight, m, mut small, ids[0..4])?
     let held = small.save(mut s)?
     assert (try small.restore(mut s, saved)).is_err()
     assert small.len() == 4 && small.save(mut s)?.same(held)
-    let g = upload(mut s, m, 3, n, fast)?
+    let g = upload(mut s, m, 3, n)?
     let st = State.new(mut s, g, m, 1)?
     // Twice from one copy, each time over another conversation.
     for _ in 0..2 {
@@ -58,7 +58,7 @@ priv fn after(mut s: eng_gpu.Session, m: nano.Model, ids: [u32], fast: bool, sav
     assert st.save(mut s)?.same(last)
 }
 
-priv fn moved(root: str, fast: bool) needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+priv fn moved(root: str) needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio }
     fails { eng_gpu.Error, std.sys.IoError, std.Malformed, std.Overflow, weights.Error, arch.Error, nano.Error } {
     let ids: Vec<u32> = []
     for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
@@ -67,16 +67,16 @@ priv fn moved(root: str, fast: bool) needs { eng_gpu.Driver, load.Memory, tier.D
     defer { file.close() ?? () }
     let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
     // Room for the two models that `after` holds side by side.
-    let arena = 2 * (required(m, ids.len()) + state_bytes(m, ids.len(), 64, 16, fast)? + 1024 * 1024)
+    let arena = 2 * (required(m, ids.len()) + state_bytes(m, ids.len(), 64, 16)? + 1024 * 1024)
     let one = eng_gpu.new_session(arena)?
-    let first = try before(mut one, m, ids, fast)
+    let first = try before(mut one, m, ids)
     one.close()?
     let (saved, last, mark, want) = first?
     let two = eng_gpu.new_session(arena)?
-    let second = try after(mut two, m, ids, fast, saved, last, mark, want)
+    let second = try after(mut two, m, ids, saved, last, mark, want)
     two.close()?
     second?
-    std.sys.Stdio.eprintln("GPU nano saved conversation, $root, fast $fast: ${saved.bytes()} bytes, continued twice in a new session with the same ${want.len()} logits and the same state")
+    std.sys.Stdio.eprintln("GPU nano saved conversation, $root: ${saved.bytes()} bytes, continued twice in a new session with the same ${want.len()} logits and the same state")
 }
 
 test "GPU Nano: a conversation saved, its session closed, continues in another bit for bit" {
@@ -86,16 +86,14 @@ test "GPU Nano: a conversation saved, its session closed, continues in another b
             return
         }
         for root in [std.sys.Env.var("NANO_REF") ?? "../models/ref-nano", std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"] {
-            for fast in [false, true] {
-                let done: Result<(), eng_gpu.Error> = try {
-                    moved(root, fast) catch {
-                        eng_gpu.Error { message } => fail eng_gpu.Error { message },
-                        _ => fail eng_gpu.Error { message: "a reference file is missing or malformed" },
-                    }
+            let done: Result<(), eng_gpu.Error> = try {
+                moved(root) catch {
+                    eng_gpu.Error { message } => fail eng_gpu.Error { message },
+                    _ => fail eng_gpu.Error { message: "a reference file is missing or malformed" },
                 }
-                if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano saved conversation, $root, fast $fast failed: ${e.message}") }
-                done?
             }
+            if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano saved conversation, $root failed: ${e.message}") }
+            done?
         }
     }
 }

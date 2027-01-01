@@ -1,0 +1,157 @@
+namespace eng_gpu
+
+/// Runs `project` on each matrix with the same input. A chain passes on the matrix before it, as a
+/// block does for Q, K and V, so a call can reuse the packed input.
+priv fn project_all(mut s: Session, d: ResidentModel, mats: [Matrix], x: DevicePtr<f32>, ys: [DevicePtr<f32>], n: u64, chain: bool)
+    needs { Driver, std.Unsafe } fails { Error } {
+    let input = s.base + x.offset()
+    enter(s)?
+    let result = try {
+        for i in 0..mats.len() {
+            let m = mats[i]
+            let raw = RawMatrix { ptr: s.base + m.data.offset(), kind: m.kind }
+            let out = s.base + ys[i].offset()
+            if chain && i > 0 {
+                let p = mats[i - 1]
+                project(s.api, d.model, raw, input, out, m.rows, m.k, n, p.kind, p.rows, s.base + p.data.offset())?
+            } else { project(s.api, d.model, raw, input, out, m.rows, m.k, n)? }
+        }
+    }
+    leave(s, move result)?
+}
+
+/// Another scale in every block and other bytes in every matrix. With constant binary scales two
+/// different products can round to the same bits.
+priv fn varied_matrix(mut s: Session, kind: u64, rows: u64, k: u64, seed: u64) -> Matrix
+    needs { Driver, std.Unsafe } fails { Error } {
+    let state = seed
+    let stride = row_bytes(kind, 256)?
+    let chunk: Vec<u8> = Vec.with_capacity(4093 * stride)
+    for _ in 0..4093 {
+        let block: Vec<u8> = []
+        for _ in 0..stride { block.push((gg_random(mut state) % 256).to_u8()) }
+        // NVFP4 has no halves. Its scales have four exponent and three mantissa bits, and 0x38 is one.
+        if kind == 40 {
+            for j in 0..stride { if j % 36 < 4 { block[j] = (0x38 + gg_random(mut state) % 32).to_u8() } }
+            chunk.append_copy(block)
+            continue
+        }
+        for at in if affine_group(kind) { [0u64, 2] } else { [stride - 2, stride - 2] } {
+            block.put_u16_le(at, ((1 + gg_random(mut state) % 5000).to_f32() / 500000.0f32).to_f16().to_bits())
+        }
+        for b in block { chunk.push(b) }
+    }
+    let bytes = row_bytes(kind, k)? * rows
+    let data = s.alloc_bytes(bytes)?
+    let at: u64 = 0
+    while at < bytes {
+        let n = std.num.min(bytes - at, chunk.len())
+        s.upload_bytes(data.offset() + at, chunk[0..n])?
+        at += n
+    }
+    Matrix { data, rows, k, kind }
+}
+
+/// Fills the outputs with NaN, projects, and returns every output's bits.
+priv fn fresh_bits(mut s: Session, d: ResidentModel, mats: [Matrix], x: DevicePtr<f32>, ys: [DevicePtr<f32>], n: u64, chain: bool)
+    -> Vec<Vec<u32>> needs { Driver, std.Unsafe } fails { Error } {
+    for i in 0..mats.len() { s.upload_u32(ys[i].offset(), Vec.filled(n * mats[i].rows, 0x7fc00000u32))? }
+    project_all(mut s, d, mats, x, ys, n, chain)?
+    let out: Vec<Vec<u32>> = []
+    for i in 0..mats.len() { out.push(s.download_u32(ys[i].offset(), n * mats[i].rows)?) }
+    out
+}
+
+test "gpu short prompt pieces use the shared tile product, alone and in a chain" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let s = new_session(512 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let capacity = s.capacity()
+        let _ = s.reserve(0, capacity)?
+        let file = weights.open("$root/models/SmolLM2-135M-Instruct-Q4_K_M.gguf")?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let d = resident_gguf(mut s, file.bytes(), c, 64, .Fast)?
+        let k = 2560u64
+        let x = s.alloc_f32(64 * k)?
+        let seed = 19777u64
+        let input: Vec<f32> = Vec.with_capacity(64 * k)
+        for _ in 0..64 * k { input.push((gg_random(mut seed) % 200001).to_f32() / 100000.0f32 - 1.0f32) }
+        s.upload(x.offset(), input)?
+        let cases: Vec<(str, Vec<(u64, u64)>)> = [
+            ("q k v", [(12, 4096), (12, 1024), (12, 512)]),
+            ("q4 q6", [(12, 4096), (14, 1024)]),
+            ("q6", [(14, 1024)]),
+            ("gate up", [(12, 9728), (12, 9728)])]
+        // Nothing is asserted before the last timing, so a build that fails is still timed in full.
+        let (pieces, older, same, chain, far) = (0u64, 0u64, 0u64, 0u64, 0u64)
+        for (name, shapes) in cases {
+            let mats: Vec<Matrix> = []
+            let ys: Vec<DevicePtr<f32>> = []
+            for (kind, rows) in shapes {
+                mats.push(varied_matrix(mut s, kind, rows, k, gg_random(mut seed))?)
+                ys.push(s.alloc_f32(64 * rows)?)
+            }
+            // The first shared product allocates the session's workspace. The same size here makes
+            // both callers split their sums alike.
+            s.fast_rows(mats[0], x, ys[0], 64)?
+            if d.model.fast.bytes != s.mv_bytes {
+                let groups = s.alloc_bytes(s.mv_bytes)?
+                d.model.fast.groups = s.base + groups.offset()
+                d.model.fast.bytes = s.mv_bytes
+            }
+            for n in [2u64, 4, 8, 9, 14, 32, 63, 64] {
+                let chained = fresh_bits(mut s, d, mats, x, ys, n, true)?
+                let alone = fresh_bits(mut s, d, mats, x, ys, n, false)?
+                // From 4 tokens `project` takes an older product when the shared one has no room.
+                let room = d.model.fast.bytes
+                d.model.fast.bytes = 0
+                let old = fresh_bits(mut s, d, mats, x, ys, n, false)?
+                d.model.fast.bytes = room
+                for i in 0..mats.len() {
+                    let m = mats[i]
+                    if chained[i] != alone[i] { chain += 1 }
+                    s.project_matrix(m, x, ys[i], n)?
+                    let exact = s.download(ys[i].offset(), n * m.rows)?
+                    let peak = 0.0f32
+                    let off = 0.0f32
+                    let finite = true
+                    for j in 0..exact.len() {
+                        let e = (std.f32.from_bits(chained[i][j]) - exact[j]).abs()
+                        if !e.is_finite() { finite = false }
+                        peak = std.f32.max(peak, exact[j].abs())
+                        off = std.f32.max(off, e)
+                    }
+                    if !finite || off > 0.02 * peak { far += 1 }
+                    s.fast_rows(m, x, ys[i], n)?
+                    let shared = s.download_u32(ys[i].offset(), n * m.rows)?
+                    let took = if n < 4 { "unclassified" } else if shared == old[i] { "either" } else if alone[i] == shared { "shared" } else if alone[i] == old[i] { "older" } else { "neither" }
+                    std.sys.Stdio.eprintln("short $name tokens=$n kind=${m.kind} rows=${m.rows} off by ${off / peak} of the peak, took $took")
+                    if n >= 4 && m.rows >= 1024 {
+                        pieces += 1
+                        if took == "either" { same += 1 }
+                        if took == "older" { older += 1 }
+                        if took == "neither" { far += 1 }
+                    }
+                }
+                s.sync()?
+                // The best of eight rounds: the card's clock still climbs during the first ones.
+                let best = std.u64.MAX
+                for _ in 0..8 {
+                    let start = std.perf.now_ns()
+                    for _ in 0..50 { project_all(mut s, d, mats, x, ys, n, true)? }
+                    s.sync()?
+                    best = std.num.min(best, (std.perf.now_ns() - start) / 50000)
+                }
+                std.sys.Stdio.eprintln("short time $name tokens=$n us=$best")
+            }
+        }
+        std.sys.Stdio.eprintln("short result pieces=$pieces older=$older indistinct=$same chain=$chain wrong=$far")
+        // Some shapes have the same bits in both products. The others have to tell them apart.
+        assert same < pieces && chain == 0 && far == 0
+        std.sys.Stdio.eprintln("short control reached, older=$older")
+        assert older == 0
+    }
+}

@@ -29,7 +29,7 @@ let logits = g.eval(mut s, ids)?
 
 A windowed layer keeps room for two windows and one call. When that fills, the rows still in sight move to the front, so its memory stops growing with the context. The other layers keep every row.
 
-Gemma turns value `i` of a head together with value `i + head / 2`, and the driver's kernel turns neighbours. `upload` therefore reorders the rows of the query and key matrices. These sit before `loan_start`. The bytes from there to `loan_end` hold no conversation data.
+Gemma turns value `i` of a head together with value `i + head / 2`, and the driver's kernel turns neighbours. `upload` therefore reorders the rows of the query and key matrices. Those are copied from the mapped file, and several tasks fetch their pages first. These sit before `loan_start`. The bytes from there to `loan_end` hold no conversation data.
 
 In fast mode the RMS norms over the full embedding width and over each attention head sum in single precision. From 21 tokens on, the expert router runs as a tiled product with both factors rounded to TF32. When decoding one token, the attention projections share the normalized input and its int8 codes if the matrices use Q4_K with at most one Q6_K matrix. Gemma shares the codes across the gate and up projections too. Muse instead combines the feed-forward gate, up projection and SiLU when both matrices support the paired product. Exact mode keeps its original reduction and separate products.
 

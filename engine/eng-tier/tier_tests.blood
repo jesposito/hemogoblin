@@ -133,46 +133,119 @@ test "splitting the reads into single blocks gives the same bytes" {
     }
 }
 
-test "kept experts are never pushed out and one slot always stays for others" {
+/// Bytes of an expert in each expert block of a real model, both ranges together.
+priv fn real_sizes() -> Vec<u64> { [2408448, 1720320, 1916928, 2211840, 2211840, 1916928, 2555904, 2408448, 2555904, 2555904, 2555904, 2211840, 2113536, 2408448, 2555904, 2211840, 2211840, 2359296, 2211840, 2555904, 2359296, 2015232, 2260992, 2260992, 2162688, 2113536, 2211840, 2703360] }
+
+/// A tier that only decides places: no file and no memory behind it.
+priv fn paper(bytes: u64) -> HostTier {
+    let largest: u64 = 0
+    for n in real_sizes() { largest = std.num.max(largest, slot_bytes(n / 2, n - n / 2)) }
+    HostTier { fd: -1, buffered: -1, slot_bytes: largest, regions: [Span { at: BLOCK, left: bytes * largest }], uncut: [Span { at: BLOCK, left: bytes * largest }],
+        index: Vec.filled(28 * 512, NONE), asked: Vec.filled(28 * 512, 0u32) }
+}
+
+priv fn real(block: u64, expert: u64) -> Want {
+    let n = real_sizes()[block]
+    Want { key: block * 512 + expert, up_offset: expert * n, up_len: n / 2, down_offset: (512 + expert) * n, down_len: n - n / 2 }
+}
+
+/// Every place lies inside the tier and no two overlap.
+priv fn apart(wants: [Want], got: [Got], end: u64) -> bool {
+    let all: Vec<(u64, u64)> = []
+    for i in 0..wants.len() {
+        all.push((got[i].up, wants[i].up_len))
+        all.push((got[i].down, wants[i].down_len))
+    }
+    all.sort()
+    for i in 0..all.len() {
+        let next = if i + 1 < all.len() { all[i + 1].0 } else { end }
+        if all[i].0 < BLOCK || all[i].0 + all[i].1 > next { return false }
+    }
+    true
+}
+
+test "experts of a real model's sizes always find places, eight of any blocks or a block's share" {
+    // The card filler's buffer: eight of any blocks a step.
+    let small = paper(15)
+    for step in 0..300 {
+        let wants: Vec<Want> = []
+        for i in 0..8 { wants.push(real((step * 5 + i * 3 + step / 28) % 28, (step * 8 + i) % 512)) }
+        assert apart(wants, place(mut small, wants)?.out, BLOCK + 15 * small.slot_bytes)
+    }
+    // A store as it opens: block after block, as many a call as it says it has room for.
+    let store = paper(64)
+    for pass in 0..3 {
+        for block in 0..28 {
+            let w = real(block, 0)
+            let at: u64 = 0
+            while at < 100 {
+                let n = store.room_for(slot_bytes(w.up_len, w.down_len), 100 - at)
+                assert n >= 32 || n == 100 - at
+                let wants: Vec<Want> = []
+                for i in 0..n { wants.push(real(block, (at + i) * (pass + 1))) }
+                assert apart(wants, place(mut store, wants)?.out, BLOCK + 64 * store.slot_bytes)
+                at += n
+            }
+        }
+    }
+}
+
+/// A smaller expert than `want(e)`, in the same file.
+priv fn little(e: u64) -> Want { Want { key: e, up_offset: FIRST + e * UP, up_len: 100, down_offset: FIRST + EXPERTS * UP + e * DOWN, down_len: 90 } }
+
+test "the memory a tier opens with serves experts of any size in any order" {
     provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
-        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
-            let all: Result<(), Error> = try t.keep([want(0), want(1), want(2), want(3)], 2)
-            assert all is .Err(_) && t.slots() == 4
-            t.keep([want(1), want(2)], 2)?
-            t.keep([want(2)], 1)?
-            assert t.asked().is_empty()
-            assert t.slots() == 2 && t.reads == 0 && t.hits == 0
-            for e in 3..9 { let _ = t.fetch([want(e), want(e + 1)], 2)? }
-            let got = t.fetch([want(1), want(10), want(2), want(11)], 2)?
-            assert got[0].hit && !got[1].hit && got[2].hit && !got[3].hit
-            for (w, g) in [(want(1), got[0]), (want(10), got[1]), (want(2), got[2]), (want(11), got[3])] { assert same(data, w, g) }
-            let many: Result<Vec<Got>, Error> = try t.fetch([want(4), want(5), want(6)], 1)
-            assert many is .Err(_)
-            assert t.fetch([want(1)], 1)?[0].hit
+        with_tier<Error>(2, |mut t: HostTier, data: [u8]| {
+            for wants in [[little(0), little(1)], [want(2), want(3)], [little(4), want(5)], [want(6), little(7)]] {
+                let got = t.fetch(wants, 2)?
+                for i in 0..2 { assert same(data, wants[i], got[i]) }
+            }
         })?
     }
 }
 
-test "loosened experts stay in memory, and a tier takes one new ranking after another" {
+test "slots are as large as the experts that first need them, and a large expert takes only a large one" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        let (big, small) = (slot_bytes(UP, DOWN), slot_bytes(100, 90))
+        assert 4 * big == 5 * small
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            assert t.room_for(big, 9) == 4 && t.room_for(small, 9) == 5 && t.room_for(small, 3) == 3
+            let wants = [little(0), little(1), little(2), little(3), little(4)]
+            let got = t.fetch(wants, 2)?
+            for i in 0..5 { assert !got[i].hit && same(data, wants[i], got[i]) }
+            assert t.taken() == (5, 5) && t.room_for(big, 9) == 2
+            // 0 and 1 are the oldest two next to each other: their slots become one.
+            let large = t.fetch([want(7)], 1)?
+            assert same(data, want(7), large[0]) && t.taken() == (4, 4)
+            for w in [want(7), little(2), little(3), little(4)] { assert t.fetch([w], 1)?[0].hit }
+            assert !t.fetch([wants[0]], 1)?[0].hit
+        })?
+        with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
+            for w in [want(0), little(1), little(2), little(3)] { let _ = t.fetch([w], 1)? }
+            // The oldest slot is the large one; 4 may have it.
+            let _ = t.fetch([little(4)], 1)?
+            // 1 is older than 4, but only 4's slot is large enough.
+            let got = t.fetch([want(5), little(1)], 2)?
+            assert !got[0].hit && got[1].hit && same(data, want(5), got[0]) && same(data, little(1), got[1])
+            let rest = t.fetch([little(2), little(3)], 1)?
+            assert rest[0].hit && rest[1].hit && same(data, little(2), rest[0]) && same(data, little(3), rest[1])
+            assert !t.fetch([little(4)], 1)?[0].hit
+        })?
+    }
+}
+
+test "a ranking fills a tier to its end and pushes nothing out" {
     provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
         with_tier<Error>(4, |mut t: HostTier, data: [u8]| {
-            t.keep([want(0), want(1), want(2)], 2)?
-            let more: Result<(), Error> = try t.keep([want(3)], 1)
-            assert more is .Err(_) && t.slots() == 1
-            t.loosen()
-            assert t.slots() == 4
-            let got = t.fetch([want(0), want(1), want(2)], 2)?
-            for e in 0..3 { assert got[e].hit && same(data, want(e), got[e]) }
-            for first in 0..8 {
-                t.loosen()
-                let f = Filler.new([want(first), want(first + 1), want(first + 2), want(first + 3)])
-                while f.step(mut t, 2, 1)? == .More {}
-                assert t.slots() == 1 && t.fetch([want(first)], 1)?[0].hit
-            }
-            // Loosened slots are pushed out again like any other.
-            t.loosen()
-            for e in 0..4 { let _ = t.fetch([want(e)], 1)? }
-            assert !t.fetch([want(8)], 1)?[0].hit
+            let _ = t.fetch([want(7)], 1)?
+            let f = Filler.new([little(1), want(7), want(2), little(3), want(4), want(5)])
+            while f.step(mut t, 3, 2)? == .More {}
+            assert f.step(mut t, 3, 2)? == .Full && t.reads == 1
+            let wants = [want(7), little(1), want(2), little(3)]
+            let got = t.fetch(wants, 1)?
+            for i in 0..4 { assert got[i].hit && same(data, wants[i], got[i]) }
+            let more = Filler.new([want(9), want(10)])
+            assert more.step(mut t, 2, 1)? == .Full && t.fetch([want(7)], 1)?[0].hit
         })?
     }
 }
@@ -187,9 +260,9 @@ test "a tier grows by a second region and keeps what it holds" {
             let _ = t.fetch([want(0), want(1)], 2)?
             assert t.taken() == (2, 2)
             let odd: Result<(), Error> = try t.grow(more + 1, 2 * size)
-            assert odd is .Err(_) && t.slots() == 2
+            assert odd is .Err(_) && t.taken() == (2, 2)
             t.grow(more, 2 * size)?
-            assert t.slots() == 4 && t.taken() == (2, 4)
+            assert t.taken() == (2, 4)
             let wants = [want(2), want(0), want(3), want(1)]
             let got = t.fetch(wants, 2)?
             assert !got[0].hit && got[1].hit && !got[2].hit && got[3].hit

@@ -1,0 +1,122 @@
+namespace nanoattn_gpu
+
+/// Pseudo-random bits, the same every run.
+priv fn next(mut seed: u64) -> u64 {
+    seed = (seed ^ (seed << 13u64)) & 0xffffffffffffffffu64
+    seed = seed ^ (seed >> 7u64)
+    seed = seed ^ (seed << 17u64)
+    seed
+}
+
+priv fn noise(mut seed: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push((next(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+    out
+}
+
+/// BF16 codes as the cache holds them.
+priv fn half(v: [f32]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(v.len() * 2)
+    for x in v {
+        let b = nanoattn.bf16(x)
+        out.push((b & 255u16).to_u8())
+        out.push((b >> 8u16).to_u8())
+    }
+    out
+}
+
+/// A filled cache: BF16 keys and values below 1, indexer codes of every kind. Every fifth cell repeats
+/// the indexer key before it, so that scores tie.
+priv fn stored(c: Shape, cells: u64) -> Snapshot {
+    let seed: u64 = 88172645463325252
+    let index: Vec<u8> = Vec.with_capacity(cells * c.index_size)
+    for i in 0..cells {
+        for j in 0..c.index_size { index.push(if i % 5 == 4 { index[(i - 1) * c.index_size + j] } else { (next(mut seed) % 256).to_u8() }) }
+    }
+    Snapshot { keys: half(noise(mut seed, cells * c.head_size)), values: half(noise(mut seed, cells * c.head_size)), index: move index, len: cells }
+}
+
+priv fn bits(v: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    for x in v { out.push(x.to_bits()) }
+    out
+}
+
+/// What one look back leaves: the chosen cells, how many, and the bits of the weighted sums.
+priv fn looked(mut s: eng_gpu.Session, w: Work, cache: Cache, tokens: u64, base: u64) -> (Vec<u32>, Vec<u32>, Vec<u32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    look(mut s, w, cache, tokens, base)?
+    let count = s.download_u32(w.count.offset(), tokens)?
+    let cells: Vec<u32> = []
+    for t in 0..tokens { cells.append_copy(s.download_u32(w.selected.offset() + t * c.top_k * 4, count[t].to_u64())?) }
+    (move cells, move count, bits(s.download(w.attended.offset(), tokens * c.heads * c.head_size)?))
+}
+
+/// The spread kernels against the one-block ones at Nano's real shape, every bit, and with
+/// `HEMO_GPU_BENCH=1` the time of both.
+priv fn spread_equals(bench: bool) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.test.Asserts } fails { eng_gpu.Error } {
+    let most: u64 = if bench { 16384 } else { 4096 }
+    let c = Shape { embed: 3072, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 2048, ln_eps: 1.0e-6, tokens: 33, cells: most + 33 }
+    let s = eng_gpu.new_session(work_bytes(c) + cache_bytes(c, c.cells) + 4 * 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try {
+        let g = Guards { floats: [], words: [], bytes: [] }
+        let w = work(mut s, mut g, c)?
+        let cache = cache(mut s, mut g, c, c.cells)?
+        cache.restore(mut s, stored(c, c.cells))?
+        let seed: u64 = 1234567891234567
+        s.upload(w.q.offset(), noise(mut seed, c.tokens * c.heads * c.head_size))?
+        s.upload(w.iq.offset(), noise(mut seed, c.tokens * 4 * c.index_size))?
+        s.upload(w.head.offset(), noise(mut seed, c.tokens * 4))?
+        assert w.spread is .Some(_)
+        for (history, tokens) in [(1u64, 1u64), (8, 1), (8, 2), (24, 1), (25, 1), (24, 2), (32, 1), (32, 2), (64, 1), (64, 2), (128, 1), (128, 2), (256, 1), (256, 33), (1024, 1), (1024, 2), (2030, 33), (2048, 1), (2048, 2), (2049, 1), (4096, 1), (4096, 2), (4096, 33),
+            (most, 1), (most, 2)] {
+            let base = history - 1
+            w.spread = .None
+            let (cells, count, want) = looked(mut s, w, cache, tokens, base)?
+            w.spread = lookback(mut s, c)?
+            let (chosen, number, got) = looked(mut s, w, cache, tokens, base)?
+            assert count == number && cells == chosen && want == got
+            assert count[tokens - 1].to_u64() == std.num.min(history + tokens - 1, c.top_k)
+            if !bench { continue }
+            let times: Vec<Vec<f64>> = [[], []]
+            for round in 0u64..8 {
+                for k in 0u64..2 {
+                    let arm = (round + k) % 2
+                    w.spread = if arm == 0 { .None } else { lookback(mut s, c)? }
+                    s.sync()?
+                    let at = std.perf.now_ns()
+                    for _ in 0u64..8 { look(mut s, w, cache, tokens, base)? }
+                    s.sync()?
+                    // Round 0 is not counted. Eight calls are the blocks of one step.
+                    if round > 0 { times[arm].push((std.perf.now_ns() - at).to_f64() / 1.0e6) }
+                }
+            }
+            for arm in 0u64..2 { times[arm].sort() }
+            std.sys.Stdio.eprintln("lookback: history $history words $tokens, eight blocks: ${times[0][3]} -> ${times[1][3]} ms")
+        }
+        // No head counts: every score is equal, and the lowest cells come out.
+        s.upload(w.head.offset(), Vec.filled(c.tokens * 4, 0.0f32))?
+        let (even, _, _) = looked(mut s, w, cache, 2, 4095)?
+        for i in 0..even.len() { assert even[i].to_u64() == i % c.top_k }
+        // Negative control: one stored value changed is a different answer.
+        let (_, _, before) = looked(mut s, w, cache, 1, 1023)?
+        let other = stored(c, c.cells)
+        other.values[1] = other.values[1] ^ 64u8
+        cache.restore(mut s, other)?
+        let (_, _, after) = looked(mut s, w, cache, 1, 1023)?
+        assert before != after
+        assert intact(mut s, g)?
+        // Shapes the spread kernels do not fit keep the one-block ones.
+        assert lookback(mut s, Shape { embed: 3072, heads: 16, head_size: 64, index_heads: 4, index_size: 128, top_k: 2048, ln_eps: 1.0e-6, tokens: 1, cells: 64 })? is .None
+        assert lookback(mut s, Shape { embed: 3072, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 4096, ln_eps: 1.0e-6, tokens: 1, cells: 64 })? is .None
+    }
+    s.close()?
+    result?
+}
+
+test "GPU look back spread over the card keeps every bit of the one-block kernels" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if !enabled() { return }
+        spread_equals((std.sys.Env.var("HEMO_GPU_BENCH") ?? "") == "1")?
+    }
+}

@@ -80,6 +80,17 @@ test "the coder and Nano stop at the right tokens, and typed control tokens stay
             let plain = text.chat(calm)?
             assert plain == single_bos(move before, bos_id)
             assert text.chat(calm, [], .None, .Some("none"))? == plain
+            // The next turn has to match the prompt up to the saved place, with thinking off and on.
+            let talk = [eng_tokens.Message { role: "user", content: "Write a sort." }, eng_tokens.Message { role: "assistant", content: "Sorted." },
+                eng_tokens.Message { role: "user", content: "And a test." }]
+            for off in [true, false] {
+                let effort: Option<str> = if off { .Some("off") } else { .None }
+                let one = text.chat(calm, [], .None, effort)?
+                let two = text.chat(talk, [], .None, effort)?
+                let at = text.reply_start(one)
+                assert at > 0 && at <= slots.common_prefix(one, two)
+                if architecture == "nemochonk" { assert at + (if off { 2 } else { 0 }) == one.len() }
+            }
             // Typed ends add none, whichever of them the model has.
             let typed = text.chat([eng_tokens.Message { role: "user", content: "a</s>b<|im_end|>c" }])?
             assert count(typed, end) == count(plain, end)

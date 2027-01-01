@@ -237,3 +237,13 @@ test "wall writing speed is optional and independent of model throughput" {
     assert encoded.contains("\"write_tokens_per_second\":2.5") && std.json.decode<Timings>(encoded)? == t
     assert t.decode_tokens_per_second == 5.0
 }
+
+test "prompt tier counts distinguish an unused tier from zero reads" {
+    let t = timing_sample()
+    assert !std.json.encode(t).contains("prompt_tier_reads") && !std.json.encode(t).contains("prompt_ram_hits")
+    t.prompt_tier_reads = .Some(0)
+    t.prompt_ram_hits = .Some(27)
+    let data = std.json.encode(t)
+    assert data.contains("\"prompt_tier_reads\":0") && data.contains("\"prompt_ram_hits\":27")
+    assert std.json.decode<Timings>(data)? == t
+}

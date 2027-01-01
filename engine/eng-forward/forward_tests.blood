@@ -466,3 +466,26 @@ test "grouped heads cross a 512-key window mid-batch in serial and parallel" {
         }
     }
 }
+
+test "a product over many tokens is the same on one thread and cut into pieces" {
+    provide { std.tasks.PoolTasks } {
+        // 301 rows of 200: 8 threads start from 27 tokens on. 31 tokens cut the rows, 32 make pieces of one
+        // token, 33 and 99 pieces of more with an uneven end.
+        let w: Vec<f32> = []
+        for i in 0..301 * 200 { w.push((i * 37 % 101).to_f32() * 0.125 - 6.0) }
+        for tokens in [31u64, 32, 33, 99] {
+            let x: Vec<f32> = []
+            for i in 0..tokens * 200 { x.push((i * 53 % 89).to_f32() * 0.25 - 11.0) }
+            let one: Vec<f32> = Vec.filled(tokens * 301, 0.0f32)
+            matmul(w, x, 200, mut one, 1)
+            let last: Vec<f32> = Vec.filled(301, 0.0f32)
+            matmul(w, x.view_of()[(tokens - 1) * 200..tokens * 200], 200, mut last, 1)
+            for workers in [2u64, 8] {
+                let many: Vec<f32> = Vec.filled(tokens * 301, 0.0f32)
+                matmul(w, x, 200, mut many, workers)
+                assert one == many
+            }
+            assert one.view_of()[(tokens - 1) * 301..tokens * 301] == last.view_of()
+        }
+    }
+}

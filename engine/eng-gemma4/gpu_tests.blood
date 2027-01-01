@@ -176,7 +176,7 @@ test "the card has the processor's stages and logits" {
 
 /// One call of 100 tokens against calls of 32, 32, 32 and 4, to the bit. The slices then match, and
 /// so do the kernels: from 32 queries up another one scores, with sums in another order.
-priv fn long_call(path: str, name: str) needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts }
+priv fn long_call(path: str, name: str) needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts, std.tasks.Tasks }
     fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
     let ids: Vec<u32> = []
     for i in 0u32..100u32 { ids.push(i * 37 % 256) }
@@ -203,7 +203,7 @@ priv fn long_call(path: str, name: str) needs { std.sys.Fs, std.Unsafe, eng_gpu.
 }
 
 test "a call longer than a slice of queries has the bits of short calls" {
-    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
         if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
         for name in ["dense", "experts_packed"] { long_call(std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4", name)? }
         long_call(std.sys.Env.var("MUSE_REF") ?? "models/ref-muse", "muse_packed")?
@@ -212,6 +212,31 @@ test "a call longer than a slice of queries has the bits of short calls" {
 
 test "interleaving pairs value i of a head with value i plus half" {
     assert paired_gain([0.0, 1.0, 2.0, 3.0, 4.0, 5.0]) == [0.0f32, 3.0, 1.0, 4.0, 2.0, 5.0]
+}
+
+test "every query and key matrix of a Gemma file is fetched ahead, and none of Muse's" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        let other = std.sys.Env.var("MUSE_REF") ?? "models/ref-muse"
+        if !std.sys.Fs.exists("$root/dense.gguf")? || !std.sys.Fs.exists("$other/muse.gguf")? { std.test.skip("reference files are absent"); return }
+        for name in ["dense", "experts_packed"] {
+            let file = weights.open("$root/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file)?
+            let ahead = reordered(m)
+            assert m.layers.len() > 0 && ahead.len() == 2 * m.layers.len()
+            for i in 0..m.layers.len() {
+                for (at, part) in [(2 * i, "q"), (2 * i + 1, "k")] {
+                    let t = file.tensor("blk.$i.attn_$part.weight")?
+                    assert ahead[at] == file.bytes()[t.offset..t.offset + t.byte_len]
+                }
+            }
+        }
+        let file = weights.open("$other/muse.gguf")?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        assert reordered(m).is_empty()
+    }
 }
 
 test "a windowed layer's share of the card stops growing with the context" {

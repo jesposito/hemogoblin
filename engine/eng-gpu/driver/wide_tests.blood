@@ -41,7 +41,6 @@ test "gpu wide products match one full MMQ launch and preserve guards" {
         s.upload(x.offset(), input)?
         for count in [241u64, 512] {
             let size = count * rows
-            s.upload(y.offset(), Vec.filled(size+2, -19.0f32))?
             let out = y.slice(1, size)?
             assert s.uses_mmq(m, x, count)
             assert !s.uses_mmq(m, x.slice(0, k * count - 1)?, count)
@@ -52,11 +51,27 @@ test "gpu wide products match one full MMQ launch and preserve guards" {
                 s.base + x.offset(), s.base + reference.offset(), 23, rows, k, count)
             leave(s, move result)?
             let want = s.download(reference.offset(), size)?
-            let actual = s.download(y.offset(), size + 2)?
-            assert actual[0] == -19.0 && actual[size+1] == -19.0
             assert want[0] != want[size-1]
-            for i in 0..size { assert want[i].to_bits() == actual[i+1].to_bits() }
-            std.sys.Stdio.eprintln("wide products IQ4_XS 5120 x 17408 count $count, all $size outputs bit-equal")
+            // Splitting the inner sum over blocks adds in another order, so only the plain tiles keep the bits.
+            // One output adds k/32 terms, each step rounded by at most 2^-24 of the running sum. The split sum
+            // has at most two steps more, so two orders are at most r = 2*(k/32) + 2 roundings apart. Independent
+            // roundings add up to lambda*sqrt(r)*2^-24 (Hoeffding), with lambda 7.7 for one false alarm in a
+            // million runs of these 3.9 million outputs. No running sum is taken to pass the largest output.
+            let bar = 7.7f32 * (2 * (k / 32) + 2).to_f32().sqrt() / 16777216.0f32
+            for split in [false, true] {
+                s.upload(y.offset(), Vec.filled(size+2, -19.0f32))?
+                s.fast_rows(m, x, out, count, .None, 1, 1, split)?
+                let actual = s.download(y.offset(), size + 2)?
+                assert actual[0] == -19.0 && actual[size+1] == -19.0
+                let (peak, off, other) = (0.0f32, 0.0f32, 0u64)
+                for i in 0..size {
+                    if want[i].to_bits() != actual[i+1].to_bits() { other += 1 }
+                    peak = std.f32.max(peak, want[i].abs())
+                    off = std.f32.max(off, (want[i] - actual[i+1]).abs())
+                }
+                std.sys.Stdio.eprintln("wide products IQ4_XS 5120 x 17408 count $count split $split, $other of $size outputs differ, by at most ${off / peak} of the peak, bar $bar")
+                assert if split { off <= bar * peak } else { other == 0 }
+            }
         }
     }
 }

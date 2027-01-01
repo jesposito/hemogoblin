@@ -56,7 +56,9 @@ modules and any test-specific GPU limits.
   module with `make ptx REFERENCE_DOT=1` and restore it with `make ptx`.
 - `s.vector_rows(m, x, y, batch)?` uses the single-vector reduction for
   every input, including a batch. Use this when a step must match its
-  batch row bit for bit. The input must start at a 16-byte boundary.
+  batch row bit for bit. Two or more inputs share the decoded weights in groups
+  of two, three or four for the k-quant, i-quant, Q8_0 and BF16 types at widths that are
+  multiples of 256, with the same bits. The input must start at a 16-byte boundary.
   Session allocations meet this requirement. Slice at multiples of four floats.
 - `s.vector_many(matrices, x, y)?` takes the same aligned input through
   one to five matrices of equal width. It writes contiguous rows in
@@ -448,6 +450,19 @@ or evict any slot in the tier. Stop external readers before closing.
 Both `s.close_tier(root)?` and `s.close()?` drain pending copies before
 releasing storage. Queued transfers count toward uploads and bytes.
 Their host enqueue time does not count as device copy time.
+
+### Launching beside the inference stream
+
+`s.fork_aside()?`, then `s.launch_aside() { s => try { ... } }?`, then `s.join_aside()?` run the
+launches in the body on a second stream. They wait for everything queued before the fork, and
+what is queued after the join waits for them. Between fork and join the two streams must not
+write a buffer the other one uses: the driver does not check that. `fast_rows`, `fast_vectors` and
+`fast_norm_products` share the session's own scratch buffer even when their arguments do not, so
+they may not run on both. The body may only launch kernels. Copies, waits and allocations are
+refused there, as while a step is recorded.
+`s.settle()?` waits for the inference stream alone, `s.sync()?` for both.
+`s.stats().beside` counts the launches that went to the second stream.
+
 ## Erasing live sequence data
 
 Stop new work and join any readers using the session's host buffers.

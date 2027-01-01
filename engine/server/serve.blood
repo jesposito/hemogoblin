@@ -167,9 +167,9 @@ pub struct Context {
 pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backend: Backend = .Cpu, path: str = "", initial: [str] = [], nano_context: u64 = 0, defaults: Defaults = Defaults {}, seeds: [str] = [], key_file: Option<str> = .None, slot_seeds: [str] = []) -> Context needs { std.sys.Fs } fails { Bad } {
     if models.len() != names.len() || names.is_empty() { fail Bad { message: "each model needs a name" } }
     for name in initial { if !(names.any { n => n == name }) { fail Bad { message: "unknown idle model $name" } } }
-    let half = backend != .Cpu && (models.any { m => m.family() == .Qwen4 })
+    let half = backend != .Cpu && (models.any { m => m.half_cache() })
     let ram = backend != .Cpu && (models.any { m => let (low, high) = m.expert_range(); high > low })
-    Settings { model: "", cache: .Some(defaults.cache.clone()), overflow: .Some(defaults.overflow.clone()) }.validate(Modes { half, ram })?
+    Settings { model: "", cache: defaults.cache.clone(), overflow: .Some(defaults.overflow.clone()) }.validate(Modes { half, ram })?
     if defaults.fast && (backend == .Cpu || !(models.any { m => (m.device_bytes(64, true) ?? 0) > 0 })) {
         fail Bad { message: "--fast requires a supported GPU model" }
     }
@@ -194,8 +194,8 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
         let fast = backend != .Cpu && (models[i].device_bytes(limits[i], true) ?? 0) > 0
         let row = store.settings(names[i], initial, fast && defaults.fast)
         let (low, high) = models[i].expert_range()
-        modes.push(Modes { ram: backend != .Cpu && high > low, identity: models[i].identity(), host: backend != .Cpu && models[i].cache_slots(1) > 0, half: backend != .Cpu && models[i].family() == .Qwen4, fast, draft: backend == .Cpu && models[i].can_draft(), greedy: backend != .Cpu && models[i].can_greedy() })
-        if row.cache.is_none() && modes[i].half { row.cache = .Some(defaults.cache.clone()) }
+        modes.push(Modes { rounds: models[i].rounds(), ram: backend != .Cpu && high > low, identity: models[i].identity(), host: backend != .Cpu && models[i].cache_slots(1) > 0, half: backend != .Cpu && models[i].half_cache(), half_fast: models[i].family() == .Qwen35, fast, draft: backend == .Cpu && models[i].can_draft(), greedy: backend != .Cpu && models[i].can_greedy() })
+        if row.cache.is_none() && modes[i].half { row.cache = .Some(defaults.cache.clone() ?? modes[i].default_cache()) }
         if row.overflow.is_none() && modes[i].ram { row.overflow = .Some(defaults.overflow.clone()) }
         row.validate(modes[i])?
         let stat = Stats {
@@ -454,19 +454,27 @@ priv fn ThinkingLimit.constrain(mut cap: ThinkingLimit, previous: Option<u32>, l
     }
 }
 
+priv struct FeedResult {
+    prediction: forward.Prediction,
+    reads: Option<u64> = .None,
+    hits: Option<u64> = .None,
+}
+
 /// Consume only the tokens for which the client is still listening.
 priv fn Context.answer(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32]| -> Result<Vec<f32>, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    ctx.answer_predictions(i, job, a, |ids: [u32]| -> Result<forward.Prediction, Bad> {
+    ctx.answer_predictions(i, job, a, |ids: [u32]| -> Result<FeedResult, Bad> {
         match feed(ids) {
-            .Ok(row) => .Ok(.Row(move row)),
+            .Ok(row) => .Ok(FeedResult { prediction: .Row(move row) }),
             .Err(e) => .Err(move e),
         }
     }, wake)
 }
 
-priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32]| -> Result<forward.Prediction, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32]| -> Result<FeedResult, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     let fed = a.fed
     let device = a.gpu
+    let prompt_tier_reads: Option<u64> = .None
+    let prompt_ram_hits: Option<u64> = .None
     let prompt_ns: u64 = 0
     let decode_ns: u64 = 0
     let steps: u64 = 0
@@ -488,7 +496,10 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
         if !ctx.live(job.id) { return .None }
         let start = std.sys.Clock.now()
         let logits = match feed(ids) {
-            .Ok(scores) => scores,
+            .Ok(FeedResult { prediction, reads, hits }) => {
+                if prefill { prompt_tier_reads = reads; prompt_ram_hits = hits }
+                move prediction
+            },
             .Err(e) => { failure = .Some(move e); return .None },
         }
         let end = std.sys.Clock.now()
@@ -580,8 +591,9 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
     let end = if hit { cut } else { text.len() }
     let reason: eng_api.FinishReason = if hit || count < job.options.max_tokens { .Stop } else { .Length }
     let timing = eng_api.Timings {
-        class: .Some(if a.fast { .Int8 } else { .Exact }), substituted_experts: .Some(0),
+        class: .Some(if a.fast && ctx.modes[i].rounds { .Int8 } else { .Exact }), substituted_experts: .Some(0),
         device: if device { .Gpu } else { .Cpu }, resident_hit: a.resident_hit, load_us: a.load_us,
+        prompt_tier_reads, prompt_ram_hits,
         prompt_us: elapsed_us(prompt_ns), first_sample_us: if sampled_at == 0 { 0 } else { elapsed_us(sampled_at - prefilled_at) }, first_decode_us,
         prompt_tokens_per_second: rate(job.prompt.len() - fed, prompt_ns),
         decode_tokens_per_second: rate(steps, decode_ns),
@@ -814,15 +826,24 @@ priv fn append(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, 
     logits
 }
 
-/// Recurrent models cannot truncate in place. Save both the prompt and its
-/// penultimate position so either a continuation or an exact retry can resume.
-priv fn prefill(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, ids: [u32]) -> Vec<f32>
+/// Where the next turn of a chat may leave this prompt.
+priv fn Job.reply_at(job: Job, m: eng_model.Model) -> u64 {
+    if job.reply.chat { m.text.reply_start(job.prompt) } else { job.prompt.len() }
+}
+
+/// Recurrent models cannot truncate in place. Save the prompt, its penultimate
+/// position and the place `reply` in `ids`, so a continuation, an exact retry or the
+/// next turn of a chat can resume.
+priv fn prefill(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, ids: [u32], reply: u64) -> Vec<f32>
     needs { std.tasks.Tasks } fails { eng_model.Error, slots.Error } {
     if m.family() == .Llama { return append(m, mut manager, ids)? }
     let last = ids.len() - 1
-    if last > 0 {
-        let _ = append(m, mut manager, ids[0..last])?
+    let done: u64 = 0
+    for at in [reply, last] {
+        if at <= done || at > last { continue }
+        let _ = append(m, mut manager, ids[done..at])?
         manager.checkpoint(0)?
+        done = at
     }
     let logits = append(m, mut manager, ids[last..ids.len()])?
     manager.checkpoint(0)?
@@ -902,7 +923,7 @@ priv fn Context.run_queue(ctx: Context, models: [eng_model.Model], i: u64, handl
             try {
                 if first {
                     first = false
-                    .Ok(prefill(m, mut caches[0], ids)?)
+                    .Ok(prefill(m, mut caches[0], ids, job.reply_at(m).saturating_sub(fed))?)
                 } else {
                     .Ok(append(m, mut caches[0], ids)?)
                 }
@@ -946,21 +967,31 @@ priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_m
         if ready is .Some(admission) {
             let first = true
             let system = if job.reply.chat && (m.family() == .Qwen4 || m.family() == .Nano) { m.text.system_end(job.prompt) } else { 0u64 }
-            let reply = if job.reply.chat && m.family() == .Qwen4 { m.text.reply_start(job.prompt) } else { job.prompt.len() }
+            let reply = job.reply_at(m)
             let width = pick_width(job.options.sampling, job.reply.asked.top_k, m.vocab, !job.rules.is_empty(), job.needs_row)
-            let valid = ctx.answer_predictions(i, job, admission, |ids: [u32]| -> Result<forward.Prediction, Bad> {
+            let valid = ctx.answer_predictions(i, job, admission, |ids: [u32]| -> Result<FeedResult, Bad> {
                 pool.with { mut c =>
                     try {
                         if first {
                             first = false
                             if m.family() == .Llama || m.family() == .Qwen35 {
-                                .Ok(.Row(c.eval_checked(i, m, ids, true) {
+                                .Ok(FeedResult { prediction: .Row(c.eval_checked(i, m, ids, true) {
                                     => ctx.stopping.load(std.sync.Ordering.Acquire) || !ctx.live(job.id)
-                                }?))
-                            } else { .Ok(.Row(c.read(i, m, ids, admission.fed, system, reply)?)) }
+                                }?) })
+                            } else {
+                                let (bytes, hits, reads) = c.host_usage(i)
+                                let row = c.read(i, m, ids, admission.fed, system, reply)?
+                                let result = FeedResult { prediction: .Row(move row) }
+                                if bytes > 0 {
+                                    let (_, end_hits, end_reads) = c.host_usage(i)
+                                    result.reads = .Some(end_reads - reads)
+                                    result.hits = .Some(end_hits - hits)
+                                }
+                                .Ok(move result)
+                            }
                         } else if width is .Some(k) && c.predict(i, m, ids[0], k)? is .Some(choice) {
-                            .Ok(move choice)
-                        } else { .Ok(.Row(c.eval(i, m, ids)?)) }
+                            .Ok(FeedResult { prediction: move choice })
+                        } else { .Ok(FeedResult { prediction: .Row(c.eval(i, m, ids)?) }) }
                     } catch {
                         eng_gpu.Error { message } => .Err(Bad { message }),
                     }
@@ -1170,6 +1201,70 @@ test "a failed prefill wakes the waiting request before any success header" {
     }
 }
 
+test "a reply in fast mode reports int8, and exact for Nano, which does not round" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-nano/chat.gguf"])?)
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["voice", "coder"], 64) catch { Bad { .. } => return false }
+            defer { ctx.close() }
+            let id: u64 = 0
+            for (i, name) in [(0u64, "voice"), (1, "coder")] {
+                for (fast, class) in [(true, if i == 0 { "exact" } else { "int8" }), (false, "exact")] {
+                    id += 1
+                    assert ctx.accept(id, std.bytes.of_str("{\"model\":\"$name\",\"prompt\":\"go\",\"max_tokens\":2}"), false, 1) is .Pull { .. }
+                    let .Some(job) = ctx.next(i) else { return false }
+                    assert ctx.answer(i, job, Admission { fed: 0, gpu: true, fast }, |_ids: [u32]| -> Result<Vec<f32>, Bad> { .Ok(Vec.filled(models[i].vocab, 1.0f32)) }) { => () }
+                    let data = ctx.board.with { mut b => let .Some(flight) = b.flights.remove(id) else { return "" }; std.text.from_utf8_lossy(flight.out) }
+                    assert data.contains("\"class\":\"$class\"")
+                }
+            }
+            true
+        }?
+        assert ok
+    }
+}
+
+test "fast Qwen35 takes f16 unless someone chose f32, and other settings do not choose" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen35/tiny.gguf"])?)
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            provide { std.sys.MemFs } {
+                let names = ["dense", "coder"]
+                let ctx = Context.new(models, names, 32, .Gpu, "prefs.json", [], 0, Defaults { fast: true }) catch { Bad { .. } => return false }
+                assert ctx.cache_lines(false) == ["server: dense cache=f16 from=default", "server: coder cache=f32 from=default"]
+                for name in names {
+                    assert ctx.configure(std.bytes.of_str("{\"model\":\"$name\",\"temp\":0.5}")) is .Reply(r) && r.status == 200
+                }
+                // The temperature is saved. Only the coder's format goes with it, as before.
+                assert ctx.store.with { mut store => store.settings("dense", []).cache.is_none() && store.settings("coder", []).cache == .Some("f32") }
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"dense","fast":false}"#)) is .Reply(r) && r.status == 200
+                assert ctx.cache_lines(false)[0] == "server: dense cache=f32 from=exact mode"
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"dense","fast":true,"cache":"f32"}"#)) is .Reply(r) && r.status == 200
+                ctx.close()
+                let again = Context.new(models, names, 32, .Gpu, "prefs.json", [], 0, Defaults { fast: true, cache: .Some("f16") }) catch { Bad { .. } => return false }
+                assert again.cache_lines(true)[0] == "server: dense cache=f32 from=settings file"
+                assert again.board.with { mut b => b.stats[0].format() == .F32 }
+                again.close()
+                let given = Context.new(models, names, 32, .Gpu, "", [], 0, Defaults { fast: true, cache: .Some("f32") }) catch { Bad { .. } => return false }
+                assert given.cache_lines(true)[0] == "server: dense cache=f32 from=--cache"
+                given.close()
+            }
+            true
+        }?
+        assert success
+    }
+}
+
 test "model settings patch one model, survive restart and reject unsupported switches" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
         if no_models() { return }
@@ -1183,7 +1278,7 @@ test "model settings patch one model, survive restart and reject unsupported swi
                 let names = ["voice", "coder"]
                 let prefs = std.bytes.of_str(r#"[{"model":"voice","aliases":["talk","say"]}]"#)
                 std.sys.Fs.write("prefs.json", prefs) catch { std.sys.IoError { .. } => return false }
-                let mixed = Context.new(models, names, 64, .Gpu, "", [], 0, Defaults { nano_slots: .Some(16), cache: "f16", overflow: "ram" }) catch { Bad { .. } => return false }
+                let mixed = Context.new(models, names, 64, .Gpu, "", [], 0, Defaults { nano_slots: .Some(16), cache: .Some("f16"), overflow: "ram" }) catch { Bad { .. } => return false }
                 assert mixed.board.with { mut b => b.stats[0].cache == "f32" && b.stats[1].cache == "f16" && b.stats[1].overflow == "ram" && b.stats[0].overflow == "swap" }
                 assert mixed.board.with { mut b => !b.stats[0].nano_slots_auto && b.stats[0].nano_slots_target == 16 }
                 mixed.close()
@@ -1535,4 +1630,80 @@ test "a temperature draw needs an explicit bounded top k for card selection" {
     s.top_k = 40
     s.repeat_penalty = 1.1
     assert pick_width(s, .Some(40), 99, false, false).is_none()
+}
+
+/// A voice chat of three turns as the real template writes it: a question, a tool call with its
+/// result, then an answer and a new question. History drops the thinking, be it empty or not.
+test "a Nano turn rereads only the text of the last answer, thinking on or off, and says the same" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let path = "$root/ref-build-eng-tokens-nano/template.jinja"
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires the Nano template"); return }
+        let template = std.sys.Fs.read_text(path)?
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-nano/chat.gguf"])?)
+        let call = std.json.decode<std.json.Value>(r#"{"id":"a","type":"function","function":{"name":"now","arguments":"{}"}}"#)?
+        let options = eng_tokens.ChatOptions { add_generation_prompt: true, bos_token: "<s>", eos_token: "</s>" }
+        let chat: Vec<eng_tokens.Message> = [eng_tokens.Message { role: "user", content: "hello" }]
+        let turns: Vec<str> = [eng_tokens.render_chat(template, chat, options)?]
+        chat.push(eng_tokens.Message { role: "assistant", content: "", tool_calls: .Some([call.clone()]) })
+        chat.push(eng_tokens.Message { role: "tool", content: "9", tool_call_id: .Some("a") })
+        turns.push(eng_tokens.render_chat(template, chat, options)?)
+        chat.push(eng_tokens.Message { role: "assistant", content: "Hi" })
+        chat.push(eng_tokens.Message { role: "user", content: "and the" })
+        turns.push(eng_tokens.render_chat(template, chat, options)?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let m = models[0]
+                let enc = eng_tokens.EncodeOptions { parse_special: true }
+                for off in [true, false] {
+                    let prompts: Vec<Vec<u32>> = []
+                    let starts: Vec<u64> = []
+                    for t in turns {
+                        let ids = m.text.words.encode(if off { "$t[THINK][/THINK]" } else { t.clone() }, enc)
+                        starts.push(m.text.reply_start(ids))
+                        prompts.push(move ids)
+                    }
+                    let block = if off { "" } else { "[THINK]plan[/THINK]" }
+                    let written = [m.text.words.encode("$block[TOOL_CALLS]now[ARGS]{}", enc), m.text.words.encode("${block}Hi", enc)]
+                    let held = cache(m)?
+                    let cold = cache(m)?
+                    let fed: u64 = 0
+                    for i in 0..3 {
+                        let y = prompts[i]
+                        let kept = held.prepare(y.view_of()[0..y.len() - 1])?.keep
+                        assert kept == fed
+                        let row = prefill(m, mut held, y[kept..y.len()], starts[i] - kept)?
+                        if i < 2 {
+                            let _ = append(m, mut held, written[i])?
+                            // The comparison never reads an answer, and stops at the same places.
+                            let _ = append(m, mut cold, y[fed..starts[i]])?
+                            fed = starts[i]
+                            continue
+                        }
+                        let plain = prefill(m, mut cold, y[fed..y.len()], starts[i] - fed)?
+                        for _ in 0..8 {
+                            let t = forward.greedy(row)
+                            assert t == forward.greedy(plain)
+                            row = append(m, mut held, [t])?
+                            plain = append(m, mut cold, [t])?
+                        }
+                    }
+                    if off {
+                        // Without the saved place nothing of the first turn can be kept.
+                        let old = cache(m)?
+                        let _ = prefill(m, mut old, prompts[0], prompts[0].len())?
+                        assert old.prepare(prompts[1].view_of()[0..prompts[1].len() - 1])?.keep == 0
+                    }
+                }
+                true
+            } catch {
+                eng_model.Error { message } => { std.sys.Stdio.eprintln(message); false },
+                e => { std.sys.Stdio.eprintln("cache error: $e"); false },
+            }
+        }?
+        assert ok
+    }
 }

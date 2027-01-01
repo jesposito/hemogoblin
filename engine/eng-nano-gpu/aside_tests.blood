@@ -1,0 +1,72 @@
+/// The second stream in expert blocks against one stream, on both small models. `HEMO_GPU_TEST=1`.
+namespace nano_gpu
+
+priv fn expert_blocks(g: Model) -> u64 {
+    let n: u64 = 0
+    for b in g.blocks { if b.ffn is .Experts { .. } { n += 1 } }
+    n
+}
+
+/// Every logit's bits, `each` tokens a call, and that every expert block of every call took the
+/// second stream with at least the shared branch's three launches, the two reads, a mixer and its write.
+priv fn all_bits(mut s: eng_gpu.Session, g: Model, m: nano.Model, mut st: State, ids: [u32], each: u64, aside: bool) -> Vec<u32>
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    st.reset()?
+    st.aside = aside
+    let (blocks, beside) = (st.asides, s.stats().beside)
+    let bits: Vec<u32> = []
+    let calls: u64 = 0
+    let at: u64 = 0
+    while at < ids.len() {
+        let some = std.num.min(each, ids.len() - at)
+        for v in g.prefill(mut s, m, mut st, ids[at..at + some])? { bits.push(v.to_bits()) }
+        at += some
+        calls += 1
+    }
+    let ran = st.asides - blocks
+    assert ran == if aside { calls * expert_blocks(g) } else { 0 }
+    assert if aside { s.stats().beside - beside >= 7 * ran } else { s.stats().beside == beside }
+    bits
+}
+
+priv fn aside_small(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], ids: [u32], root: str)
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, 12, 64)?
+    assert expert_blocks(g) > 0
+    // Few slots, so that calls are cut into rounds and experts are pushed out; then from a tier.
+    for tiered in [false, true] {
+        let st = State.new(mut s, g, m, FEW)?
+        if tiered {
+            let why = st.open_tier(mut s, m, path, tensors, 4 * 1048576)
+            if !why.is_empty() { fail fault("no tier: $why") }
+        }
+        for each in [1u64, 2, 3, 8, 12] {
+            let want = all_bits(mut s, g, m, mut st, ids, each, false)?
+            for _ in 0..20 { assert all_bits(mut s, g, m, mut st, ids, each, true)? == want }
+            assert all_bits(mut s, g, m, mut st, ids, each, false)? == want
+        }
+        if tiered { st.close_tier(mut s)? }
+    }
+    std.sys.Stdio.eprintln("GPU nano aside on $root: ${expert_blocks(g)} expert blocks on the second stream in every call, the same bits")
+}
+
+test "GPU Nano: every expert block runs its mixer on the second stream and the bits stay" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        for root in [std.sys.Env.var("NANO_REF") ?? "../models/ref-nano", std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"] {
+            let ids: Vec<u32> = []
+            for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+            let file = weights.open("$root/tiny.gguf")?
+            defer { file.close() ?? () }
+            let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+            let s = eng_gpu.new_session(3 * (required(m, 12) + state_bytes(m, 12, 64, 16)?) + 4 * 1048576)?
+            let done: Result<(), eng_gpu.Error> = try aside_small(mut s, m, "$root/tiny.gguf", file.tensors(), ids, root)
+            s.close()?
+            if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano aside failed: ${e.message}") }
+            done?
+        }
+    }
+}

@@ -184,3 +184,46 @@ extern "C" __global__ void router2816(const float *__restrict__ w,const float *_
     s=finish_dot(s);
     if (!i) y[r]=s;
 }
+
+// Add a branch to the residual, normalize the sum and store its MMVQ codes.
+// Each stage rounds as combine, rms_fast1024 and pack_mv do. add may be null.
+extern "C" __global__ __launch_bounds__(1024) void add_norm_pack(
+        float *x, const float *add, const float *gain, float *y, U k, float eps, Byte *q8) {
+    __shared__ float sums[32];
+    const U t = threadIdx.x, lane = t%32;
+    float a[8], v = 0.f;
+    #pragma unroll
+    for (U j=0; j<8; ++j) {
+        const U i = t+j*blockDim.x;
+        if (i < k) {
+            a[j] = x[i];
+            if (add) {
+                a[j] = __fadd_rn(a[j],add[i]);
+                x[i] = a[j];
+            }
+            v = __fmaf_rn(a[j],a[j],v);
+        }
+    }
+    v = norm_sum(v);
+    if (!lane) sums[t/32] = v;
+    __syncthreads();
+    const float total = norm_sum(lane < blockDim.x/32 ? sums[lane] : 0.f);
+    const float scale = rsqrtf(__fadd_rn(__fdiv_rn(total,float(k)),eps));
+    #pragma unroll
+    for (U j=0; j<8; ++j) {
+        const U i = t+j*blockDim.x;
+        // k is a multiple of 256, so a warp agrees on this branch.
+        if (i < k) {
+            const float b = __fmul_rn(__fmul_rn(a[j],scale),gain[i]);
+            y[i] = b;
+            float peak = fabsf(b);
+            #pragma unroll
+            for (int d=16; d; d/=2) peak = fmaxf(peak,__shfl_xor_sync(mask,peak,d));
+            const float delta = peak/127.f;
+            Byte *block = q8 + (i/32)*36;
+            block[4+lane] = peak == 0 ? 0 : Byte(int(roundf(b/delta)));
+            const float sum = norm_sum(b);
+            if (!lane) *reinterpret_cast<half2 *>(block) = __floats2half2_rn(delta,sum);
+        }
+    }
+}

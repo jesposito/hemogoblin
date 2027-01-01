@@ -2,11 +2,25 @@ namespace q4_attn_gpu
 
 // rows5 chooses one reduction order for all targets. Preserve that order
 // even if only one of the matrices needs the full row to form a block.
-priv fn projected(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>, to: [Target], tokens: u64, fast: bool = false)
+priv fn projected(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>, to: [Target], tokens: u64, fast: bool = false,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     // Qwen3.5 uses dense attention with 256 channels per head. Keep
     // indexed attention on its original Q8 prefill and exact step paths.
     let dense = fast && cache.indexer.is_none() && cache.config.head_size == 256
+    if dense && tokens == 1 {
+        let matrices: Vec<eng_gpu.Matrix> = []
+        let outputs: Vec<eng_gpu.DevicePtr<f32>> = []
+        for t in to {
+            matrices.push(t.m)
+            outputs.push(t.y)
+        }
+        if s.fast_vectors(norm, x, matrices, outputs)? { return }
+    }
+    if norm is .Some(r) {
+        if tokens != 1 || !fast { fail fault("a row to normalize needs one fast token") }
+        s.row_norm(r, x)?
+    }
     if tokens < 8 && !dense { return project(mut s, cache.rows, x, to, tokens)? }
     if to.len() == 0 || to.len() > 5 { fail fault("between one and five matrices a launch") }
     let k = to[0].m.k

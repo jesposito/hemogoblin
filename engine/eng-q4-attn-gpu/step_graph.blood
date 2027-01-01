@@ -1,9 +1,9 @@
 namespace q4_attn_gpu
 
-/// Only the warmed, paired dense F32 path has position-independent launches.
+/// Only the warmed, paired dense path has position-independent launches.
 /// All layers of this single sequence must have consumed the same prefix.
 pub fn Cache.can_replay(cache: Cache, pos: u64) -> bool {
-    if cache.half || cache.indexer.is_some() || cache.dense.is_none() ||
+    if (cache.half && !cache.rowed) || cache.indexer.is_some() || cache.dense.is_none() ||
         !dense_shape(cache.config) || cache.lens.len() != cache.slots ||
         pos < 511 || pos >= cache.capacity ||
         !dense_fits(cache.config, cache.probs.len(), pos + 1, 1) { return false }
@@ -14,7 +14,8 @@ pub fn Cache.can_replay(cache: Cache, pos: u64) -> bool {
 /// Record a single paired step without advancing the host cache. The caller
 /// uploads the validated zero-based position before each graph launch.
 pub fn Cache.record_dense(cache: Cache, mut s: eng_gpu.Session, slot: u64, w: Weights,
-    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, cursor: eng_gpu.DevicePtr<u32>)
+    x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, cursor: eng_gpu.DevicePtr<u32>,
+    norm: Option<eng_gpu.RowNorm> = .None)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
     if !cache.can_replay(cache.len(slot, 0)?) || w.indexer.is_some() ||
@@ -25,12 +26,12 @@ pub fn Cache.record_dense(cache: Cache, mut s: eng_gpu.Session, slot: u64, w: We
     let .Some(g) = cache.dense else { fail fault("dense attention is cold") }
     let h = c.heads
     let b = c.kv_heads
-    let span = cache.capacity * b * 256
+    let span = cache.capacity * b * 256 / (if cache.half { 2 } else { 1 })
     let keys = cache.k.slice(slot * span, span)?
     let values = cache.v.slice(slot * span, span)?
     let v = cache.attended.slice(0, b * 256)?
     projected(mut s, cache, x, [Target { m: w.q, y: cache.q_full },
-        Target { m: w.k, y: cache.k_raw }, Target { m: w.v, y: v }], 1, true)?
+        Target { m: w.k, y: cache.k_raw }, Target { m: w.v, y: v }], 1, true, norm)?
     let limit = dense_parts(cache.probs.len(), h, cache.capacity)
     s.dispatch(cache.step_store, [cache.q_full.arg(), cache.k_raw.arg(), v.arg(),
         w.q_norm.arg(), w.k_norm.arg(), cache.q.arg(), keys.arg(), values.arg(),

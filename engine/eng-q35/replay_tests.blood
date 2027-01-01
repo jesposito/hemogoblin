@@ -102,14 +102,17 @@ test "Qwen35 replay against eager real rows and snapshots" {
         let ids = tokenizer.encode(std.sys.Fs.read_text(text)?, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
         assert ids.len() >= 4096
         let m = load(file)?
-        let bytes = m.gpu_bytes(4352, 512)?
-        let s = eng_gpu.new_session(bytes + 256)?
-        defer { assert (try s.close()) is .Ok(_) }
-        let _ = s.reserve(71, bytes)?
-        let g = upload_bound(mut s, m, 4352, 512, true)?
-        for n in [1124u64, 4096] { replay_rows(mut s, mut g, ids.view_of()[0..n])? }
-        let .Some(key) = g.step_key else { fail Error.Config }
-        s.drop_model(71)?
-        assert !s.has_step(key)
+        for history in [History.F32, .F16] {
+            let bytes = m.gpu_bytes(4352, 512, history == .F16)?
+            let s = eng_gpu.new_session(bytes + 256)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let _ = s.reserve(71, bytes)?
+            let g = upload_bound(mut s, m, 4352, 512, true, history)?
+            std.sys.Stdio.eprintln("Q35 replay history F16=${history == .F16}")
+            for n in [1124u64, 4096] { replay_rows(mut s, mut g, ids.view_of()[0..n])? }
+            let .Some(key) = g.step_key else { fail Error.Config }
+            s.drop_model(71)?
+            assert !s.has_step(key)
+        }
     }
 }

@@ -22,8 +22,7 @@ pub fn Cache.stored(cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u
     let base = state * cache.capacity * kv * bytes
     let v = read_cache(mut s, cache.v.offset()+base, n*kv, cache.half)?
     let start = cache.k.offset()+base
-    let transposed = cache.half || (cache.config.head_size == 256 && cache.indexer.is_some())
-    if !transposed { return (read_cache(mut s, start, n*kv, false)?, move v) }
+    if !channel_major(cache) { return (read_cache(mut s, start, n*kv, cache.half)?, move v) }
     let keys = Vec.filled(n*kv, 0.0f32)
     for j in 0..kv {
         let channel = read_cache(mut s, start + j*cache.capacity*bytes, n, cache.half)?

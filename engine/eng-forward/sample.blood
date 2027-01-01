@@ -33,6 +33,14 @@ pub struct Candidate {
 /// candidates ordered by decreasing logit and then increasing token id.
 pub enum Prediction { Row(Vec<f32>), Greedy(u32), Top(Vec<Candidate>) }
 
+/// What a part of a shared step gives back about the token after its last one. `Best(1)` is the
+/// greedy choice; the lowest id wins a tie.
+@derive(Copy)
+pub enum Want { Nothing, Best(u64), Row }
+
+/// Tokens to append to one chat in a step that several chats share.
+pub struct Turn { pub chat: u64, pub ids: Vec<u32>, pub want: Want }
+
 /// The most likely token; the lowest id wins a tie.
 pub fn greedy(logits: [f32]) -> u32 requires logits.len() > 0 {
     let best: u64 = 0
@@ -143,6 +151,12 @@ priv fn best(logits: [f32], k: u64) -> Vec<Candidate> requires k > 0 && k < logi
         sift(mut heap[0..n], 0)
     }
     heap
+}
+
+/// The first `k` of `candidates(logits)`, without sorting the rest.
+pub fn top(logits: [f32], k: u64) -> Vec<Candidate> {
+    if k == 0 { return [] }
+    if k < logits.len() { best(logits, k) } else { candidates(logits) }
 }
 
 /// What `softmax` over `n` sorted logits multiplies by, given their sum in any order. Two orders

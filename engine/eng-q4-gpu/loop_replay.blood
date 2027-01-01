@@ -34,6 +34,34 @@ priv fn run_blocks(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut s
     }
 }
 
+// The interval excludes every host lookup and indexed block.
+priv fn fixed_end(m: q4.Model, first: u64, end: u64) -> u64 {
+    let last = first
+    while last < end && fixed_block(m, last) { last += 1 }
+    last
+}
+
+priv fn play(mut s: eng_gpu.Session, mut st: State, pass: u64, first: u64, last: u64,
+    slot: u64, mut part: u64, next: Option<eng_gpu.StepKey>) -> bool
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if part == st.step.parts.len() {
+        let .Some(key) = next else {
+            if part > 0 { s.release_step(st.step.parts[0].key)? }
+            st.step.parts.clear()
+            st.step.refused = true
+            return false
+        }
+        st.step.parts.push(Part { key, pass, first, end: last, slot })
+    }
+    let saved = st.step.parts[part]
+    if saved.pass != pass || saved.first != first || saved.end != last || saved.slot != slot {
+        fail fault("block layout changed during replay")
+    }
+    s.launch_step(saved.key)?
+    part += 1
+    true
+}
+
 priv fn stretch(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: State,
     tokens: [u32], workers: u64, pass: u64, start: u64, end: u64, replay: bool, mut part: u64)
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
@@ -45,34 +73,23 @@ priv fn stretch(g: Model, mut s: eng_gpu.Session, m: q4.Model, l: Loop, mut st: 
             first += 1
             continue
         }
-        let last = first + 1
-        while last < end && fixed_block(m, last) { last += 1 }
+        let last = fixed_end(m, first, end)
         let slot = if pass > 0 { l.slot(g.layers, pass, first) } else { first }
-        if part == st.step.parts.len() {
-            let next = if part == 0 {
-                s.capture_step(|mut dst: eng_gpu.Session| {
-                    try run_blocks(g, mut dst, m, l, mut st, tokens, workers, pass, first, last)
-                })?
-            } else {
-                let previous = st.step.parts[0].key
-                s.append_step(previous, |mut dst: eng_gpu.Session| {
-                    try run_blocks(g, mut dst, m, l, mut st, tokens, workers, pass, first, last)
-                })?
-            }
-            let .Some(key) = next else {
-                if part > 0 { s.release_step(st.step.parts[0].key)? }
-                st.step.parts.clear()
-                st.step.refused = true
-                continue
-            }
-            st.step.parts.push(Part { key, pass, first, end: last, slot })
+        let next: Option<eng_gpu.StepKey> = if part < st.step.parts.len() { .None } else if part == 0 {
+            s.capture_step(|mut dst: eng_gpu.Session| {
+                try run_blocks(g, mut dst, m, l, mut st, tokens, workers, pass, first, last)
+            })?
+        } else {
+            let previous = st.step.parts[0].key
+            s.append_step(previous, |mut dst: eng_gpu.Session| {
+                try run_blocks(g, mut dst, m, l, mut st, tokens, workers, pass, first, last)
+            })?
         }
-        let saved = st.step.parts[part]
-        if saved.pass != pass || saved.first != first || saved.end != last || saved.slot != slot {
-            fail fault("loop layout changed during replay")
-        }
-        s.launch_step(saved.key)?
-        part += 1
-        first = last
+        if play(mut s, mut st, pass, first, last, slot, mut part, next)? { first = last }
     }
+}
+
+priv fn plain_run(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64, start: u64, end: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    for i in start..end { g.block(mut s, m, mut st, i, i, tokens, workers)? }
 }

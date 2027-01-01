@@ -1,0 +1,77 @@
+namespace eng_model
+
+test "Dory 2 runs alone and as a swarm on the processor, with the loops a request asks for" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "eng-dory/testdata" } else { "../eng-dory/testdata" }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/loops2.gguf"])?)
+        let done: Result<(), Error> = with_models(files.view_linear(), 2, true) { models =>
+            try {
+                let m = models[0]
+                assert m.family() == .Dory && m.loop_range() is .Some((2, 4)) && (try m.device_bytes(16)).is_err()
+                assert (try m.new_state(5)).is_err()
+                let s = Swarm.new(m, 3, 16, 8)?
+                let alone: Vec<Vec<f32>> = []
+                let parts: Vec<forward.Turn> = []
+                for (chat, loops) in [(0u64, 0u64), (1, 1), (2, 4)] {
+                    let st = m.new_state(loops)?
+                    alone.push(m.eval(mut st, [257, 49])?)
+                    s.open(m, chat, loops)?
+                    parts.push(forward.Turn { chat, ids: [257, 49], want: if chat == 1 { .Best(1) } else { .Row } })
+                }
+                let got = s.step(m, parts)?
+                assert got[0] is .Some(.Row(a)) && a == alone[0]
+                assert got[1] is .Some(.Top(b)) && b.len() == 1 && b[0].token == forward.greedy(alone[1])
+                assert got[2] is .Some(.Row(c)) && c == alone[2] && alone[0] != alone[2]
+                assert s.len(2)? == 2 && (m.swarm_bytes(3, 16, 8) ?? 0) > 0
+                s.close(1)?
+                assert (try s.step(m, [forward.Turn { chat: 1, ids: [49], want: .Nothing }])).is_err()
+            }
+        }?
+        assert done.is_ok()
+    }
+}
+
+test "Dory 2 answers as a swarm on the card as it does on the processor" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "eng-dory/testdata" } else { "../eng-dory/testdata" }
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/loops2.gguf"])?)
+        let done: Result<(), eng_gpu.Error> = with_models(files.view_linear(), 2) { models =>
+            try {
+                let m = models[0]
+                for cache in [Cache.F32, .F16] {
+                    let s = eng_gpu.new_session(m.card_swarm_bytes(3, 16, 8, cache)? + 65536)?
+                    defer { assert (try s.close()) is .Ok(_) }
+                    let card = m.upload_swarm(mut s, 3, 16, 8, cache)?
+                    let host = Swarm.new(m, 3, 16, 8) catch { Error { message } => fail eng_gpu.Error { message } }
+                    let parts: Vec<forward.Turn> = []
+                    for (chat, loops) in [(0u64, 0u64), (1, 1), (2, 4)] {
+                        card.open(mut s, chat, loops)?
+                        host.open(m, chat, loops) catch { Error { message } => fail eng_gpu.Error { message } }
+                        parts.push(forward.Turn { chat, ids: [257, 49], want: if chat == 1 { .Nothing } else { .Row } })
+                    }
+                    let got = card.step(mut s, parts)?
+                    let want = host.step(m, parts) catch { Error { message } => fail eng_gpu.Error { message } }
+                    assert got[1] is .None && card.len(2)? == 2
+                    for i in [0u64, 2] {
+                        let .Some(.Row(a)) = got[i] else { fail eng_gpu.Error { message: "no row from the card" } }
+                        let .Some(.Row(b)) = want[i] else { fail eng_gpu.Error { message: "no row from the processor" } }
+                        assert a.len() == b.len()
+                        // In 16 bits a value close to a tie may round the other way on the card. That moves files
+                        // this small by up to 0.002 of the largest logit. eng-dory holds the tight limit.
+                        for j in 0..a.len() { assert (a[j] - b[j]).abs() < (if cache == .F16 { 0.01f32 } else { 0.001 }) }
+                    }
+                    card.close(mut s, 1)?
+                    assert (try card.step(mut s, [forward.Turn { chat: 1, ids: [49], want: .Nothing }])).is_err()
+                    card.wipe(mut s)?
+                    assert (try card.len(0)).is_err()
+                }
+            }
+        }?
+        done?
+    }
+}

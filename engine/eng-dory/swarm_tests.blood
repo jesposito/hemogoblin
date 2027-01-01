@@ -1,0 +1,108 @@
+namespace dory
+
+/// `n` made-up tokens for `chat`, from its token `at` on.
+priv fn words(chat: u64, at: u64, n: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in at..at + n { out.push(((chat * 37 + i * 11 + i * i * 3) % 256).to_u32()) }
+    out
+}
+
+priv fn row(p: Option<forward.Prediction>) -> Vec<f32> { if p is .Some(q) { if q is .Row(r) { return r.clone() } }; [] }
+
+priv fn part(chat: u64, move ids: Vec<u32>) -> forward.Turn { forward.Turn { chat, ids, want: .Row } }
+
+priv fn same(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i].to_bits() != b[i].to_bits() { return false } }
+    true
+}
+
+test "eight chats with different loops and lengths get the bits each gets alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["loops2", "per_loop"] {
+            let file = weights.open("${testdata()?}/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file)?
+            let s = Swarm.new(m, 8, 32, 40)?
+            let alone: Vec<State> = []
+            for chat in 0..8u64 {
+                s.open(m, chat, chat % 4 + 1)?
+                alone.push(State.new(m, chat % 4 + 1)?)
+            }
+            let compared: u64 = 0
+            for round in 0..6u64 {
+                // Prompt pieces beside single tokens, the chats in another order each round, and one left out.
+                let parts: Vec<forward.Turn> = []
+                for i in 0..8u64 {
+                    let chat = (i * 3 + round) % 8
+                    if chat == round { continue }
+                    let n = if (chat + round) % 3 == 0 { 5u64 } else { 1 }
+                    parts.push(forward.Turn { chat, ids: words(chat, s.len(chat)?, n), want: if i % 4 == 3 { .Nothing } else { .Row } })
+                }
+                let got = s.step(m, parts, 2)?
+                assert got.len() == parts.len()
+                for i in 0..parts.len() {
+                    let want = m.eval(mut alone[parts[i].chat], parts[i].ids)?
+                    assert s.len(parts[i].chat)? == alone[parts[i].chat].len()
+                    if parts[i].want is .Nothing { assert got[i] is .None; continue }
+                    assert same(row(got[i]), want)
+                    compared += 1
+                }
+            }
+            assert compared > 25
+        }
+    }
+}
+
+test "a refused step changes no chat, and a place opens empty after another chat" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let file = weights.open("${testdata()?}/loops2.gguf")?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let s = Swarm.new(m, 3, 12, 8)?
+        assert (try s.step(m, [part(0, [1])])) is .Err(.Chat { chat: 0 })
+        s.open(m, 0, 3)?
+        s.open(m, 1)?
+        let first = s.step(m, [part(0, words(0, 0, 4)), part(1, words(1, 0, 4))])?
+        // A good part first, then: a closed place, one out of range, the same chat twice, an unknown
+        // token, no tokens, and too many for a step.
+        for bad in [part(2, [1]), part(3, [1]), part(0, [1]), part(1, [260]), part(1, []), part(1, words(1, 0, 8))] {
+            let parts = [part(0, words(0, 4, 1)), part(bad.chat, bad.ids.clone())]
+            assert (try s.step(m, parts)).is_err() && s.len(0)? == 4 && s.len(1)? == 4
+        }
+        let _ = s.step(m, [part(0, words(0, 4, 8))])?
+        assert (try s.step(m, [part(0, [1])])) is .Err(.Context)
+        assert (try s.open(m, 0, 5)) is .Err(.Loops) && s.len(0)? == 12
+        // Place 1 now holds what chat 0 was, and gives its bits.
+        s.close(1)?
+        assert (try s.len(1)).is_err()
+        s.open(m, 1, 3)?
+        let again = s.step(m, [part(1, words(0, 0, 4))])?
+        assert same(row(again[0]), row(first[0])) && !same(row(again[0]), row(first[1]))
+    }
+}
+
+test "the best k come in order, and the lowest id wins a tie" {
+    let scores: Vec<f32> = [1.0f32, 3.0, -2.0, 3.0, 2.0]
+    let one = answer(scores.clone(), .Best(1))
+    let three = answer(scores.clone(), .Best(3))
+    assert one is .Some(.Top(a)) && a.len() == 1 && a[0].token == 1
+    assert three is .Some(.Top(b)) && b.len() == 3 && b[0].token == 1 && b[1].token == 3 && b[2].token == 4
+    assert answer(scores, .Nothing) is .None
+}
+
+test "the planned bytes of a chat are what a full one holds" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for name in ["loops2", "per_loop"] {
+            let file = weights.open("${testdata()?}/$name.gguf")?
+            defer { file.close() ?? () }
+            let m = load(file)?
+            for loops in 1..5u64 {
+                let st = State.new(m, loops, 9)?
+                let _ = m.eval(mut st, words(0, 0, 9))?
+                assert st.bytes() == state_bytes(m, loops, 9)
+            }
+            assert swarm_bytes(m, 8, 9, 4) > 8 * state_bytes(m, 4, 9)
+        }
+    }
+}

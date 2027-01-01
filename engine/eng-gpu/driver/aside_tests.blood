@@ -1,0 +1,27 @@
+namespace eng_gpu
+
+test "gpu a wait on the second stream is refused and the session goes on" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let s = new_session(1048576)?
+        let done: Result<(), Error> = try {
+            let x = s.alloc_bytes(16)?
+            let early = try s.launch_aside() { s => try { s.sync()? } }
+            assert early is .Err(_)
+            s.fork_aside()?
+            let refused = try s.launch_aside() { s => try { s.sync()? } }
+            assert refused is .Err(_)
+            assert s.api.stream == 0
+            s.join_aside()?
+            s.upload_u32(x.offset(), [1, 2, 3, 4])?
+            s.settle()?
+            s.sync()?
+            assert s.download_u32(x.offset(), 4)? == [1u32, 2, 3, 4]
+        }
+        s.close()?
+        done?
+    }
+}

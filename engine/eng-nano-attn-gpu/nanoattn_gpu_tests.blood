@@ -91,6 +91,7 @@ priv fn work(mut s: eng_gpu.Session, mut g: Guards, c: Shape) -> Work needs { en
         score: s.lookup(module, c"nattn_score")?,
         select: s.lookup(module, c"nattn_select")?,
         attend: s.lookup(module, c"nattn_attend")?,
+        spread: lookback(mut s, c)?,
         xn: guarded(mut s, mut g, t * c.embed)?,
         q: guarded(mut s, mut g, t * c.heads * c.head_size)?,
         raw: guarded(mut s, mut g, t * c.index_size)?,

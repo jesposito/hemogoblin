@@ -24,6 +24,7 @@ pub linear struct Session {
     priv rows2816: Rows2816 = Rows2816 {},
     priv norm_pack: u64 = 0,
     priv post_rms: u64 = 0,
+    priv single: Option<Single> = .None,
     priv group_q4: u64 = 0,
     priv group_q8: u64 = 0,
     priv zero_fn: u64 = 0,

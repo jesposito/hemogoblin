@@ -1,0 +1,262 @@
+namespace dory
+
+priv fn read_ids(path: str) -> Vec<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let ids: Vec<u32> = []
+    for i in 0..raw.len() / 4 { ids.push(std.bytes.load_u32_le(raw, i * 4)) }
+    ids
+}
+
+/// The largest gap to the saved layers of one call, all of which must be there, and to its last row
+/// of logits.
+priv fn saved_gap(trace: Trace, logits: [f32], dir: str) -> f32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let worst = gap(logits, tap("$dir/logits.f32")?)
+    for s in trace.stages {
+        if s.name.starts_with("l_out-") { worst = std.f32.max(worst, gap(s.rows, tap("$dir/${s.name}.f32")?)) }
+    }
+    worst
+}
+
+priv fn save(path: str, values: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = Vec.with_capacity(4 * values.len())
+    for v in values { for i in 0..4u32 { bytes.push(((v.to_bits() >> (8 * i)) & 255).to_u8()) } }
+    std.sys.Fs.write(path, bytes)?
+}
+
+// DORY_REAL and DORY_REAL_REF as in the bit test. That reference rounds the inputs of NVFP4 products
+// to eight bits, which exact products do not. So this saves the exact processor's layers and logits
+// in loopsN/exact, and two gaps: rounding.f32, how far another order of sums moves them, and
+// eight.f32, how far the eight bits do. The card test takes its limits from both.
+test "how far rounding moves a real file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if (std.sys.Env.var("DORY_DRIFT") ?? "") != "1" { std.test.skip("DORY_DRIFT is not 1"); return }
+        let root = std.sys.Env.var("DORY_REAL_REF") ?? "."
+        let file = weights.open(std.sys.Env.var("DORY_REAL") ?? "")?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let other = load(file, .Ordered)?
+        for loops in 1..5u64 {
+            let dir = "$root/loops$loops"
+            if std.sys.Fs.exists("$dir/exact/rounding.f32")? { continue }
+            let ids = read_ids("$dir/prompt.u32")?
+            let last = ids.len() - 1
+            let rounding: f32 = 0.0
+            let eight: f32 = 0.0
+            let sa = State.new(m, loops)?
+            let sb = State.new(other, loops)?
+            for (way, from, to) in [("prefill", 0u64, last), ("step", last, last + 1)] {
+                let a = Trace { on: true, stages: [] }
+                let b = Trace { on: true, stages: [] }
+                let x = pass(m, mut sa, ids.view_of()[from..to], 2, mut a)?
+                let y = pass(other, mut sb, ids.view_of()[from..to], 2, mut b)?
+                let e = m.config.embed
+                let end = times(m.head, x[x.len() - e..x.len()], 2)
+                for s in a.stages { if s.name.starts_with("l_out-") { save("$dir/exact/$way/${s.name}.f32", s.rows)? } }
+                save("$dir/exact/$way/logits.f32", end)?
+                rounding = std.f32.max(rounding, saved_gap(b, times(other.head, y[y.len() - e..y.len()], 2), "$dir/exact/$way")?)
+                eight = std.f32.max(eight, saved_gap(a, end, "$dir/$way")?)
+            }
+            std.sys.Stdio.eprintln("  $loops loops: another order of sums moves the layers by up to $rounding, eight-bit inputs by $eight")
+            assert rounding > 0.0 && rounding < 0.1 * eight
+            save("$dir/exact/eight.f32", [eight])?
+            save("$dir/exact/rounding.f32", [rounding])?
+        }
+    }
+}
+
+/// `n` ids of the long text from `at` on.
+priv fn cut(long: [u32], at: u64, n: u64) -> Vec<u32> { long[at..at + n].to_vec() }
+
+// DORY_LONG as in the long test. Without HEMO_GPU_TEST=1 it only says how many bytes it would take.
+test "a real file on the card has the processor's logits, alone and in a swarm of 16" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        let .Some(path) = std.sys.Env.var("DORY_REAL") else { std.test.skip("DORY_REAL is not set"); return }
+        let root = std.sys.Env.var("DORY_REAL_REF") ?? "."
+        let long_root = std.sys.Env.var("DORY_LONG") ?? "."
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let need = m.gpu_bytes(16, 352, 352)?
+        std.sys.Stdio.eprintln("  16 chats of 352 tokens take ${need / 1048576} MiB of the session")
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(need + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        s.begin_upload(file.bytes())?
+        let g = m.upload(mut s, 16, 352, 352)?
+        s.finish_upload(file.bytes())?
+        let bad: u64 = 0
+
+        // Alone, against the exact processor's saved layers at each loop count.
+        let limits: Vec<f32> = []
+        for loops in 1..5u64 {
+            let dir = "$root/loops$loops"
+            let ids = read_ids("$dir/prompt.u32")?
+            let last = ids.len() - 1
+            // The card has another order of sums and its own exp, so it gets twice the room.
+            let limit = 2.0 * tap("$dir/exact/rounding.f32")?[0]
+            limits.push(limit)
+            g.open(mut s, 5, loops)?
+            for (way, from, to) in [("prefill", 0u64, last), ("step", last, last + 1)] {
+                let trace = Trace { on: true, stages: [] }
+                let got = row(gpu_step(mut g, mut s, [part(5, ids.view_of()[from..to].to_vec())], mut trace)?[0])
+                let worst = saved_gap(trace, got, "$dir/exact/$way")?
+                let agree = forward.greedy(got) == forward.greedy(tap("$dir/exact/$way/logits.f32")?)
+                std.sys.Stdio.eprintln("  $loops loops $way: ${trace.stages.len()} stages, worst $worst of $limit, next token agrees: $agree")
+                if !(worst <= limit) || !agree || trace.stages.is_empty() { bad += 1 }
+            }
+        }
+
+        // The longer text at the file's loop count. Only the reference with eight-bit inputs was run on
+        // it, so the limit is twice what those moved the short text.
+        let wide = 2.0 * tap("$root/loops${m.config.loops}/exact/eight.f32")?[0]
+        let long = read_ids("$long_root/prompt.u32")?
+        let last = long.len() - 1
+        g.open(mut s, 9)?
+        for (way, from, to) in [("prefill", 0u64, last), ("step", last, last + 1)] {
+            let got = row(g.step(mut s, [part(9, cut(long, from, to - from))])?[0])
+            let want = tap("$long_root/$way/logits.f32")?
+            let far = gap(got, want)
+            let agree = forward.greedy(got) == forward.greedy(want)
+            std.sys.Stdio.eprintln("  ${long.len()} tokens $way: logits $far of $wide, next token agrees: $agree")
+            if !(far <= wide) || !agree { bad += 1 }
+        }
+
+        // 16 chats, each with its own text, length and loop count. First each alone, then all in one step.
+        let alone: Vec<Vec<f32>> = []
+        for chat in 0..16u64 {
+            g.open(mut s, chat, chat % 4 + 1)?
+            g.step(mut s, [part(chat, cut(long, chat * 19, 5 + chat))])?
+            for i in 0..4u64 { alone.push(row(g.step(mut s, [part(chat, cut(long, chat * 19 + 5 + chat + i, 1))])?[0])) }
+        }
+        for chat in 0..16u64 { g.open(mut s, chat, chat % 4 + 1)? }
+        let parts: Vec<forward.Turn> = []
+        for chat in 0..16u64 { parts.push(part(chat, cut(long, chat * 19, 5 + chat))) }
+        g.step(mut s, parts)?
+        let far: f32 = 0.0
+        let same_token: u64 = 0
+        let same_bits: u64 = 0
+        for i in 0..4u64 {
+            let turn: Vec<forward.Turn> = []
+            for chat in 0..16u64 { turn.push(part(chat, cut(long, chat * 19 + 5 + chat + i, 1))) }
+            let got = g.step(mut s, turn)?
+            for chat in 0..16u64 {
+                let a = row(got[chat])
+                let d = gap(a, alone[chat * 4 + i])
+                if !(d <= limits[chat % 4]) { bad += 1 }
+                far = std.f32.max(far, d)
+                if forward.greedy(a) == forward.greedy(alone[chat * 4 + i]) { same_token += 1 }
+                if same(a, alone[chat * 4 + i]) { same_bits += 1 }
+            }
+        }
+        std.sys.Stdio.eprintln("  16 chats at once against each alone: worst $far, $same_token of 64 next tokens and $same_bits of 64 rows identical")
+        std.sys.Stdio.eprintln("  $bad misses")
+        assert bad == 0 && same_token == 64
+    }
+}
+
+/// The long text token by token in four chats, at 1 to 4 loops: every next token and its lead over
+/// the second, and the logits of every eighth position.
+priv fn walk(m: Model, bytes: [u8], long: [u32], half: bool) -> (Vec<(u32, f32)>, Vec<Vec<f32>>)
+    needs { std.Unsafe, eng_gpu.Driver, std.r#test.Asserts, std.sys.Stdio } fails { Error, eng_gpu.Error } {
+    let need = m.gpu_bytes(4, 352, 352, half)?
+    std.sys.Stdio.eprintln("  16-bit keys and values: $half, ${need / 1048576} MiB of the session")
+    let s = eng_gpu.new_session(need + 65536)?
+    defer { assert (try s.close()) is .Ok(_) }
+    s.begin_upload(bytes)?
+    let g = m.upload(mut s, 4, 352, 352, Mode { half })?
+    s.finish_upload(bytes)?
+    for chat in 0..4u64 { g.open(mut s, chat, chat + 1)? }
+    let tops: Vec<(u32, f32)> = []
+    let rows: Vec<Vec<f32>> = []
+    for i in 0..long.len() {
+        let parts: Vec<forward.Turn> = []
+        for chat in 0..4u64 { parts.push(part(chat, [long[i]])) }
+        for got in g.step(mut s, parts)? {
+            let logits = row(got)
+            let first = forward.greedy(logits)
+            let second = -std.f32.INFINITY
+            for t in 0..logits.len() { if t != first.to_u64() { second = std.f32.max(second, logits[t]) } }
+            tops.push((first, logits[first.to_u64()] - second))
+            if i % 8 == 7 { rows.push(logits) }
+        }
+    }
+    (tops, rows)
+}
+
+// A measurement: what 16-bit keys and values change in a real file's answers.
+test "how far 16-bit keys and values move a real file" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let .Some(path) = std.sys.Env.var("DORY_REAL") else { std.test.skip("DORY_REAL is not set"); return }
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let long = read_ids("${std.sys.Env.var("DORY_LONG") ?? "."}/prompt.u32")?
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let (full, a) = walk(m, file.bytes(), long, false)?
+        let (half, b) = walk(m, file.bytes(), long, true)?
+        for chat in 0..4u64 {
+            let far: f32 = 0.0
+            let other: u64 = 0
+            let lead: f32 = 0.0
+            for i in 0..a.len() { if i % 4 == chat { far = std.f32.max(far, gap(b[i], a[i])) } }
+            for i in 0..full.len() {
+                if i % 4 != chat || full[i].0 == half[i].0 { continue }
+                other += 1
+                lead = std.f32.max(lead, full[i].1)
+            }
+            std.sys.Stdio.eprintln("  ${chat + 1} loops: logits move by up to $far, $other of ${long.len()} next tokens differ, largest lead lost $lead")
+            assert far > 0.0 && far < 1.0
+        }
+    }
+}
+
+// The reference rounds the inputs of NVFP4 products to eight bits too, so here it is the partner.
+test "fast products on the card follow the reference with eight-bit inputs" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let .Some(path) = std.sys.Env.var("DORY_REAL") else { std.test.skip("DORY_REAL is not set"); return }
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let root = std.sys.Env.var("DORY_REAL_REF") ?? "."
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let s = eng_gpu.new_session(m.gpu_bytes(4, 352, 352)? + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        s.begin_upload(file.bytes())?
+        let g = m.upload(mut s, 4, 352, 352, Mode { fast: true })?
+        s.finish_upload(file.bytes())?
+        let bad: u64 = 0
+        for loops in 1..5u64 {
+            let dir = "$root/loops$loops"
+            let ids = read_ids("$dir/prompt.u32")?
+            let last = ids.len() - 1
+            // The reference is one set of eight-bit roundings away from the exact result, and so is the
+            // card, so the two may be twice as far apart.
+            let limit = 2.0 * tap("$dir/exact/eight.f32")?[0]
+            g.open(mut s, 2, loops)?
+            for (way, from, to) in [("prefill", 0u64, last), ("step", last, last + 1)] {
+                let trace = Trace { on: true, stages: [] }
+                let got = row(gpu_step(mut g, mut s, [part(2, ids.view_of()[from..to].to_vec())], mut trace)?[0])
+                let first = trace.stages[0]
+                let worst = saved_gap(trace, got, "$dir/$way")?
+                let agree = forward.greedy(got) == forward.greedy(tap("$dir/$way/logits.f32")?)
+                // The inputs of the first layer are still the same, so there the two stay close. What is left
+                // comes from the BF16 matrices: the reference rounds their inputs to BF16 too, the card does not.
+                let want = tap("$dir/$way/${first.name}.f32")?
+                let near = gap(first.rows, want)
+                let plain = gap(tap("$dir/exact/$way/${first.name}.f32")?, want)
+                std.sys.Stdio.eprintln("  $loops loops $way: first layer $near, with exact products $plain, worst $worst of $limit, next token agrees: $agree")
+                if !(worst <= limit) || !(near < 0.5 * plain) || !agree { bad += 1 }
+            }
+        }
+        let long = read_ids("${std.sys.Env.var("DORY_LONG") ?? "."}/prompt.u32")?
+        let last = long.len() - 1
+        g.open(mut s, 1)?
+        for (way, from, to) in [("prefill", 0u64, last), ("step", last, last + 1)] {
+            let got = row(g.step(mut s, [part(1, cut(long, from, to - from))])?[0])
+            let want = tap("${std.sys.Env.var("DORY_LONG") ?? "."}/$way/logits.f32")?
+            std.sys.Stdio.eprintln("  ${long.len()} tokens $way: logits ${gap(got, want)}, next token agrees: ${forward.greedy(got) == forward.greedy(want)}")
+            if forward.greedy(got) != forward.greedy(want) { bad += 1 }
+        }
+        assert bad == 0
+    }
+}

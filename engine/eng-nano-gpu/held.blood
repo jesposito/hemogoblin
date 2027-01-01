@@ -44,7 +44,6 @@ pub fn open_held(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [wei
 /// in which nothing is asked of any model.
 pub fn HeldTier.fill(mut h: HeldTier, ranked: [(u64, u64)]) {
     h.fillers.clear()
-    h.tier.loosen()
     h.fillers.push(tier.Filler.new(wanted(ranked, h.banks, h.experts)))
 }
 pub fn HeldTier.fill_step(mut h: HeldTier, mut s: eng_gpu.Session) -> bool

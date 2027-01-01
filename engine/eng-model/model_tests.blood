@@ -9,7 +9,12 @@ priv fn check_decoder(m: Model, family: Family) needs { std.tasks.Tasks, std.sys
     if family == .Llama { assert m.batch_rows(2048, 32) == 2048 }
     if family == .Qwen35 || family == .Gemma4 { assert m.batch_rows(2048, 32) == 512 && m.batch_rows(64, 32) == 64 }
     let half = m.device_bytes(512, false, 16, 512, .F16) ?? 0
-    assert (half > 0) == (family == .Qwen4)
+    assert (half > 0) == (family == .Qwen4 || family == .Qwen35)
+    if family == .Qwen35 {
+        let full = m.device_bytes(512, true) ?? 0
+        let small = m.device_bytes(512, true, 16, 512, .F16) ?? 0
+        assert half == (m.device_bytes(512) ?? 0) && small > 0 && small < full
+    }
     if family == .Qwen4 {
         let (low, high) = m.expert_range()
         assert high > low && low > 0
@@ -43,7 +48,10 @@ priv fn check_decoder(m: Model, family: Family) needs { std.tasks.Tasks, std.sys
         let small = m.device_bytes(128, false, minimum) ?? 0
         let large = m.device_bytes(128, false, 512) ?? 0
         assert small > 0 && large >= small
+        // The setting is taken and changes nothing.
+        assert (m.device_bytes(128, true, minimum) ?? 0) == small
     }
+    assert m.rounds() == (family != .Nano)
     let prompt = m.text.chat([eng_tokens.Message { role: "user", content: "A" }])?
     assert prompt.len() > 1 && prompt.len() < m.context
     let s = m.new_state()?

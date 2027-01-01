@@ -115,9 +115,16 @@ priv fn attention(m: Model, l: Layer, i: u64, mut cache: forward.Cache, x: [f32]
     times(l.output, heads, workers)
 }
 
-/// `gate = gelu(gate) * up`.
+/// `gate = gelu(gate) * up`. As in ggml a gate at or below -10 gives a plain zero, whatever the sign of `up`.
 priv fn geglu(mut gate: [f32], up: [f32]) {
-    for j in 0..gate.len() { gate[j] = forward.gelu(gate[j]) * up[j] }
+    for j in 0..gate.len() { gate[j] = if gate[j] <= -10.0 { 0.0 } else { forward.gelu(gate[j]) * up[j] } }
+}
+
+test "a closed gate gives positive zero for either sign" {
+    let gate = [-10.0f32, -23.5, -10.0, -9.99, 12.0]
+    geglu(mut gate, [-3.0, 3.0, -0.0, -3.0, -3.0])
+    let want = [0.0f32, 0.0, 0.0, 0.0, -36.0]
+    for i in 0..gate.len() { assert gate[i].to_bits() == want[i].to_bits() }
 }
 
 priv fn dense(f: Mlp, x: [f32], kind: Kind, workers: u64, layer: u64, mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } {

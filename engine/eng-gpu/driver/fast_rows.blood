@@ -41,6 +41,7 @@ priv fn fast_piece(k: u64, tokens: u64, kind: u64 = 0) -> u64 {
 pub fn supports_fast_rows(kind: u64, k: u64, tokens: u64) -> bool {
     if fast_piece(k, tokens, kind) == 0 { return false }
     if kind == 11 { return (tokens == 1 || tokens > 8) && k % 256 == 0 }
+    if kind == 40 { return k % 256 == 0 }
     (try routed_name(kind)) is .Ok(_) && (try row_bytes(kind, k)) is .Ok(_)
 }
 
@@ -109,6 +110,12 @@ priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64
     prepare_fast_rows(mut s)?
     let rows = m.rows / banks
     let n = tokens * fan
+    if ids == 0 && few_fits(m.kind, m.k, tokens, s.base + m.data.start, x, s.mv_bytes) {
+        if s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api, mut s.owner, s.adapter)? }
+        few_rows(s.api, s.owner.gg, s.owner.b, s.base + m.data.start, x, y, m.kind, rows, m.k, tokens, false)?
+        s.counts.launches += 2
+        return
+    }
     if n <= 65535 && (ids != 0 || gg_space(x, m.k, tokens, s.mv_bytes)) &&
         gg_shape(m.kind, rows, m.k, tokens, ids != 0, s.base + m.data.start) {
         if s.owner.gg.pack_mv == 0 { let _ = load_upstream(s.api, mut s.owner, s.adapter)? }
@@ -138,7 +145,7 @@ priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64
 pub fn Session.fast_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>,
     tokens: u64, ids: Option<DevicePtr<u32>> = .None, banks: u64 = 1, fan: u64 = 1, split: bool = true)
     needs { Driver, std.Unsafe } fails { Error } {
-    if m.kind != 11 || ids.is_some() { let _ = routed_name(m.kind)? }
+    if (m.kind != 11 && m.kind != 40) || ids.is_some() { let _ = routed_name(m.kind)? }
     if banks == 0 || banks > std.u32.MAX.to_u64() || fan == 0 || fan > banks || tokens == 0 ||
         tokens > std.u32.MAX.to_u64() / fan || m.rows % banks != 0 || fast_piece(m.k, tokens, m.kind) == 0 { fail Error { message: "invalid fast_rows shape" } }
     let n = tokens * fan
@@ -162,6 +169,11 @@ pub fn Session.fast_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: Device
     // A single Q3_K vector uses MMVQ. Preserve the exact fallback for
     // short batches and incomplete or unaligned prompt tiles.
     if m.kind == 11 && tokens != 1 && !s.uses_mmq(m, x, tokens) { return s.project_matrix(m, x, y, tokens)? }
+    // NVFP4 has the imported kernels only.
+    let few = ids.is_none() && few_fits(m.kind, m.k, tokens, s.base + m.data.start, s.base + x.start, MV_LIMIT / 32 * 40)
+    if m.kind == 40 && !few && !(if tokens > 8 { s.uses_mmq(m, x, tokens) } else { gg_shape(40, rows, m.k, tokens, false, s.base + m.data.start) }) {
+        return s.project_matrix(m, x, y, tokens)?
+    }
     let src = s.base + x.start
     let dst = s.base + y.start
     enter(s)?

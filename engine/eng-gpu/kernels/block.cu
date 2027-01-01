@@ -5,6 +5,7 @@
 #include "split.cuh"
 #include "variant.cuh"
 #include "plain.cuh"
+#include "shared.cuh"
 
 // Y[batch,rows] = X[batch,k] * transpose(W[rows,k]).
 __device__ __forceinline__ void run_project(const void *w, const float *x, float *y,

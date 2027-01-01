@@ -80,9 +80,18 @@ priv fn streamed(sse: str) -> str fails { std.json.Bad } {
     out
 }
 
-priv fn exercise(base: str) needs { http.Client } fails { http.ClientError, std.json.Bad } {
+priv fn exercise(base: str) needs { http.Client, std.tasks.Tasks, std.sys.Stdio } fails { http.ClientError, std.json.Bad } {
     let health = http.Client.execute(http.ClientRequest.get("$base/health"))?
-    assert health.status == 200 && health.text()? == "ok"
+    // With the card, health says 503 until the card is ready.
+    for _ in 0..600 {
+        if health.status != 503 { break }
+        let slept: Option<()> = try std.tasks.sleep(std.time.millis(50))
+        if slept.is_none() { break }
+        health = http.Client.execute(http.ClientRequest.get("$base/health"))?
+    }
+    let said_health = health.text()?
+    if health.status != 200 { std.sys.Stdio.eprintln("health ${health.status}: $said_health") }
+    assert health.status == 200 && said_health == "ok"
     let models = http.Client.execute(http.ClientRequest.get("$base/v1/models"))?
     assert std.json.Cursor.new(models.bytes()).field("data")?.index(0)?.field("id")?.as_str()? == "SmolLM2-135M-Instruct-Q8_0"
 
@@ -185,7 +194,7 @@ test "the server answers health, models, chat (whole and streamed), completions,
 test "the same answers come back when generation runs on the graphics card (HEMO_GPU_TEST=1)" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
         if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" {
-            std.sys.Stdio.eprintln("skipped: HEMO_GPU_TEST is not 1")
+            std.test.skip("HEMO_GPU_TEST is not 1")
             return
         }
         round_trip(true)?

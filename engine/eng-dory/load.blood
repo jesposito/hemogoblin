@@ -1,0 +1,326 @@
+/// Binds a Dory 2 GGUF. Matrices borrow the file; only the short F32 tensors are copied.
+namespace dory
+
+@derive(Show)
+pub enum Error {
+    /// A setting that is missing or that this decoder does not support.
+    Config { key: str },
+    Shape { name: str },
+    /// The file holds tensors the decoder does not know, so its output could not be trusted.
+    Extra,
+    InvalidToken { id: u32 },
+    Context,
+    /// More loops than the model was trained for, or none.
+    Loops,
+    /// A place of a swarm that does not exist, is closed or comes twice in one step.
+    Chat { chat: u64 },
+    /// A part with no tokens or a bad request, or more tokens than a step takes.
+    Batch,
+}
+
+pub struct Config {
+    pub embed: u64,
+    pub vocab: u64,
+    pub context: u64,
+    pub eps: f32,
+    /// Layers `0..start` run once, `start..end` once a loop and `end..layers` once.
+    pub start: u64,
+    pub end: u64,
+    pub layers: u64,
+    /// The loops the file asks for, and the most it knows.
+    pub loops: u64,
+    pub max_loops: u64,
+    /// Attention in the repeated layers keeps the last loop's keys and values only. How a prompt
+    /// is cut into calls then changes its scores: tokens of one call see each other's current loop.
+    pub shared_cache: bool,
+    pub heads: u64,
+    pub kv_heads: u64,
+    pub head: u64,
+    /// The delta product: `value_heads` states of `value` rows by `key` columns. Neighbouring value
+    /// heads share one of `key_heads` queries and keys.
+    pub key_heads: u64,
+    pub value_heads: u64,
+    pub key: u64,
+    pub value: u64,
+    /// Corrections of the state a token.
+    pub steps: u64,
+    /// Inputs its convolution sees, the current one included.
+    pub taps: u64,
+}
+
+pub fn Config.keys(c: Config) -> u64 { c.key_heads * c.key }
+pub fn Config.values(c: Config) -> u64 { c.value_heads * c.value }
+/// Rows of the convolution: the values and keys of every step, then the query.
+pub fn Config.channels(c: Config) -> u64 { c.steps * c.values() + (c.steps + 1) * c.keys() }
+
+/// NVFP4 matrices have one scale for the whole tensor beside those of their blocks.
+@derive(Copy)
+priv struct Weight { m: quant.Matrix, scale: f32 }
+
+priv struct Linear { w: Weight, bias: Vec<f32> }
+
+priv struct Delta {
+    q: Weight,
+    k: Weight,
+    v: Weight,
+    gate: Weight,
+    alpha: Weight,
+    beta: Weight,
+    output: Weight,
+    /// One a value head. `a` is negative.
+    a: Vec<f32>,
+    dt: Vec<f32>,
+    conv: Vec<f32>,
+    norm: Vec<f32>,
+}
+
+priv struct Attention { q: Weight, k: Weight, v: Weight, output: Weight }
+
+priv struct Dense { up: Weight, down: Weight }
+
+priv enum Mixer {
+    Delta(Delta),
+    Attention(Attention),
+    Dense(Dense),
+}
+
+/// The low-rank correction of a conditioned layer's input.
+priv struct Adapter { down: Weight, up: Weight }
+
+priv struct Layer { norm: Vec<f32>, mixer: Mixer, adapter: Option<Adapter> }
+
+/// What loop `i` of `n` does to one conditioned layer: `gain * x + shift` before the mixer, `low`
+/// between the halves of the correction and `gate` after the mixer.
+priv struct Shift { gain: Vec<f32>, shift: Vec<f32>, gate: Vec<f32>, low: Vec<f32> }
+
+/// How loop `i` of `n` starts and how far it moves the state.
+priv struct Turn { gain: Vec<f32>, shift: Vec<f32>, mix: Vec<f32>, exit: Vec<f32> }
+
+pub struct Model {
+    pub config: Config,
+    priv embedding: quant.Matrix,
+    priv layers: Vec<Layer>,
+    priv entry_norm: Vec<f32>,
+    priv update: Linear,
+    /// The learned size of a step for each channel.
+    priv rate: Vec<f32>,
+    /// By `turn_index`.
+    priv turns: Vec<Turn>,
+    /// By `turn_index`, then layer from `start` on. The last layers follow the last loop only, so
+    /// their entries for the other loops are empty.
+    priv shifts: Vec<Shift>,
+    priv output_norm: Vec<f32>,
+    priv head: Weight,
+}
+
+/// Loop `i` of `n`, counted from 0, in tables that hold 1 of 1, 1 of 2, 2 of 2, 1 of 3 and so on.
+priv fn turn_index(i: u64, n: u64) -> u64 requires i < n { n * (n - 1) / 2 + i }
+
+/// A whole number above zero.
+priv fn size(b: [u8], name: str) -> u64 fails { Error } {
+    let v = gguf.get_u32(b, "dory2.$name") ?? 0
+    if v == 0 || v > 0x7fff_ffff { fail .Config { key: name.clone() } }
+    v.to_u64()
+}
+
+/// The settings, and the layers' kinds: `M` delta product, `*` attention, `-` feed-forward.
+priv fn config(b: [u8], vocab: u64) -> (Config, str) fails { Error } {
+    let pattern = gguf.get_str(b, "dory2.layer_pattern") ?? fail .Config { key: "layer_pattern" }
+    let mode = gguf.get_str(b, "dory2.recurrent_kv_cache_mode") ?? ""
+    if mode != "per_loop" && mode != "last_loop" { fail .Config { key: "recurrent_kv_cache_mode" } }
+    let eps = gguf.get_f32(b, "dory2.attention.layer_norm_rms_epsilon") ?? 0.0
+    if !eps.is_finite() || !(eps > 0.0) { fail .Config { key: "attention.layer_norm_rms_epsilon" } }
+    let start = size(b, "input_layer_count")?
+    let end = start + size(b, "recurrent_layer_count")?
+    let layers = end + size(b, "output_layer_count")?
+    if layers != size(b, "block_count")? || layers != pattern.len() { fail .Config { key: "block_count" } }
+    let value_heads = size(b, "ssm.time_step_rank")?
+    let inner = size(b, "ssm.inner_size")?
+    let c = Config {
+        embed: size(b, "embedding_length")?, vocab, context: size(b, "context_length")?, eps,
+        start, end, layers, loops: size(b, "num_loops")?, max_loops: size(b, "loop_conditioning.max_loops")?,
+        shared_cache: mode == "last_loop",
+        heads: size(b, "attention.head_count")?, kv_heads: size(b, "attention.head_count_kv")?, head: size(b, "attention.key_length")?,
+        key_heads: size(b, "ssm.group_count")?, value_heads, key: size(b, "ssm.state_size")?, value: inner / value_heads,
+        steps: size(b, "ssm.householder_count")?, taps: size(b, "ssm.conv_kernel")?,
+    }
+    if c.max_loops > 16 || c.loops > c.max_loops { fail .Config { key: "num_loops" } }
+    if size(b, "attention.value_length")? != c.head { fail .Config { key: "attention.value_length" } }
+    if c.heads % c.kv_heads != 0 { fail .Config { key: "attention.head_count_kv" } }
+    if inner % value_heads != 0 { fail .Config { key: "ssm.inner_size" } }
+    if value_heads % c.key_heads != 0 { fail .Config { key: "ssm.group_count" } }
+    if c.steps > 16 { fail .Config { key: "ssm.householder_count" } }
+    if c.taps < 2 || c.taps > 64 { fail .Config { key: "ssm.conv_kernel" } }
+    (c, pattern.clone())
+}
+
+@derive(Copy)
+priv struct Binder { kernel: quant.Kernel, bound: u64 }
+
+priv fn has(file: weights.Model, name: str) -> bool {
+    for t in file.tensors() { if t.name == name { return true } }
+    false
+}
+
+priv fn full(block: Option<u64>, part: str) -> str { if block is .Some(i) { "blk.$i.$part" } else { part.clone() } }
+
+/// The matrix `part.weight` of `rows` by `cols`, with its scale if it has one. It takes the block's
+/// number, because a call that returns a view may not take a string made for it.
+priv fn matrix(mut b: Binder, file: weights.Model, block: Option<u64>, part: str, cols: u64, rows: u64) -> Weight from { file }
+    fails { Error, weights.Error, quant.Error } {
+    let name = full(block, part)
+    let t = file.tensor("$name.weight")?
+    if t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail Error.Shape { name: name.clone() } }
+    b.bound += 1
+    let scale: f32 = 1.0
+    if has(file, "$name.scale") { scale = table(mut b, file, "$name.scale", 1)?[0] } else if t.elem_type == 40 { fail Error.Shape { name: "$name.scale" } }
+    Weight { m: quant.Matrix.from_bytes(file.bytes()[t.offset..t.offset + t.byte_len], t.elem_type, cols, rows, b.kernel)?, scale }
+}
+
+/// An F32 tensor of `cols` by `rows`.
+priv fn table(mut b: Binder, file: weights.Model, name: str, cols: u64, rows: u64 = 1) -> Vec<f32> fails { Error, weights.Error } {
+    let t = file.tensor(name)?
+    if t.elem_type != 0 || t.dims[0] != cols || t.dims[1] != rows || t.dims[2] != 1 || t.dims[3] != 1 { fail Error.Shape { name: name.clone() } }
+    b.bound += 1
+    file.values(name)?
+}
+
+priv fn linear(mut b: Binder, file: weights.Model, block: Option<u64>, part: str, cols: u64, rows: u64) -> Linear from { file }
+    fails { Error, weights.Error, quant.Error } {
+    Linear { w: matrix(mut b, file, block, part, cols, rows)?, bias: table(mut b, file, "${full(block, part)}.bias", rows)? }
+}
+
+priv fn dense(mut b: Binder, file: weights.Model, i: u64, e: u64, width: u64) -> Dense from { file } fails { Error, weights.Error, quant.Error } {
+    Dense { up: matrix(mut b, file, .Some(i), "ffn_up", e, width)?, down: matrix(mut b, file, .Some(i), "ffn_down", width, e)? }
+}
+
+priv fn attention(mut b: Binder, file: weights.Model, i: u64, c: Config) -> Attention from { file } fails { Error, weights.Error, quant.Error } {
+    Attention {
+        q: matrix(mut b, file, .Some(i), "attn_q", c.embed, c.heads * c.head)?,
+        k: matrix(mut b, file, .Some(i), "attn_k", c.embed, c.kv_heads * c.head)?,
+        v: matrix(mut b, file, .Some(i), "attn_v", c.embed, c.kv_heads * c.head)?,
+        output: matrix(mut b, file, .Some(i), "attn_output", c.heads * c.head, c.embed)?,
+    }
+}
+
+priv fn product(mut b: Binder, file: weights.Model, i: u64, c: Config) -> Delta from { file } fails { Error, weights.Error, quant.Error } {
+    let e = c.embed
+    let p = "blk.$i."
+    Delta {
+        q: matrix(mut b, file, .Some(i), "attn_q", e, c.keys())?,
+        k: matrix(mut b, file, .Some(i), "attn_k", e, c.steps * c.keys())?,
+        v: matrix(mut b, file, .Some(i), "attn_v", e, c.steps * c.values())?,
+        gate: matrix(mut b, file, .Some(i), "attn_gate", e, c.values())?,
+        alpha: matrix(mut b, file, .Some(i), "ssm_alpha", e, c.value_heads)?,
+        beta: matrix(mut b, file, .Some(i), "ssm_beta", e, c.steps * c.value_heads)?,
+        output: matrix(mut b, file, .Some(i), "ssm_out", c.values(), e)?,
+        a: table(mut b, file, "${p}ssm_a", c.value_heads)?,
+        dt: table(mut b, file, "${p}ssm_dt.bias", c.value_heads)?,
+        conv: table(mut b, file, "${p}ssm_conv1d.weight", c.taps, c.channels())?,
+        norm: table(mut b, file, "${p}ssm_norm.weight", c.values())?,
+    }
+}
+
+/// `w x + bias` for one row.
+priv fn Linear.of(l: Linear, x: [f32]) -> Vec<f32> {
+    let out = Vec.filled(l.bias.len(), 0.0f32)
+    forward.Mat.rows(l.w.m.over(1), x, 0, mut out)
+    for i in 0..out.len() { out[i] = out[i] * l.w.scale + l.bias[i] }
+    out
+}
+
+priv fn plus_one(move x: Vec<f32>) -> Vec<f32> {
+    for i in 0..x.len() { x[i] += 1.0 }
+    x
+}
+
+/// What the layers are told in loop `i` of `n`: how far along it is and how many there are.
+priv fn condition(up: Linear, down: Linear, width: u64, i: u64, n: u64, most: u64) -> Vec<f32> {
+    let half = width / 2
+    let x: Vec<f32> = []
+    for v in [(i + 1).to_f32() / n.to_f32(), n.to_f32() / most.to_f32()] {
+        let sines: Vec<f32> = []
+        for j in 0..half {
+            let (s, c) = forward.sincos_arm(forward.exp_arm(j.to_f32() * (-(100.0f32.ln()) / half.to_f32())) * (100.0f32 * v))
+            x.push(c)
+            sines.push(s)
+        }
+        x.append_copy(sines)
+    }
+    let mid = up.of(x)
+    for j in 0..width { mid[j] = forward.silu_row_ggml(mid[j], j, width) }
+    down.of(mid)
+}
+
+priv struct Told { gamma: Linear, beta: Linear, gate: Linear, low: Option<Linear> }
+
+/// Keep `file` open for as long as the model is used. `.Ggml` sums as llama.cpp's CPU build does.
+pub fn load(file: weights.Model, kernel: quant.Kernel = .Fused) -> Model from { file } fails { Error, weights.Error, quant.Error } {
+    let raw = file.bytes()
+    if (gguf.get_str(raw, "general.architecture") ?? "") != "dory2" { fail Error.Config { key: "general.architecture" } }
+    let (c, pattern) = config(raw, file.tensor("token_embd.weight")?.dims[1])?
+    let e = c.embed
+    let width = size(raw, "feed_forward_length")?
+    let told = size(raw, "loop_conditioning.hidden_size")?
+    if told % 2 != 0 { fail Error.Config { key: "loop_conditioning.hidden_size" } }
+    let rank = (gguf.get_u32(raw, "dory2.loop_adapter_rank") ?? 0).to_u64()
+    let mixing = gguf.get_bool(raw, "dory2.loop_input_mixing") ?? fail Error.Config { key: "loop_input_mixing" }
+    let b = Binder { kernel, bound: 0 }
+    let layers: Vec<Layer> = []
+    let heads: Vec<Told> = []
+    for i in 0..c.layers {
+        let p = "blk.$i."
+        let adapter: Option<Adapter> = .None
+        if i >= c.start {
+            let low: Option<Linear> = .None
+            if rank > 0 {
+                low = .Some(linear(mut b, file, .Some(i), "loop_adapter_gate", told, rank)?)
+                adapter = .Some(Adapter { down: matrix(mut b, file, .Some(i), "loop_adapter_down", e, rank)?, up: matrix(mut b, file, .Some(i), "loop_adapter_up", rank, e)? })
+            }
+            heads.push(Told {
+                gamma: linear(mut b, file, .Some(i), "loop_gamma", told, e)?, beta: linear(mut b, file, .Some(i), "loop_beta", told, e)?,
+                gate: linear(mut b, file, .Some(i), "loop_gate", told, e)?, low,
+            })
+        }
+        let mixer = match pattern.byte(i) {
+            'M' => Mixer.Delta(product(mut b, file, i, c)?),
+            '*' => Mixer.Attention(attention(mut b, file, i, c)?),
+            '-' => Mixer.Dense(dense(mut b, file, i, e, width)?),
+            _ => fail Error.Config { key: "layer_pattern" },
+        }
+        layers.push(Layer { norm: table(mut b, file, "${p}attn_norm.weight", e)?, mixer, adapter })
+    }
+    let up = linear(mut b, file, .None, "loop_cond_up", 2 * told, told)?
+    let down = linear(mut b, file, .None, "loop_cond_down", told, told)?
+    let gamma = linear(mut b, file, .None, "loop_entry_gamma", told, e)?
+    let beta = linear(mut b, file, .None, "loop_entry_beta", told, e)?
+    let exit = linear(mut b, file, .None, "loop_exit_gate", told, e)?
+    let mix: Option<Linear> = if mixing { .Some(linear(mut b, file, .None, "loop_input_mix", told, e)?) } else { .None }
+    let turns: Vec<Turn> = []
+    let shifts: Vec<Shift> = []
+    for n in 1..c.max_loops + 1 {
+        for i in 0..n {
+            let x = condition(up, down, told, i, n, c.max_loops)
+            turns.push(Turn {
+                gain: plus_one(gamma.of(x)), shift: beta.of(x), mix: if mix is .Some(m) { m.of(x) } else { [] },
+                exit: if i == 0 { plus_one(exit.of(x)) } else { exit.of(x) },
+            })
+            for j in 0..heads.len() {
+                if c.start + j >= c.end && i + 1 < n { shifts.push(Shift { gain: [], shift: [], gate: [], low: [] }); continue }
+                let h = heads[j]
+                shifts.push(Shift { gain: plus_one(h.gamma.of(x)), shift: h.beta.of(x), gate: plus_one(h.gate.of(x)), low: if h.low is .Some(l) { l.of(x) } else { [] } })
+            }
+        }
+    }
+    let rate = table(mut b, file, "state_alpha.weight", e)?
+    for j in 0..e { rate[j] = softplus(rate[j]) }
+    let entry_norm = table(mut b, file, "loop_entry_norm.weight", e)?
+    let update = linear(mut b, file, .None, "state_update", e, e)?
+    let output_norm = table(mut b, file, "output_norm.weight", e)?
+    let embedding = matrix(mut b, file, .None, "token_embd", e, c.vocab)?
+    let head = if has(file, "output.weight") { matrix(mut b, file, .None, "output", e, c.vocab)? } else { embedding }
+    if b.bound != file.tensors().len() { fail Error.Extra }
+    // The reference looks rows up without the scale, so a scaled table would not be this model.
+    if embedding.scale != 1.0 { fail Error.Shape { name: "token_embd.scale" } }
+    Model { config: c, embedding: embedding.m, layers, entry_norm, update, rate, turns, shifts, output_norm, head }
+}

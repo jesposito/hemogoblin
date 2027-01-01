@@ -1,5 +1,24 @@
 namespace eng_gpu
 
+/// Several inputs in one call give each input's own bits, for nine inputs in `x`.
+priv fn batches_match(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>)
+    needs { std.Unsafe, Driver, std.test.Asserts } fails { Error } {
+    let (rows, k) = (m.rows, m.k)
+    let single: Vec<f32> = []
+    for i in 0..9 {
+        s.vector_rows(m,x.slice(i*k,k)?,y,1)?
+        single.append_copy(s.download(y.offset(),rows)?)
+    }
+    for tokens in [2u64,3,4,5,7,8,9] {
+        // The row past the last token's stays as it was.
+        s.upload(y.offset(), Vec.filled(9*rows, std.f32.NAN))?
+        s.vector_rows(m,x,y,tokens)?
+        let all = s.download(y.offset(),9*rows)?
+        for i in 0..tokens*rows { assert all[i].to_bits() == single[i].to_bits() }
+        for i in tokens*rows..9*rows { assert all[i].is_nan() }
+    }
+}
+
 /// Compare each output to the CPU row product. The vector schedule
 /// changes the reduction order and factors out per-group multipliers.
 priv fn verify_vectors(mut s: Session, kind: u32, k: u64)
@@ -17,22 +36,16 @@ priv fn verify_vectors(mut s: Session, kind: u32, k: u64)
     }
     let cpu = quant.Matrix.from_bytes(data, kind, k, rows)?
     let gpu = matrix(mut s, data, kind.to_u64(), rows, k)?
-    let x = s.alloc_f32(3*k)?
-    let y = s.alloc_f32(3*rows)?
+    let x = s.alloc_f32(9*k)?
+    let y = s.alloc_f32(9*rows)?
     let input = inputs(k, 53)
     let expected = Vec.filled(rows, 0.0f32)
     cpu.matvec(input, mut expected)?
     assert (try s.vector_rows(gpu,x.slice(1,k)?,y,1)).is_err()
     assert (try s.vector_rows(gpu,x,x,1)).is_err()
-    assert (try s.vector_rows(gpu,x,y,4)).is_err()
-    s.upload(x.offset(), inputs(3*k, 53))?
-    s.vector_rows(gpu,x,y,3)?
-    let all = s.download(y.offset(),3*rows)?
-    for i in 0..3 {
-        s.vector_rows(gpu,x.slice(i*k,k)?,y,1)?
-        let one = s.download(y.offset(),rows)?
-        for j in 0..rows { assert one[j].to_bits() == all[i*rows+j].to_bits() }
-    }
+    assert (try s.vector_rows(gpu,x,y,10)).is_err()
+    s.upload(x.offset(), inputs(9*k, 53))?
+    batches_match(mut s, gpu, x, y)?
     for offset in 0..2 {
         let src = x.slice(offset, k)?
         s.upload(src.offset(), input)?
@@ -46,10 +59,37 @@ priv fn verify_vectors(mut s: Session, kind: u32, k: u64)
     }
 }
 
+test "gpu shared rows leave shifted Q4_K weights and widths off 256 to the single kernel" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(33554432)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let rows: u64 = 37
+        for (kind, k, shift) in [(12u32, 768u64, 2u64), (12, 768, 0), (8, 288, 0)] {
+            let .Some(l) = gguf.block_layout(kind) else { fail quant.Error.Shape }
+            let blocks = rows * (k / l.elements)
+            let data = iq_fixture(kind, l.bytes, blocks)
+            for i in 0..blocks {
+                data.put_u16_le(i*l.bytes, (0x1011 + i%512).to_u16())
+                if kind == 12 { data.put_u16_le(i*l.bytes+2, (0x1324 + i%256).to_u16()) }
+            }
+            let room = s.alloc_bytes(data.len() + shift)?
+            let part = room.slice(shift, data.len())?
+            s.upload_bytes(part.offset(), data)?
+            let m = Matrix { data: part, kind: kind.to_u64(), rows, k }
+            assert shares_rows(m, s.base) == (kind == 12 && shift == 0)
+            let x = s.alloc_f32(9*k)?
+            let y = s.alloc_f32(9*rows)?
+            s.upload(x.offset(), inputs(9*k, 53))?
+            batches_match(mut s, m, x, y)?
+        }
+    }
+}
+
 test "gpu vector products check every row with odd blocks and shifted inputs" {
     provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, Driver } {
         if !enabled() { return }
-        let s = new_session(8388608)?
+        let s = new_session(33554432)?
         defer { assert (try s.close()) is .Ok(_) }
         for kind in [12u32, 8, 21, 23, 14, 13, 30, 2, 6, 16, 17, 18, 22] {
             for k in [256u64,768,4096] { verify_vectors(mut s,kind,k)? }

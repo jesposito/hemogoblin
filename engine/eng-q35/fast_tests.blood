@@ -1,5 +1,19 @@
 namespace q35
 
+priv fn close_rows(exact: [f32], fast: [f32]) {
+    assert exact.len() == fast.len()
+    let peak = 0.0f32
+    let err = 0.0f32
+    for i in 0..exact.len() {
+        assert fast[i].is_finite()
+        peak = std.f32.max(peak, exact[i].abs())
+        err = std.f32.max(err, (exact[i] - fast[i]).abs())
+    }
+    // Four times the largest spread of 1080 random rows on tiny.gguf, 1.45e-6.
+    assert peak > 0.0 && err < 5.8e-6f32 * peak
+    assert forward.greedy(exact) == forward.greedy(fast)
+}
+
 test "GPU fast projections select supported matrices and reset both caches" {
     provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
         assert eng_gpu.supports_fast_rows(12, 256, 16)
@@ -38,8 +52,13 @@ test "GPU fast projections select supported matrices and reset both caches" {
             let fast = b.eval(mut s, ids)?
             assert exact.len() == fast.len()
             for f in fast { assert f.is_finite() }
-            if !packed { assert exact == fast }
             let next = b.eval(mut s, [forward.greedy(exact)])?
+            if !packed {
+                // Every product of this file is exact in both modes. Fast mode
+                // still adds its normalization in floats, exact mode in doubles.
+                close_rows(exact, fast)
+                close_rows(a.eval(mut s, [forward.greedy(exact)])?, next)
+            }
             b.reset()?
             assert b.eval(mut s, ids)? == fast
             assert b.eval(mut s, [forward.greedy(exact)])? == next

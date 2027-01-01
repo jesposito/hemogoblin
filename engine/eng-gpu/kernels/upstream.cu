@@ -38,16 +38,18 @@ static __device__ __forceinline__ void mv(const char *w, const block_q8_1 *q, fl
         q += i / fan * (k / QK8_1);
         y += i * rows;
     }
+    // Blocks in a row of weights: 256 values each, or 64 in NVFP4.
+    constexpr U depth = ggml_cuda_type_traits<T>::qk;
     // Same one-column small-K exception list as mmvq.cu on Ampere.
     // Four rows must be readable, including the final block.
     if constexpr (N == 1 && T != GGML_TYPE_IQ3_XXS && T != GGML_TYPE_IQ3_S) {
         if (gridDim.x != rows) {
-            mul_mat_vec_q<T, N, false, true>(w, q, nullptr, {}, y, k, one, k/256, k/QK8_1, rows,
+            mul_mat_vec_q<T, N, false, true>(w, q, nullptr, {}, y, k, one, k/depth, k/QK8_1, rows,
                 one, 0, 0, 0, one, 0, 0, 0, 0);
             return;
         }
     }
-    mul_mat_vec_q<T, N, false>(w, q, nullptr, {}, y, k, one, k/256, k/QK8_1, rows,
+    mul_mat_vec_q<T, N, false>(w, q, nullptr, {}, y, k, one, k/depth, k/QK8_1, rows,
         one, 0, 0, 0, one, 0, 0, 0, 0);
 }
 
@@ -150,6 +152,7 @@ PRODUCT(18, GGML_TYPE_IQ3_XXS, 64)
 PRODUCT(21, GGML_TYPE_IQ3_S, 64)
 PRODUCT(22, GGML_TYPE_IQ2_S, 32)
 PRODUCT(23, GGML_TYPE_IQ4_XS, 64)
+PRODUCT(40, GGML_TYPE_NVFP4, 32)
 
 // Q8_0 inputs with two or four blocks after the last full 256-value panel.
 // Adapted from load_tiles_q8_0 and mul_mat_q_process_tile in ggml-cuda/mmq.cuh

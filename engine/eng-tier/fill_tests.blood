@@ -11,18 +11,17 @@ test "filling goes in steps, survives fetches in between, and goes on after the 
             for i in 0..EXPERTS { ranked.push(want(EXPERTS - 1 - i)) }
             let f = Filler.new(move ranked)
             assert f.step(mut t, 2, 2)? == .More
-            assert t.slots() == 2 && t.reads == 0
+            assert t.taken() == (2, 4) && t.reads == 0
             // A request cuts in and brings an expert of its own.
             let own = t.fetch([want(0), want(11)], 2)?
             assert !own[0].hit && own[1].hit && same(data, want(0), own[0]) && same(data, want(11), own[1])
-            assert f.step(mut t, 2, 2)? == .More && t.slots() == 1
-            // 11, 10 and 9 are kept and the request's own expert has the last slot.
-            assert f.step(mut t, 2, 2)? == .Full
+            assert f.step(mut t, 2, 2)? == .More && f.step(mut t, 2, 2)? == .Full
+            // 11, 10 and 9 and the request's own expert fill the four slots.
             assert t.fetch([want(0)], 1)?[0].hit
             t.grow(more, 4 * size)?
             let steps: u64 = 0
             while f.step(mut t, 2, 2)? == .More { steps += 1 }
-            assert steps == 3 && t.slots() == 2
+            assert steps == 2 && t.taken() == (8, 8)
             for e in [11u64, 10, 9, 8, 7, 6, 5, 0] {
                 let g = t.fetch([want(e)], 1)?[0]
                 assert g.hit && same(data, want(e), g)
@@ -36,7 +35,7 @@ test "filling ends when the ranking does" {
         with_tier<Error>(8, |mut t: HostTier, _data: [u8]| {
             let f = Filler.new([want(3), want(4)])
             assert f.step(mut t, 5, 2)? == .More && f.step(mut t, 5, 2)? == .Done
-            assert t.slots() == 6 && t.fetch([want(4)], 1)?[0].hit
+            assert t.taken() == (2, 8) && t.fetch([want(4)], 1)?[0].hit
             let none: Result<Step, Error> = try f.step(mut t, 0, 1)
             assert none is .Err(_)
         })?

@@ -1,0 +1,53 @@
+namespace q4_gpu
+
+// A feed must leave scores alone until the caller asks.
+test "resident fast feed replays plain blocks before eval and greedy score" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver, std.tasks.PoolTasks } {
+        if env("Q4_PLAIN_REPLAY_TEST") != "1" { std.test.skip("requires the full resident plain model"); return }
+        let first = weights.open(env("Q4_FIRST"))?
+        defer { first.close() ?? () }
+        let second = weights.open(env("Q4_SECOND"))?
+        defer { second.close() ?? () }
+        let a = arch.split(first, second)?
+        let f = q4.Files { first: first.bytes(), second: second.bytes(), addon: [] }
+        let m = q4.bind(a, f)?
+        let ids = list(env("Q4_IDS"))?
+        assert ids.len() >= 8
+        let mib = std.num.parse_u64(env("Q4_GPU_ARENA_MIB"))?
+        assert mib > 0 && mib <= 65536
+        let s = eng_gpu.new_session(mib*1048576, .Index { index: 0 }, true, 160*1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let g = upload(mut s, m, first.bytes(), 8, [], true, 1, Overflow {}, .Fast)?
+        let st = State.new(mut s, g, m, g.slots(), ids.len(), .F16)?
+        let rows: Vec<Vec<u32>> = []
+        let picks: Vec<u32> = []
+        for i in 0..ids.len() {
+            let token = ids[i..i+1]
+            g.start_from(mut s, m, token)?
+            for j in 0..g.layers { g.block(mut s, m, mut st, j, j, token, 2)? }
+            picks.push(g.pick(mut s, 1)?)
+            rows.push(s.download_u32(g.scores.offset(), g.vocab)?)
+        }
+        st.reset()?
+        let poison = Vec.filled(g.vocab, 0x7fc00000u32)
+        for i in 0..ids.len() {
+            let token = ids[i..i+1]
+            if i % 3 == 0 {
+                s.upload_u32(g.scores.offset(), poison)?
+                let before = s.stats().downloads
+                g.feed(mut s, m, mut st, token, 2)?
+                assert s.stats().downloads == before
+                assert s.download_u32(g.scores.offset(), g.vocab)? == poison
+                g.logits(mut s, 1, 1)?
+            } else if i % 3 == 1 {
+                let logits = g.eval(mut s, m, mut st, token, 2)?
+                for j in 0..g.vocab { assert logits[j].to_bits() == rows[i][j] }
+            } else {
+                assert g.greedy(mut s, m, mut st, token, 2)? == picks[i]
+            }
+            assert s.download_u32(g.scores.offset(), g.vocab)? == rows[i]
+            if i == 0 { assert st.step.parts.is_empty() }
+            else { assert st.step.parts.len() > 1 && s.has_step(st.step.parts[0].key) }
+        }
+    }
+}

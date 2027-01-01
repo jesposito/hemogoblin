@@ -33,16 +33,27 @@ priv struct Job { address: u64, offset: u64, len: u64, need: u64, part: u64 = 0 
 /// Bytes a range takes in a slot: read from the block boundary below it to the one above.
 priv fn room(offset: u64, len: u64) -> u64 { (offset % BLOCK + len + BLOCK - 1) / BLOCK * BLOCK }
 
-/// A slot size that holds any expert with ranges of these lengths, wherever they start.
+/// The bytes that hold any expert with ranges of these lengths, wherever they start.
 pub fn slot_bytes(up_len: u64, down_len: u64) -> u64 { room(BLOCK - 1, up_len) + room(BLOCK - 1, down_len) }
+
+@derive(Copy)
+priv struct Span { at: u64, left: u64 }
 
 pub struct HostTier {
     priv fd: i32,
     /// The same file opened without direct I/O, for reads the page cache can serve.
     priv buffered: i32,
+    /// What the largest expert needs.
     priv slot_bytes: u64,
+    /// The memory handed over by `open` and `grow`. No slot reaches from one piece into the next.
+    priv regions: Vec<Span> = Vec.new<Span>(),
+    /// Memory not cut into slots yet.
+    priv uncut: Vec<Span> = Vec.new<Span>(),
     priv index: Vec<u32>,
     priv at: Vec<u64> = Vec.new<u64>(),
+    /// Bytes of each slot, 0 once it was joined with others; `unused` lists those numbers.
+    priv wide: Vec<u64> = Vec.new<u64>(),
+    priv unused: Vec<u32> = Vec.new<u32>(),
     priv held: Vec<u32> = Vec.new<u32>(),
     /// How often `fetch` was asked for each key.
     priv asked: Vec<u32>,
@@ -51,9 +62,6 @@ pub struct HostTier {
     priv stamp: Vec<u64> = Vec.new<u64>(),
     priv newer: Vec<u32> = Vec.new<u32>(),
     priv older: Vec<u32> = Vec.new<u32>(),
-    /// Slots `keep` took out of the order of use.
-    priv kept: Vec<bool> = Vec.new<bool>(),
-    priv loose: u64 = 0,
     priv newest: u32 = NONE,
     priv oldest: u32 = NONE,
     priv clock: u64 = 0,
@@ -78,7 +86,8 @@ pub struct HostTier {
 }
 
 /// A tier over `bytes` of memory at `base` (block aligned, owned by the caller for the tier's
-/// life), cut into slots of `slot_bytes`, for keys below `keys`, reading `path` directly.
+/// life), for keys below `keys`, reading `path` directly. A slot is cut when an expert first needs
+/// one, as large as that expert; `slot_bytes` is what the largest needs.
 pub fn HostTier.open(path: str, base: u64, bytes: u64, slot_bytes: u64, keys: u64) -> HostTier needs { Disk } fails { Error } {
     if base % BLOCK != 0 || slot_bytes == 0 || slot_bytes % BLOCK != 0 || bytes < slot_bytes || keys >= NONE.to_u64() {
         fail Error { message: "tier needs a block-aligned region of at least one block-aligned slot" }
@@ -95,59 +104,14 @@ pub fn HostTier.open(path: str, base: u64, bytes: u64, slot_bytes: u64, keys: u6
             fail Error { message: "could not open $path: ${std.os.Errno { code }.name()}" }
         }
     }
-    let t = HostTier { fd, buffered, slot_bytes, index: Vec.filled(keys, NONE), asked: Vec.filled(keys, 0u32) }
-    t.add(base, bytes / slot_bytes)
-    t
+    HostTier { fd, buffered, slot_bytes, regions: [Span { at: base, left: bytes }], uncut: [Span { at: base, left: bytes }], index: Vec.filled(keys, NONE), asked: Vec.filled(keys, 0u32) }
 }
 
-/// Adds the slots that fit in `bytes` more memory at `base`, under the same terms as `open`'s
-/// region. They are used before any held expert is pushed out.
+/// Adds `bytes` more memory at `base`, under the same terms as `open`'s region. It is used before any held expert is pushed out.
 pub fn HostTier.grow(mut t: HostTier, base: u64, bytes: u64) fails { Error } {
     if base % BLOCK != 0 || bytes < t.slot_bytes { fail Error { message: "tier can only grow by a block-aligned region of at least one slot" } }
-    t.add(base, bytes / t.slot_bytes)
-}
-
-priv fn HostTier.add(mut t: HostTier, base: u64, n: u64) {
-    for i in 0..n {
-        let s = t.at.len().to_u32()
-        t.at.push(base + i * t.slot_bytes)
-        t.held.push(NONE)
-        t.ups.push(0)
-        t.downs.push(0)
-        t.stamp.push(0)
-        t.newer.push(NONE)
-        t.older.push(NONE)
-        t.kept.push(false)
-        t.loose += 1
-        t.back(s)
-    }
-}
-
-/// Reads `wants` as `fetch` does and keeps them until `loosen` or until the tier closes. At least one slot must
-/// stay for the rest. Counts neither hits nor reads. Do not call between a `fetch` and the
-/// last use of its addresses.
-pub fn HostTier.keep(mut t: HostTier, wants: [Want], workers: u64) needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error } {
-    if wants.len() >= t.loose { fail Error { message: "keeping ${wants.len()} experts would leave no slot for others (${t.loose} left)" } }
-    t.fill(wants, workers)?
-    for w in wants {
-        let s = t.index[w.key]
-        if !t.kept[s.to_u64()] {
-            t.unlink(s)
-            t.kept[s.to_u64()] = true
-            t.loose -= 1
-        }
-    }
-}
-
-/// Puts every slot `keep` took back into the order of use, as the most recent. The experts stay.
-/// For a new ranking: without it each one would keep its own on top of the last one's.
-pub fn HostTier.loosen(mut t: HostTier) {
-    for s in 0..t.kept.len() {
-        if !t.kept[s] { continue }
-        t.kept[s] = false
-        t.front(s.to_u32())
-        t.loose += 1
-    }
+    t.regions.push(Span { at: base, left: bytes })
+    t.uncut.push(Span { at: base, left: bytes })
 }
 
 pub fn HostTier.close(t: HostTier) needs { Disk } {
@@ -155,15 +119,122 @@ pub fn HostTier.close(t: HostTier) needs { Disk } {
     let _ = Disk.close(t.buffered)
 }
 
-/// Slots that hold an expert, and all slots.
+/// Slots that hold an expert, and all slots, counting those the largest expert could still cut.
 pub fn HostTier.taken(t: HostTier) -> (u64, u64) {
     let n: u64 = 0
     for k in t.held { if k != NONE { n += 1 } }
-    (n, t.held.len())
+    let all = t.held.len() - t.unused.len()
+    for u in t.uncut { all += u.left / t.slot_bytes }
+    (n, all)
 }
 
-/// The most different experts one `fetch` may want: every slot not taken by `keep`.
-pub fn HostTier.slots(t: HostTier) -> u64 { t.loose }
+/// How many different experts of `bytes` (see `slot_bytes`) one `fetch` may want, counted no
+/// further than `most`.
+pub fn HostTier.room_for(t: HostTier, bytes: u64, most: u64) -> u64 {
+    let n: u64 = 0
+    for u in t.uncut { n += u.left / bytes }
+    for w in t.wide {
+        if n >= most { return most }
+        if w >= bytes { n += 1 }
+    }
+    // By joining slots: each expert of the call spoils at most two places for the next one.
+    let joined: u64 = 0
+    for r in t.regions { joined += (r.left / bytes + 1) / 2 }
+    std.num.min(std.num.max(n, joined), most)
+}
+
+/// Cuts an empty slot of `bytes` from the smallest piece of free memory that has them.
+priv fn HostTier.cut(mut t: HostTier, bytes: u64) -> Option<u32> {
+    let best = t.uncut.len()
+    for i in 0..t.uncut.len() {
+        if t.uncut[i].left >= bytes && (best == t.uncut.len() || t.uncut[i].left < t.uncut[best].left) { best = i }
+    }
+    if best == t.uncut.len() { return .None }
+    let s = t.unused.pop() ?? NONE
+    if s == NONE {
+        s = t.at.len().to_u32()
+        t.at.push(0)
+        t.wide.push(0)
+        t.held.push(NONE)
+        t.ups.push(0)
+        t.downs.push(0)
+        t.stamp.push(0)
+        t.newer.push(NONE)
+        t.older.push(NONE)
+    }
+    t.at[s.to_u64()] = t.uncut[best].at
+    t.wide[s.to_u64()] = bytes
+    t.stamp[s.to_u64()] = 0
+    t.uncut[best].at += bytes
+    t.uncut[best].left -= bytes
+    t.back(s)
+    .Some(s)
+}
+
+/// Makes an empty slot of `bytes` from neighbouring slots and the free memory between them: of
+/// all such rows the one whose last use is longest ago, and none with a slot named in this call.
+priv fn HostTier.join(mut t: HostTier, bytes: u64) -> Option<u32> {
+    let slots = t.at.len()
+    // Start, length, last use, and which slot or, from `slots` on, which free piece.
+    let parts: Vec<(u64, u64, u64, u64)> = []
+    for s in 0..slots { if t.wide[s] > 0 { parts.push((t.at[s], t.wide[s], t.stamp[s], s)) } }
+    for i in 0..t.uncut.len() { if t.uncut[i].left > 0 { parts.push((t.uncut[i].at, t.uncut[i].left, 0, slots + i)) } }
+    parts.sort()
+    let (first, end, size, age) = (0u64, 0u64, 0u64, 0u64)
+    for a in 0..parts.len() {
+        let (b, sum, last) = (a, 0u64, 0u64)
+        while b < parts.len() && sum < bytes {
+            let (at, len, used, _) = parts[b]
+            if used == t.clock { break }
+            if b > a {
+                let apart = at != parts[a].0 + sum
+                for r in t.regions { if r.at == at { apart = true } }
+                if apart { break }
+            }
+            sum += len
+            last = std.num.max(last, used)
+            b += 1
+        }
+        if sum >= bytes && (end == 0 || last < age) {
+            first = a
+            end = b
+            size = sum
+            age = last
+        }
+    }
+    if end == 0 { return .None }
+    for p in first..end {
+        let (_, _, _, which) = parts[p]
+        if which >= slots { t.uncut[which - slots].left = 0 } else {
+            t.drop_slot(which)
+            t.unlink(which.to_u32())
+            t.wide[which] = 0
+            t.unused.push(which.to_u32())
+        }
+    }
+    let free: Vec<Span> = [Span { at: parts[first].0, left: size }]
+    for u in t.uncut { if u.left > 0 { free.push(u) } }
+    t.uncut = move free
+    t.cut(bytes)
+}
+
+/// The slot an expert of `bytes` goes into: the tightest empty one, else a new one, else the
+/// least recently used one that is large enough and not named in this call, else one joined
+/// from smaller ones.
+priv fn HostTier.slot_for(mut t: HostTier, bytes: u64) -> Option<u32> {
+    // Empty slots are the oldest.
+    let tight = NONE
+    let s = t.oldest
+    while s != NONE && t.held[s.to_u64()] == NONE {
+        let w = t.wide[s.to_u64()]
+        if w >= bytes && (tight == NONE || w < t.wide[tight.to_u64()]) { tight = s }
+        s = t.newer[s.to_u64()]
+    }
+    if tight != NONE { return .Some(tight) }
+    if t.cut(bytes) is .Some(new) { return .Some(new) }
+    while s != NONE && (t.wide[s.to_u64()] < bytes || t.stamp[s.to_u64()] == t.clock) { s = t.newer[s.to_u64()] }
+    if s == NONE { t.join(bytes) } else { .Some(s) }
+}
 
 priv fn HostTier.unlink(mut t: HostTier, s: u32) {
     let (a, b) = (t.newer[s.to_u64()], t.older[s.to_u64()])
@@ -186,10 +257,8 @@ priv fn HostTier.back(mut t: HostTier, s: u32) {
 }
 
 priv fn HostTier.touch(mut t: HostTier, s: u32) {
-    if !t.kept[s.to_u64()] {
-        t.unlink(s)
-        t.front(s)
-    }
+    t.unlink(s)
+    t.front(s)
     t.stamp[s.to_u64()] = t.clock
 }
 
@@ -326,12 +395,12 @@ pub fn HostTier.fetch(mut t: HostTier, wants: [Want], workers: u64) -> Vec<Got> 
 /// want: the ones already held first, then the others, both in the order of `wants`. When a
 /// read or `body` fails, `body` is not called again, all reads have ended before this returns,
 /// and none of the call's new experts stays in the tier. Either way the bytes behind every `Got`
-/// handed over stay as they are until the next `fetch`, `fetch_each`, `keep` or `Filler.step`,
+/// handed over stay as they are until the next `fetch`, `fetch_each` or `Filler.step`,
 /// or `close`.
 @inline
 pub fn HostTier.fetch_each<E>(mut t: HostTier, wants: [Want], workers: u64, body: (u64, Got) -> () from { body } fails E)
     needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error, E } {
-    let plan = t.place(wants)?
+    let plan = place(mut t, wants)?
     let Plan { out, part, jobs, filled } = move plan
     errdefer { t.undo(filled) }
     let order: Vec<u64> = []
@@ -411,12 +480,12 @@ priv struct Plan { out: Vec<Got>, part: Vec<u64>, jobs: Vec<Job>, filled: Vec<u6
 
 priv const HELD: u64 = std.u64.MAX
 
-priv fn HostTier.place(mut t: HostTier, wants: [Want]) -> Plan fails { Error } {
+priv fn place(mut t: HostTier, wants: [Want]) -> Plan fails { Error } {
     if t.split == 0 || t.split % BLOCK != 0 { fail Error { message: "split must be a positive multiple of 4096" } }
     t.clock += 1
     for w in wants {
         if w.key >= t.index.len() { fail Error { message: "tier key ${w.key} is out of range" } }
-        if room(w.up_offset, w.up_len) + room(w.down_offset, w.down_len) > t.slot_bytes {
+        if slot_bytes(w.up_len, w.down_len) > t.slot_bytes {
             fail Error { message: "expert ${w.key} does not fit a tier slot" }
         }
         if t.index[w.key] != NONE { t.touch(t.index[w.key]) }
@@ -425,10 +494,9 @@ priv fn HostTier.place(mut t: HostTier, wants: [Want]) -> Plan fails { Error } {
     for w in wants {
         let hit = t.index[w.key] != NONE
         if !hit {
-            let s = t.oldest
-            if s == NONE || t.stamp[s.to_u64()] == t.clock {
+            let .Some(s) = t.slot_for(slot_bytes(w.up_len, w.down_len)) else {
                 t.undo(p.filled)
-                fail Error { message: "one call wants more experts than the tier has slots (${t.loose})" }
+                fail Error { message: "one call wants more experts than the tier has slots for" }
             }
             t.drop_slot(s.to_u64())
             t.touch(s)
@@ -453,43 +521,36 @@ priv fn HostTier.place(mut t: HostTier, wants: [Want]) -> Plan fails { Error } {
 }
 
 /// Fills a tier with popular experts a little at a time, so that the caller can stop between
-/// any two steps: three quarters of the slots are kept for the most popular, the rest gets the
-/// next ones and then runs least recently used.
+/// any two steps. They leave by use, like any other expert.
 pub struct Filler {
     /// Most popular first.
     priv ranked: Vec<Want>,
-    /// How many of `ranked`, from the front, are kept.
-    priv kept: u64 = 0,
-    /// The next of `ranked` to put in a slot that is not kept.
+    /// The next of `ranked` to put in an empty slot.
     priv spare: u64 = 0,
 }
 
-/// What a step did. `Full` means every slot is taken: grow the tier and go on, or stop.
+/// What a step did. `Full` means the next expert does not fit any more: grow the tier and go on, or stop.
 @derive(Copy, Eq)
 pub enum Step { More, Full, Done }
 
 pub fn Filler.new(move ranked: Vec<Want>) -> Filler { Filler { ranked: move ranked } }
 
 /// Brings in at most `count` experts and returns. Never pushes out an expert the caller
-/// fetched while a slot is empty, and counts neither hits nor reads. Like `keep`, not between
+/// fetched while a slot is empty, and counts neither hits nor reads. Not between
 /// a `fetch` and the last use of its addresses.
 pub fn Filler.step(mut f: Filler, mut t: HostTier, count: u64, workers: u64) -> Step
     needs { Disk, std.Unsafe, std.tasks.Tasks } fails { Error } {
     if count == 0 { fail Error { message: "a filling step needs at least one expert" } }
     let all = f.ranked.len()
-    let share = std.num.min(all, t.held.len() * 3 / 4)
-    if f.kept < share {
-        let n = std.num.min(count, share - f.kept)
-        t.keep(f.ranked[f.kept..f.kept + n], workers)?
-        f.kept += n
-        return .More
-    }
-    f.spare = std.num.max(f.spare, f.kept)
     if f.spare == all { return .Done }
-    let empty: u64 = 0
-    for k in t.held { if k == NONE { empty += 1 } }
-    if empty == 0 { return .Full }
-    let n = std.num.min(std.num.min(count, empty), all - f.spare)
+    // The slots are cut before the read, so that it pushes nothing out.
+    let n: u64 = 0
+    while n < std.num.min(count, all - f.spare) {
+        let w = f.ranked[f.spare + n]
+        if t.index[w.key] == NONE && t.cut(slot_bytes(w.up_len, w.down_len)).is_none() { break }
+        n += 1
+    }
+    if n == 0 { return .Full }
     t.fill(f.ranked[f.spare..f.spare + n], workers)?
     f.spare += n
     .More

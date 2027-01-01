@@ -1,6 +1,7 @@
 namespace q4_attn_gpu
 
 priv struct DenseKernels {
+    half: bool,
     pack: eng_gpu.Kernel,
     prompt: eng_gpu.Kernel,
     gate: eng_gpu.Kernel,
@@ -15,15 +16,27 @@ priv fn dense_shape(c: attention.Config) -> bool {
     c.head_size == 256 && (c.heads == c.kv_heads * 4 || c.heads == c.kv_heads * 6)
 }
 
-priv fn load_dense(mut s: eng_gpu.Session, c: attention.Config) -> DenseKernels
+// Row-major half storage without an index. The step needs scratch for one partition.
+priv fn row_halves(c: attention.Config, half: bool, indexed: bool, capacity: u64, batch: u64) -> bool {
+    half && !indexed && dense_shape(c) && batch * capacity >= 258
+}
+
+priv fn load_dense(mut s: eng_gpu.Session, c: attention.Config, half: bool = false) -> DenseKernels
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let m = s.load_module(dense_ptx())?
-    let panel = if c.heads == c.kv_heads * 4 { c"dense_4_16" } else { c"dense_2_16" }
+    let four = c.heads == c.kv_heads * 4
+    let panel = match (half, four) {
+        (false, true) => c"dense_4_16",
+        (false, false) => c"dense_2_16",
+        (true, true) => c"half_4_16",
+        (true, false) => c"half_2_16",
+    }
     DenseKernels {
+        half,
         pack: s.lookup(m, c"dense_pack")?, prompt: s.lookup(m, panel)?,
         gate: s.lookup(m, c"dense_gate")?, part: s.lookup(m, c"dense_part")?,
-        pair: s.lookup(m, c"dense_pair")?, join: s.lookup(m, c"dense_join")?,
-        step_pair: s.lookup(m, c"dense_step_pair")?, step_join: s.lookup(m, c"dense_step_join")?,
+        pair: s.lookup(m, if half { c"half_pair" } else { c"dense_pair" })?, join: s.lookup(m, c"dense_join")?,
+        step_pair: s.lookup(m, if half { c"half_step_pair" } else { c"dense_step_pair" })?, step_join: s.lookup(m, c"dense_step_join")?,
     }
 }
 
@@ -46,18 +59,22 @@ priv fn dense_attend(g: DenseKernels, mut s: eng_gpu.Session, c: attention.Confi
     let b = c.kv_heads
     if n == 1 {
         let parts = dense_parts(scratch.len(), h, seen)
-        let paired = seen >= 512 && dense_shape(c)
+        let paired = g.half || (seen >= 512 && dense_shape(c))
         let blocks = if paired { h / 2 } else { h }
         s.dispatch(if paired { g.pair } else { g.part }, [q.arg(), keys.arg(), values.arg(), scratch.arg(), word(h), word(b),
             word(seen), word(parts)], blocks * parts * 128)?
         s.dispatch(g.join, [scratch.arg(), gates.arg(), out.arg(), word(h), word(parts)], h * 128)?
         return
     }
-    let count = seen * b * 64
-    s.dispatch(g.pack, [keys.arg(), values.arg(), scratch.arg(), word(count)], count)?
     let group: u64 = if h == b * 4 { 4 } else { 2 }
     let rows = 64 / group
     let blocks = (n + rows - 1) / rows * (h / group)
-    s.dispatch(g.prompt, [q.arg(), scratch.arg(), out.arg(), word(h), word(b), word(seen), word(n)], blocks * 128)?
+    if g.half {
+        s.dispatch(g.prompt, [q.arg(), keys.arg(), values.arg(), out.arg(), word(h), word(b), word(seen), word(n)], blocks * 128)?
+    } else {
+        let count = seen * b * 64
+        s.dispatch(g.pack, [keys.arg(), values.arg(), scratch.arg(), word(count)], count)?
+        s.dispatch(g.prompt, [q.arg(), scratch.arg(), out.arg(), word(h), word(b), word(seen), word(n)], blocks * 128)?
+    }
     s.dispatch(g.gate, [gates.arg(), out.arg()], n * h * 256)?
 }

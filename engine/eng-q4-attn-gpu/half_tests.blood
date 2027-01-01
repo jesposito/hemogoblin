@@ -1,0 +1,127 @@
+namespace q4_attn_gpu
+
+test "row-major halves need the dense shape and no index" {
+    let c = dense_config(16)
+    assert row_halves(c, true, false, 512, 1) && row_halves(dense_config(24), true, false, 512, 1)
+    assert !row_halves(c, false, false, 512, 1) && !row_halves(c, true, true, 512, 1)
+    assert !row_halves(dense_config(8), true, false, 512, 1)
+    // The step stores one partition per head in the probability arena.
+    assert !row_halves(c, true, false, 257, 1) && row_halves(c, true, false, 129, 2)
+    let kv: u64 = 4 * 256
+    let full = cache_bytes(c, .None, 4096, 8, 1, 512)
+    let half = cache_bytes(c, .None, 4096, 8, 1, 512, true)
+    // Two bytes less per stored value, and one staging row a token for V.
+    assert full - half == 4 * 8 * 4096 * kv - 4 * 512 * kv - 15
+}
+
+test "the rounding helper fixes every half and breaks ties to even" {
+    for i in 0u64..31744 {
+        let x = std.f16.from_bits(i.to_u16()).to_f32()
+        assert round(x) == x && round(-x) == -x
+    }
+    let one = std.f16.from_bits(15361u16).to_f32()
+    assert round((1.0f32 + one) / 2.0) == 1.0
+    assert round((one + std.f16.from_bits(15362u16).to_f32()) / 2.0) == std.f16.from_bits(15362u16).to_f32()
+}
+
+priv fn same_rounded(now: [f32], was: [f32]) {
+    assert now.len() == was.len() && !now.is_empty()
+    for i in 0..now.len() { assert now[i] == round(was[i]) }
+}
+
+priv fn bits(mut s: eng_gpu.Session, p: eng_gpu.DevicePtr<f32>, n: u64) -> Vec<u32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } { s.download_u32(p.offset(), n)? }
+
+priv fn round(x: f32) -> f32 {
+    // Ties to even at eleven significant bits, or at 2^-24 below the normal range.
+    let a = x.abs()
+    let step = 5.9604645e-8f32
+    while a >= step * 2048.0 { step *= 2.0 }
+    let q = a / step
+    let whole = q.floor()
+    let rest = q - whole
+    let up = rest > 0.5 || (rest == 0.5 && whole % 2.0 == 1.0)
+    let r = (whole + (if up { 1.0 } else { 0.0 })) * step
+    if x < 0.0 { -r } else { r }
+}
+
+// Two caches over the same inputs. The F32 cache rounds its history for a
+// prompt before use, so F16 storage must not change a bit there. A step
+// must match one whose F32 history was rounded beforehand.
+priv fn half_history(mut s: eng_gpu.Session, heads: u64)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = attention.Config { embed: 256, heads, kv_heads: 2, head_size: 256,
+        rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
+    let full = Cache.new(mut s, c, .None, 1200, 1, 1, 512)?
+    let half = Cache.new(mut s, c, .None, 1200, 1, 1, 512, true)?
+    assert half.rowed && !full.rowed
+    let w = Weights {
+        q: projection_fixture(mut s, 12, heads*512, 256)?,
+        k: projection_fixture(mut s, 12, 512, 256)?,
+        v: projection_fixture(mut s, 14, 512, 256)?,
+        output: projection_fixture(mut s, 12, 256, heads*256)?,
+        q_norm: dense_data(mut s, 256, 73)?, k_norm: dense_data(mut s, 256, 79)?, indexer: .None,
+    }
+    let x = dense_data(mut s, 512*256, 91)?
+    let a = s.alloc_f32(512*256)?
+    let b = s.alloc_f32(512*256)?
+    assert (try half.eval(mut s, 0, 0, w, x, b, 16, false)).is_err() && half.len(0, 0)? == 0
+    let worst = 0.0f32
+    let steps = 0u64
+    for n in [16u64, 17, 3, 1, 512, 33, 1, 1, 100, 2, 1] {
+        full.eval(mut s, 0, 0, w, x, a, n, true)?
+        half.eval(mut s, 0, 0, w, x, b, n, true)?
+        let seen = full.len(0, 0)?
+        if n >= 16 {
+            assert bits(mut s, a, n * 256)? == bits(mut s, b, n * 256)?
+        } else {
+            // An F32 step reads its own new row unrounded, and calls below sixteen
+            // tokens or 512 positions use another reduction order.
+            let want = s.download(a.offset(), n * 256)?
+            let got = s.download(b.offset(), n * 256)?
+            let peak = 0.0f32
+            let err = 0.0f32
+            for i in 0..n * 256 {
+                assert got[i].is_finite()
+                peak = std.f32.max(peak, want[i].abs())
+                err = std.f32.max(err, (want[i] - got[i]).abs())
+            }
+            worst = std.f32.max(worst, err / peak)
+        }
+        // Every stored half is the rounded float. Carry the rounding over.
+        let (k, v) = full.stored(mut s, 0, 0)?
+        let (hk, hv) = half.stored(mut s, 0, 0)?
+        same_rounded(hk, k)
+        same_rounded(hv, v)
+        s.upload(full.k.offset(), hk)?
+        s.upload(full.v.offset(), hv)?
+        // With its own row rounded too, the F32 step gives the F16 bits.
+        if n == 1 && seen >= 512 {
+            let .Some(g) = full.dense else { fail fault("dense attention is cold") }
+            dense_attend(g, mut s, c, full.q, full.k, full.v, full.q_full, full.probs, full.attended, seen, 1)?
+            assert bits(mut s, full.attended, heads * 256)? == bits(mut s, half.attended, heads * 256)?
+            steps += 1
+        }
+        assert half.len(0, 0)? == seen
+    }
+    assert steps == 3
+    std.sys.Stdio.eprintln("half history heads=$heads steps=$steps bit equal, short calls differ by $worst of the peak")
+    let saved = half.snapshot(mut s, 0)?
+    defer { saved.wipe() }
+    let other = Cache.new(mut s, c, .None, 900, 1, 1, 16, true)?
+    other.restore(mut s, 0, saved)?
+    assert saved.same(other.snapshot(mut s, 0)?)
+    // The same bits in the pitched order would scramble the keys.
+    saved.rowed = false
+    assert (try other.restore(mut s, 0, saved)).is_err()
+    saved.rowed = true
+}
+
+test "F16 dense history gives the bits of rounded F32 history" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let s = eng_gpu.new_session(256 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        for h in [8u64, 12] { half_history(mut s, h)? }
+    }
+}

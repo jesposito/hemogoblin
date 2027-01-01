@@ -1,0 +1,52 @@
+namespace dory
+
+// Words a second with fast products. Every chat reads 32 tokens of its own, then writes its own best
+// next token. The first four steps of each case are not counted.
+test "words a second with fast products for 1, 4, 8 and 16 chats at 1, 2 and 4 loops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        let .Some(path) = std.sys.Env.var("DORY_REAL") else { std.test.skip("DORY_REAL is not set"); return }
+        let long = read_ids("${std.sys.Env.var("DORY_LONG") ?? "."}/prompt.u32")?
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let s = eng_gpu.new_session(m.gpu_bytes(16, 256, 512)? + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        s.begin_upload(file.bytes())?
+        let g = m.upload(mut s, 16, 256, 512, Mode { fast: true })?
+        s.finish_upload(file.bytes())?
+        for round in 0..2u64 {
+            for loops in [1u64, 2, 4] {
+                for chats in [1u64, 4, 8, 16] {
+                    let parts: Vec<forward.Turn> = []
+                    for chat in 0..chats {
+                        g.open(mut s, chat, loops)?
+                        parts.push(forward.Turn { chat, ids: cut(long, chat * 19, 32), want: .Best(1) })
+                    }
+                    let begin = std.perf.now_ns()
+                    let got = g.step(mut s, parts)?
+                    let read = std.perf.now_ns() - begin
+                    let times: Vec<u64> = []
+                    let total: u64 = 0
+                    while times.len() < 100 && total < 2000000000 {
+                        let turn: Vec<forward.Turn> = []
+                        for chat in 0..chats {
+                            let .Some(.Top(best)) = got[chat] else { assert false; return }
+                            turn.push(forward.Turn { chat, ids: [best[0].token], want: .Best(1) })
+                        }
+                        let start = std.perf.now_ns()
+                        got = g.step(mut s, turn)?
+                        let took = std.perf.now_ns() - start
+                        if g.len(0)? <= 36 { continue }
+                        times.push(took)
+                        total += took
+                    }
+                    times.sort()
+                    let n = times.len()
+                    let all = (chats * n).to_f64() * 1e9 / total.to_f64()
+                    std.sys.Stdio.eprintln("round $round loops $loops chats $chats: ${all} words/s together, ${(all / chats.to_f64())} each; step median ${(times[n / 2].to_f64() / 1e6)} ms, slowest ${(times[n - 1].to_f64() / 1e6)}, $n steps; reading ${((chats * 32).to_f64() * 1e9 / read.to_f64())} tokens/s")
+                }
+            }
+        }
+    }
+}

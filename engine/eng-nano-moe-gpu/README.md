@@ -38,8 +38,10 @@ independent of each other. The pool knows the banks' kinds and one expert's byte
 One call runs these steps, once each when the batch's experts fit the pool at once:
 
 1. Router probabilities, the latent projection and the shared hidden layer: three matrix
-   products through the driver's `Session.vector_rows`, then `nmoe_sigmoid` and `nmoe_act`.
+   products through the driver's `Session.vector_rows`, then `nmoe_sigmoid` and `nmoe_act`. For
+   up to four tokens the router goes through `Session.fast_router`, one launch each, with the same bits.
 2. `nmoe_pick`: top `used` by probability plus bias, ties to the lower id, and the weights.
+   At most 1,024 experts and 128 choices.
    The ids are downloaded (`4 * used` bytes a token).
 3. `nmoe_hidden`: `act(up . z)` for each chosen expert, read from its slot.
 4. `nmoe_latent`: the weighted sum of `down . hidden`.
@@ -132,7 +134,7 @@ Regenerate the embedded PTX with `make ptx` (needs `nvcc`; compile only).
 
 `Shape.units` (default true) runs IQ2_XXS, IQ2_XS, IQ3_XXS, IQ3_S and IQ2_S expert rows
 (`reuses(shape, pool)` says whether a block's two banks qualify) through a kernel in which a
-thread reads one 32-value unit of the input once and reuses it over eight rows. Off, each row
+thread reads one 32-value unit of the input once, four floats a load, and reuses it over eight rows. Off, each row
 goes through the driver's `dot()` and reads its input again for every weight. Both are exact
 paths that differ only in summation order (6.3e-7 at the real widths). Measured on an RTX 3090
 on 31 December 2026 at the real widths with made-up weights, one block, one token, experts
@@ -140,13 +142,6 @@ resident: 645 microseconds a call with `dot()`, 256 with this path (route 118 to
 layer 216 to 50, latent sum 207 to 59, output 138 to 42).
 A card test runs every pair of bank formats the real file has against the row sum on made-up
 experts; the largest difference seen was 6.2e-7 of the largest value.
-
-`Shape.fast` (default false) sends every product except the router's through `eng_gpu`'s int8
-rows (`Session.fast_rows`) where they take the matrix's kind. Inputs are rounded to 8 bits a
-group of 32, so the output is close to the exact one, not equal to it. The router stays exact,
-so the experts chosen for a given input are the same. In the same measurement a call took
-208 microseconds and its output was off the exact one by at most 0.022 where the largest
-value was 1.68.
 
 ## Reading missing experts from the file
 

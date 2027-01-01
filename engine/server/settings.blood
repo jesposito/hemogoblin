@@ -103,10 +103,11 @@ priv fn Store.save(mut store: Store, row: Settings) needs { std.sys.Fs } fails {
     store.saved = move updated
 }
 
+/// `rounds`: fast mode changes the arithmetic. Where it does not, the setting is still taken.
 @derive(Copy)
-pub struct Modes { pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false }
+pub struct Modes { pub rounds: bool = false, pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub half_fast: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false }
 
-pub struct Defaults { pub nano_slots: Option<u64> = .None, pub params: Params = Params {}, pub fast: bool = false, pub learned_fill: bool = false, pub cache: str = "f32", pub overflow: str = "swap" }
+pub struct Defaults { pub nano_slots: Option<u64> = .None, pub params: Params = Params {}, pub fast: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap" }
 
 pub fn Settings.validate(row: Settings, modes: Modes) fails { Bad } {
     let params = Params { temp: row.temp ?? 0.0, top_p: row.top_p ?? 1.0, min_p: row.min_p ?? 0.0 }
@@ -130,6 +131,27 @@ pub fn Settings.validate(row: Settings, modes: Modes) fails { Bad } {
 
 pub fn Stats.format(row: Stats) -> eng_model.Cache {
     if row.cache == "f16" { .F16 } else { .F32 }
+}
+
+/// The cache a model gets when nobody chose one.
+pub fn Modes.default_cache(modes: Modes) -> str { if modes.half_fast { "f16" } else { "f32" } }
+
+// The setting alone can mislead: exact Qwen3.5 keeps F32 whatever it says.
+priv fn Stats.running_cache(row: Stats, modes: Modes) -> str {
+    if modes.half_fast && !row.fast { "f32" } else { row.cache.clone() }
+}
+
+/// One line a GPU model with a choice of cache: the format in use and who chose it.
+pub fn Context.cache_lines(ctx: Context, given: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    for i in 0..ctx.names.len() {
+        if !ctx.modes[i].half { continue }
+        let saved = ctx.store.with { mut store => store.settings(ctx.names[i], []).cache.is_some() }
+        let row = ctx.board.with { mut b => b.stats[i].clone() }
+        let from = if ctx.modes[i].half_fast && !row.fast { "exact mode" } else if saved { "settings file" } else if given { "--cache" } else { "default" }
+        lines.push("server: ${ctx.names[i]} cache=${row.running_cache(ctx.modes[i])} from=$from")
+    }
+    lines
 }
 
 pub fn Stats.apply(mut stat: Stats, row: Settings) {
@@ -170,7 +192,8 @@ pub fn Context.configure(ctx: Context, body: [u8]) -> http.Outcome needs { std.s
             top_k: if change.top_k.is_some() { change.top_k } else { prior.top_k },
             min_p: if change.min_p.is_some() { change.min_p } else { prior.min_p },
             host_tier_mib: if change.host_tier_mib.is_some() { change.host_tier_mib } else { prior.host_tier_mib },
-            cache: .Some(change.cache ?? current.cache.clone()), overflow: .Some(change.overflow ?? current.overflow.clone()),
+            // A default must not turn into a choice when another setting is saved.
+            cache: if change.cache.is_some() { change.cache.clone() } else if ctx.modes[i].half_fast { prior.cache.clone() } else { .Some(current.cache.clone()) }, overflow: .Some(change.overflow ?? current.overflow.clone()),
             lend: change.lend ?? current.lend,
             model: change.model.clone(), idle_load: change.idle_load ?? current.idle_load,
             idle_order: if change.idle_order.is_none() { current.idle_order } else { change.idle_order },
@@ -233,6 +256,16 @@ test "idle loading respects order, available space and changed settings" {
     list[1].idle_load = false
     assert idle.pick(list, 3, false, 2000000000, 1, 10, |_i: u64| -> u64 { 6 }).is_none()
     assert idle.pick(list, 3, false, 3000000000, 1, 10, |_i: u64| -> u64 { 6 }).is_none()
+}
+
+test "only fast Qwen35 defaults to f16 and exact runs f32" {
+    let dense = Modes { half: true, half_fast: true, fast: true }
+    let coder = Modes { half: true, fast: true }
+    assert dense.default_cache() == "f16" && coder.default_cache() == "f32" && Modes {}.default_cache() == "f32"
+    let row = Stats { model: "a", cache: "f16" }
+    assert row.running_cache(dense) == "f32" && row.running_cache(coder) == "f16"
+    row.fast = true
+    assert row.running_cache(dense) == "f16"
 }
 
 test "a persisted off overrides an initial idle selection after restart" {

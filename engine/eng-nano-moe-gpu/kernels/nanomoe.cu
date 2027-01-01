@@ -35,14 +35,16 @@ static __device__ __forceinline__ float row_dot(const void *w, unsigned at, cons
 // Rows r0.. of one bank times x, for the formats in iq_units.cuh, k a multiple of 256. A
 // thread owns one 32-value unit of x, reads it once and walks eight rows with it; each row's
 // partial sums are then added in column order. So x is read once a thread, not once a weight.
+// x is on a 16-byte boundary and read four floats a load.
 template<class D>
 static __device__ __forceinline__ void cols(const Byte *bank, const float *x, float *y, U k, U rows, U r0, U act_on, float *part) {
     const U units = k / 32, per = BLOCK / units;
     const U u = threadIdx.x % units, j = threadIdx.x / units;
     if (j < per) {
         float xr[32];
+        const float4 *x4 = reinterpret_cast<const float4 *>(x + 32 * u);
         #pragma unroll
-        for (U m = 0; m < 32; ++m) xr[m] = x[32 * u + m];
+        for (U m = 0; m < 8; ++m) { const float4 f = x4[m]; xr[4 * m] = f.x; xr[4 * m + 1] = f.y; xr[4 * m + 2] = f.z; xr[4 * m + 3] = f.w; }
         for (U i = 0; i < 8; ++i) {
             const U lr = j + i * per;
             if (r0 + lr >= rows) break;
@@ -108,30 +110,56 @@ extern "C" __global__ void nmoe_first(const void *router, const void *ldown, con
     }
 }
 
-// Second launch: one block a token. Ranks the `n` experts by probability plus bias (larger
-// first, ties to the lower id) and keeps the first `k` in `ids`, best first. Each weight is the
-// expert's own probability times `scale` over the chosen probabilities' sum.
+// Second launch: one block a token. ids = the `k` experts with the largest probs + bias, largest
+// first, the lower id of equals; weights = their probs * scale / sum. Scores stay in registers and
+// the largest left is taken `k` times, as in q4moe_gpu's moe_pick. At most 1,024 scores, 128 choices.
+#define HELD 8u
 extern "C" __global__ void nmoe_pick(const float *probs, const float *bias, unsigned *ids, float *weights, unsigned n, unsigned k,
                                      unsigned tokens, float scale) {
-    const unsigned t = blockIdx.x;
-    if (t >= tokens || blockDim.x != BLOCK) return;
+    __shared__ float best[4];
+    __shared__ unsigned from[4];
+    __shared__ float part[BLOCK];
+    const unsigned t = blockIdx.x, me = threadIdx.x, warp = me / 32;
+    if (t >= tokens || blockDim.x != BLOCK || n > HELD * BLOCK || k > BLOCK || k > n) return;
     const float *p = probs + (unsigned long long) t * n;
-    unsigned *order = ids + (unsigned long long) t * k;
-    for (unsigned i = threadIdx.x; i < n; i += BLOCK) {
-        const float v = p[i] + bias[i];
-        unsigned rank = 0;
-        for (unsigned j = 0; j < n; ++j) {
-            const float o = p[j] + bias[j];
-            rank += (o > v || (o == v && j < i)) ? 1u : 0u;
+    float v[HELD];
+    #pragma unroll
+    for (unsigned j = 0; j < HELD; ++j) {
+        const unsigned i = j * BLOCK + me;
+        v[j] = i < n ? p[i] + bias[i] : -INFINITY;
+    }
+    unsigned mine = 0;
+    for (unsigned r = 0; r < k; ++r) {
+        float high = v[0];
+        unsigned id = me;
+        #pragma unroll
+        for (unsigned j = 1; j < HELD; ++j) if (v[j] > high) { high = v[j]; id = j * BLOCK + me; }
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, high, o, 32);
+            const unsigned at = __shfl_xor_sync(0xffffffffu, id, o, 32);
+            if (other > high || (other == high && at < id)) { high = other; id = at; }
         }
-        if (rank < k) order[rank] = i;
+        __syncthreads();
+        if (me % 32 == 0) { best[warp] = high; from[warp] = id; }
+        __syncthreads();
+        high = best[0];
+        id = from[0];
+        #pragma unroll
+        for (unsigned q = 1; q < 4; ++q) if (best[q] > high || (best[q] == high && from[q] < id)) { high = best[q]; id = from[q]; }
+        // A biased score may be negative, so a taken one becomes -infinity.
+        if (id % BLOCK == me) v[id / BLOCK] = -INFINITY;
+        if (me == r) mine = id;
+    }
+    if (me < k) { ids[(unsigned long long) t * k + me] = mine; part[me] = p[mine]; }
+    __syncthreads();
+    if (me == 0) {
+        float sum = 0.0f;
+        for (unsigned i = 0; i < k; ++i) sum += part[i];
+        best[0] = scale / (sum + 1.0e-20f);
     }
     __syncthreads();
-    if (threadIdx.x != 0) return;
-    float sum = 0.0f;
-    for (unsigned i = 0; i < k; ++i) sum += p[order[i]];
-    const float gain = scale / (sum + 1.0e-20f);
-    for (unsigned i = 0; i < k; ++i) weights[(unsigned long long) t * k + i] = p[order[i]] * gain;
+    if (me < k) weights[(unsigned long long) t * k + me] = part[me] * best[0];
 }
 
 // Third launch: one block for each hidden unit of each chosen expert.

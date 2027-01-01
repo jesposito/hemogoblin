@@ -39,6 +39,12 @@ replay with a cursor and unaligned buffers keep the separate path.
 
 ### One-token expert products
 
+For a single token, `Session.fast_vectors` multiplies one row by several matrices and
+writes its int8 codes once. It can also add a residual branch and normalize the row in the
+same launch. It returns false, and writes nothing, for a format, width or alignment it
+does not take. The products come from llama.cpp's row kernels, which add in another order
+than `fast_rows`: at most 2.2e-7 of the largest value apart in our card tests.
+
 For a single token, `Session.fast_router` runs one warp per F32 router
 row when the width is a multiple of 32. It keeps the same dot product
 order as `vector_rows`. The caller falls back if it returns false.
@@ -612,7 +618,7 @@ disables Stream-K and uses the original token chunks. See the
 [rounding measurements](widths.md#stream-k-rounding-in-fast-mode).
 
 The generic fast driver selects MMQ for Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS,
-IQ3_S, IQ2_S, IQ4_NL and IQ4_XS with at least 64 tokens, a width divisible by
+IQ3_S, IQ2_S, IQ4_NL and IQ4_XS with more than eight tokens, a width divisible by
 256, aligned inputs and space for the final activation tile. Q8_0, Q4_K and
 Q5_K handle partial 128-row tiles. The other types require whole tiles.
 On first use `Session.fast_rows` tries to reserve space for 512 packed
@@ -643,6 +649,12 @@ uses MMVQ for Q6_K, IQ3_XXS, IQ3_S, IQ2_S and IQ4_XS on short batches
 and routed products. On Q4_K the eight-column MMVQ path applies to
 dense products with at least 4096 output rows and an even row count.
 Fallback kernels handle other widths, alignments and batch sizes.
+
+Dense Q4_K, Q5_K, Q6_K and NVFP4 products of 4 to 24 tokens with at least 2,048 inputs
+use llama.cpp's few-row kernel in `.Fast` mode, in `project` and in `Session.fast_rows`.
+`uses_mmq` does not report it.
+It packs the input in groups of eight tokens. Its sums differ in the last bits from those
+of the tiles and the row kernels.
 
 In the comparison on an RTX 3090, SmolLM2-1.7B Q4_K_M prefill at 512
 tokens measured 7,213 tokens/s with the previous fast kernels and

@@ -1,0 +1,92 @@
+/// The expert choice against its rule worked out on the host, and one token's router scores against
+/// `vector_rows`, bit for bit on made-up numbers. Runs only with `HEMO_GPU_TEST=1`.
+namespace nanomoe_gpu
+
+priv fn draw(mut seed: u64) -> f32 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed / 65536 % 32768).to_f32() / 32768.0
+}
+
+/// Ids and weight bits of one token: largest `p + bias` first, the lower id of equals.
+priv fn picked(p: [f32], bias: [f32], used: u64, scale: f32) -> (Vec<u32>, Vec<u32>) {
+    let ids: Vec<u32> = []
+    let sum: f32 = 0.0
+    for _ in 0..used {
+        let best = p.len()
+        for i in 0..p.len() {
+            if !ids.contains(i.to_u32()) && (best == p.len() || p[i] + bias[i] > p[best] + bias[best]) { best = i }
+        }
+        ids.push(best.to_u32())
+        sum += p[best]
+    }
+    let gain = scale / (sum + 1.0e-20f32)
+    let weights: Vec<u32> = []
+    for id in ids { weights.push((p[id.to_u64()] * gain).to_bits()) }
+    (ids, weights)
+}
+
+test "GPU expert choice follows its rule bit for bit, ties and negative scores included" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if !enabled() { return }
+        let s = eng_gpu.new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let pick = s.lookup(s.load_module(nanomoe_ptx())?, c"nmoe_pick")?
+        let seed: u64 = 512
+        for (experts, used) in [(512u64, 10u64), (1024, 128), (300, 6), (60, 4), (4, 4)] {
+            for kind in 0..3 {
+                let tokens: u64 = 9
+                let p: Vec<f32> = []
+                let bias: Vec<f32> = []
+                for i in 0..tokens * experts {
+                    let v = draw(mut seed)
+                    // Plain; in quarters, so equal scores have different probabilities; far below zero with its bias.
+                    p.push(if kind == 1 { if i / experts % 3 == 0 { 0.5 } else { (v * 4.0).round() / 4.0 } } else { v })
+                }
+                for _ in 0..experts { bias.push(if kind == 1 { (draw(mut seed) * 4.0).round() / 4.0 - 0.5 } else if kind == 2 { draw(mut seed) - 5.0 } else { draw(mut seed) * 0.1 - 0.05 }) }
+                let g = Guards { floats: [], words: [] }
+                let ids = guarded_words(mut s, mut g, tokens * used)?
+                let weights = guarded(mut s, mut g, tokens * used)?
+                let probs = floats(mut s, p)?
+                let biases = floats(mut s, bias)?
+                for n in [tokens, 1] {
+                    s.dispatch(pick, [probs.arg(), biases.arg(), ids.arg(), weights.arg(), value(experts), value(used), value(n), real(3.16)], n * 128)?
+                    let got = s.download_u32(ids.offset(), tokens * used)?
+                    let shares = s.download(weights.offset(), tokens * used)?
+                    for t in 0..n {
+                        let (want, parts) = picked(p[t * experts..(t + 1) * experts], bias, used, 3.16)
+                        for r in 0..used {
+                            assert got[t * used + r] == want[r]
+                            assert shares[t * used + r].to_bits() == parts[r]
+                        }
+                    }
+                    assert intact(mut s, g)?
+                }
+            }
+        }
+    }
+}
+
+test "GPU one token's router scores have the bits of vector_rows at Nano's width" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if !enabled() { return }
+        let s = eng_gpu.new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let (rows, k) = (512u64, 3072u64)
+        let seed: u64 = 3072
+        let w = Vec.filled(4 * rows * k, 0u8)
+        for i in 0..rows * k { w.put_u32_le(4 * i, (draw(mut seed) - 0.5).to_bits()) }
+        let x: Vec<f32> = []
+        for _ in 0..k { x.push(draw(mut seed) - 0.5) }
+        let m = eng_gpu.matrix(mut s, w, 0, rows, k)?
+        let input = floats(mut s, x)?
+        let g = Guards { floats: [], words: [] }
+        let slow = guarded(mut s, mut g, rows)?
+        let quick = guarded(mut s, mut g, rows)?
+        s.vector_rows(m, input, slow, 1)?
+        assert s.fast_router(m, input, quick)?
+        let want = s.download(slow.offset(), rows)?
+        let got = s.download(quick.offset(), rows)?
+        for i in 0..rows { assert got[i].to_bits() == want[i].to_bits() && !got[i].is_nan() }
+        assert intact(mut s, g)?
+    }
+}

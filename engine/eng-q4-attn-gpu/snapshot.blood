@@ -6,6 +6,7 @@ pub struct Snapshot {
     priv config: attention.Config,
     priv indexer: Option<attention.Indexer>,
     priv half: bool,
+    priv rowed: bool = false,
     priv lens: Vec<u64>,
     priv data: Vec<u8>,
 }
@@ -24,7 +25,7 @@ priv fn matches_layout(a: attention.Config, ai: Option<attention.Indexer>,
 pub fn Snapshot.bytes(saved: Snapshot) -> u64 { saved.data.len() + 8 * saved.lens.len() }
 
 pub fn Snapshot.same(saved: Snapshot, other: Snapshot) -> bool {
-    !saved.lens.is_empty() && saved.half == other.half &&
+    !saved.lens.is_empty() && saved.half == other.half && saved.rowed == other.rowed &&
         matches_layout(saved.config, saved.indexer, other.config, other.indexer) &&
         saved.lens == other.lens && saved.data == other.data
 }
@@ -61,7 +62,7 @@ priv fn transfer(cache: Cache, mut s: eng_gpu.Session, state: u64,
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = cache.config
     let size = if cache.half { 2u64 } else { 4u64 }
-    let pitched = cache.half || (c.head_size == 256 && cache.indexer.is_some())
+    let pitched = channel_major(cache)
     let width = if cache.indexer is .Some(ic) { ic.head_size } else { 0u64 }
     let raw = if cache.raw is .Some(r) { r } else { cache.v }
     let pooled = if cache.pooled is .Some(p) { p } else { cache.v }
@@ -79,7 +80,7 @@ pub fn Cache.snapshot(cache: Cache, mut s: eng_gpu.Session, sequence: u64) -> Sn
     let _ = cache.len(0, sequence)?
     let first = sequence * cache.slots
     if !s.owns(cache.k) { fail fault("foreign attention session") }
-    let saved = Snapshot { config: cache.config, indexer: cache.indexer, half: cache.half,
+    let saved = Snapshot { config: cache.config, indexer: cache.indexer, half: cache.half, rowed: cache.rowed,
         lens: cache.lens[first..first + cache.slots].to_vec(),
         data: Vec.filled(cache.snapshot_bytes(sequence) - 8 * cache.slots, 0) }
     errdefer { saved.wipe() }
@@ -101,7 +102,7 @@ pub fn Cache.snapshot(cache: Cache, mut s: eng_gpu.Session, sequence: u64) -> Sn
 
 pub fn Cache.validate(cache: Cache, sequence: u64, saved: Snapshot) fails { eng_gpu.Error } {
     let _ = cache.len(0, sequence)?
-    if saved.half != cache.half || saved.lens.len() != cache.slots ||
+    if saved.half != cache.half || saved.rowed != cache.rowed || saved.lens.len() != cache.slots ||
         !matches_layout(saved.config, saved.indexer, cache.config, cache.indexer) {
         fail fault("incompatible attention snapshot")
     }

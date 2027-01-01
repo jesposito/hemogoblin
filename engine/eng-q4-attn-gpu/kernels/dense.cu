@@ -1,5 +1,6 @@
-// Dense gated attention with row-major F32 cache storage. Reuse the
+// Dense gated attention with row-major cache storage. F32 storage reuses the
 // probability arena for interleaved pairs of half values during prefill.
+// Half storage is read in place.
 #include <cuda_fp16.h>
 using U = unsigned;
 static constexpr U mask = 0xffffffffu;
@@ -36,6 +37,14 @@ PANEL(4,16)
 PANEL(2,16)
 PANEL(4,32)
 PANEL(2,32)
+
+#define HISTORY(H,T) \
+extern "C" __global__ void half_##H##_##T(const float *q, const __half *keys, const __half *values, \
+        float *out, U heads, U banks, U seen, U batch) { \
+    prompt_flash::run<256,T,H>(q, keys, values, out, heads, banks, seen, batch, 0.0625f); \
+}
+HISTORY(4,16)
+HISTORY(2,16)
 
 extern "C" __global__ void dense_gate(const float *gates, float *out) {
     const U i = blockIdx.x * 128 + threadIdx.x;
@@ -111,6 +120,11 @@ extern "C" __global__ void dense_pair(const float *q, const float *keys,
     grouped_part<256,2>(q,keys,values,tmp,heads,banks,seen,0.0625f,parts);
 }
 
+extern "C" __global__ void half_pair(const float *q, const __half *keys,
+        const __half *values, float *tmp, U heads, U banks, U seen, U parts) {
+    grouped_part<256,2>(q,keys,values,tmp,heads,banks,seen,0.0625f,parts);
+}
+
 // One four-warp block per head. Each lane writes both halves after the
 // global denominator is known. Apply the query gate exactly once.
 static __device__ __forceinline__ void join_parts(const float *tmp, const float *gates,
@@ -157,6 +171,13 @@ static __device__ __forceinline__ U step_parts(U pos, U limit) {
 
 extern "C" __global__ void dense_step_pair(const float *q, const float *keys,
         const float *values, float *tmp, U heads, U banks, const U *cursor, U capacity, U limit) {
+    const U pos = *cursor;
+    if (pos >= capacity) return;
+    grouped_part<256,2>(q, keys, values, tmp, heads, banks, pos+1, 0.0625f, step_parts(pos,limit));
+}
+
+extern "C" __global__ void half_step_pair(const float *q, const __half *keys,
+        const __half *values, float *tmp, U heads, U banks, const U *cursor, U capacity, U limit) {
     const U pos = *cursor;
     if (pos >= capacity) return;
     grouped_part<256,2>(q, keys, values, tmp, heads, banks, pos+1, 0.0625f, step_parts(pos,limit));

@@ -5,6 +5,8 @@ namespace quant
 
 priv struct Packed {
     codes: [i8; 8192] = [0; 8192],
+    // Each 32 codes again as 16 even and then 16 odd ones, for `summed` and `scaled`.
+    split: [i16; 8192] = [0; 8192],
     scales: [f32; 256] = [0.0; 256],
     offsets: [f32; 256] = [0.0; 256],
     sums: [i16; 512] = [0; 512],
@@ -135,6 +137,11 @@ priv fn pack(mut p: Packed, x: [f32], width: u64, affine: bool) {
             p.sums[at/16 + group] = sum
             total += sum.to_i32()
         }
+        for g in 0..width/32 {
+            let v = std.simd.i16x16.from_u8_bits(std.simd.i8x32.load_slice(p.codes, at+32*g).to_u8_bits())
+            ((v << 8i16) >> 8i16).store_slice(mut p.split, at+32*g)
+            (v >> 8i16).store_slice(mut p.split, at+32*g+16)
+        }
         if affine { p.offsets[block] = (scale * total.to_f32()).to_f16().to_f32() }
     }
 }
@@ -159,25 +166,33 @@ priv fn small_codes(b: [u8], kind: u32) -> simd<i8, 32> {
     if kind == 8 { return std.simd.i8x32.load(b, 2) }
     if kind == 20 { return nonlinear(b, 2) }
     let q = std.simd.u8x16.load(b, b.len()-16)
-    let a = q & 15u8
-    let c = q >> 4u8
-    if kind >= 6 {
-        let offset = b.len()-20
-        a = a | fifth_bits(b[offset], b[offset+1])
-        c = c | fifth_bits(b[offset+2], b[offset+3])
+    let low = pair_bytes(q & 15u8, q >> 4u8).to_u8_bits()
+    if kind == 6 || kind == 7 {
+        let at = b.len()-20
+        let fifth = std.simd.boolx32.from_bitmask(b[at].to_u32() | (b[at+1].to_u32() << 8) | (b[at+2].to_u32() << 16) | (b[at+3].to_u32() << 24))
+        // Q5_0 is centred on 16: a clear fifth bit sets the sign bits of the byte instead.
+        let high = if kind == 6 { fifth.select_u8(0, 240) } else { fifth.select_u8(16, 0) }
+        return std.simd.i8x32.from_u8_bits(low | high)
     }
-    let sub = std.simd.u8x16.splat(if kind == 2 { 8 } else if kind == 6 { 16 } else { 0 })
-    pair_bytes(a.wrapping_sub(sub), c.wrapping_sub(sub))
+    std.simd.i8x32.from_u8_bits(if kind == 2 { low.wrapping_sub(std.simd.u8x32.splat(8)) } else { low })
+}
+
+// 32 signed codes times 32 rounded activations, in sums of four. Two products of bytes
+// fit i32 whatever the values, so this is exact for every type.
+@inline(always)
+priv fn summed(codes: simd<i8, 32>, even: simd<i16, 16>, odd: simd<i16, 16>) -> simd<i32, 8> {
+    let c = std.simd.i16x16.from_u8_bits(codes.to_u8_bits())
+    ((c << 8i16) >> 8i16).madd(even).wrapping_add((c >> 8i16).madd(odd))
 }
 
 @inline(always)
 priv fn small_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64, last: bool, batched: bool) {
     let stride = row.len()/count
+    let acc = dot.acc
     for i in 0..count {
         let b = row[i*stride..(i+1)*stride]
         let d = half(b, 0) * p.scales[i]
-        let x = std.simd.i8x32.load_slice(p.codes, 32*i)
-        let prod = std.simd.i8x32.sdot(std.simd.i32x8.splat(0), small_codes(b, kind), x)
+        let prod = summed(small_codes(b, kind), std.simd.i16x16.load_slice(p.split, 32*i), std.simd.i16x16.load_slice(p.split, 32*i+16))
         if kind == 3 || kind == 7 { dot.bias += half(b, 2) * p.offsets[i] }
         // IQ4_NL uses a single running sum in llamafile/sgemm.cpp (050ee92d0).
         // The one-token vec_dot alternates two sums and handles a final odd block separately.
@@ -186,9 +201,10 @@ priv fn small_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64, las
         } else if kind == 20 && !batched && i % 2 == 1 {
             dot.alt = prod.to_f32().fma(std.simd.f32x8.splat(d), dot.alt)
         } else {
-            dot.acc = prod.to_f32().fma(std.simd.f32x8.splat(d), dot.acc)
+            acc = prod.to_f32().fma(std.simd.f32x8.splat(d), acc)
         }
     }
+    dot.acc = acc
 }
 
 @inline(always)
@@ -241,6 +257,36 @@ priv fn k_scale(b: [u8], g: u64, kind: u32) -> simd<i32, 8> {
     std.simd.i32x8.splat(s)
 }
 
+// 32 codes of a K-quant times 32 rounded activations times their scale, in sums of four.
+// Codes reach 63 and activations 127, so four products stay within 32,004: every sum fits i16
+// and the second product is exact. The mask clears the upper halves of negative scales.
+@inline(always)
+priv fn scaled(codes: simd<i8, 32>, even: simd<i16, 16>, odd: simd<i16, 16>, scale: simd<i32, 8>) -> simd<i32, 8> {
+    let c = std.simd.i16x16.from_u8_bits(codes.to_u8_bits())
+    let sums = (c & 255i16).madd(even).wrapping_add((c >> 8i16).madd(odd))
+    std.simd.i16x16.from_u8_bits(sums.to_u8_bits()).madd(std.simd.i16x16.from_u8_bits((scale & 65535i32).to_u8_bits()))
+}
+
+// Four of the eight scales of a Q4_K or Q5_K block, one a lane.
+@inline(always)
+priv fn k_scales(b: [u8], upper: bool) -> simd<i32, 4> {
+    let raw = std.simd.u8x16.load(b, 0)
+    let first = std.simd.u8x16.from_array([4,255,255,255,5,255,255,255,6,255,255,255,7,255,255,255])
+    let last = std.simd.u8x16.from_array([12,255,255,255,13,255,255,255,14,255,255,255,15,255,255,255])
+    std.simd.i32x4.from_u8_bits(if upper { (raw & 15u8).swizzle(last) | ((raw >> 6u8) << 4u8).swizzle(first) }
+        else { (raw & 63u8).swizzle(first) })
+}
+
+// The eight block minimums of Q4_K and Q5_K times the activation sums of their 32 values.
+@inline(always)
+priv fn k_mins(b: [u8], p: Packed, i: u64) -> simd<i32, 8> {
+    let raw = std.simd.u8x16.load(b, 0)
+    let low = (raw & 63u8).swizzle(std.simd.u8x16.from_array([8,8,9,9,10,10,11,11,255,255,255,255,255,255,255,255]))
+    let high = (raw >> 4u8).swizzle(std.simd.u8x16.from_array([255,255,255,255,255,255,255,255,12,12,13,13,14,14,15,15]))
+    let top = ((raw >> 6u8) << 4u8).swizzle(std.simd.u8x16.from_array([255,255,255,255,255,255,255,255,8,8,9,9,10,10,11,11]))
+    std.simd.i16x16.widen_u8(low | high | top).madd(std.simd.i16x16.load_slice(p.sums, 16*i))
+}
+
 @inline(always)
 // `tiled` follows ggml's kernel for eight or more columns: each block's sum stays an integer
 // until two fused steps add it to one running total, kept in `dot.bias`.
@@ -249,17 +295,21 @@ priv fn k_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64, tiled: 
     for i in 0..count {
         let b = row[i*stride..(i+1)*stride]
         let acc = std.simd.i32x8.splat(0)
-        let mins: [i32; 8] = [0; 8]
-        for g in 0..8 {
-            let x = std.simd.i8x32.load_slice(p.codes, i*256+32*g)
-            let prod = std.simd.i8x32.sdot(std.simd.i32x8.splat(0), k_bytes(b, g, kind), x)
-            acc = acc.wrapping_add(prod * k_scale(b, g, kind))
-            if kind == 12 || kind == 13 {
-                let m = if g < 4 { b[8+g] & 63 } else { (b[8+g] >> 4) | ((b[4+g] >> 6) << 4) }
-                let j = i*16+2*g
-                mins[g/2] += m.to_i32() * (p.sums[j] + p.sums[j+1]).to_i32()
+        let affine = kind == 12 || kind == 13
+        if affine || kind == 14 {
+            let halves = if affine { [k_scales(b, false), k_scales(b, true)] } else { [std.simd.i32x4.splat(0); 2] }
+            for g in 0..8 {
+                let at = i*256+32*g
+                let s = if affine { std.simd.i32x8.splat(halves[g/4].lane(g%4)) } else { k_scale(b, g, kind) }
+                acc = acc.wrapping_add(scaled(k_bytes(b, g, kind), std.simd.i16x16.load_slice(p.split, at), std.simd.i16x16.load_slice(p.split, at+16), s))
+            }
+        } else {
+            for g in 0..8 {
+                let x = std.simd.i8x32.load_slice(p.codes, i*256+32*g)
+                acc = acc.wrapping_add(std.simd.i8x32.sdot(std.simd.i32x8.splat(0), k_bytes(b, g, kind), x) * k_scale(b, g, kind))
             }
         }
+        let mins = if affine { k_mins(b, p, i) } else { std.simd.i32x8.splat(0) }
         if kind == 14 {
             let scales = std.simd.i16x16.widen_i8(std.simd.i8x16.load(b, 192))
             let sums = std.simd.i16x16.load_slice(p.sums, 16*i)
@@ -267,16 +317,17 @@ priv fn k_dot(mut dot: Dot, row: [u8], kind: u32, p: Packed, count: u64, tiled: 
         }
         if tiled {
             let sum = half(b, if kind == 14 { 208 } else { 0 }) * acc.reduce_add().to_f32()
-            if kind == 12 || kind == 13 { sum = (-half(b, 2)).fma(std.simd.i32x8.from_array(mins).reduce_add().to_f32(), sum) }
+            if affine { sum = (-half(b, 2)).fma(mins.reduce_add().to_f32(), sum) }
             dot.bias = sum.fma(p.scales[i], dot.bias)
             continue
         }
-        if kind == 12 || kind == 13 {
+        if affine {
             let m = -p.scales[i] * half(b, 2)
-            let corrections = std.simd.i32x8.from_array(mins)
             if kind == 12 {
+                let v = mins.to_array()
+                let corrections = std.simd.i32x8.from_array([v[0]+v[1],v[2]+v[3],v[4]+v[5],v[6]+v[7],0,0,0,0])
                 dot.alt = corrections.to_f32().fma(std.simd.f32x8.splat(m), dot.alt)
-            } else { dot.bias = m.fma(corrections.reduce_add().to_f32(), dot.bias) }
+            } else { dot.bias = m.fma(mins.reduce_add().to_f32(), dot.bias) }
         }
         let d = half(b, if kind == 14 { 208 } else { 0 }) * p.scales[i]
         dot.acc = acc.to_f32().fma(std.simd.f32x8.splat(d), dot.acc)
@@ -314,7 +365,14 @@ priv fn ggml_rows(w: Matrix, x: [f32], first: u64, mut out: [f32], batched: bool
             let row = w.data[start+i/block_width*size..start+end/block_width*size]
             if kind == 40 { fp4_dot(mut dot,row,p) }
             else if kind == 41 || kind == 42 { binary_dot(mut dot,row,kind,p) }
-            else if width == 32 { small_dot(mut dot, row, kind, p, (end-i)/width, end == x.len(), batched) }
+            else if width == 32 {
+                let (count, last) = ((end-i)/width, end == x.len())
+                match kind {
+                    6 => small_dot(mut dot, row, 6, p, count, last, batched),
+                    8 => small_dot(mut dot, row, 8, p, count, last, batched),
+                    _ => small_dot(mut dot, row, kind, p, count, last, batched),
+                }
+            }
             else {
                 let count = (end-i)/256
                 match kind {

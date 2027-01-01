@@ -406,9 +406,11 @@ pub fn Model.block(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State,
     if phys >= g.layers || slot >= st.dense.len() || n == 0 || n > g.capacity { fail fault("block or token count outside the model") }
     if g.at[phys] == ABSENT { fail fault("block was not uploaded") }
     if phys == 0 { ask_ahead(m, mut st, tokens) }
+    let b = g.blocks[g.at[phys]]
+    let batch = if n == EXPERT_ROWS && q4moe_gpu.joins_mix(g.work, b.attn, n) && q4moe_gpu.joins_mix(g.work, b.ffn, n) { n } else { PREFILL_ROWS }
     let at: u64 = 0
     while at < n {
-        let part = std.num.min(n - at, PREFILL_ROWS)
+        let part = std.num.min(n - at, batch)
         before_experts(g, mut s, m, mut st, phys, slot, tokens[at..at + part], at, workers)?
         at += part
     }
@@ -443,7 +445,6 @@ priv fn before_experts(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: St
     let n = tokens.len()
     let d = g.embed
     let b = g.blocks[g.at[phys]]
-    let host = m.blocks[phys]
     let x = rows_of(g.x, d * g.streams, at, n)?
     let into = rows_of(g.mixed, d, at, n)?
     let logits = rows_of(g.inject, g.streams, at, n)?
@@ -454,26 +455,50 @@ priv fn before_experts(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: St
             table: .Host { matrix: p.table }, key: r.key, value: r.value,
             norm_key: r.norm_key, norm_query: r.norm_query, norm_conv: r.norm_conv, conv1d: r.conv1d,
         }
-        q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens, x, [], g.work.fast)?
+        let pos: u64 = 0
+        while pos < n {
+            let part = std.num.min(n - pos, PREFILL_ROWS)
+            q4_ple_gpu.apply(mut s, r.work, layer, mut st.ple, tokens[pos..pos + part], rows_of(x, d * g.streams, pos, part)?, [], g.work.fast)?
+            pos += part
+        }
     }
     q4moe_gpu.mix(mut s, g.work, b.attn, x, into, logits, n)?
+    // The cache and its projections keep the same chunk boundaries.
+    // Each result occupies its own rows until the residual update.
+    if n <= PREFILL_ROWS {
+        attend_part(g, mut s, m, mut st, phys, slot, into, g.branch, n, workers)?
+    } else {
+        let pos: u64 = 0
+        while pos < n {
+            let part = std.num.min(n - pos, PREFILL_ROWS)
+            attend_part(g, mut s, m, mut st, phys, slot, rows_of(into, d, pos, part)?, rows_of(g.branch, d, pos, part)?, part, workers)?
+            pos += part
+        }
+    }
+    q4moe_gpu.inject(mut s, g.work, x, g.branch, logits, n)?
+    q4moe_gpu.mix(mut s, g.work, b.ffn, x, into, logits, n)?
+}
+
+priv fn attend_part(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, phys: u64, slot: u64,
+        into: eng_gpu.DevicePtr<f32>, branch: eng_gpu.DevicePtr<f32>, n: u64, workers: u64)
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    let b = g.blocks[g.at[phys]]
+    let host = m.blocks[phys]
     if host.recurrent {
-        st.recurrent.eval(mut s, st.dense[slot], 0, g.recurrent[b.branch], into, g.branch, n, g.work.fast)?
+        st.recurrent.eval(mut s, st.dense[slot], 0, g.recurrent[b.branch], into, branch, n, g.work.fast)?
     } else if st.device {
-        st.indexed.eval(mut s, st.dense[slot], 0, g.indexed[b.branch], into, g.branch, n, g.work.fast)?
+        st.indexed.eval(mut s, st.dense[slot], 0, g.indexed[b.branch], into, branch, n, g.work.fast)?
     } else {
         let i = m.indexed[host.at]
         let w = attention.Weights {
             q: i.q, k: i.k, v: i.v, output: i.output, q_norm: i.q_norm, k_norm: i.k_norm,
             indexer: .Some(attention.IndexerWeights { q: i.iq, k: i.ik, q_norm: i.iq_norm, k_norm: i.ik_norm, config: m.indexer }),
         }
-        let mixed = s.download(into.offset(), n * d)?
-        let out = Vec.filled(n * d, 0.0f32)
+        let mixed = s.download(into.offset(), n * g.embed)?
+        let out = Vec.filled(n * g.embed, 0.0f32)
         st.attention.eval(st.dense[slot], 0, w, mixed, mut out, workers) catch { _ => fail fault("host attention") }
-        s.upload(g.branch.offset(), out)?
+        s.upload(branch.offset(), out)?
     }
-    q4moe_gpu.inject(mut s, g.work, x, g.branch, logits, n)?
-    q4moe_gpu.mix(mut s, g.work, b.ffn, x, into, logits, n)?
 }
 
 /// Block `phys`'s experts for tokens `first..first + n` of the call, from `g.mixed` to the start of `g.branch`.
@@ -551,12 +576,49 @@ pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64) needs 
     q4moe_gpu.head(mut s, g.work, head.mixer, head.output, g.x.slice((n - count) * wide, count * wide)?, g.scores, count)?
 }
 
-/// Feeds `tokens`, which follow what `st` has seen, through every block once and returns the
-/// logits after the last one.
-pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
+/// Feeds `tokens`, which follow what `st` has seen, through every block once, without scores.
+pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64)
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
     g.start_from(mut s, m, tokens)?
-    for i in 0..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    let eligible = tokens.len() == 1 && g.work.fast && st.device && st.pending == 0 && !st.routes.on &&
+        st.pools.is_empty() && st.dense.len() == g.layers && s.owns(g.x)
+    let replay = eligible && st.step.warm && !st.step.refused && st.recurrent.can_continue(s) &&
+        st.step.model == g.x.offset() && st.step.loop_base == ABSENT &&
+        (st.step.parts.is_empty() || s.has_step(st.step.parts[0].key))
+    let part: u64 = 0
+    let first: u64 = 0
+    while first < g.layers {
+        if replay && !st.step.refused && fixed_block(m, first) {
+            let last = fixed_end(m, first, g.layers)
+            let next: Option<eng_gpu.StepKey> = if part < st.step.parts.len() { .None } else if part == 0 {
+                s.capture_step(|mut dst: eng_gpu.Session| {
+                    try plain_run(g, mut dst, m, mut st, tokens, workers, first, last)
+                })?
+            } else {
+                let key = st.step.parts[0].key
+                s.append_step(key, |mut dst: eng_gpu.Session| {
+                    try plain_run(g, mut dst, m, mut st, tokens, workers, first, last)
+                })?
+            }
+            if play(mut s, mut st, 0, first, last, first, mut part, next)? {
+                first = last
+                continue
+            }
+        }
+        g.block(mut s, m, mut st, first, first, tokens, workers)?
+        first += 1
+    }
+    if eligible && !st.step.warm {
+        st.step.warm = true
+        st.step.model = g.x.offset()
+        st.step.loop_base = ABSENT
+    }
+}
+
+/// `feed`, then the logits after the last token.
+pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> Vec<f32>
+    needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
+    g.feed(mut s, m, mut st, tokens, workers)?
     g.logits(mut s, tokens.len(), 1)?
     s.download(g.scores.offset(), g.vocab)?
 }
@@ -572,7 +634,6 @@ pub fn Model.pick(g: Model, mut s: eng_gpu.Session, n: u64) -> u32 needs { eng_g
 /// `eval` without bringing the logits back.
 pub fn Model.greedy(g: Model, mut s: eng_gpu.Session, m: q4.Model, mut st: State, tokens: [u32], workers: u64) -> u32
     needs { eng_gpu.Driver, std.Unsafe, std.tasks.Tasks } fails { eng_gpu.Error } {
-    g.start_from(mut s, m, tokens)?
-    for i in 0..g.layers { g.block(mut s, m, mut st, i, i, tokens, workers)? }
+    g.feed(mut s, m, mut st, tokens, workers)?
     g.pick(mut s, tokens.len())?
 }

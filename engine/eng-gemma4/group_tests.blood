@@ -85,7 +85,7 @@ priv fn live_kv(g: Gpu, mut s: eng_gpu.Session) -> Vec<f32>
 }
 
 priv fn cross_shape(path: str, at: u64)
-    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts }
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts, std.tasks.Tasks }
     fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
     let file = weights.open(path)?
     defer { file.close() ?? () }
@@ -118,7 +118,7 @@ priv fn cross_shape(path: str, at: u64)
 }
 
 test "replaying through the grouping threshold and resetting matches eager keys values and logits" {
-    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
         if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
         let root = std.sys.Env.var("GEMMA_GROUP_REF") ?? ""
         if root.is_empty() { std.test.skip("requires GEMMA_GROUP_REF"); return }

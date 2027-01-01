@@ -1,0 +1,295 @@
+/// The forward pass over one sequence. The graph and the order of every sum follow the llama.cpp
+/// draft for Dory 2 (https://github.com/shan18/llama.cpp at c7a2009584dc, MIT, see LICENSE-ggml).
+namespace dory
+
+/// What one visit of a layer keeps. A repeated layer has one for each loop.
+priv struct Slot {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    /// The last `taps - 1` rows the convolution read, oldest first.
+    past: Vec<f32>,
+    /// Value head, value row, key column.
+    matrix: Vec<f32>,
+}
+
+/// One sequence and the number of loops it runs, which is fixed because every state depends on it.
+/// Moves every number by up to `by` of the largest one before it is rounded, by the draws of `seed`.
+@derive(Copy)
+priv struct Nudge { by: f32, seed: u64 }
+
+priv fn Nudge.round(mut n: Nudge, mut x: [f32]) {
+    let most: f32 = 0.0
+    for v in x { most = std.f32.max(most, v.abs()) }
+    for j in 0..x.len() {
+        // xorshift, and only its sign and size matter.
+        n.seed = n.seed ^ (n.seed << 13)
+        n.seed = n.seed ^ (n.seed >> 7)
+        n.seed = n.seed ^ (n.seed << 17)
+        x[j] = half(x[j] + most * n.by * ((n.seed % 2001).to_f32() / 1000.0 - 1.0))
+    }
+}
+
+pub struct State {
+    priv loops: u64,
+    priv slots: Vec<Slot>,
+    priv len: u64,
+    /// Rounds keys and values as a card's 16-bit cache does, for the tests that hold it to this path.
+    priv half: Option<Nudge> = .None,
+}
+
+/// `loops` of 0 takes the file's own number. `room` reserves keys and values for that many tokens.
+pub fn State.new(m: Model, loops: u64 = 0, room: u64 = 0) -> State fails { Error } {
+    let c = m.config
+    let n = if loops == 0 { c.loops } else { loops }
+    if n > c.max_loops { fail .Loops }
+    let slots: Vec<Slot> = []
+    for i in 0..c.layers + (n - 1) * (c.end - c.start) {
+        let delta = m.layers[layer_of(c, i, n)].mixer is .Delta(_)
+        let attends = m.layers[layer_of(c, i, n)].mixer is .Attention(_)
+        // Later loops write to the first one's place in a shared cache.
+        let shared = c.shared_cache && i >= c.end && i < c.start + n * (c.end - c.start)
+        let kv = if attends && !shared { room * c.kv_heads * c.head } else { 0 }
+        slots.push(Slot {
+            k: Vec.with_capacity(kv), v: Vec.with_capacity(kv), past: Vec.filled(if delta { (c.taps - 1) * c.channels() } else { 0 }, 0.0f32),
+            matrix: Vec.filled(if delta { c.values() * c.key } else { 0 }, 0.0f32),
+        })
+    }
+    State { loops: n, slots, len: 0 }
+}
+
+/// The layer that visit `i` of a token runs, with `n` loops.
+priv fn layer_of(c: Config, i: u64, n: u64) -> u64 {
+    let body = c.end - c.start
+    if i < c.start { i } else if i < c.start + n * body { c.start + (i - c.start) % body } else { i - (n - 1) * body }
+}
+
+pub fn State.len(st: State) -> u64 { st.len }
+pub fn State.loops(st: State) -> u64 { st.loops }
+
+pub fn State.bytes(st: State) -> u64 {
+    let n: u64 = 0
+    for s in st.slots { n += 4 * (s.k.len() + s.v.len() + s.past.len() + s.matrix.len()) }
+    n
+}
+
+/// Zeroes everything the sequence left and starts it over.
+pub fn State.wipe(mut st: State) {
+    for i in 0..st.slots.len() {
+        std.mem.volatile_zero_slice(mut st.slots[i].k)
+        std.mem.volatile_zero_slice(mut st.slots[i].v)
+        std.mem.volatile_zero_slice(mut st.slots[i].past)
+        std.mem.volatile_zero_slice(mut st.slots[i].matrix)
+        st.slots[i].k.clear()
+        st.slots[i].v.clear()
+    }
+    st.len = 0
+}
+
+/// Named intermediate rows, kept only when a test asks. The names are llama.cpp's.
+priv struct Trace { on: bool, stages: Vec<Stage> }
+priv struct Stage { name: str, rows: Vec<f32> }
+
+priv fn Trace.add(mut t: Trace, name: str, slot: u64, x: [f32]) {
+    if t.on { t.stages.push(Stage { name: "$name-$slot", rows: x.to_vec() }) }
+}
+
+priv fn softplus(x: f32) -> f32 { if x > 20.0 { x } else { forward.log1p_c(forward.exp_arm(x)) } }
+
+priv fn normed(x: [f32], gain: [f32], eps: f32) -> Vec<f32> {
+    let n = gain.len()
+    let out = Vec.filled(x.len(), 0.0f32)
+    for i in 0..x.len() / n { forward.rms_norm(x[i * n..(i + 1) * n], gain, eps, mut out[i * n..(i + 1) * n]) }
+    out
+}
+
+/// `w` times each token of `x`, in the sum order of a call with that many tokens.
+priv fn times(w: Weight, x: [f32], workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cols = w.m.inputs()
+    let rows = w.m.outputs()
+    let n = x.len() / cols
+    let out = Vec.filled(n * rows, 0.0f32)
+    for t in 0..n { forward.apply(w.m.over(n), x[t * cols..(t + 1) * cols], 0, mut out[t * rows..(t + 1) * rows], workers) }
+    if w.scale != 1.0 { for j in 0..out.len() { out[j] *= w.scale } }
+    out
+}
+
+/// Scales `x` to length 1. llama.cpp does it as an RMS norm and a second factor.
+priv fn unit(mut x: [f32]) {
+    let n = x.len().to_f32()
+    let sum: f64 = 0.0
+    for v in x { sum += (v * v).to_f64() }
+    let gain = 1.0f32 / ((sum / n.to_f64()).to_f32() + 0.000001f32 / n).sqrt()
+    let post = 1.0f32 / n.sqrt()
+    for i in 0..x.len() { x[i] = x[i] * gain * post }
+}
+
+/// One value head and token: fade the state, correct it towards `steps` key and value pairs one
+/// after the other, then read it with the query. `keys`, `values` and `beta` hold step after step.
+priv fn advance(c: Config, h: u64, keep: f32, q: [f32], keys: [f32], values: [f32], beta: [f32], mut s: [f32], mut out: [f32]) {
+    let group = h / (c.value_heads / c.key_heads) * c.key
+    for j in 0..s.len() { s[j] *= keep }
+    for p in 0..c.steps {
+        let at = p * c.keys() + group
+        let k = keys[at..at + c.key]
+        let pull = forward.sigmoid_ggml(beta[p * c.value_heads + h])
+        for r in 0..c.value {
+            let row = r * c.key
+            let move_by = (values[p * c.values() + h * c.value + r] - forward.dot_ggml(s[row..row + c.key], k)) * pull
+            for j in 0..c.key { s[row + j] = k[j].fma(move_by, s[row + j]) }
+        }
+    }
+    let scale = 1.0f32 / c.key.to_f32().sqrt()
+    for r in 0..c.value { out[r] = forward.dot_ggml(s[r * c.key..(r + 1) * c.key], q[group..group + c.key]) * scale }
+}
+
+priv fn delta(c: Config, l: Delta, x: [f32], mut slot: Slot, workers: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let n = x.len() / c.embed
+    let (vd, kd, cd) = (c.values(), c.keys(), c.channels())
+    let (all_v, all_k) = (c.steps * vd, c.steps * kd)
+    let v = times(l.v, x, workers)
+    let k = times(l.k, x, workers)
+    let q = times(l.q, x, workers)
+    let z = times(l.gate, x, workers)
+    let alpha = times(l.alpha, x, workers)
+    let beta = times(l.beta, x, workers)
+    let out = Vec.filled(n * vd, 0.0f32)
+    let conv = Vec.filled(cd, 0.0f32)
+    let ones = Vec.filled(vd / c.key_heads, 1.0f32)
+    let state = c.key * c.value
+    for t in 0..n {
+        slot.past.append_copy(v[t * all_v..(t + 1) * all_v].to_vec())
+        slot.past.append_copy(k[t * all_k..(t + 1) * all_k].to_vec())
+        slot.past.append_copy(q[t * kd..(t + 1) * kd].to_vec())
+        for i in 0..cd {
+            let sum: f32 = 0.0
+            for j in 0..c.taps { sum += slot.past[j * cd + i] * l.conv[i * c.taps + j] }
+            conv[i] = forward.silu_row_ggml(sum, i, cd)
+        }
+        for i in 0..(c.taps - 1) * cd { slot.past[i] = slot.past[cd + i] }
+        slot.past.truncate((c.taps - 1) * cd)
+        for i in 0..(c.steps + 1) * c.key_heads { unit(mut conv[all_v + i * c.key..all_v + (i + 1) * c.key]) }
+        let y = Vec.filled(vd, 0.0f32)
+        for h in 0..c.value_heads {
+            let keep = forward.exp_arm(softplus(alpha[t * c.value_heads + h] + l.dt[h]) * l.a[h])
+            advance(c, h, keep, conv[all_v + all_k..cd], conv[all_v..all_v + all_k], conv[0..all_v],
+                beta[t * c.steps * c.value_heads..(t + 1) * c.steps * c.value_heads], mut slot.matrix[h * state..(h + 1) * state], mut y[h * c.value..(h + 1) * c.value])
+        }
+        for i in 0..vd { y[i] *= forward.silu_row_ggml(z[t * vd + i], i, vd) }
+        // One norm for all the value heads that share a key.
+        y = normed(y, ones, c.eps)
+        for i in 0..vd { out[t * vd + i] = y[i] * l.norm[i] }
+    }
+    times(l.output, out, workers)
+}
+
+/// `x` rounded to 16 bits, ties to even. Adding and taking away `big` leaves ten bits after the
+/// leading one, or the fixed step of the smallest numbers.
+priv fn half(x: f32) -> f32 {
+    let power = std.num.max(x.to_bits() >> 23 & 255, 113)
+    if power > 142 { return x * std.f32.INFINITY }
+    let big = f32.from_bits((power + 13) << 23 | 0x400000)
+    let y = (x + big) - big
+    if y.abs() > 65504.0 { x * std.f32.INFINITY } else { y }
+}
+
+/// One visit of layer `phys`: `slot` holds its state, `cache` its keys and values.
+priv fn visit(m: Model, phys: u64, slot: u64, cache: u64, told: Option<u64>, mut st: State, x: [f32], workers: u64, mut trace: Trace) -> Vec<f32>
+    needs { std.tasks.Tasks } {
+    let c = m.config
+    let e = c.embed
+    let l = m.layers[phys]
+    let y = normed(x, l.norm, c.eps)
+    if told is .Some(at) {
+        let s = m.shifts[at]
+        for j in 0..y.len() { y[j] = y[j] * s.gain[j % e] + s.shift[j % e] }
+        if l.adapter is .Some(a) {
+            let low = times(a.down, y, workers)
+            for j in 0..low.len() { low[j] *= s.low[j % s.low.len()] }
+            let more = times(a.up, low, workers)
+            for j in 0..y.len() { y[j] += more[j] }
+        }
+    }
+    let z = match l.mixer {
+        .Delta(d) => delta(c, d, y, mut st.slots[slot], workers),
+        .Dense(d) => {
+            let wide = times(d.up, y, workers)
+            for j in 0..wide.len() { wide[j] = if wide[j] > 0.0 { wide[j] * wide[j] } else { 0.0 } }
+            times(d.down, wide, workers)
+        },
+        .Attention(a) => {
+            let asked = times(a.q, y, workers)
+            // A shared cache still holds the last loop's rows for this call's tokens.
+            forward.cut(mut st.slots[cache].k, st.len * c.kv_heads * c.head)
+            forward.cut(mut st.slots[cache].v, st.len * c.kv_heads * c.head)
+            let k = times(a.k, y, workers)
+            let v = times(a.v, y, workers)
+            if st.half is .Some(n) {
+                let rounding = n
+                rounding.round(mut k)
+                rounding.round(mut v)
+                st.half = .Some(rounding)
+            }
+            st.slots[cache].k.append_copy(k)
+            st.slots[cache].v.append_copy(v)
+            let read = Vec.filled(asked.len(), 0.0f32)
+            forward.attend_ggml(asked, st.slots[cache].k, st.slots[cache].v, c.heads * c.head, c.heads, c.kv_heads, mut read, workers)
+            trace.add("kqv_out", slot, read)
+            times(a.output, read, workers)
+        },
+    }
+    if told is .Some(at) { for j in 0..z.len() { z[j] *= m.shifts[at].gate[j % e] } }
+    for j in 0..z.len() { z[j] = x[j] + z[j] }
+    trace.add("l_out", slot, z)
+    z
+}
+
+/// The rows the head reads, for every token.
+priv fn pass(m: Model, mut st: State, tokens: [u32], workers: u64, mut trace: Trace) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let c = m.config
+    let e = c.embed
+    if tokens.is_empty() || st.len > c.context || tokens.len() > c.context - st.len { fail .Context }
+    for id in tokens { if id.to_u64() >= c.vocab { fail .InvalidToken { id } } }
+    let x = Vec.filled(tokens.len() * e, 0.0f32)
+    for t in 0..tokens.len() { m.embedding.row(tokens[t].to_u64(), mut x[t * e..(t + 1) * e]) catch { _ => fail .Config { key: "token_embd" } } }
+    for i in 0..c.start { x = visit(m, i, i, i, .None, mut st, x, workers, mut trace) }
+    let input = x
+    let state = x.clone()
+    let told = c.layers - c.start
+    for turn in 0..st.loops {
+        let at = turn_index(turn, st.loops)
+        let begin = Vec.filled(input.len(), 0.0f32)
+        for j in 0..begin.len() { begin[j] = state[j] + input[j] }
+        let y = begin.clone()
+        if turn > 0 {
+            let s = m.turns[at]
+            y = normed(begin, m.entry_norm, c.eps)
+            for j in 0..y.len() { y[j] = y[j] * s.gain[j % e] + s.shift[j % e] }
+            if !s.mix.is_empty() { for j in 0..y.len() { y[j] += input[j] * s.mix[j % e] } }
+        }
+        for i in c.start..c.end {
+            let slot = i + turn * (c.end - c.start)
+            y = visit(m, i, slot, if c.shared_cache { i } else { slot }, .Some(at * told + i - c.start), mut st, y, workers, mut trace)
+        }
+        let step = times(m.update.w, begin, workers)
+        for j in 0..state.len() {
+            let i = j % e
+            let next = state[j] + forward.sigmoid_ggml(step[j] + m.update.bias[i]) * m.rate[i] * (y[j] - state[j])
+            state[j] += (next - state[j]) * m.turns[at].exit[i]
+        }
+    }
+    let last = turn_index(st.loops - 1, st.loops) * told
+    for i in c.end..c.layers {
+        let slot = i + (st.loops - 1) * (c.end - c.start)
+        state = visit(m, i, slot, slot, .Some(last + i - c.start), mut st, state, workers, mut trace)
+    }
+    st.len += tokens.len()
+    normed(state, m.output_norm, c.eps)
+}
+
+/// Appends `tokens` and returns the logits after the last one. Use one `State` a sequence.
+pub fn Model.eval(m: Model, mut st: State, tokens: [u32], workers: u64 = 1) -> Vec<f32> needs { std.tasks.Tasks } fails { Error } {
+    let threads = std.num.clamp(workers, 1, forward.MAX_WORKERS)
+    let none = Trace { on: false, stages: [] }
+    let x = pass(m, mut st, tokens, threads, mut none)?
+    times(m.head, x[x.len() - m.config.embed..x.len()], threads)
+}

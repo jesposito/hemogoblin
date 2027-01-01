@@ -350,6 +350,9 @@ priv fn ffn_product<W: Rows>(m: W, l: u64, part: Part, x: [f32], width: u64, mut
 /// Multiply-adds a thread should have to itself; smaller products use fewer threads or one.
 priv const PAR_MIN: u64 = 200000
 
+/// Pieces a product over many tokens is cut into for each thread.
+priv const PIECES: u64 = 4
+
 /// The most workers a product or attention pass is split across.
 pub const MAX_WORKERS: u64 = 8
 
@@ -368,14 +371,31 @@ priv fn fill<W: Rows>(m: W, layer: u64, part: Part, x: [f32], n: u64, t: u64, fi
 }
 
 /// Multiplies every `n`-wide row of `x` by one of a model's matrices:
-/// `out[c * rows + r] = row r . x row c`, split by weight row across at most `workers` threads.
+/// `out[c * rows + r] = row r . x row c`, split by weight row, or by row of `x` when it has many,
+/// across at most `workers` threads.
 pub fn product<W: Rows>(m: W, layer: u64, part: Part, x: [f32], n: u64, mut out: [f32], workers: u64) needs { std.tasks.Tasks }
     requires n > 0 && x.len() > 0 && x.len() % n == 0 && out.len() % (x.len() / n) == 0 {
     if out.len() == 0 { return }
     let t = x.len() / n
     let rows = out.len() / t
-    let tmp: Vec<f32> = Vec.filled(if t == 1 { 0 } else { out.len() }, 0.0f32)
     let split = std.num.min(workers, out.len() * n / PAR_MIN)
+    // With many tokens a piece holds whole tokens and goes to the next free thread, so that no
+    // thread waits for the slowest and each token's inputs are prepared only once.
+    if split > 1 && t >= split * PIECES {
+        let each = (t + split * PIECES - 1) / (split * PIECES)
+        let done = std.tasks.for_n_bounded((t + each - 1) / each, split, |p: u64| -> Vec<f32> {
+            let from = p * each
+            let count = std.num.min(each, t - from)
+            let got: Vec<f32> = Vec.filled(count * rows, 0.0f32)
+            for c in 0..count { m.rows(layer, part, x[(from + c) * n..(from + c + 1) * n], 0, mut got[c * rows..(c + 1) * rows], t) }
+            got
+        })
+        for p in 0..done.len() {
+            let _ = std.slice.copy_from(mut out[p * each * rows..p * each * rows + done[p].len()], done[p])
+        }
+        return
+    }
+    let tmp: Vec<f32> = Vec.filled(if t == 1 { 0 } else { out.len() }, 0.0f32)
     let per = if split <= 1 { rows } else { (rows + split - 1) / split }
     if t == 1 {
         if split <= 1 { fill(m, layer, part, x, n, 1, 0, mut out) } else {

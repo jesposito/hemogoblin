@@ -45,6 +45,7 @@ priv fn entry(op: Op) -> std.ffi.CStr {
 /// so it never puts an alias in C.
 priv linear struct Resources {
     duplex: Duplex = Duplex {},
+    aside: Aside = Aside {},
     tiers: Vec<HostTier> = [],
     next_tier: u64 = 1,
     replay: Replay = Replay {},
@@ -71,7 +72,7 @@ priv fn release_one(fp: u64, handle: u64, name: str, mut errors: str) needs { st
 }
 
 priv fn cleanup(move r: Resources, free: u64, unload: u64, destroy: u64) -> str needs { std.Unsafe, Driver } {
-    let Resources { context, module, a, b, c, modules, rings, direct, pinned, unpin, replay, step_graph, step_tail, duplex, tiers, .. } = move r
+    let Resources { context, module, a, b, c, modules, rings, direct, pinned, unpin, replay, step_graph, step_tail, duplex, aside, tiers, .. } = move r
     let errors = ""
     for tier in tiers {
         if tier.wait != 0 {
@@ -84,6 +85,7 @@ priv fn cleanup(move r: Resources, free: u64, unload: u64, destroy: u64) -> str 
     free_replay(step_graph, free, mut errors)
     for graph in step_tail { free_replay(graph, free, mut errors) }
     close_duplex(duplex,mut errors)
+    close_aside(aside, mut errors)
     for tier in tiers {
         for piece in tier.pieces { release_one(unpin, piece.pin, "cuMemFreeHost(piece)", mut errors) }
         release_one(unpin, tier.root.pin, "cuMemFreeHost(tier)", mut errors)
@@ -104,7 +106,8 @@ priv fn cleanup(move r: Resources, free: u64, unload: u64, destroy: u64) -> str 
 
 priv fn allocate(api: Api, elements: u64) -> u64 needs { std.Unsafe, Driver } fails { Error } {
     let ptr: u64 = 0
-    check_status("cuMemAlloc", Driver.alloc(api.alloc, mut ptr, elements * 4))?
+    // The few-row kernel reads up to 29 bytes past a Q6_K matrix, which may end the arena.
+    check_status("cuMemAlloc", Driver.alloc(api.alloc, mut ptr, elements * 4 + 32))?
     ptr
 }
 

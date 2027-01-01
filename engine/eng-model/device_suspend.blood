@@ -112,7 +112,7 @@ pub fn Device.follow_start(d: Device, mut start: Start<DeviceImage>, ids: [u32],
 pub fn Device.keep_start(d: Device, mut s: eng_gpu.Session, mut start: Start<DeviceImage>, owner: u64, room: u64) -> u64
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
     let bytes = d.suspend_bytes()
-    if bytes == 0 || bytes > room || !host_room(bytes) { return 0 }
+    if bytes == 0 || !host_room(bytes) || !start.reserve(bytes, room) { return 0 }
     let .Nano { state, .. } = d.decoder else { return 0 }
     start.put(owner, d.held, DeviceImage.Nano(state.save(mut s)?))
     bytes
@@ -125,8 +125,9 @@ pub fn Device.use_start(mut d: Device, mut s: eng_gpu.Session, mut start: Start<
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
     if !(d.decoder is .Nano { .. }) { return 0 }
     start.bind(d.key, d.key.current())
-    if !d.held.is_empty() || start.fits(prompt) == 0 { return 0 }
-    let .Nano(image) = start.saved[0].image else { return 0 }
+    if !d.held.is_empty() { return 0 }
+    let index = start.best(prompt) ?? return 0
+    let .Nano(image) = start.saved[index].image else { return 0 }
     let restored: Result<(), eng_gpu.Error> = .Err(eng_gpu.Error { message: "wrong model family for saved start" })
     d.decoder = match std.mem.replace(mut d.decoder, Resident.Empty) {
         .Nano { model, state } => {
@@ -136,6 +137,6 @@ pub fn Device.use_start(mut d: Device, mut s: eng_gpu.Session, mut start: Start<
         other => move other,
     }
     restored?
-    d.held = start.saved[0].ids.clone()
+    d.held = start.saved[index].ids.clone()
     d.held.len()
 }
