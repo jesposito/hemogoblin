@@ -6,7 +6,10 @@ for yours. If you run hemogoblin on another card, we would love to see your numb
 ## Setup
 
 - RTX 3090 with 24 GB on PCIe 3.0, Intel i9-10850K, 62 GB of memory, Linux.
-- llama.cpp release b13707, all layers on the card, one chat at a time.
+- llama.cpp release b13707, all layers on the card, one chat at a time. The one exception is Qwen4 with
+  looped layers, a community fine-tune of it, which ran on a llama.cpp build patched for the loops
+  (commit 4066b9d). Both engines had all of its layers on the card, with a context just big enough
+  for the test.
 - hemogoblin with `--gpu --fast`. Fast mode rounds more than the default exact mode, and can change
   a word. llama.cpp rounds its inputs in a similar way.
 - Both engines used the same model file and the same prompt, one after the other in the same session.
@@ -24,53 +27,94 @@ source is slightly newer than some of them.
 
 | Model | hemogoblin | llama.cpp, faster setting | Difference |
 |---|---|---|---|
-| Qwen3 4B | 8,833 | 8,666 | +2% |
-| Qwen3.5 9B | 4,222 | 4,115 | +3% |
-| Ornith 1.5 9B | 4,134 | 3,916 | +6% |
+| Qwen3 4B | 8,833 | 8,666 | +1.9% |
+| Qwen3.5 9B | 4,598 | 4,045 | +14% |
+| Ornith 1.5 9B | 4,570 | 4,041 | +13% |
 | Gemma 4 12B | 3,060 | 2,102 | +46% |
 | Gemma 4 26B A4B | 5,195 | 3,235 | +61% |
-| Qwen3.8 27B | 1,381 | 1,375 | level |
+| Qwen3.8 27B | 1,504 | 1,385 | +9% |
 | Muse Glimmer 1.5 30B | 1,528 | 1,529 | level |
+| Qwen4 35B A3B, 3 loops | 2,439 | 1,823 | +34% |
 
 ### Reading a prompt of 4,096 tokens, in tokens per second
 
 | Model | hemogoblin | llama.cpp, faster setting | Difference |
 |---|---|---|---|
 | Qwen3 4B | 8,222 | 8,184 | level |
-| Qwen3.5 9B | 4,391 | 4,850 | -9% |
-| Ornith 1.5 9B | 4,317 | 4,814 | -10% |
+| Qwen3.5 9B | 4,839 | 4,788 | +1.1% |
+| Ornith 1.5 9B | 4,854 | 4,767 | +1.8% |
 | Gemma 4 12B | 3,098 | 2,793 | +11% |
 | Gemma 4 26B A4B | 5,648 | 4,701 | +20% |
-| Qwen3.8 27B | 1,425 | 1,586 | -10% |
+| Qwen3.8 27B | 1,565 | 1,581 | -1.0% |
 | Muse Glimmer 1.5 30B | 1,553 | 1,572 | -1.2% |
+| Qwen4 35B A3B, 3 loops | 2,887 | 2,291 | +26% |
 
 ### Writing after 1,124 tokens, in tokens per second
 
 | Model | hemogoblin | llama.cpp, faster setting | Difference |
 |---|---|---|---|
 | Qwen3 4B | 213.3 | 207.3 | +3% |
-| Qwen3.5 9B | 132.5 | 134.1 | -1.2% |
-| Ornith 1.5 9B | 135.6 | 136.5 | level |
+| Qwen3.5 9B | 134.3 | 133.9 | level |
+| Ornith 1.5 9B | 135.4 | 136.3 | level |
 | Gemma 4 12B | 90.4 | 86.9 | +4% |
 | Gemma 4 26B A4B | 152.2 | 140.8 | +8% |
-| Qwen3.8 27B | 47.0 | 48.0 | -2% |
-| Muse Glimmer 1.5 30B | 51.2 | 50.2 | +2% |
+| Qwen3.8 27B | 48.1 | 47.9 | level |
+| Muse Glimmer 1.5 30B | 51.2 | 50.2 | +2.0% |
+| Qwen4 35B A3B, 3 loops | 84.6 | 70.1 | +21% |
 
 ### Writing after 4,096 tokens, in tokens per second
 
 | Model | hemogoblin | llama.cpp, faster setting | Difference |
 |---|---|---|---|
 | Qwen3 4B | 184.6 | 185.6 | level |
-| Qwen3.5 9B | 127.6 | 131.3 | -3% |
-| Ornith 1.5 9B | 131.0 | 133.4 | -2% |
+| Qwen3.5 9B | 130.9 | 131.4 | level |
+| Ornith 1.5 9B | 132.7 | 133.7 | level |
 | Gemma 4 12B | 87.8 | 85.2 | +3% |
 | Gemma 4 26B A4B | 147.4 | 137.5 | +7% |
-| Qwen3.8 27B | 45.4 | 47.3 | -4% |
+| Qwen3.8 27B | 47.1 | 47.3 | level |
 | Muse Glimmer 1.5 30B | 50.1 | 49.5 | +1.2% |
+| Qwen4 35B A3B, 3 loops | 81.0 | 68.9 | +18% |
 
-**Where we lose.** On long prompts Qwen3.5, Ornith and Qwen3.8 read about 10% slower than llama.cpp.
-One kind of layer causes most of it, and we are working on that. The two engines do not always write the same
-words, because they round differently.
+**Where we lose.** Qwen3.8 and Muse Glimmer still read long prompts about 1% slower than llama.cpp. We
+have not raced prompts longer than 4,096 tokens on this build. The two engines do not always write the
+same words, because they round differently.
+
+## The first word of a short message
+
+Milliseconds from sending the request to the first word, with Qwen3 4B already on the card. Average of two
+runs, against the faster of the two llama.cpp settings.
+
+| Prompt, tokens | hemogoblin | llama.cpp | |
+|---|---|---|---|
+| 2 | 7.7 | 6.7 | slower |
+| 4 | 6.0 | 7.4 | faster |
+| 8 | 6.2 | 7.7 | faster |
+| 14 | 6.8 | 8.4 | faster |
+| 24 | 7.4 | 9.1 | faster |
+| 32 | 11.8 | 9.2 | slower |
+| 60 | 12.7 | 13.6 | faster |
+
+## Many chats at once with Dory 2
+
+Dory 2 runs its middle layers several times for each word, and a request can choose how many times. These
+are words per second for all chats together, short chats, fast products. They come from a test program
+that calls the engine directly. Running Dory 2 on the card through the HTTP server is not finished yet.
+
+| Loops | 1 chat | 4 chats | 8 chats | 16 chats |
+|---|---|---|---|---|
+| 1 | 122 | 296 | 440 | 579 |
+| 2 | 84 | 206 | 306 | 400 |
+| 4 | 52 | 128 | 190 | 247 |
+
+We have not compared this with another engine.
+
+## Where we are well behind
+
+- **Without a graphics card.** Qwen3 0.6B (Q4_K_M, 4 threads, a 300-token prompt) read 104 tokens per
+  second against 413 for llama.cpp. That is about twice as fast as our last published version, and
+  still four times slower than llama.cpp.
+- **The Nano hybrid model.** It is too big for the card, so part of it waits in memory. In exact
+  mode it reads about 180 to 210 tokens per second, so a 15,000-token prompt takes over a minute. Faster reading is being built.
 
 ## Switching between models
 

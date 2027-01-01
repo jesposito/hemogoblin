@@ -22,9 +22,9 @@ agents can use it.
 
 - **Fast model switching.** Every model you name stays ready, and the one you ask for moves onto the
   card. With the files already in memory, large models took about 1 to 2 seconds to their first word.
-- **Fast reading and writing.** On Gemma 4 it beats llama.cpp at both. The larger Qwen models read short
-  prompts as fast or faster, and are still behind on long ones. The [benchmarks](docs/benchmarks.md)
-  show the wins and the losses.
+- **Fast reading and writing.** In fast mode, every model we raced on the card writes level with
+  llama.cpp or faster. Most read faster too, up to 61% on Gemma 4 26B. Two are about 1% behind on
+  long prompts. The [benchmarks](docs/benchmarks.md) show the wins and the losses.
 - **Exact by default.** A faster mode is one switch away. It rounds more, and can change a word.
 - **Several models on one card.** Small ones stay loaded together. Big ones take turns, and an idle
   model can lend part of its space.
@@ -61,15 +61,17 @@ Short is 1,124 tokens, long is 4,096. Plus means hemogoblin is faster.
 
 | Model | Reading, short prompt | Reading, long prompt | Writing, short prompt | Writing, long prompt |
 |---|---|---|---|---|
-| Qwen3 4B | +2% | level | +3% | level |
-| Qwen3.5 9B | +3% | -9% | -1.2% | -3% |
-| Ornith 1.5 9B | +6% | -10% | level | -2% |
+| Qwen3 4B | +1.9% | level | +3% | level |
+| Qwen3.5 9B | +14% | +1.1% | level | level |
+| Ornith 1.5 9B | +13% | +1.8% | level | level |
 | Gemma 4 12B | +46% | +11% | +4% | +3% |
 | Gemma 4 26B A4B | +61% | +20% | +8% | +7% |
-| Qwen3.8 27B | level | -10% | -2% | -4% |
-| Muse Glimmer 1.5 30B | level | -1.2% | +2% | +1.2% |
+| Qwen3.8 27B | +9% | -1.0% | level | level |
+| Muse Glimmer 1.5 30B | level | -1.2% | +2.0% | +1.2% |
+| Qwen4 35B A3B, 3 loops \* | +34% | +26% | +21% | +18% |
 
 One RTX 3090, 1 January 2027, middle of three runs. Differences under 1% count as level.
+\* Against a llama.cpp build patched for looped layers.
 [All the numbers](docs/benchmarks.md), including every single run.
 
 ## Quick start
@@ -207,6 +209,7 @@ with something the engine does not know is refused with a message that says what
 | Qwen4 35B, plain or with looped layers | yes | yes | yes |
 | Qwen3 4B | yes | yes | yes |
 | Inkling 2 Mini | yes | yes | no |
+| Dory 2 | yes | in the engine, not in the server yet | in the engine |
 | Nano hybrid mixture-of-experts | yes | yes, still being tuned | yes |
 | LLaMA-style (SmolLM2, TinyLlama, Mistral) | yes | yes | yes |
 | Qwen 2.5, Gemma 3, Phi-3 | yes | short tests | short tests |
