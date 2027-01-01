@@ -140,6 +140,13 @@ test "host_port splits an upstream" {
     assert host_port("http://a") is .None
     assert host_port("http://a:0") is .None
     assert host_port("http://a:99999") is .None
+    for unusable in ["http://127.0.0.1", "http://127.0.0.1:5801/", "http://127.0.0.1:5801/v1", "http://localhost:5801/", "http://localhost.example:5801"] {
+        assert host_port(unusable) is .None
+    }
+    for local in ["http://localhost:5801", "http://LocalHost:5801", "http://127.0.0.1:5801"] {
+        assert host_port(local) == Option<(str, u16)>.Some(("127.0.0.1", 5801u16)) && origin(local) == "http://127.0.0.1:5801"
+    }
+    assert origin("http://10.0.0.5:18090") == "http://10.0.0.5:18090"
 }
 
 test "config round-trips through JSON" {

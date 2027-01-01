@@ -55,7 +55,7 @@ pub fn Config.fault(c: Config) -> str {
     for i in 0..c.models.len() {
         let m = c.models[i].name.clone()
         if m.len() == 0 || c.models[i].program.len() == 0 { return "model $i needs a name and a program" }
-        if !c.models[i].upstream.starts_with("http://") { return "model $m: upstream must start with http://" }
+        if host_port(c.models[i].upstream) is .None { return "model $m: upstream must be http://ADDRESS:PORT with localhost or an IP address and nothing behind it, such as http://127.0.0.1:5801" }
         if !c.models[i].health.starts_with("/") { return "model $m: health must start with /" }
         if c.find(m) != Option<u64>.Some(i) { return "model $m: its name is already taken" }
         for a in 0..c.models[i].aliases.len() {
@@ -169,7 +169,8 @@ pub fn parse_free_mib(out: str) -> Option<u64> {
     mib
 }
 
-/// `host` and `port` of an `http://host:port` upstream.
+/// `host` and `port` of an `http://host:port` upstream. `localhost` means 127.0.0.1. Any other host
+/// must be an IP address, because the health check looks up no names.
 pub fn host_port(upstream: str) -> Option<(str, u16)> {
     if !upstream.starts_with("http://") { return .None }
     let rest = upstream[7..upstream.len()]
@@ -178,6 +179,14 @@ pub fn host_port(upstream: str) -> Option<(str, u16)> {
     let port: Option<u64> = try std.num.parse_u64(rest[at + 1..rest.len()])
     let .Some(p) = port else { return .None }
     if at == 0 || p == 0 || p > 65_535 { return .None }
-    let host: str = rest[0..at].clone()
+    let host: str = if rest[0..at].eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { rest[0..at].clone() }
+    let address: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(host, p.to_u16())
+    if address is .None { return .None }
     .Some((move host, p.to_u16()))
+}
+
+/// Where requests for an accepted upstream go: the same address that the health check asks.
+pub fn origin(upstream: str) -> str {
+    let .Some((host, port)) = host_port(upstream) else { return upstream.clone() }
+    "http://$host:$port"
 }

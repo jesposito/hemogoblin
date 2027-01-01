@@ -138,11 +138,14 @@ priv fn free_mib() -> Option<u64> needs { std.sys.Process } {
     parse_free_mib(o.stdout)
 }
 
+priv const STOPPING: str = "hemogoblin is shutting down"
+
 /// Waits until the GPU has `need` MiB free. Empty on success, else why it gave up.
-priv fn await_free(need: u64, wait_s: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+priv fn await_free(ctx: Ctx, need: u64, wait_s: u64) -> str needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     if need == 0 { return "" }
     let start = std.sys.Clock.now()
     loop {
+        if ctx.stopping.load(std.sync.Ordering.Acquire) { return STOPPING }
         let .Some(free) = free_mib() else { return "nvidia-smi gave no free-memory figure" }
         if free >= need { return "" }
         if (std.sys.Clock.now() - start) / NS >= wait_s {
@@ -188,10 +191,10 @@ priv fn stop_live(move live: Live, cfg: Config) needs { std.sys.Process, std.sys
 }
 
 /// Starts model `idx` and waits for it to answer healthy. `.Err` says why it did not.
-priv fn start_live(cfg: Config, idx: u64) -> Result<Live, str>
+priv fn start_live(ctx: Ctx, idx: u64) -> Result<Live, str>
     needs { std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
 {
-    let m = cfg.models[idx]
+    let m = ctx.cfg.models[idx]
     let cmd = std.sys.command(m.program)
     cmd.args = m.args.clone()
     cmd.cwd = m.cwd.clone()
@@ -219,6 +222,10 @@ priv fn start_live(cfg: Config, idx: u64) -> Result<Live, str>
             let ready_ns = std.sys.Clock.now()
             log("${m.name} is ready after ${(ready_ns - start) / NS} s")
             return .Ok(Live { idx, ready_ns, child: move child })
+        }
+        if ctx.stopping.load(std.sync.Ordering.Acquire) {
+            let _ = end_child(move child, m.stop_s)
+            return .Err(STOPPING)
         }
         if (std.sys.Clock.now() - start) / NS >= m.start_s {
             let _ = end_child(move child, m.stop_s)
@@ -270,13 +277,13 @@ priv fn swap_to(ctx: Ctx, mut slot: Option<Live>, want: u64) -> str
 {
     unload(ctx, mut slot)
     let m = ctx.cfg.models[want]
-    let blocked = await_free(m.needs_free_mib, ctx.cfg.vram_wait_s)
+    let blocked = await_free(ctx, m.needs_free_mib, ctx.cfg.vram_wait_s)
     if blocked.len() > 0 {
         log("not starting ${m.name}: $blocked")
         return blocked
     }
     ctx.loading.store(want, std.sync.Ordering.Release)
-    let started = start_live(ctx.cfg, want)
+    let started = start_live(ctx, want)
     ctx.loading.store(NONE, std.sync.Ordering.Release)
     ctx.touch()
     match move started {
@@ -313,7 +320,7 @@ priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
 {
     let start = std.sys.Clock.now()
     loop {
-        if ctx.stopping.load(std.sync.Ordering.Acquire) { return "hemogoblin is shutting down" }
+        if ctx.stopping.load(std.sync.Ordering.Acquire) { return STOPPING }
         let look: Look = ctx.gpu.with { mut slot =>
             reap(ctx, mut slot)
             let waited_s = (std.sys.Clock.now() - start) / NS
@@ -528,7 +535,7 @@ priv layer WorkerHandler.Front(ctx: Ctx): http.WorkerHandler
         }
         let why = admit(ctx, want, meta.request_id)
         if why.len() > 0 { return refusal(503u16, why) }
-        let made: Option<http.ClientRequest> = try upstream_request(ctx.cfg.models[want].upstream, req)
+        let made: Option<http.ClientRequest> = try upstream_request(origin(ctx.cfg.models[want].upstream), req)
         match move made {
             .Some(request) => http.Outcome.Pipe { upstream: move request },
             .None => {
@@ -711,27 +718,51 @@ priv fn revivals(ctx: Ctx, answers: std.sync.Mutex<Vec<u16>>, move srv: http.Bou
     }
 }
 
+/// A manager for one model whose program answers nothing itself.
+priv fn test_ctx(upstream: str, start_s: u64) -> Ctx {
+    let m = Model {
+        name: "voice", aliases: [], program: "sleep", args: ["60"], cwd: "", upstream: upstream.clone(), health: "/health",
+        needs_free_mib: 0, start_s, stop_s: 2, ttl_s: 0, drain_s: 1, linger_s: 0,
+    }
+    Ctx {
+        cfg: Config { listen: "127.0.0.1", port: 0, home: "", home_after_s: 20, vram_wait_s: 30, models: [m] },
+        gpu: std.sync.Mutex.new<Option<Live>>(.None),
+        flights: std.sync.Mutex.new<Flights>(Flights {}),
+        loaded: std.sync.Atomic.new<u64>(NONE),
+        loading: std.sync.Atomic.new<u64>(NONE),
+        home: std.sync.Atomic.new<u64>(NONE),
+        touched_ns: std.sync.Atomic.new<u64>(0),
+        doubted: std.sync.Atomic.new<bool>(false),
+        stopping: std.sync.Atomic.new<bool>(false),
+    }
+}
+
+test "shutting down ends a load and a wait for GPU memory at once" {
+    provide { std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
+        // Nothing listens on port 1, so the model never becomes healthy.
+        let ctx = test_ctx("http://127.0.0.1:1", 30)
+        let start = std.sys.Clock.now()
+        scope {
+            let stop = fork { let _ = pause(300); ctx.stopping.store(true, std.sync.Ordering.Release) }
+            ctx.gpu.with { mut slot =>
+                assert swap_to(ctx, mut slot, 0) == STOPPING
+                assert slot.is_none() && ctx.loading.load(std.sync.Ordering.Acquire) == NONE
+            }
+            stop.join_ok()
+        }
+        assert await_free(ctx, std.u64.MAX, 30) == STOPPING
+        assert (std.sys.Clock.now() - start) / NS < 10
+        ctx.close()
+    }
+}
+
 test "a model server that says it cannot answer is started again, at most three times" {
     provide { std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemProcess } {
         let (srv, handle) = http.BoundServer.bind(http.ServerConfig { addr: 0x7f000001, port: 0 })?
         defer handle.release()
         let answers = std.sync.Mutex.new<Vec<u16>>([])
         let port = srv.port()
-        let m = Model {
-            name: "voice", aliases: [], program: "sleep", args: ["60"], cwd: "", upstream: "http://127.0.0.1:$port", health: "/health",
-            needs_free_mib: 0, start_s: 5, stop_s: 2, ttl_s: 0, drain_s: 1, linger_s: 0,
-        }
-        let ctx = Ctx {
-            cfg: Config { listen: "127.0.0.1", port: 0, home: "", home_after_s: 20, vram_wait_s: 1, models: [m] },
-            gpu: std.sync.Mutex.new<Option<Live>>(.None),
-            flights: std.sync.Mutex.new<Flights>(Flights {}),
-            loaded: std.sync.Atomic.new<u64>(NONE),
-            loading: std.sync.Atomic.new<u64>(NONE),
-            home: std.sync.Atomic.new<u64>(NONE),
-            touched_ns: std.sync.Atomic.new<u64>(0),
-            doubted: std.sync.Atomic.new<bool>(false),
-            stopping: std.sync.Atomic.new<bool>(false),
-        }
+        let ctx = test_ctx("http://127.0.0.1:$port", 5)
         revivals(ctx, answers, move srv, handle)
         let _ = std.sync.Mutex.into_inner(move answers)
         ctx.close()

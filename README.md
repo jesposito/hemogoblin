@@ -323,7 +323,7 @@ One JSON file. Every field is required. See [one engine](examples/engine.json) o
 |---|---|
 | `name`, `aliases` | The ids a request's `model` field may use. The backend must accept each id because the manager forwards it unchanged. |
 | `program`, `args`, `cwd` | The command that starts the server. No shell is involved. To set environment variables, use `/usr/bin/env` as the program. |
-| `upstream` | The server address, such as `http://127.0.0.1:49385`. Use a numeric IP, the port from `args` and no trailing slash or path. |
+| `upstream` | The server address, such as `http://127.0.0.1:49385`. Use `localhost` or a numeric IP, the port from `args` and no trailing slash or path. |
 | `health` | Path that returns `200` once the model is loaded, such as `/health`. If the model answers a request with `503` and this path says `503` too, hemogoblin starts the model again once nothing is streaming, at most three times in a row. |
 | `needs_free_mib` | Free GPU memory required before starting. `0` skips the check. |
 | `start_s` | Longest wait for `health` to turn `200`. |
