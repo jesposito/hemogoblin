@@ -44,10 +44,10 @@ of the new model has to load. The files were already in memory.
 
 | Switch to | From | hemogoblin | llama.cpp at its best |
 |---|---|---|---|
-| Gemma 4 26B | Qwen3.8 27B | **1.73 s** | 3.01 s |
-| Gemma 4 26B | Ornith 1.5 9B | **1.85 s** | 3.00 s |
-| Inkling 2 Mini | Muse Glimmer 1.5 30B | **1.97 s** | 3.07 s |
-| Muse Glimmer 1.5 30B | Gemma 4 12B | **1.74 s** | 2.88 s |
+| Gemma 4 26B | Qwen3.8 27B | 🟢 **1.73 s** | 3.01 s |
+| Gemma 4 26B | Ornith 1.5 9B | 🟢 **1.85 s** | 3.00 s |
+| Inkling 2 Mini | Muse Glimmer 1.5 30B | 🟢 **1.97 s** | 3.07 s |
+| Muse Glimmer 1.5 30B | Gemma 4 12B | 🟢 **1.74 s** | 2.88 s |
 
 When the files still have to come off the drive, the gap is smaller. "Its best" is the fastest of three
 loading modes in llama.cpp b13707, measured through its own model router. The
@@ -57,20 +57,21 @@ llama.cpp's defaults.
 ## How fast is it?
 
 Our fast mode against llama.cpp b13707, at whichever of two settings was faster for each number.
-Short is 1,124 tokens, long is 4,096. Plus means hemogoblin is faster.
+Short is 1,124 tokens, long is 4,096.
+🟢 hemogoblin is faster, 🔴 slower, ⚪ level (under 1% apart).
 
 | Model | Reading, short prompt | Reading, long prompt | Writing, short prompt | Writing, long prompt |
 |---|---|---|---|---|
-| Qwen3 4B | +1.9% | level | +3% | level |
-| Qwen3.5 9B | +14% | +1.1% | level | level |
-| Ornith 1.5 9B | +13% | +1.8% | level | level |
-| Gemma 4 12B | +46% | +11% | +4% | +3% |
-| Gemma 4 26B A4B | +61% | +20% | +8% | +7% |
-| Qwen3.8 27B | +9% | -1.0% | level | level |
-| Muse Glimmer 1.5 30B | level | -1.2% | +2.0% | +1.2% |
-| Qwen4 35B A3B, 3 loops \* | +34% | +26% | +21% | +18% |
+| Qwen3 4B | 🟢 +1.9% | ⚪ level | 🟢 +3% | ⚪ level |
+| Qwen3.5 9B | 🟢 +14% | 🟢 +1.1% | ⚪ level | ⚪ level |
+| Ornith 1.5 9B | 🟢 +13% | 🟢 +1.8% | ⚪ level | ⚪ level |
+| Gemma 4 12B | 🟢 +46% | 🟢 +11% | 🟢 +4% | 🟢 +3% |
+| Gemma 4 26B A4B | 🟢 +61% | 🟢 +20% | 🟢 +8% | 🟢 +7% |
+| Qwen3.8 27B | 🟢 +9% | 🔴 -1.0% | ⚪ level | ⚪ level |
+| Muse Glimmer 1.5 30B | ⚪ level | 🔴 -1.2% | 🟢 +2.0% | 🟢 +1.2% |
+| Qwen4 35B A3B, 3 loops \* | 🟢 +34% | 🟢 +26% | 🟢 +21% | 🟢 +18% |
 
-One RTX 3090, 1 January 2027, middle of three runs. Differences under 1% count as level.
+One RTX 3090, 1 January 2027, middle of three runs.
 \* Against a llama.cpp build patched for looped layers.
 [All the numbers](docs/benchmarks.md), including every single run.
 
