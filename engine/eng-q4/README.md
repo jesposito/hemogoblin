@@ -5,7 +5,10 @@ The Qwen4Exp model put together from its pieces (`eng-arch/SPEC.md` build items 
 - `q4.bind(arch, Files { first, second, addon })` turns the mapped files into named matrix
   views. Every large tensor stays as stored, a `quant.Matrix` over the mapping; small F32
   tensors (norms, convolution taps, decay terms) are decoded. `arch` comes from `arch.describe`
-  for one file or `arch.split` for the two shards.
+  for one file or `arch.split` for the two shards. A second shard that holds only the n-gram
+  table may come from another model's split, so two models can share one table file. Its shape
+  and type are checked, its values are not: a table of the same shape with other values loads
+  without an error and only makes the answers worse.
 - `q4.State.new(model, slots)` holds what one sequence keeps between tokens: recurrent state or
   keys and values per cache slot, the n-gram window, scratch.
 - `model.start(tokens)` gives the four-stream residual; `model.block(mut state, phys, slot,
@@ -49,6 +52,10 @@ with `Files { decode: false }`, which reads no weight byte of the shards: 40 blo
 of 2048, vocabulary 248320, and the loop plans for 2 and 3 passes (blocks 12..28, 56 and 72
 slots, omega 0). Of the 912 tensors, 882 are bound; the 30 left are block 40, the draft
 (NextN) block, which ordinary logits do not use.
+
+With `AGNES_FIRST` (the main file) and `Q4_SECOND` set, one test binds Agnes 3.1 Flash with the
+table shard of a Qwen4 35B from the headers: 48 blocks, 1056 tensors. With `AGNES_TINY` set to small
+files of that layout, their logits are compared with llama.cpp's, largest difference 1.8e-5.
 
 ## Real weights
 

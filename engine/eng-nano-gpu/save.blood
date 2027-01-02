@@ -41,6 +41,7 @@ pub fn Snapshot.wipe(mut saved: Snapshot) {
 
 /// Copies the conversation to host memory and changes nothing.
 pub fn State.save(st: State, mut s: eng_gpu.Session) -> Snapshot needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if st.torn { fail fault("a torn sequence can not be saved") }
     let saved = Snapshot { pos: st.pos, live: st.live.clone(), delta: st.delta.snapshot(mut s, 0)?, cells: [] }
     errdefer { saved.wipe() }
     for c in st.cells { saved.cells.push(c.snapshot(mut s)?) }
@@ -70,5 +71,6 @@ pub fn State.restore(mut st: State, mut s: eng_gpu.Session, saved: Snapshot) nee
     if done.is_err() { st.reset()? }
     done?
     st.pos = saved.pos
+    st.torn = false
     st.live = saved.live.clone()
 }

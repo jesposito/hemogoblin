@@ -66,54 +66,110 @@ pub struct Cache {
     priv gated: eng_gpu.DevicePtr<f32>,
     priv delta: eng_gpu.Kernel,
     priv capture: eng_gpu.Kernel,
+    /// Filters, unit vectors, matrices and head norms, for `LONG` words or more.
+    priv spread: Vec<eng_gpu.Kernel>,
+    priv long: u64,
+    /// Calls of 64 tokens and more take the driver's 8-bit tiles for the matrix products.
+    priv fast: bool,
+    /// With `fast`, the matrices of `RULED` words or more.
+    priv rule: Option<Rule>,
 }
+
+/// Two launches: what every 16 words do to a matrix, for all of them at once, then the matrix through `held` of these rules a head.
+priv struct Rule { prepare: eng_gpu.Kernel, carry: eng_gpu.Kernel, room: eng_gpu.DevicePtr<f32>, held: u64, from: u64 }
+
+/// On an RTX 3090 a block of 128 words was no faster with the rules, one of 256 was.
+priv const RULED: u64 = 256
+/// The floats of one head's rule, `Rule<3>` in kernels/rule.cu.
+priv const RULE: u64 = 12308
+
+/// Ten rules for each of 24 heads are 240 blocks, about three for every processor of a large card.
+priv fn rules(c: nano.Shape, capacity: u64, fast: bool) -> u64 {
+    if fast && c.dk == 128 && capacity >= RULED { std.num.min(10, (capacity+15)/16) } else { 0 }
+}
+
+/// From this many words on, four launches that fill the card beat one block a head.
+priv const LONG: u64 = 4
 
 priv fn state_width(c: nano.Shape) -> u64 { 3*c.channels()+c.heads*c.dk*c.dv }
 priv fn projection_width(c: nano.Shape) -> u64 { c.channels()+c.heads*(c.dv+4) }
 
 /// Upper bound for the state and scratch allocations, including alignment.
 /// Optional verification storage is reserved separately.
-pub fn cache_bytes(shape: nano.Shape, slots: u64, sequences: u64, capacity: u64) -> u64 fails { eng_gpu.Error } {
+pub fn cache_bytes(shape: nano.Shape, slots: u64, sequences: u64, capacity: u64, fast: bool = false) -> u64 fails { eng_gpu.Error } {
     if !valid(shape) || slots == 0 || sequences == 0 || capacity == 0 ||
         capacity > 134217728/projection_width(shape) ||
         slots > std.u32.MAX.to_u64()/state_width(shape)/sequences {
         fail invalid("invalid GDP cache size")
     }
     let scratch = capacity*(projection_width(shape)+shape.heads*shape.dv)
-    4*(slots*sequences*state_width(shape)+scratch) + 3*15
+    let held = rules(shape, capacity, fast)
+    let room = if held > 0 { 4*held*shape.heads*RULE+15 } else { 0 }
+    4*(slots*sequences*state_width(shape)+scratch) + 3*15 + room
 }
 
 /// The checkpoint budget is independent of the maximum prefill length.
-pub fn Cache.new(mut s: eng_gpu.Session, shape: nano.Shape, eps: f32, slots: u64, sequences: u64, capacity: u64)
+pub fn Cache.new(mut s: eng_gpu.Session, shape: nano.Shape, eps: f32, slots: u64, sequences: u64, capacity: u64, fast: bool = false)
     -> Cache needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    let bytes = cache_bytes(shape, slots, sequences, capacity)?
+    let bytes = cache_bytes(shape, slots, sequences, capacity, fast)?
     if !eps.is_finite() || eps <= 0.0 || bytes-3*15 > s.capacity()-s.used() {
         fail invalid("invalid GDP epsilon or insufficient cache space")
     }
     let module = s.load_module(gdp_ptx())?
     let big = shape.dk == 128
+    let held = rules(shape, capacity, fast)
+    let rule: Option<Rule> = .None
+    // A card older than these kernels refuses them and keeps the exact launches.
+    if held > 0 && (try s.load_module(rule_ptx())) is .Ok(ruled) {
+        rule = .Some(Rule { prepare: s.lookup(ruled, c"rule_prepare")?, carry: s.lookup(ruled, c"rule_carry")?,
+            room: s.alloc_f32(held*shape.heads*RULE)?, held, from: RULED })
+    }
     Cache {
-        shape, eps,
+        shape, eps, long: LONG, fast,
+        rule,
         history: recurrent_gpu.History.new(mut s, module, slots, sequences, capacity, state_width(shape))?,
         projected: s.alloc_f32(capacity*projection_width(shape))?,
         gated: s.alloc_f32(capacity*shape.heads*shape.dv)?,
         delta: if big { s.lookup(module, c"gdp128")? } else { s.lookup(module, c"gdp32")? },
         capture: if big { s.lookup(module, c"gdp128_verify")? } else { s.lookup(module, c"gdp32_verify")? },
+        spread: if big {
+            [s.lookup(module, c"gdp128_convolve")?, s.lookup(module, c"gdp128_normalize")?,
+                s.lookup(module, c"gdp128_correct")?, s.lookup(module, c"gdp128_scale")?]
+        } else {
+            [s.lookup(module, c"gdp32_convolve")?, s.lookup(module, c"gdp32_normalize")?,
+                s.lookup(module, c"gdp32_correct")?, s.lookup(module, c"gdp32_scale")?]
+        },
     }
 }
 
 priv fn project(mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>,
-    out: eng_gpu.DevicePtr<f32>, tokens: u64)
+    out: eng_gpu.DevicePtr<f32>, tokens: u64, fast: bool)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     if tokens > 1 {
         // Match the single-token reduction for exact replay.
         if x.offset() % 16 != 0 {
             s.batched_rows(m, x, out, 0, m.rows, tokens)?
         } else {
-            s.vector_rows(m, x, out, tokens)?
+            s.reading_rows(m, x, out, tokens, fast)?
         }
     } else {
         s.project_matrix(m, x, out, tokens)?
+    }
+}
+
+/// The matrices of a long batch, `held` rules at a time.
+priv fn ruled(mut s: eng_gpu.Session, rule: Rule, args: [eng_gpu.Arg], c: nano.Shape, batch: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let chunks = (batch+15)/16
+    let first: u64 = 0
+    while first < chunks {
+        let count = std.num.min(rule.held, chunks-first)
+        let now: Vec<eng_gpu.Arg> = args.to_vec()
+        now.append_copy([rule.room.arg(), .Value { bits: first }])
+        s.dispatch(rule.prepare, now, 256*c.heads*count, 256)?
+        now.push(.Value { bits: count })
+        s.dispatch(rule.carry, now, 128*c.heads*(c.dv/8))?
+        first += count
     }
 }
 
@@ -150,7 +206,7 @@ priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, 
     }
     for m in w.inputs {
         let dest = cache.projected.slice(first*batch, m.rows*batch)?
-        if !combined { project(mut s, m, x, dest, batch)? }
+        if !combined { project(mut s, m, x, dest, batch, cache.fast)? }
         for row in [0u64, q, 4*q, channels, channels+v, channels+v+c.heads] {
             if row >= first && row < first+m.rows {
                 args.push(dest.slice(row-first, 1)?.arg())
@@ -162,15 +218,24 @@ priv fn run(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: u64, 
     args.append_copy(strides)
     args.append_copy([w.params.arg(), change.state.arg(), cache.gated.arg(),
         .Value { bits: cache.eps.to_bits().to_u64() }, .Value { bits: flags },
-        .Value { bits: batch }, debug.arg()])
-    if change.saved is .Some(saved) {
+        .Value { bits: batch }])
+    if batch >= cache.long && change.saved is .None {
+        args.push(.Value { bits: c.heads })
+        let threads = [128*((channels+127)/128), 128*batch*c.heads, 128*c.heads*(c.dv/16), 32*batch*c.heads]
+        for i in 0..4 {
+            if i == 2 && cache.rule is .Some(rule) && batch >= rule.from { ruled(mut s, rule, args, c, batch)? }
+            else { s.dispatch(cache.spread[i], args, threads[i])? }
+        }
+    } else if change.saved is .Some(saved) {
+        args.push(debug.arg())
         args.push(saved.arg())
         args.push(.Value { bits: change.stride })
         s.dispatch(cache.capture, args, 128*c.heads)?
     } else {
+        args.push(debug.arg())
         s.dispatch(cache.delta, args, 128*c.heads)?
     }
-    let result = try project(mut s, w.output, cache.gated, out, batch)
+    let result = try project(mut s, w.output, cache.gated, out, batch, cache.fast)
     cache.history.commit(slot, sequence, result.is_ok())?
     result?
 }

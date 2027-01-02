@@ -49,6 +49,17 @@ priv const BLOCK_TENSORS: [str; 9] = [
     "ffn_norm.weight", "ffn_gate.weight", "ffn_up.weight", "ffn_down.weight",
 ]
 
+/// The first of `parts` that a block lacks, or `extra` when every block has them all.
+priv fn uneven(tensors: [weights.Tensor], blocks: u64, parts: [str], extra: str) -> str {
+    for i in 0..blocks {
+        for part in parts {
+            let name = "blk.$i.$part"
+            if (tensors.all { t => t.name != name }) { return name }
+        }
+    }
+    extra.clone()
+}
+
 /// Refuses a file by the first tensor or setting the forward pass has no code for, whatever its
 /// architecture is called. Optional gains must occur in every block.
 priv fn features(tensors: [weights.Tensor], meta: weights.Metadata) -> (bool, bool, forward.Variant) fails { Error } {
@@ -82,29 +93,17 @@ priv fn features(tensors: [weights.Tensor], meta: weights.Metadata) -> (bool, bo
     }
     // All three on every block, or none: `forward.load` and `mapped` name a missing one.
     if biases != 0 && biases != 3 * meta.block_count.to_u64() { fail .Feature { name: "attention biases on some blocks only" } }
-    if gains != 0 && gains != 2 * meta.block_count.to_u64() {
-        for i in 0..meta.block_count.to_u64() {
-            for part in ["attn_q_norm.weight", "attn_k_norm.weight"] {
-                let name = "blk.$i.$part"
-                if (tensors.all { t => t.name != name }) { fail .Feature { name } }
-            }
-        }
-        fail .Feature { name: "extra attention norms" }
-    }
+    if gains != 0 && gains != 2 * meta.block_count.to_u64() { fail .Feature { name: uneven(tensors, meta.block_count.to_u64(), ["attn_q_norm.weight", "attn_k_norm.weight"], "extra attention norms") } }
     let head = meta.key_length ?? (if meta.head_count == 0 { 0 } else { meta.embedding_length / meta.head_count })
     if head == 0 || head % 2 != 0 { fail .Feature { name: "attention.key_length" } }
     if meta.value_length is .Some(v) && v != head { fail .Feature { name: "attention.value_length" } }
     if meta.rope_dimension_count is .Some(r) && r != head { fail .Feature { name: "rope.dimension_count" } }
-    if meta.rope_scaling_type is .Some(kind) && kind != "none" { fail .Feature { name: "rope.scaling.type" } }
-    if post != 0 && post != 2 * meta.block_count.to_u64() {
-        for i in 0..meta.block_count.to_u64() {
-            for part in ["post_attention_norm.weight", "post_ffw_norm.weight"] {
-                let name = "blk.$i.$part"
-                if (tensors.all { t => t.name != name }) { fail .Feature { name } }
-            }
-        }
-        fail .Feature { name: "extra post norms" }
+    if meta.rope_scaling_type is .Some(kind) && kind != "none" && kind != "linear" { fail .Feature { name: "rope.scaling.type" } }
+    if meta.rope_scaling_type != .Some("none") && meta.rope_scaling_factor is .Some(f) && f != 0.0 && f != 1.0 {
+        // llama.cpp gives the layers inside a sliding window a scale of their own.
+        if !f.is_finite() || f < 0.0 || (meta.sliding_window ?? 0) != 0 { fail .Feature { name: "rope.scaling.factor" } }
     }
+    if post != 0 && post != 2 * meta.block_count.to_u64() { fail .Feature { name: uneven(tensors, meta.block_count.to_u64(), ["post_attention_norm.weight", "post_ffw_norm.weight"], "extra post norms") } }
     if post != 0 && gains == 0 { fail .Feature { name: "blk.0.attn_q_norm.weight" } }
     let variant = block_variant(meta, head, post != 0)?
     // The fused QKV block in llama.cpp phi3.cpp scales the query before the dot.
@@ -176,7 +175,11 @@ pub fn settings(file: weights.Model) -> (forward.Config, forward.Variant) fails 
 /// Decodes every tensor of an open file into a model.
 pub fn model(file: weights.Model) -> forward.Model fails { Error } {
     let (c, variant) = settings(file)?
-    forward.load_variant(Source { file }, c, variant) catch { e => fail .Tensors { cause: e } }
+    let m = forward.load_variant(Source { file }, c, variant) catch { e => fail .Tensors { cause: e } }
+    let meta = file.metadata() catch { e => fail .File { cause: e } }
+    let head = c.head_width() catch { cause => fail .Tensors { cause } }
+    m.rope_factors = forward.linear_divisors(m.rope_factors, head / 2, meta.rope_scaling_type, meta.rope_scaling_factor)
+    move m
 }
 
 /// Opens the GGUF file at `path`. Close it with `file.close()`.
@@ -295,6 +298,7 @@ pub fn mapped_at(file: weights.Model, kernel: quant.Kernel, context: u64) -> Map
     let tied = !has(file, "output.weight")
     let long = context > (meta.rope_original_context_length ?? 0).to_u64()
     let factors = if has(file, "rope_freqs.weight") { "rope_freqs.weight" } else if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }
+    let own: Vec<f32> = if has(file, factors) { vector(file, factors, head / 2)? } else { [] }
     Mapped {
         config: c,
         variant,
@@ -303,7 +307,7 @@ pub fn mapped_at(file: weights.Model, kernel: quant.Kernel, context: u64) -> Map
         layers,
         out_norm: vector(file, "output_norm.weight", c.embed)?,
         output: if tied { .None } else { .Some(stored(file, "output.weight", c.embed, c.vocab, kernel)?) },
-        rope_factors: if has(file, factors) { vector(file, factors, head / 2)? } else { [] },
+        rope_factors: forward.linear_divisors(own, head / 2, meta.rope_scaling_type, meta.rope_scaling_factor),
         rope_scale: gguf.get_f32(file.bytes(), "${meta.architecture}.rope.scaling.attn_factor") ?? 1.0,
     }
 }

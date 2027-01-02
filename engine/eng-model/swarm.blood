@@ -48,7 +48,11 @@ pub fn Swarm.step(mut s: Swarm, m: Model, parts: [forward.Turn]) -> Vec<Option<f
 }
 
 /// The same places on a GPU session. One chat alone is a swarm of one.
-pub struct CardSwarm { priv places: dory.Gpu }
+pub struct CardSwarm { priv places: dory.Gpu, pub options: SwarmOptions }
+
+/// `fast` rounds the inputs of packed products to eight bits.
+@derive(Copy, Eq)
+pub struct SwarmOptions { pub cache: Cache = .F32, pub fast: bool = false }
 
 priv fn card_error(e: dory.Error) -> eng_gpu.Error { eng_gpu.Error { message: "$e" } }
 
@@ -58,18 +62,18 @@ pub fn Model.card_swarm_bytes(m: Model, chats: u64, context: u64, batch: u64, ca
     d.gpu_bytes(chats, context, batch, cache == .F16) catch { e => fail card_error(e) }
 }
 
-pub fn Model.upload_swarm(m: Model, mut s: eng_gpu.Session, chats: u64, context: u64, batch: u64, cache: Cache = .F32, trace: bool = false) -> CardSwarm
+pub fn Model.upload_swarm(m: Model, mut s: eng_gpu.Session, chats: u64, context: u64, batch: u64, options: SwarmOptions = SwarmOptions {}, trace: bool = false) -> CardSwarm
     needs { std.sys.Fs, load.Disk, std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, std.sys.Stdio } fails { eng_gpu.Error } {
     if context > m.context { fail eng_gpu.Error { message: "invalid state or context length" } }
     let .Dory(d) = m.decoder else { fail eng_gpu.Error { message: ALONE } }
     s.begin_upload(m.bytes)?
-    let places = d.upload(mut s, chats, context, batch, dory.Mode { half: cache == .F16 }) catch {
+    let places = d.upload(mut s, chats, context, batch, dory.Mode { half: options.cache == .F16, fast: options.fast }) catch {
         eng_gpu.Error { message } => fail eng_gpu.Error { message },
         e => fail eng_gpu.Error { message: "$e" },
     }
     let parts = s.upload_plan(m.bytes)?
     let _ = fill_weights(mut s, m.source, m.bytes, parts, "dory", trace)?
-    CardSwarm { places }
+    CardSwarm { places, options }
 }
 
 /// Empties a place and fixes its loops. 0 takes the file's number.

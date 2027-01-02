@@ -1,0 +1,81 @@
+/// The expert tiles inside a pass, against the exact products. Needs `HEMO_GPU_TEST=1`.
+namespace nanomoe_gpu
+
+/// The weighted sums of eight tokens over four experts, two a token, in two rounds.
+priv fn tiled_sums(mut s: eng_gpu.Session, c: Shape, pool: eng_gpu.ExpertPool, z: [f32], ids: [u32], up_kind: u64, down_kind: u64, turned: bool) -> Vec<f32>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let n = ids.len() / c.used
+    let w = Work.new(mut s, c)?
+    let p = Pass.new(mut s, c, n)?
+    let .Some(e) = experts(mut s, c, up_kind, down_kind)? else { fail eng_gpu.Error { message: "no expert tiles for these kinds" } }
+    s.upload(p.z.offset(), z)?
+    let weights: Vec<f32> = []
+    for _ in 0..n { weights.push(0.75f32); weights.push(0.25f32) }
+    s.upload(p.weights.offset(), weights)?
+    let r = sorted(ids, c.experts)
+    let places: Vec<u32> = Vec.filled(ids.len(), NO_ROUTE)
+    let size = std.num.min(TILE, most(c))
+    let done = tiled(p, mut s, w, pool, e, launches(r, [2, 0], [2, 0], size, most(c)), mut places, 0)?
+    done = tiled(p, mut s, w, pool, e, launches(r, [1, 3], [1, 3], size, most(c)), mut places, done)?
+    if done > part_rows(c, n) { fail eng_gpu.Error { message: "more rows than a pass has" } }
+    for row in places { if row == NO_ROUTE { fail eng_gpu.Error { message: "a route is missing" } } }
+    if turned {
+        let first = places[0]
+        places[0] = places[1]
+        places[1] = first
+    }
+    s.upload_u32(p.places.offset(), places)?
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at < n {
+        let count = std.num.min(c.tokens, n - at)
+        totals(p, mut s, w, e, at, count)?
+        for v in s.download(w.sum.offset(), count * c.latent)? { out.push(v) }
+        at += count
+    }
+    out
+}
+
+priv fn near_exact(mut s: eng_gpu.Session) -> f32 needs { eng_gpu.Driver, std.Unsafe, std.test.Asserts } fails { eng_gpu.Error } {
+    let c = Shape { d: 64, experts: 4, used: 2, latent: 768, ff: 4096, shared_ff: 64, tokens: 3 }
+    let long = Shape { d: 64, experts: 4, used: 2, latent: 768, ff: 4096, shared_ff: 64, tokens: 64 }
+    let single = Shape { d: 64, experts: 4, used: 2, latent: 768, ff: 4096, shared_ff: 64, tokens: 1 }
+    let ids = [0u32, 1, 1, 2, 2, 3, 3, 0, 0, 2, 1, 3, 2, 0, 0, 1]
+    let z: Vec<f32> = []
+    for i in 0..8 * c.latent { z.push(((i * 37 + i / c.latent * 11) % 101).to_f32() / 50.0 - 1.0) }
+    let widest: f32 = 0.0
+    for (down_kind, up_kind) in [(18u64, 18u64), (16, 17), (17, 22), (18, 21), (22, 18), (21, 21)] {
+        let all = pool(mut s, c, 4, up_kind, down_kind)?
+        for e in 0u64..4u64 {
+            all.load(mut s, e, e, noise(up_kind, c.ff * eng_gpu.row_bytes(up_kind, c.latent)?, 11 + e), noise(down_kind, c.latent * eng_gpu.row_bytes(down_kind, c.ff)?, 23 + e))?
+        }
+        let one = Work.new(mut s, single)?
+        let want: Vec<f32> = []
+        for t in 0u64..8 { for v in summed(mut s, one, all, z[t * c.latent..(t + 1) * c.latent], ids[2 * t..2 * t + 2])? { want.push(v) } }
+        let got = tiled_sums(mut s, c, all, z, ids, up_kind, down_kind, false)?
+        let top: f32 = 0.0
+        for v in want { top = std.f32.max(top, v.abs()) }
+        assert top > 0.0 && top.is_finite()
+        let gap = worst(got, want) / top
+        assert gap > 0.0 && gap < 0.03
+        widest = std.f32.max(widest, gap)
+        // Another size of the pieces and launches leaves every bit.
+        let same = tiled_sums(mut s, long, all, z, ids, up_kind, down_kind, false)?
+        assert same.len() == got.len()
+        for i in 0..got.len() { assert same[i].to_bits() == got[i].to_bits() }
+        // Control: two rows of the first token exchanged.
+        assert worst(tiled_sums(mut s, c, all, z, ids, up_kind, down_kind, true)?, want) / top > 0.03
+    }
+    widest
+}
+
+test "GPU expert tiles in a pass: near the exact sums, the same bits however the pass is cut" {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.Unsafe, eng_gpu.Driver } {
+        if !enabled() { return }
+        let s = eng_gpu.new_session(1024 * 1024 * 1024)?
+        let result: Result<f32, eng_gpu.Error> = try near_exact(mut s)
+        s.close()?
+        let widest = result?
+        std.sys.Stdio.eprintln("GPU nanomoe pass tiles: largest difference from the exact sums $widest of the peak")
+    }
+}

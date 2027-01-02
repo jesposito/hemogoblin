@@ -139,6 +139,126 @@ extern "C" __global__ void name(const float *q, const T *keys, const T *values, 
 ATTEND(dory_attend, float)
 ATTEND(dory_attend_half, __half)
 
+// One step of eight sums at once: the lanes with bit `d` clear go on with `a`, the others with `b`.
+// Each adds the two numbers warp_sum would add there.
+__device__ __forceinline__ double fold(double a, double b, U lane, U d) {
+    const bool second = lane & d;
+    return (second ? b : a) + __shfl_xor_sync(0xffffffff, second ? a : b, d);
+}
+
+#define GROUP 3u
+#define CELLS 8u
+
+// As `attend`, with its bits, for the three heads that share keys and values: one block for each row
+// and three heads, so a cell is read once for them. `p` holds `room` scores a head, at least as many
+// as any row of the call sees. A head has BLOCK channels.
+template<class T> __device__ __forceinline__ void attend_shared(const float *q, const T *keys, const T *values, const Row *rows, float *p, float *out,
+                                                               U kv_heads, U context, U room, U n, double (*part)[BLOCK / 32]) {
+    const L b = blockIdx.x;
+    if (b >= (L) n * kv_heads || blockDim.x != BLOCK) return;
+    const U me = threadIdx.x, lane = me % 32, warp = me / 32, kv = kv_heads * BLOCK;
+    const Row r = rows[b / kv_heads];
+    const U seen = r.pos + 1;
+    const L from = (L) r.place * context * kv + b % kv_heads * BLOCK;
+    keys += from; values += from; p += b * GROUP * room; q += b * GROUP * BLOCK; out += b * GROUP * BLOCK;
+    const float shrink = 1.0f / sqrtf((float) BLOCK);
+    float ask[GROUP][BLOCK / 32], most[GROUP];
+    #pragma unroll
+    for (U g = 0; g < GROUP; ++g) {
+        most[g] = -INFINITY;
+        #pragma unroll
+        for (U j = 0; j < BLOCK / 32; ++j) ask[g][j] = q[g * BLOCK + 32 * j + lane];
+    }
+    // The cell whose sum ends in this lane.
+    const U mine = (lane >> 4 & 1) + 2 * (lane >> 3 & 1) + 4 * (lane >> 2 & 1);
+    for (U t = warp; t < seen; t += CELLS * (BLOCK / 32)) {
+        double sum[GROUP][CELLS];
+        #pragma unroll
+        for (U c = 0; c < CELLS; ++c) {
+            const U cell = t + c * (BLOCK / 32);
+            float key[BLOCK / 32];
+            #pragma unroll
+            for (U j = 0; j < BLOCK / 32; ++j) key[j] = cell < seen ? (float) keys[(L) cell * kv + 32 * j + lane] : 0.0f;
+            #pragma unroll
+            for (U g = 0; g < GROUP; ++g) {
+                double s = 0;
+                #pragma unroll
+                for (U j = 0; j < BLOCK / 32; ++j) s += (double) ask[g][j] * key[j];
+                sum[g][c] = s;
+            }
+        }
+        const U cell = t + mine * (BLOCK / 32);
+        #pragma unroll
+        for (U g = 0; g < GROUP; ++g) {
+            double *s = sum[g];
+            #pragma unroll
+            for (U c = 0; c < 4; ++c) s[c] = fold(s[2 * c], s[2 * c + 1], lane, 16);
+            #pragma unroll
+            for (U c = 0; c < 2; ++c) s[c] = fold(s[2 * c], s[2 * c + 1], lane, 8);
+            double v = fold(s[0], s[1], lane, 4);
+            v += __shfl_xor_sync(0xffffffff, v, 2);
+            v += __shfl_xor_sync(0xffffffff, v, 1);
+            if (cell < seen) {
+                const float score = (float) v * shrink;
+                most[g] = fmaxf(most[g], score);
+                if (lane % 4 == 0) p[g * room + cell] = score;
+            }
+        }
+    }
+    #pragma unroll
+    for (U g = 0; g < GROUP; ++g) {
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) most[g] = fmaxf(most[g], __shfl_xor_sync(0xffffffff, most[g], d));
+        if (lane == 0) part[g][warp] = most[g];
+    }
+    __syncthreads();
+    #pragma unroll
+    for (U g = 0; g < GROUP; ++g) most[g] = (float) fmax(fmax(part[g][0], part[g][1]), fmax(part[g][2], part[g][3]));
+    __syncthreads();
+    #pragma unroll
+    for (U g = 0; g < GROUP; ++g) {
+        float *w = p + g * room;
+        double sum = 0;
+        for (U t = me; t < seen; t += BLOCK) { w[t] = expf(w[t] - most[g]); sum += w[t]; }
+        sum = warp_sum(sum);
+        if (lane == 0) part[g][warp] = sum;
+    }
+    __syncthreads();
+    float inv[GROUP], v[GROUP];
+    #pragma unroll
+    for (U g = 0; g < GROUP; ++g) {
+        inv[g] = (float) (1.0 / (part[g][0] + part[g][1] + part[g][2] + part[g][3]));
+        v[g] = 0;
+    }
+    // All loads of a piece go out before its sums. Cells still come in their order.
+    for (U t = 0; t < seen; t += CELLS) {
+        float cell[CELLS], w[GROUP][CELLS];
+        #pragma unroll
+        for (U c = 0; c < CELLS; ++c) {
+            const U at = min(t + c, seen - 1);
+            cell[c] = (float) values[(L) at * kv + me];
+            #pragma unroll
+            for (U g = 0; g < GROUP; ++g) w[g][c] = p[g * room + at];
+        }
+        #pragma unroll
+        for (U c = 0; c < CELLS; ++c) {
+            if (t + c >= seen) break;
+            #pragma unroll
+            for (U g = 0; g < GROUP; ++g) v[g] = fmaf(w[g][c] * inv[g], cell[c], v[g]);
+        }
+    }
+    #pragma unroll
+    for (U g = 0; g < GROUP; ++g) out[g * BLOCK + me] = v[g];
+}
+#define ATTEND_SHARED(name, T) \
+extern "C" __global__ void name(const float *q, const T *keys, const T *values, const Row *rows, float *p, float *out, \
+                                U kv_heads, U context, U room, U n) { \
+    __shared__ double part[GROUP][BLOCK / 32]; \
+    attend_shared(q, keys, values, rows, p, out, kv_heads, context, room, n, part); \
+}
+ATTEND_SHARED(dory_attend_shared, float)
+ATTEND_SHARED(dory_attend_shared_half, __half)
+
 // Causal convolution of the values, keys and query side by side, over the chat's earlier inputs.
 extern "C" __global__ void dory_convolve(const float *v, const float *k, const float *q, const float *taps, const float *past,
                                          const Row *rows, float *out, U all_v, U all_k, U all_q, U count, U n) {
@@ -190,37 +310,42 @@ extern "C" __global__ void dory_unit(float *x, const float *gain, U width, U gro
     for (U j = threadIdx.x % 32; j < width; j += 32) x[j] *= gain ? scale * gain[j] : scale;
 }
 
-// The delta product: one block for each chat and value head, taking the chat's rows in order. Each
-// warp keeps the same value rows throughout. `conv` holds the values and keys of every step, then
-// the query. A key has at most 256 columns.
+// The delta product, taking each chat's rows in order. `conv` holds the values and keys of every
+// step, then the query. Each warp keeps one value row in registers through all tokens, so a single
+// chat fills the card too: ceil(value / warps) blocks for each chat and value head. A key has at most
+// 256 columns. Loops of a fixed length keep `row` out of memory.
+#define EACH _Pragma("unroll") for (U i = 0, j = lane; i < 8; ++i, j += 32) if (j < key)
 extern "C" __global__ void dory_delta(const float *conv, const float *alpha, const float *beta, const float *z, const float *a, const float *dt,
                                       float *state, const Part *parts, float *out, U heads, U groups, U key, U value, U steps, U n) {
-    const L b = blockIdx.x;
-    if (b >= (L) n * heads || key > 256) return;
+    const U lane = threadIdx.x % 32, warps = blockDim.x / 32, cuts = (value + warps - 1) / warps;
+    const L b = blockIdx.x / cuts;
+    const U r = blockIdx.x % cuts * warps + threadIdx.x / 32;
+    if (b >= (L) n * heads || key > 256 || r >= value) return;
     const Part p = parts[b / heads];
-    const U h = b % heads, lane = threadIdx.x % 32, warp = threadIdx.x / 32, warps = blockDim.x / 32;
+    const U h = b % heads;
     const U vd = heads * value, kd = groups * key, cd = steps * vd + (steps + 1) * kd, group = h / (heads / groups) * key;
     const float shrink = 1.0f / sqrtf((float) key);
-    state += ((L) p.place * heads + h) * value * key;
+    state += (((L) p.place * heads + h) * value + r) * key;
+    float row[8];
+    EACH row[i] = state[j];
     for (U t = p.first; t < p.first + p.count; ++t) {
         const float *c = conv + (L) t * cd, *keys = c + steps * vd + group, *q = keys + steps * kd;
         const float g = alpha[(L) t * heads + h] + dt[h];
         const float keep = expf((g > 20.0f ? g : log1pf(expf(g))) * a[h]);
-        for (U r = warp; r < value; r += warps) {
-            float row[8];
-            for (U j = lane, i = 0; j < key; j += 32, ++i) row[i] = state[r * key + j] * keep;
-            for (U s = 0; s < steps; ++s) {
-                const float *k = keys + s * kd;
-                float sum = 0;
-                for (U j = lane, i = 0; j < key; j += 32, ++i) sum = fmaf(row[i], k[j], sum);
-                const float by = (c[s * vd + h * value + r] - warp_sum(sum)) * sigmoid(beta[((L) t * steps + s) * heads + h]);
-                for (U j = lane, i = 0; j < key; j += 32, ++i) row[i] = fmaf(k[j], by, row[i]);
-            }
+        EACH row[i] *= keep;
+        for (U s = 0; s < steps; ++s) {
+            const float *k = keys + s * kd;
             float sum = 0;
-            for (U j = lane, i = 0; j < key; j += 32, ++i) { state[r * key + j] = row[i]; sum = fmaf(row[i], q[j], sum); }
-            sum = warp_sum(sum) * shrink;
-            const L at = (L) t * vd + h * value + r;
-            if (lane == 0) out[at] = sum * silu(z[at]);
+            EACH sum = fmaf(row[i], k[j], sum);
+            const float by = (c[s * vd + h * value + r] - warp_sum(sum)) * sigmoid(beta[((L) t * steps + s) * heads + h]);
+            EACH row[i] = fmaf(k[j], by, row[i]);
         }
+        float sum = 0;
+        EACH sum = fmaf(row[i], q[j], sum);
+        sum = warp_sum(sum) * shrink;
+        const L at = (L) t * vd + h * value + r;
+        if (lane == 0) out[at] = sum * silu(z[at]);
     }
+    EACH state[j] = row[i];
 }
+#undef EACH

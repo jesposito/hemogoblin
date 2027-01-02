@@ -1,0 +1,95 @@
+namespace server
+
+/// What a prompt leaves behind that was stopped before its end, with several chats on one card.
+/// Whether the client has left is asked between calls, so the stopped parts are longer than one call.
+priv fn stopped_chats(models: [eng_model.Model], format: eng_model.Cache)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let m = models[0]
+    let c = Card.open(models, [512, 64], Policy {}, [format, .F32], [false, false], [Ranking {}, Ranking {}])?
+    let result: Result<(), eng_gpu.Error> = try {
+        c.q4_rows = 64
+        assert m.batch_rows(512, c.q4_rows) < 300
+        let a: Vec<u32> = []
+        for i in 0..460u32 { a.push(i * 7 % 61 + 1) }
+        let b = a.clone()
+        for i in 100..460 { b[i] = a[i] % 61 + 1 }
+
+        // Never stopped: what chat b must answer later. Both share their first 100 tokens.
+        let _ = enter_chat(mut c, m, 0, 512, b)?
+        let _ = c.read(0, m, b.view_of()[0..100], 0, 100, 0) { => false }?
+        let want = c.read(0, m, b.view_of()[100..460], 100, 100, 0) { => false }?
+        c.finish(0, false)?
+
+        // Stopped before the first place: nothing is kept, and the chat reads as if it were new.
+        let _ = enter_chat(mut c, m, 0, 512, b)?
+        let none = c.read(0, m, b, 0, 0, 0) { => true }?
+        assert none.is_empty() && c.marks.nearest(0, 512) == 0
+        c.finish(0, true)?
+        let fresh = enter_chat(mut c, m, 0, 512, b)?
+        assert fresh.fed == 0
+        c.finish(0, false)?
+
+        // Chat a is read to its end. Chat b shares its beginning, sets it aside, and is stopped.
+        let _ = enter_chat(mut c, m, 0, 512, a)?
+        let _ = c.read(0, m, a, 0, 100, 459) { => false }?
+        c.finish(0, true)?
+        let second = enter_chat(mut c, m, 0, 512, b)?
+        assert second.fed == 100 && c.suspended.list(0).len() == 1
+        let none = c.read(0, m, b.view_of()[100..460], 100, 100, 0) { => true }?
+        // Back at the end of the shared beginning, and not at a place of the chat that waits.
+        assert none.is_empty() && c.marks.nearest(0, 512) == 100 && c.suspended.list(0).len() == 1
+        c.finish(0, true)?
+        let again = enter_chat(mut c, m, 0, 512, b)?
+        assert again.fed == 100
+        let got = c.read(0, m, b.view_of()[100..460], 100, 100, 0) { => false }?
+        assert got.len() == m.vocab && got.len() == want.len()
+        for j in 0..got.len() { assert got[j].to_bits() == want[j].to_bits() }
+        c.finish(0, true)?
+
+        // The chat that waited comes back whole.
+        let longer = a.clone()
+        longer.push(5)
+        let back = enter_chat(mut c, m, 0, 512, longer)?
+        assert back.fed == 460
+        c.finish(0, false)?
+        let _ = c.suspended.forget(0)
+
+        // Stopped after the place where the turn begins: the chat goes on from there.
+        let _ = enter_chat(mut c, m, 0, 512, b)?
+        let asked = 0u64
+        let _ = c.read(0, m, b.view_of()[0..120], 0, 100, 120) { => asked += 1; false }?
+        c.finish(0, false)?
+        let _ = enter_chat(mut c, m, 0, 512, b)?
+        let seen = 0u64
+        let none = c.read(0, m, b, 0, 100, 120) { => seen += 1; seen > asked }?
+        assert none.is_empty() && seen > asked && c.marks.nearest(0, 512) == 120
+        c.finish(0, true)?
+        let on = enter_chat(mut c, m, 0, 512, b)?
+        assert on.fed == 120 && on.resident_hit
+        c.finish(0, false)?
+        std.sys.Stdio.eprintln("stopped chats verified cache=$format waiting=460 shared=100 turn=120")
+    }
+    c.close()?
+    result?
+}
+
+test "GPU a stopped prompt leaves every chat whole" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" || (std.os.env("HEMO_SUSPEND_TEST") ?? "") != "1" {
+            std.test.skip("requires HEMO_GPU_TEST and HEMO_SUSPEND_TEST")
+            return
+        }
+        if no_models() { return }
+        for nano in [true, false] {
+            let files = Vec.new_linear<eng_model.Files>()
+            defer { files.drain_with { move f => f.close() } }
+            if nano { files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?) }
+            files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+            if !nano { files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?) }
+            let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+                try stopped_chats(models, .F32)
+            }?
+            done?
+        }
+    }
+}

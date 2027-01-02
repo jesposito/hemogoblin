@@ -46,7 +46,7 @@ test "Dory 2 answers as a swarm on the card as it does on the processor" {
                 for cache in [Cache.F32, .F16] {
                     let s = eng_gpu.new_session(m.card_swarm_bytes(3, 16, 8, cache)? + 65536)?
                     defer { assert (try s.close()) is .Ok(_) }
-                    let card = m.upload_swarm(mut s, 3, 16, 8, cache)?
+                    let card = m.upload_swarm(mut s, 3, 16, 8, SwarmOptions { cache })?
                     let host = Swarm.new(m, 3, 16, 8) catch { Error { message } => fail eng_gpu.Error { message } }
                     let parts: Vec<forward.Turn> = []
                     for (chat, loops) in [(0u64, 0u64), (1, 1), (2, 4)] {

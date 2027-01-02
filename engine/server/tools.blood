@@ -48,7 +48,7 @@ pub fn muse_json(schema: str) -> grammar.Grammar fails { grammar.Bad } {
 }
 
 /// Each generated message can contain a single invocation.
-priv fn muse_rules(tools: [std.json.Value]) -> str fails { grammar.Bad } {
+priv fn muse_rules(tools: [std.json.Value], required: bool = false) -> str fails { grammar.Bad } {
     let calls: Vec<str> = []
     for tool in tools {
         let f = function(tool)
@@ -62,7 +62,7 @@ priv fn muse_rules(tools: [std.json.Value]) -> str fails { grammar.Bad } {
         calls.push("$recipient ws \"<atem:function_calls>\" ws $tag ws (param ws)* \"</atem:invoke>\" ws \"</atem:function_calls>\" ws")
     }
     let rule = MUSE_TURN.clone()
-    rule.push("reply ::= calls | answer (next calls)?\n")
+    rule.push(if required { "reply ::= calls\n" } else { "reply ::= calls | answer (next calls)?\n" })
     rule.push("answer ::= (\" to=user\" | \" to=commentary\")? \"<|message|>\" text\n")
     rule.push("calls ::= call (next call)*\n")
     let choices = std.text.join(calls, " | ")
@@ -77,18 +77,34 @@ priv fn attr(s: str) -> str {
     s.replace("&", "&amp;").replace("\"", "&quot;").replace("'", "&#39;").replace("<", "&lt;").replace(">", "&gt;")
 }
 
-pub fn tool_rules(tools: [std.json.Value], style: ToolStyle) -> grammar.Session fails { grammar.Bad } {
+/// The grammar for `tools`, and into `loosened` which fields it does not fully hold.
+priv fn held(tools: [std.json.Value], format: grammar.ToolFormat, mut loosened: Vec<str>) -> str fails { grammar.Bad } {
+    let made = grammar.tools_rules(tools, format)?
+    for line in made.loosened { loosened.push(line.clone()) }
+    made.gbnf
+}
+
+priv fn tool_grammar(tools: [std.json.Value], style: ToolStyle, required: bool, mut loosened: Vec<str>) -> (grammar.Grammar, str) fails { grammar.Bad } {
     let (text, tag) = match style {
-        .Inkling => return grammar.Session.new(inkling_rules(tools)?),
+        .Inkling => return (inkling_rules(tools, .None, required)?, ""),
         .Gemma => (gemma_rules(tools)?, CALL),
-        .Muse => return grammar.Session.new(grammar.Grammar.parse_rooted(muse_rules(tools)?, "turn")?),
+        .Muse => return (grammar.Grammar.parse_rooted(muse_rules(tools, required)?, "turn")?, ""),
         .Xml => (xml_rules(tools)?, "<tool_call>"),
-        .Hermes => (grammar.hermes_tools_gbnf(tools)?, "<tool_call>"),
-        .Nano => (grammar.tools_gbnf(tools, .Nano)?, "[TOOL_CALLS]"),
-        .Mistral => (grammar.tools_gbnf(tools, .Mistral)?, "[TOOL_CALLS]"),
-        .Llama => (grammar.tools_gbnf(tools, .Llama)?, "<|python_tag|>"),
+        .Hermes => (held(tools, .Hermes, mut loosened)?, "<tool_call>"),
+        .Nano => (held(tools, .Nano, mut loosened)?, "[TOOL_CALLS]"),
+        .Mistral => (held(tools, .Mistral, mut loosened)?, "[TOOL_CALLS]"),
+        .Llama => (held(tools, .Llama, mut loosened)?, "<|python_tag|>"),
     }
-    grammar.Session.lazy(grammar.Grammar.parse(text)?, grammar.Triggers { tokens: [], words: [tag] })
+    (grammar.Grammar.parse(text)?, tag)
+}
+
+pub fn tool_rules(tools: [std.json.Value], style: ToolStyle) -> grammar.Session fails { grammar.Bad } {
+    let loosened: Vec<str> = []
+    let (calls, tag) = tool_grammar(tools, style, false, mut loosened)?
+    if tag.is_empty() { return grammar.Session.new(calls) }
+    let session = grammar.Session.lazy(calls, grammar.Triggers { tokens: [], words: [tag] })
+    session.loosened = move loosened
+    session
 }
 
 priv fn parameters(tools: [std.json.Value], name: str) -> std.json.Value fails { Bad } {
@@ -101,17 +117,80 @@ priv fn parameters(tools: [std.json.Value], name: str) -> std.json.Value fails {
     fail Bad { message: "model called an unknown function" }
 }
 
+priv fn kind_is(kind: str, value: std.json.Value) -> bool {
+    match kind {
+        "string" => value.is_str(),
+        "boolean" => value.is_bool(),
+        "null" => value == .Null,
+        "object" => value.is_object(),
+        "array" => value.is_array(),
+        "integer" => value.as_i64().is_some(),
+        "number" => value.is_number(),
+        _ => true,
+    }
+}
+
+priv fn kind_allowed(spec: std.json.Value, kind: str) -> bool {
+    let declared = spec.get("type") ?? .Null
+    if declared.as_str() == .Some(kind.clone()) { return true }
+    if declared is .List { items } {
+        for i in 0..items.len() { if items[i].as_str() == .Some(kind.clone()) { return true } }
+    }
+    if spec.get_view("anyOf") is .Some(options) {
+        for i in 0..options.len() {
+            let .Some(option) = options.at_view(i) else { continue }
+            if kind_allowed(option.to_owned(), kind) { return true }
+        }
+    }
+    false
+}
+
+/// Whether an `enum` of the field names this very value.
+priv fn enum_has(spec: std.json.Value, expected: std.json.Value) -> bool {
+    for key in ["enum", "anyOf"] {
+        let .Some(options) = spec.get_view(key) else { continue }
+        for i in 0..options.len() {
+            let .Some(option) = options.at_view(i) else { continue }
+            if (if key == "enum" { option.to_owned() == expected } else { enum_has(option.to_owned(), expected) }) { return true }
+        }
+    }
+    false
+}
+
+/// Checks kinds only. A value outside an `enum` goes to the caller, who can tell the model.
+priv fn valid_value(spec: std.json.Value, value: std.json.Value) -> bool {
+    let declared = spec.get("type") ?? .Null
+    if declared.as_str() is .Some(kind) && !kind_is(kind, value) { return false }
+    if declared is .List { items } {
+        let found = false
+        for i in 0..items.len() { if kind_is(items[i].as_str() ?? "", value) { found = true } }
+        if !found { return false }
+    }
+    if spec.get_view("anyOf") is .Some(options) {
+        for i in 0..options.len() {
+            let .Some(option) = options.at_view(i) else { continue }
+            if valid_value(option.to_owned(), value) { return true }
+        }
+        return false
+    }
+    true
+}
+
 priv fn argument(schema: std.json.Value, key: str, raw: str, trim_lines: bool = true) -> std.json.Value fails { Bad } {
     let value = raw.clone()
     if trim_lines && value.starts_with("\n") { value = value[1..value.len()].clone() }
     if trim_lines && value.ends_with("\n") { value = value[0..value.len() - 1].clone() }
     let props = schema.get("properties") ?? std.json.Value.Null
     let spec = props.get(key) ?? std.json.Value.Null
-    let kind = (spec.get("type") ?? std.json.Value.Null).as_str() ?? ""
-    if kind == "string" { return .Str { value: move value } }
+    if kind_allowed(spec, "string") || enum_has(spec, .Str { value: value.clone() }) { return .Str { value: move value } }
+    if value == "True" || value == "False" {
+        let flag = value == "True"
+        if kind_allowed(spec, "boolean") || enum_has(spec, .Bool { value: flag }) { return .Bool { value: flag } }
+    }
+    if value == "None" && (kind_allowed(spec, "null") || enum_has(spec, .Null)) { return .Null }
     let parsed = std.json.Value.parse(value) catch {
         std.json.Bad { .. } => {
-            if kind.is_empty() { return .Str { value: value.clone() } }
+            if valid_value(spec, .Str { value: value.clone() }) { return .Str { value: value.clone() } }
             fail Bad { message: "invalid tool parameter $key" }
         }
     }
@@ -122,12 +201,7 @@ priv fn argument(schema: std.json.Value, key: str, raw: str, trim_lines: bool = 
 priv fn check_kind(schema: std.json.Value, key: str, parsed: std.json.Value) fails { Bad } {
     let props = schema.get("properties") ?? std.json.Value.Null
     let spec = props.get(key) ?? std.json.Value.Null
-    let kind = (spec.get("type") ?? std.json.Value.Null).as_str() ?? ""
-    if (kind == "string" && !parsed.is_str()) || (kind == "object" && !parsed.is_object()) || (kind == "array" && !parsed.is_array()) ||
-       (kind == "boolean" && !parsed.is_bool()) || (kind == "integer" && parsed.as_i64().is_none()) ||
-       (kind == "number" && !parsed.is_number()) {
-        fail Bad { message: "wrong type for tool parameter $key" }
-    }
+    if !valid_value(spec, parsed) { fail Bad { message: "wrong type for tool parameter $key" } }
 }
 
 priv fn through(mut rest: str, delimiter: str) -> str fails { Bad } {
@@ -136,6 +210,15 @@ priv fn through(mut rest: str, delimiter: str) -> str fails { Bad } {
     let before = rest[0..n].clone()
     rest = rest[n + delimiter.len()..rest.len()].clone()
     before
+}
+
+priv fn xml_name(body: str, target: str) -> str {
+    if !target.is_empty() { return target.clone() }
+    let rest = body.trim()
+    if !rest.starts_with("<function=") { return "" }
+    let name = rest[10..rest.len()].clone()
+    let end = name.find(">") ?? return ""
+    name[0..end].clone()
 }
 
 priv fn xml_call(body: str, tools: [std.json.Value], target: str = "") -> eng_api.ToolCall fails { Bad } {
@@ -224,7 +307,7 @@ pub fn normalize_history(mut r: eng_api.Request) fails { Bad } {
 }
 
 @derive(Copy)
-priv enum Section { Prose, Thinking, Call, FirstHeader, Header, StartThought }
+priv enum Section { JsonOrCall, Json, Prose, Thinking, Call, FirstHeader, Header, StartThought }
 
 pub struct ToolOutput {
     priv parser: eng_api.StreamParser,
@@ -232,6 +315,7 @@ pub struct ToolOutput {
     priv style: ToolStyle,
     priv target: str = "",
     priv bracket: bool,
+    priv tool_name: str = "",
     priv pending: str = "",
     priv response: eng_api.Response,
     priv started: bool = false,
@@ -241,6 +325,7 @@ pub fn ToolOutput.new(r: Reply, style: ToolStyle, tail: str) -> ToolOutput {
     let bracket = tail.trim().ends_with("[THINK]") || style == .Nano
     let section = if style == .Inkling { Section.Header }
     else if style == .Muse { Section.FirstHeader }
+    else if r.asked.response_format is .Schema { .. } { Section.JsonOrCall }
     else if style == .Gemma && tail.trim().ends_with(THOUGHT) { Section.StartThought }
     else if tail.trim().ends_with("<think>") || tail.trim().ends_with("[THINK]") { Section.Thinking }
     else { Section.Prose }
@@ -278,6 +363,7 @@ priv fn ToolOutput.muse_events(mut o: ToolOutput, tools: [std.json.Value], delta
             let wrapper = "<atem:function_calls>"
             let close = "</atem:function_calls>"
             if !body.starts_with(wrapper) || !body.ends_with(close) { fail Bad { message: "incomplete Muse tool call" } }
+            o.tool_name = xml_name(body, o.target)
             events.push(.ToolCall(xml_call(body[wrapper.len()..body.len() - close.len()], tools, o.target)?))
         } else if safe > 0 {
             let part = o.pending[0..safe].clone()
@@ -301,6 +387,7 @@ priv fn ToolOutput.section_events(mut o: ToolOutput, tools: [std.json.Value], de
                 break
             }
             let body = through(mut o.pending, "</tool_call>")?
+            o.tool_name = xml_name(body, "")
             events.push(.ToolCall(xml_call(body, tools)?))
             o.section = .Prose
             continue
@@ -326,6 +413,7 @@ priv fn ToolOutput.section_events(mut o: ToolOutput, tools: [std.json.Value], de
         } else {
             let _ = through(mut o.pending, "<tool_call>")?
             o.section = .Call
+            o.tool_name = ""
         }
     }
     events
@@ -350,7 +438,18 @@ priv fn call_events(r: Reply, call: eng_api.ToolCall, index: u64) -> str {
 }
 
 pub fn ToolOutput.push(mut o: ToolOutput, r: Reply, delta: str, end: bool = false) -> str fails { Bad } {
-    let events = if o.style == .Muse { o.muse_events(r.asked.tools, delta, end)? }
+    // A JSON string can contain a whole tool tag. Decide once from the
+    // start of the reply. Nano and Mistral share the first '[' with arrays.
+    if o.section is .JsonOrCall {
+        o.pending.push(delta)
+        let start = o.pending.trim()
+        if !end && (start.is_empty() || start == "[") { return "" }
+        o.section = if start.starts_with("<") || start.starts_with("[T") { Section.Prose } else { Section.Json }
+        let held = std.mem.take(mut o.pending)
+        return o.push(r, held, end)?
+    }
+    let events: Vec<eng_api.StreamEvent> = if o.section is .Json { [eng_api.StreamEvent.Content(delta.clone())] }
+    else if o.style == .Muse { o.muse_events(r.asked.tools, delta, end)? }
     else if o.style == .Inkling { inkling_events(mut o, r.asked.tools, delta, end)? }
     else if o.style == .Gemma { gemma_events(mut o, r.asked.tools, delta, end)? }
     else if o.style == .Xml || r.asked.tools.is_empty() { o.section_events(r.asked.tools, delta, end)? } else {
@@ -373,12 +472,14 @@ pub fn ToolOutput.push(mut o: ToolOutput, r: Reply, delta: str, end: bool = fals
         match move event {
             .ToolCall(call) => {
                 let index = o.response.tool_calls.len()
+                o.tool_name = call.name.clone()
                 let _ = parameters(r.asked.tools, call.name)?
                 if !call.arguments.is_object() { fail Bad { message: "invalid tool arguments" } }
                 if call.id.is_empty() { call.id = "call_${r.id}_$index" }
                 if (o.response.tool_calls.any { old => old.id == call.id }) { fail Bad { message: "duplicate tool call ID" } }
                 if r.asked.stream { out.push(call_events(r, call, index)) }
                 o.response.tool_calls.push(move call)
+                o.tool_name = ""
             },
             .Reasoning(t) => {
                 if r.asked.stream { out.push(eng_api.chat_event_sse(r.id, r.model, r.created, .Reasoning(move t))) }
@@ -407,7 +508,27 @@ pub fn ToolOutput.finish(mut o: ToolOutput, r: Reply, tail: str, reason: eng_api
     eng_api.chat_response(r.asked, o.response)
 }
 
-pub fn tool_error(stream: bool, problem: Bad) -> str {
+pub fn ToolOutput.error(o: ToolOutput, stream: bool, problem: Bad) -> str needs { std.sys.Stdio } {
+    tool_error(stream, problem, o.tool_name)
+}
+
+pub fn tool_error(stream: bool, problem: Bad, name: str) -> str needs { std.sys.Stdio } {
+    let shown = if name.is_empty() { "unknown" } else { name }
+    std.sys.Stdio.eprintln("server: tool call ${std.json.encode(shown)} refused: ${std.json.encode(problem.message)}")
+    tool_packet(stream, problem)
+}
+
+pub fn tool_packet(stream: bool, problem: Bad) -> str {
     let body = eng_api.error_body(problem.message, "invalid_tool_call")
     if stream { "data: $body\n\n${eng_api.sse_done()}" } else { body }
+}
+
+test "a loosened field of a tool is named for the log, and a broken schema is refused" {
+    for style in [ToolStyle.Hermes, .Nano, .Mistral, .Llama] {
+        let tool = std.json.Value.parse(r#"{"function":{"name":"go","parameters":{"properties":{"id":{"type":"string","pattern":"^\\d$"}}}}}"#)?
+        let rules = tool_rules([tool], style)?
+        assert rules.loosened == [r#"the field "id" of the tool "go" takes any text, because its pattern cannot be expressed here"#]
+        let broken = std.json.Value.parse(r#"{"function":{"name":"go","parameters":{"properties":{"id":{"type":"string","pattern":"^(a$"}}}}}"#)?
+        assert (try tool_rules([broken], style)).is_err()
+    }
 }

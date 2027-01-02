@@ -40,14 +40,20 @@ the cache must have room for them (`cache.len() + tokens <= cells`); more is ref
 
 `eval` is `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` join the cache and `out` gets
 one `attn_output` row a token. A cell costs `4 * head_size + index_size` bytes (1,152 at the
-real shape). One call is six or seven launches and two matrix products. `x` must be 16-byte
+real shape). One call is six or seven launches, or ten or eleven from 24 tokens on, and two matrix products. `x` must be 16-byte
 aligned, as whole session allocations are; a token then gets the same floats, bit for bit, alone
 or in any batch:
 
 1. `nattn_xnorm`: LayerNorm of `x` for the indexer's query.
 2. The query through the driver's `Session.vector_rows`, and `nattn_project` for the other five
    projections, one block a row. Keys and values go straight into the
-   cache as BF16.
+   cache as BF16. From 24 tokens a call on, `kernels/project.cu` takes these five in a launch
+   each with the same bits: a block holds eight rows and eight or sixteen tokens, so a weight is
+   decoded once for all of them. Refresh its PTX with `make project`.
+   With `Shape.fast`, calls of 64 tokens and more run keys, values and both index matrices in one
+   launch of the 64 by 64 tile of `eng-q4-ple-gpu` if all four are BF16, and through the driver's
+   `reading_rows` otherwise; `kernels/tiles.cu`, `make tiles`.
+   The inputs are rounded there, so a cell's codes depend on whether its call had 64 tokens.
 3. `nattn_key`: LayerNorm of the indexer key, stored as FP8.
 4. `nattn_score`: for tokens that see more than `top_k` cells, a score for each cell. Skipped
    when no token of the call does.
@@ -57,12 +63,17 @@ or in any batch:
    of values.
 7. `attn_output` through `vector_rows`.
 
+With `Shape.fast`, the query and the output of calls of 64 tokens and more take the driver's 8-bit tiles.
+
 Once a call sees more than 24 cells, steps 4 to 6 run in `kernels/lookback.cu`, which spreads them
 over the whole card and adds every sum in the same order, so the floats are the same bits:
 `look_score` and `look_dots` take a thread for each cell, `look_select` shares the choice between
 all threads of a block, and `look_blend` loads the next 32 cells while it adds the current ones. It
 takes 4 indexer heads, heads in fours of 256 values, an indexer size in sixteens and `top_k` up to
 2,048. Other shapes keep the one-block kernels.
+
+From 16 tokens a call on, with 16 heads, `look_dots_all` reads each chosen key once for all heads and
+`look_blend_four` each value once for four. The floats are the same bits.
 
 Scratch per token of a call: `4 * cells` bytes of scores and `4 * heads * top_k` of
 probabilities dominate, about 0.4 MB a token at 16 heads, `top_k` 2,048 and 65,536 cells. Keep
@@ -106,6 +117,8 @@ four); real weights over a long context may, rarely.
   bit, over 1 to 4,096 stored cells (16,384 with `HEMO_GPU_BENCH=1`) and 1, 2 and 33 tokens a call,
   with tied scores, with all scores equal, and with one stored value changed as a negative control.
 
+- The shared kernels against the spread ones, every bit, for 1 to 512 tokens a call after 24 to 16,000 cells.
+
 Every scratch, output and cache buffer sits between guards (NaN floats, 0xa5 bytes) that are
 checked afterwards.
 
@@ -131,6 +144,10 @@ The look back alone, eight blocks of made-up cells, one token a call, medians on
 (1 January 2027), one-block kernels against spread: 0.17 and 0.15 ms after 32 cells, 2.68 and 0.49
 after 1,024, 8.11 and 1.15 after 4,096, 17.1 and 1.74 after 16,384. A whole step of the real model,
 one token: 11.5 and 9.1 ms after 1,024 cells, 17.7 and 9.5 after 4,096.
+
+The kernels shared between heads, one block after 16,000 made-up cells, medians on an RTX 3090
+(1 January 2027): `look_dots` and `look_dots_all` 0.98 and 0.49 ms for 256 tokens, `look_blend` and
+`look_blend_four` 2.37 and 1.12. Together they take 0.78 of the time at 16 tokens and more at 8 or fewer.
 
 On an RTX 3090 on 31 December 2026, at the real widths with made-up weights, one block and one
 token with the cache growing to 400 cells: 168 microseconds with `Shape.ordered`, 144 without.

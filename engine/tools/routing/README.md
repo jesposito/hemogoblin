@@ -42,6 +42,7 @@ script's opening comment gives its arguments.
 The traces these scripts read are recorded from a model on the card and are not part of the
 repository. Record one with the engine's routing recorder (`eng-routing`).
 
-`exclusive.py` compares card and RAM with and
+`openings.py <prompt trace> <chat trace>` asks whether a tier list made from the beginnings of
+chats saves drive reads before the first word. `exclusive.py` compares card and RAM with and
 without duplicates, `widths.py` slots of several widths, and `drafts.py` the experts fetched when
 several tokens are checked in one step.

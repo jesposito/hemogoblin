@@ -3,6 +3,7 @@ namespace eng_model
 priv struct CpuImage { state: State }
 
 impl Image for CpuImage {
+    fn nearest(_image: CpuImage, _limit: u64) -> u64 { 0 }
     fn bytes(image: CpuImage) -> u64 {
         if image.state.history is .Qwen4(state) { state.bytes() ?? 0 } else { 0 }
     }
@@ -53,7 +54,7 @@ test "three-pass conversation resumes in a new decoder after an unrelated turn" 
         let bytes = image.bytes() + 4 * prefix
         assert bytes > 4 * prefix
         let shelf = Shelf.new<CpuImage>(bytes)
-        assert shelf.reserve(0, bytes)
+        assert shelf.reserve(bytes)
         assert shelf.put(0, key, prompt[0..prefix], move image)
         assert shelf.used == bytes
         let success = with_models(files.view_linear(), 1, false, 64) { models =>
@@ -65,7 +66,8 @@ test "three-pass conversation resumes in a new decoder after an unrelated turn" 
                 let _ = models[1].eval(mut other, [29, 7, 3])?
                 let live = models[0].new_state()?
                 let _ = models[0].eval(mut live, prompt[0..prefix])?
-                let .Some(chat) = shelf.take(0, models[0].sequence_key(.F32, false), prompt, models[0].context) else { return false }
+                let .Some(f) = shelf.find(0, models[0].sequence_key(.F32, false), prompt, models[0].context) else { return false }
+                let .Some(chat) = shelf.remove(f.at) else { return false }
                 assert shelf.used == 0 && chat.ids.len() == prefix
                 let resume = std.mem.replace(mut chat.image.state, State { history: .Empty })
                 chat.wipe()

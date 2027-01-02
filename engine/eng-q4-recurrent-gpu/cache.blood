@@ -127,12 +127,13 @@ priv fn evaluate(mut cache: Cache, mut s: eng_gpu.Session, slot: u64, sequence: 
 }
 
 // Qwen35 can mix encodings within a layer. Choose independently for
-// each packed span, including the output. Qwen4Exp uses Q8_0 MMQ only.
+// each packed span, including the output. Qwen4Exp takes the prompt tile in
+// every format uses_mmq accepts, which leaves 8 tokens or fewer exact here.
 priv fn fast_projection(s: eng_gpu.Session, family: recurrent.Family, m: eng_gpu.Matrix,
     x: eng_gpu.DevicePtr<f32>, batch: u64) -> bool {
     match family {
         .Qwen35 => eng_gpu.supports_fast_rows(m.kind, m.k, batch),
-        .Qwen4Exp => m.kind == 8 && s.uses_mmq(m, x, batch),
+        .Qwen4Exp => s.uses_mmq(m, x, batch),
     }
 }
 

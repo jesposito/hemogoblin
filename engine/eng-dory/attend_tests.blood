@@ -1,0 +1,129 @@
+namespace dory
+
+priv struct Trial { old: eng_gpu.Kernel, new: eng_gpu.Kernel, q: eng_gpu.DevicePtr<f32>, keys: eng_gpu.DevicePtr<f32>, values: eng_gpu.DevicePtr<f32>, scores: eng_gpu.DevicePtr<f32>, rows: eng_gpu.DevicePtr<u32> }
+
+// The middle of five runs in ms. `room` 0 takes the old kernel's arguments.
+priv fn timed(mut s: eng_gpu.Session, c: Trial, kernel: eng_gpu.Kernel, out: eng_gpu.DevicePtr<f32>, n: u64, piece: u64, room: u64) -> f64
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let (heads, head, groups, context) = (24u64, 128u64, 8u64, 4096u64)
+    let wide = heads * head
+    let runs: Vec<u64> = []
+    for _ in 0..5 {
+        let begin = std.perf.now_ns()
+        let done: u64 = 0
+        while done < n {
+            let some = std.num.min(piece, n - done)
+            let (ask, at, to) = (c.q.slice(done * wide, some * wide)?, c.rows.slice(3 * done, 3 * some)?, out.slice(done * wide, some * wide)?)
+            let args: Vec<eng_gpu.Arg> = [ask.arg(), c.keys.arg(), c.values.arg(), at.arg(), c.scores.arg(), to.arg()]
+            if room > 0 { args.append_copy([value(groups), value(context), value(room), value(some)]) }
+            else { args.append_copy([value(heads), value(head), value(groups), value(context), value(some)]) }
+            s.dispatch(kernel, args, some * (if room > 0 { groups } else { heads }) * 128)?
+            done += some
+        }
+        s.download(out.offset(), 1)?
+        runs.push(std.perf.now_ns() - begin)
+    }
+    runs.sort()
+    runs[2].to_f64() / 1e6
+}
+
+// The kernels alone, on made-up numbers in the shape of the real file: 24 heads of 128, three to a
+// key. Old: 16 rows a call, as the model does it. New: as many rows a call as each line says.
+test "three heads that share a key get the bits each gets alone" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let (heads, head, groups, context) = (24u64, 128u64, 8u64, 4096u64)
+        let (wide, kv) = (heads * head, groups * head)
+        let s = eng_gpu.new_session(4 * (2 * 2 * context * kv + 3 * 256 * wide + 256 * heads * context) + 1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let own = s.load_module(dory_ptx())?
+        let old = s.lookup(own, c"dory_attend")?
+        let new = s.lookup(own, c"dory_attend_shared")?
+        let (q, keys, values) = (s.alloc_f32(256 * wide)?, s.alloc_f32(2 * context * kv)?, s.alloc_f32(2 * context * kv)?)
+        let (first, second, scores) = (s.alloc_f32(256 * wide)?, s.alloc_f32(256 * wide)?, s.alloc_f32(256 * heads * context)?)
+        let rows = s.alloc_u32(3 * 256)?
+        let c = Trial { old, new, q, keys, values, scores, rows }
+        let seed = 7u64
+        for (to, n) in [(q, 256 * wide), (keys, 2 * context * kv), (values, 2 * context * kv)] {
+            let v: Vec<f32> = []
+            for _ in 0..n {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                v.push((seed / 65536 % 4096).to_f32() / 1024.0 - 2.0)
+            }
+            s.upload(to.offset(), v)?
+        }
+        for cells in [1u64, 24, 129, 700, 3584] {
+            for n in [1u64, 2, 4, 16, 64, 256] {
+                // The second half of the rows belongs to the other place and sees fewer cells.
+                let told: Vec<u32> = []
+                for r in 0..n { for v in [if 2 * r < n { 0u64 } else { 1 }, if 2 * r < n { cells - 1 + r } else { cells / 2 + r }, r] { told.push(v.to_u32()) } }
+                s.upload_u32(rows.offset(), told)?
+                let room = cells + n
+                let before = timed(mut s, c, c.old, first, n, 16, 0)?
+                let want = s.download(first.offset(), n * wide)?
+                let wider = timed(mut s, c, c.old, second, n, n, 0)?
+                let line = "cells $cells rows $n, ms: old by 16 $before, old by $n $wider, shared"
+                for piece in [16u64, 64, 128, 256] {
+                    if piece > 16 && piece / 2 >= n { continue }
+                    s.wipe(second)?
+                    let took = timed(mut s, c, c.new, second, n, piece, room)?
+                    let got = s.download(second.offset(), n * wide)?
+                    let differ: u64 = 0
+                    for i in 0..got.len() { if got[i].to_bits() != want[i].to_bits() { differ += 1 } }
+                    if differ != 0 { std.sys.Stdio.eprintln("cells $cells rows $n by $piece: $differ of ${got.len()} differ") }
+                    assert differ == 0
+                    line = "$line by $piece $took"
+                }
+                std.sys.Stdio.eprintln(line)
+            }
+        }
+    }
+}
+
+// DORY_REAL and DORY_LONG as in the other real tests. A text of 2,048 tokens beside a second chat with
+// a shorter history, once with the kernel for one head and once with the one for three.
+test "a real file keeps every bit when three heads share their reads" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        let .Some(path) = std.sys.Env.var("DORY_REAL") else { std.test.skip("DORY_REAL is not set"); return }
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let long = read_ids("${std.sys.Env.var("DORY_LONG") ?? "."}/prompt.u32")?
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        let m = load(file)?
+        let s = eng_gpu.new_session(m.gpu_bytes(2, 8192, 256)? + 65536)?
+        defer { assert (try s.close()) is .Ok(_) }
+        s.begin_upload(file.bytes())?
+        let g = m.upload(mut s, 2, 8192, 256, Mode { fast: true })?
+        s.finish_upload(file.bytes())?
+        let shared = g.kernels.attend_shared
+        assert shared.is_some()
+        for loops in [1u64, 4] {
+            let states: Vec<Vec<f32>> = []
+            let logits: Vec<Vec<f32>> = []
+            for three in [false, true] {
+                g.kernels.attend_shared = if three { shared.clone() } else { .None }
+                let line = if three { "  $loops loops, three heads, ms:" } else { "  $loops loops, one head, ms:" }
+                for chat in 0..2u64 { g.open(mut s, chat, loops)? }
+                let state: Vec<f32> = []
+                for at in 0..8u64 {
+                    let ids: Vec<u32> = []
+                    for i in 0..232u64 { ids.push(long[(at * 232 + i) % long.len()]) }
+                    let turn = [forward.Turn { chat: 0, ids, want: .Nothing }, forward.Turn { chat: 1, ids: cut(long, at * 24, 24), want: .Row }]
+                    let begin = std.perf.now_ns()
+                    let out = g.step(mut s, turn)?
+                    let ms = (std.perf.now_ns() - begin).to_f64() / 1e6
+                    line = "$line $ms"
+                    state.append_copy(s.download(g.w.state.offset(), 256 * m.config.embed)?)
+                    if at == 7 { logits.push(row(out[1])) }
+                }
+                states.push(state)
+                std.sys.Stdio.eprintln(line)
+            }
+            let differ: u64 = 0
+            for i in 0..states[0].len() { if states[0][i].to_bits() != states[1][i].to_bits() { differ += 1 } }
+            for i in 0..logits[0].len() { if logits[0][i].to_bits() != logits[1][i].to_bits() { differ += 1 } }
+            std.sys.Stdio.eprintln("  $loops loops: $differ of ${states[0].len() + logits[0].len()} numbers differ")
+            assert differ == 0
+        }
+    }
+}

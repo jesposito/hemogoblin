@@ -1,0 +1,76 @@
+namespace nano_delta_gpu
+
+priv fn words(v: [f32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(v.len())
+    for x in v { out.push(x.to_bits()) }
+    out
+}
+
+/// Two sequences take the same words, one with a block a head and one spread over the card.
+priv fn long_equals(mut s: eng_gpu.Session, root: str, bench: bool)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, weights.Error, arch.Error, nano.Error, std.sys.IoError } {
+    let file = weights.open("$root/tiny.gguf")?
+    defer { file.close() ?? () }
+    let f = nano.File { bytes: file.bytes() }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, f)?
+    let .Gdp { slot, w } = m.blocks[0].mixer else { assert false; return }
+    let most: u64 = if bench { 512 } else { 41 }
+    let layer = upload(mut s, w)?
+    let e = layer.output.rows
+    let cache = Cache.new(mut s, m.layout.shape, m.route.eps, slot+1, 2, most)?
+    let x = s.alloc_f32(most*e)?
+    let y = s.alloc_f32(most*e)?
+    let seed: u64 = 1
+    let input: Vec<f32> = Vec.with_capacity(most*e)
+    for _ in 0..most*e {
+        seed = (seed*48271) % 2147483647
+        input.push((seed%20001).to_f32()/10000.0-1.0)
+    }
+    s.upload(x.offset(), input)?
+    // The first call starts cold; the others go on from its state.
+    let counts: Vec<u64> = if bench { [512, 2, 4, 8, 16, 32, 128, 512] } else { [41, 8, 9, 40] }
+    for n in counts {
+        cache.long = std.u64.MAX
+        cache.eval(mut s, slot, 0, layer, x, y, n)?
+        let want = words(s.download(y.offset(), n*e)?)
+        cache.long = 2
+        cache.eval(mut s, slot, 1, layer, x, y, n)?
+        assert want == words(s.download(y.offset(), n*e)?)
+        assert cache.snapshot(mut s, 0)?.same(cache.snapshot(mut s, 1)?)
+        if !bench { continue }
+        let times: Vec<f64> = []
+        for long in [std.u64.MAX, 2u64] {
+            cache.long = long
+            let best = std.f64.INFINITY
+            for _ in 0..5 {
+                s.sync()?
+                let start = std.perf.now_ns()
+                for _ in 0..4 { cache.eval(mut s, slot, 0, layer, x, y, n)? }
+                s.sync()?
+                best = std.f64.min(best, (std.perf.now_ns()-start).to_f64()/4000000.0)
+            }
+            times.push(best)
+            cache.reset(slot, 0)?
+            cache.reset(slot, 1)?
+        }
+        std.sys.Stdio.eprintln("gdp block words=$n now=${times[0]} long=${times[1]} ms")
+    }
+    // Negative control: one word more is another state.
+    cache.eval(mut s, slot, 0, layer, x, y, 8)?
+    cache.eval(mut s, slot, 1, layer, x, y, 9)?
+    assert !cache.snapshot(mut s, 0)?.same(cache.snapshot(mut s, 1)?)
+    std.sys.Stdio.eprintln("long GDP verified, every bit: $root")
+}
+
+test "a long batch gives the same bits spread over the card as with one block a head" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("Set HEMO_GPU_TEST=1 after reserving the card"); return }
+        let bench = (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") == "1"
+        let s = eng_gpu.new_session(256*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        if !bench { long_equals(mut s, fixture(false), false)? }
+        let wide = std.sys.Env.var("NANO_GEOM") ?? "../models/ref-nano/geom"
+        if std.sys.Fs.exists("$wide/tiny.gguf")? { long_equals(mut s, wide, bench)? }
+    }
+}

@@ -45,11 +45,13 @@ priv fn build_step(mut s: Session, body: (mut Session) -> Result<(), Error> from
     let before = graph_free(s.api)?
     let saved = s.api.stream
     let launches = s.counts.launches
+    let exact_reads = s.counts.exact_reads
     let recording = begin_recording(s.lib)? ?? return graph
     s.api.stream = recording.stream
     let result = body(mut s)
     s.api.stream = saved
     s.counts.launches = launches
+    s.counts.exact_reads = exact_reads
     graph.exec = finish_recording(recording, move result, graph.destroy)?
     if graph.exec == 0 { return graph }
     errdefer { let _ = Driver.release(graph.destroy, graph.exec) }

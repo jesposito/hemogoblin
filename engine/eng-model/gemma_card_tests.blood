@@ -18,7 +18,8 @@ priv fn on_card(m: Model, fast: bool) needs { std.sys.Fs, std.sys.Stdio, std.tas
     assert d.fast() == fast && !d.spans.is_empty()
     let first: Vec<f32> = []
     for round in 0..3 {
-        assert d.prepare(ids)? == 0
+        // Another beginning first, so that the whole prompt is read in the same calls each time.
+        assert d.prepare([0])? == 0 && d.prepare(ids)? == 0
         let got = d.eval(m, mut s, ids)?
         let (_, peak, same) = gap(got, want)
         std.sys.Stdio.eprintln("  fast=$fast round $round: differs by up to $peak, same choice $same")
@@ -32,7 +33,7 @@ priv fn on_card(m: Model, fast: bool) needs { std.sys.Fs, std.sys.Stdio, std.tas
         let (tokens, held) = d.retained()
         assert tokens == 42 && held > 42 * 4
         if m.can_greedy() {
-            assert d.prepare(ids)? == 0
+            assert d.prepare([0])? == 0 && d.prepare(ids)? == 0
             assert d.eval(m, mut s, ids)? == first
             assert (try d.greedy(m, mut s, m.vocab.to_u32())).is_err()
             assert d.retained().0 == ids.len()

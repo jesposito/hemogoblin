@@ -175,7 +175,7 @@ test "fast KV size is linear beyond a 512 token chunk" {
     assert !fused_heads(c, .Exact)
     assert scratch_bytes(c, 38000)? > scratch_bytes(c, 38000, true)?
     let bytes = scratch_bytes(c, 38000, true)?
-    assert bytes - scratch_bytes(c, 37999, true)? == 4 * (24 * 2048 + 64 + 1)
+    assert bytes - scratch_bytes(c, 37999, true)? == 4 * (24 * 2048 + 64 + 1) + ids_bytes(38000, true) - 4 * 38000 - (ids_bytes(37999, true) - 4 * 37999)
     assert group_bytes(c, 38000, true) == group_bytes(c, 512, true)
     assert bytes < 8_000_000_000
     assert chunk_size(513, true, c.heads) == 512

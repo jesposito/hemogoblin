@@ -7,4 +7,5 @@ pub fn Cache.wipe(mut cache: Cache, mut s: eng_gpu.Session)
     cache.history.wipe(mut s)?
     s.wipe(cache.projected)?
     s.wipe(cache.gated)?
+    if cache.rule is .Some(rule) { s.wipe(rule.room)? }
 }

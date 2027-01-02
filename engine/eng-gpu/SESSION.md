@@ -28,6 +28,13 @@ actual bytes. The optional fourth argument overrides the reserve in bytes. A con
 driver to reject a request. Budget separately for the context, extra
 modules and any test-specific GPU limits.
 
+Call `eng_gpu.usable_memory(adapter, headroom)?` before choosing a context
+length. It uses the same defaults as `new_session`, loads the core module
+in a temporary context and returns the fitted budget in bytes, rounded down
+to a multiple of four. It fails if fewer than four bytes remain. It closes
+the context without allocating an arena. Treat the result as a snapshot
+and check `s.capacity()` again when the session opens.
+
 ## Resident operations
 
 - `s.alloc_bytes(n)?`, `s.alloc_f32(n)?` and `s.alloc_u32(n)?` return a
@@ -58,7 +65,7 @@ modules and any test-specific GPU limits.
   every input, including a batch. Use this when a step must match its
   batch row bit for bit. Two or more inputs share the decoded weights in groups
   of two, three or four for the k-quant, i-quant, Q8_0 and BF16 types at widths that are
-  multiples of 256, with the same bits. The input must start at a 16-byte boundary.
+  multiples of 256, with the same bits. From five inputs on, BF16 goes in groups of up to eight. The input must start at a 16-byte boundary.
   Session allocations meet this requirement. Slice at multiples of four floats.
 - `s.vector_many(matrices, x, y)?` takes the same aligned input through
   one to five matrices of equal width. It writes contiguous rows in

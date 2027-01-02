@@ -50,9 +50,6 @@ pub fn Model.sequence_key(m: Model, cache: Cache, fast: bool) -> SequenceKey {
     SequenceKey { sources: m.sources.clone(), passes, cache, fast, ggml: host.ggml }
 }
 
-/// Whether fast mode rounds this model's activations. Nano takes the setting and stays exact.
-pub fn Model.rounds(m: Model) -> bool { !(m.decoder is .Nano(_)) }
-
 pub fn Model.family(m: Model) -> Family {
     match m.decoder {
         .Llama(_) => .Llama,
@@ -143,58 +140,51 @@ priv fn with_raw<R>(files: [Files], raw: [q4.Files], layouts: [arch.Arch], index
         let end = gguf.get_u32(bytes, "tokenizer.ggml.eos_token_id") ?? fail Error { message: "missing EOS token" }
         let eos = words.decode([end])
         let stop = stops(words, end, meta.architecture)
-        let text = Text { words, stop, bos, bos_id, eos, qwen: meta.architecture == "qwen4exp" || meta.architecture == "qwen35" }
-        if standard[i] && meta.architecture == "muse-glimmer" {
-            let m = gemma4.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Muse Glimmer tensors" } }
-            models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Gemma4(move m) })
-            continue
+        let text = Text { words, stop, bos, bos_id, eos, qwen: meta.architecture == "qwen4exp" || meta.architecture == "qwen35" || meta.architecture == "dory2" }
+        let source = files[i].sources[0].clone()
+        let sources: Vec<Source> = []
+        let loops: Vec<q4.Loop> = []
+        let addon: Vec<weights.Tensor> = []
+        let (decoder, vocab): (Decoder, u64) = if standard[i] {
+            if meta.architecture == "muse-glimmer" {
+                let m = gemma4.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Muse Glimmer tensors" } }
+                let vocab = m.config.vocab
+                (.Gemma4(move m), vocab)
+            } else if inkling_file(meta.architecture) {
+                let m = inkling.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Inkling 2 tensors" } }
+                let vocab = m.config.vocab
+                (.Inkling(move m), vocab)
+            } else if meta.architecture == "dory2" {
+                let m = dory.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Dory 2 tensors" } }
+                let vocab = m.config.vocab
+                (.Dory(move m), vocab)
+            } else {
+                // The generic forward pass validates architecture-specific attention and RoPE.
+                let m = bind_forward(parts[0], context, ggml)?
+                m.workers = workers
+                let vocab = m.config.vocab
+                (.Llama(move m), vocab)
+            }
+        } else {
+            let a = layouts[index[i]]
+            let bound: Decoder = match a.family {
+                .Qwen4Exp { .. } => {
+                    let m = q4.bind(layouts[index[i]], raw[i]) catch { e => fail Error { message: "Qwen4: $e" } }
+                    sources = files[i].sources.clone()
+                    if files[i].passes > 1 {
+                        loops.push(q4.bind_loop(plans[repeat[i]], raw[i]) catch { e => fail Error { message: "Qwen4 loop: $e" } })
+                        addon = parts[parts.len() - 1].tensors().to_vec()
+                    }
+                    .Qwen4(move m)
+                },
+                .NemoChonk { draft_only: false, .. } if parts.len() == 1 => .Nano(nano.bind(layouts[index[i]], inputs[i]) catch { e => fail Error { message: "Nano: $e" } }),
+                .Qwen35 { .. } if parts.len() == 1 => .Qwen35(q35.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Qwen3.6 tensors" } }),
+                .Gemma4 { .. } if parts.len() == 1 => .Gemma4(gemma4.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Gemma 4 tensors" } }),
+                _ => fail Error { message: "no decoder for ${a.metadata.architecture} with ${parts.len()} file(s)" },
+            }
+            (move bound, a.vocab)
         }
-        if standard[i] && inkling_file(meta.architecture) {
-            let m = inkling.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Inkling 2 tensors" } }
-            models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Inkling(move m) })
-            continue
-        }
-        if standard[i] && meta.architecture == "dory2" {
-            let m = dory.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Dory 2 tensors" } }
-            models.push(Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Dory(move m) })
-            continue
-        }
-        if standard[i] {
-            // The generic forward pass validates architecture-specific attention and RoPE.
-            let m = bind_forward(parts[0], context, ggml)?
-            m.workers = workers
-            let model = Model { source: files[i].sources[0].clone(), context, vocab: m.config.vocab, text, workers, bytes, tensors, decoder: .Llama(move m) }
-            models.push(move model)
-            continue
-        }
-        let a = layouts[index[i]]
-        let vocab = a.vocab
-        match a.family {
-            .Qwen4Exp { .. } => {
-                let m = q4.bind(layouts[index[i]], raw[i]) catch { e => fail Error { message: "Qwen4: $e" } }
-                let loops: Vec<q4.Loop> = []
-                if files[i].passes > 1 {
-                    loops.push(q4.bind_loop(plans[repeat[i]], raw[i]) catch { e => fail Error { message: "Qwen4 loop: $e" } })
-                }
-                let addon: Vec<weights.Tensor> = if loops.is_empty() { [] } else { parts[parts.len() - 1].tensors().to_vec() }
-                let model = Model { source: files[i].sources[0].clone(), sources: files[i].sources.clone(), loops, addon, context, vocab, text, workers, bytes, tensors, decoder: .Qwen4(move m) }
-                models.push(move model)
-            },
-            .NemoChonk { draft_only: false, .. } if parts.len() == 1 => {
-                let m = nano.bind(layouts[index[i]], inputs[i]) catch { e => fail Error { message: "Nano: $e" } }
-                models.push(Model { source: files[i].sources[0].clone(), context, vocab, text, workers, bytes, tensors, decoder: .Nano(move m) })
-            },
-            .Qwen35 { .. } if parts.len() == 1 => {
-                let m = q35.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Qwen3.6 tensors" } }
-                let model = Model { source: files[i].sources[0].clone(), context, vocab, text, workers, bytes, tensors, decoder: .Qwen35(move m) }
-                models.push(move model)
-            },
-            .Gemma4 { .. } if parts.len() == 1 => {
-                let m = gemma4.load(parts[0], if ggml { .Ggml } else { .Fused }) catch { _ => fail Error { message: "cannot bind Gemma 4 tensors" } }
-                models.push(Model { source: files[i].sources[0].clone(), context, vocab, text, workers, bytes, tensors, decoder: .Gemma4(move m) })
-            },
-            _ => fail Error { message: "no decoder for ${a.metadata.architecture} with ${parts.len()} file(s)" },
-        }
+        models.push(Model { source, sources, loops, addon, context, vocab, text, workers, bytes, tensors, decoder: move decoder })
     }
     use_models(models)
 }
@@ -223,7 +213,7 @@ pub fn Text.chat(m: Text, messages: [eng_tokens.Message], tools: [std.json.Value
     let nano_settings = template.contains("[MODEL_SETTINGS]") && template.contains("[THINK]")
     let off = nano_settings && reasoning_effort == .Some("off")
     if reasoning_effort is .Some(level) && (template.contains("<|content_thinking|>") || template.contains("<atem:function_calls>") ||
-            (nano_settings && (level == "low" || level == "high" || level == "max"))) {
+            (nano_settings && (level == "low" || level == "high" || level == "max")) || qwen_takes(template, level)) {
         options.variables.push(eng_tokens.TemplateVariable { name: "reasoning_effort", value: .Str { value: level.clone() } })
     }
     // This template defaults even a null effort to high. Suppress only
@@ -245,6 +235,22 @@ pub fn Text.chat(m: Text, messages: [eng_tokens.Message], tools: [std.json.Value
         for id in tags { ids.push(id) }
     }
     single_bos(move ids, m.bos_id)
+}
+
+/// Qwen4 and Agnes templates raise an error for an effort they do not list, and the lists differ:
+/// only Agnes has medium. Any other word is left out, and the template uses its default.
+priv fn qwen_takes(template: str, level: str) -> bool {
+    template.contains("Reasoning effort is set to ") && template.contains("'$level'") &&
+        (level == "off" || level == "low" || level == "medium" || level == "high" || level == "xhigh")
+}
+
+@derive(Eq, Copy)
+pub enum SamplingMode { Standard, Qwen4, Qwen4WithOff }
+
+/// A raw completion or a template that cannot turn thinking off keeps the usual values.
+pub fn Text.sampling_mode(text: Text, family: Family) -> SamplingMode {
+    if family != .Qwen4 { return .Standard }
+    if qwen_takes(text.words.chat_template() ?? "", "off") { .Qwen4WithOff } else { .Qwen4 }
 }
 
 /// The chat template and tokenizer can both prepend the same special token.
@@ -294,6 +300,25 @@ pub fn Model.new_state(m: Model, loops: u64 = 0) -> State fails { Error } {
         .Dory(d) => .Dory(dory.State.new(d, loops) catch { e => fail Error { message: "$e" } }),
     }
     State { history: move history }
+}
+
+/// The limit the model was trained for. `context` may be a shorter one.
+pub fn Model.trained(m: Model) -> u64 {
+    let family = gguf.get_str(m.bytes, "general.architecture") ?? ""
+    (gguf.get_u32(m.bytes, "$family.context_length") ?? 0).to_u64()
+}
+
+/// Whether fast mode may run by itself for the number formats in the blocks. Q4_1 and Q5_1 are
+/// left out until a whole model with them has been timed.
+pub fn Model.fast_formats(m: Model) -> bool {
+    m.tensors.all { t => !t.name.starts_with("blk.") || fast_format(t.elem_type) }
+}
+
+/// GGML numbers of Q4_1 and Q5_1.
+priv fn fast_format(kind: u32) -> bool { kind != 3 && kind != 7 }
+
+test "fast mode leaves out Q4_1 and Q5_1 and nothing else" {
+    for kind in 0..40 { assert fast_format(kind.to_u32()) != (kind == 3 || kind == 7) }
 }
 
 /// Append one or more IDs. Discard the sequence if evaluation fails.

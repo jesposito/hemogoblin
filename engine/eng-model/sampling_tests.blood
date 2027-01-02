@@ -1,0 +1,37 @@
+namespace eng_model
+
+priv fn sample_header(fields: [(str, gguf.ValueType, u32)]) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(gguf.MAGIC_LE)
+    b.push_u32_le(3)
+    b.push_u64_le(0)
+    b.push_u64_le(fields.len())
+    for (name, kind, bits) in fields {
+        let key = "general.sampling.$name"
+        b.push_u64_le(key.len())
+        b.push_bytes(key)
+        b.push_u32_le(kind.to_u32())
+        b.push_u32_le(bits)
+    }
+    while b.len() % 32 != 0 { b.push(0) }
+    b
+}
+
+test "GGUF sampling uses signed k including zero and keeps absent fields absent" {
+    let empty = SamplingHints.read(sample_header([]))
+    assert empty.temp.is_none() && empty.min_p.is_none() && empty.warnings.is_empty()
+    let nano = SamplingHints.read(sample_header([
+        ("temp", .Float32, 1.0f32.to_bits()), ("top_p", .Float32, 1.0f32.to_bits()),
+        ("top_k", .Int32, 0), ("min_p", .Float32, 0.005f32.to_bits())]))
+    assert nano.temp == .Some(1.0) && nano.top_p == .Some(1.0) && nano.top_k == .Some(0)
+    assert nano.min_p == .Some(0.005) && nano.warnings.is_empty()
+}
+
+test "bad sampling metadata cannot discard a good neighbour or print an unknown value" {
+    let mixed = SamplingHints.read(sample_header([
+        ("temp", .Float32, 0.0f32.to_bits()), ("top_k", .Int32, 0xffffffff),
+        ("top_p", .Float32, 0), ("min_p", .Float32, 0x7fc00000), ("other\n", .Uint32, 1234)]))
+    assert mixed.temp == .Some(0.0) && mixed.top_p.is_none() && mixed.min_p.is_none() && mixed.top_k.is_none()
+    assert mixed.warnings.len() == 4
+    for w in mixed.warnings { assert !w.contains("\n") && !w.contains("1234") }
+}

@@ -1,0 +1,72 @@
+namespace eng_gpu
+
+test "Q4_1 Q5_1 and Q2_K use the same depth and tile cutoffs" {
+    for kind in [3u64, 7, 10] {
+        assert !prefer_prefill(kind, 896, 1024, 512)
+        assert !prefer_prefill(kind, 896, 3840, 512)
+        assert prefer_prefill(kind, 896, 4096, 512)
+        assert !prefer_prefill(kind, 7040, 8192, 64)
+        assert prefer_prefill(kind, 7168, 8192, 64)
+        assert !prefer_prefill(kind, 3072, 8192, 128)
+        assert !prefer_prefill(kind, 8064, 256, 64)
+        assert prefer_prefill(kind, 8192, 256, 64)
+        assert prefer_prefill(kind, 1024, 256, 512)
+        assert prefer_prefill(kind, 3072, 8192, 512)
+        assert !prefer_prefill(kind, 8192, 256, 1)
+        assert !prefer_prefill(kind, 8192, 256, 63)
+        assert !prefer_prefill(kind, 8192, 256, 65)
+        assert !prefer_prefill(kind, 8256, 256, 64)
+    }
+    assert prefer_prefill(3, 8192, 96, 64)
+    for kind in [0u64, 1, 2, 6, 8, 11, 12, 30] {
+        assert !prefer_prefill(kind, 8192, 256, 64)
+    }
+}
+
+test "gpu prefill fallback checks both sides of the tile cutoff on three formats" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = split_root()?
+        let file = weights.open("$root/models/SmolLM2-135M-Instruct-Q4_K_M.gguf")?
+        defer { file.close() ?? () }
+        let s = new_session(512 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let cap = s.capacity()
+        let _ = s.reserve(0, cap)?
+        let d = resident_gguf(mut s, file.bytes(), config(file)?, 128, .Fast)?
+        assert d.mode() == .Fast
+        let seed = 177u64
+        let input: Vec<f32> = []
+        for _ in 0..128 * 256 { input.push((gg_random(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+        let x = s.alloc_f32(input.len())?
+        s.upload(x.offset(), input)?
+        let y = s.alloc_f32(4096 * 128 + 1)?
+        for kind in [3u64, 7, 10] {
+            let block = if kind == 10 { 256u64 } else { 32u64 }
+            let stride = row_bytes(kind, block)?
+            let scale = if kind == 10 { 80u64 } else { 0u64 }
+            let data: Vec<u8> = []
+            for _ in 0..4096 * 256 / block {
+                let start = data.len()
+                for _ in 0..stride { data.push((gg_random(mut seed) % 256).to_u8()) }
+                for j in [0u64, 2] {
+                    let v = (1 + gg_random(mut seed) % 5000).to_f32() / 500000.0f32
+                    data.put_u16_le(start + scale + j, v.to_f16().to_bits())
+                }
+            }
+            let w = s.alloc_bytes(data.len())?
+            s.upload_bytes(w.offset(), data)?
+            let m = Matrix { data: w, kind, rows: 4096, k: 256 }
+            for n in [63u64, 64, 65, 128] {
+                let count = n * m.rows
+                s.upload_u32(y.offset() + count * 4, [0x7fc00000u32])?
+                let got = fresh_bits(mut s, d, [m], x, [y], n, false)?
+                assert s.download_u32(y.offset() + count * 4, 1)?[0] == 0x7fc00000u32
+                for u in got[0] { assert std.f32.from_bits(u).is_finite() }
+                s.project_matrix(m, x, y, n)?
+                let normal = s.download_u32(y.offset(), count)?
+                assert (got[0] == normal) == (n == 128)
+            }
+        }
+    }
+}

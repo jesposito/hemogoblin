@@ -1,0 +1,74 @@
+namespace grammar
+
+priv fn field(schema: str) -> (Grammar, Vec<str>) fails { Bad } {
+    let made = schema_rules(schema)?
+    (Grammar.parse(made.gbnf)?, made.loosened)
+}
+
+test "a pattern without an anchor allows any text on that side" {
+    let (start, a) = field(r#"{"type":"string","pattern":"^ses"}"#)?
+    assert a.is_empty() && matches(start, r#""ses""#) && matches(start, r#""ses_1""#) && !matches(start, r#""a ses""#)
+    let (end, b) = field(r#"{"type":"string","pattern":"ses$"}"#)?
+    assert b.is_empty() && matches(end, r#""a ses""#) && !matches(end, r#""ses_1""#)
+    let (inside, d) = field(r#"{"type":"string","pattern":"a|b"}"#)?
+    assert d.is_empty() && matches(inside, r#""xbx""#) && matches(inside, r#""a""#) && !matches(inside, r#""xx""#)
+    // The dollar sign is text here, so nothing ends the pattern.
+    let (dollar, e) = field(r#"{"type":"string","pattern":"^a\\$"}"#)?
+    assert e.is_empty() && matches(dollar, r#""a$""#) && matches(dollar, r#""a$b""#) && !matches(dollar, r#""ab""#)
+    for all in ["", "^", "$"] {
+        let (g, _) = field("{\"type\":\"string\",\"pattern\":\"$all\"}")?
+        assert matches(g, r#""anything""#)
+    }
+}
+
+test "a valid pattern with no grammar form leaves its field any text and says so" {
+    for pattern in [r#"^\\d{4}$"#, r#"^[\\w.-]+$"#, r#"^a\\/b$"#, r#"^a$|^b$"#, r#"^(?<year>[0-9])$"#, r#"^a{5000}$"#, r#"^a{$"#, r#"^a]$"#] {
+        let (g, said) = field("{\"properties\":{\"id\":{\"type\":\"string\",\"pattern\":\"$pattern\"}},\"required\":[\"id\"]}")?
+        assert said.len() == 1 && said[0].contains("\"id\"") && said[0].contains("any text")
+        assert matches(g, r#"{"id":"anything"}"#) && !matches(g, r#"{"id":7}"#)
+    }
+    // Its length still holds, and a lookahead is left out alone.
+    let (g, _) = field(r#"{"type":"string","pattern":"^\\d+$","maxLength":3}"#)?
+    assert matches(g, r#""123""#) && !matches(g, r#""1234""#)
+    let (rest, said) = field(r#"{"type":"string","pattern":"^(?!x)[a-z]+$"}"#)?
+    assert said.len() == 1 && matches(rest, r#""ab""#) && !matches(rest, r#""7""#)
+}
+
+test "a pattern that is no pattern is refused" {
+    for bad in ["^a[b$", "^a)$", "^a)b$", "^(a$", "^((a)$", "^*a$", r#"^a\\"#] {
+        assert (try schema_to_gbnf("{\"type\":\"string\",\"pattern\":\"$bad\"}")).is_err()
+    }
+}
+
+test "a length too large to count is not held, one that fits is" {
+    for kind in ["\"type\":\"string\",\"minLength\":1,\"maxLength\"", "\"type\":\"array\",\"items\":{\"type\":\"null\"},\"minItems\":1,\"maxItems\""] {
+        for most in [3u64, 1999, 2000, 2001, 10000, 9000000000000000000] {
+            let (g, said) = field("{$kind:$most}")?
+            assert said.is_empty() == (most <= 1999)
+            assert matches(g, if kind.contains("array") { "[null,null,null,null]" } else { r#""abcd""# }) == (most > 3)
+            assert !matches(g, if kind.contains("array") { "[]" } else { r#""""# })
+        }
+    }
+    let (_, low) = field(r#"{"type":"string","minLength":5000}"#)?
+    assert low.len() == 1
+    // Each length is fine, all of them together are not.
+    let props = ""
+    for i in 0..400 { props.push("${if i > 0 { "," } else { "" }}\"p$i\":{\"type\":\"string\",\"maxLength\":1900}") }
+    let (_, many) = field("{\"properties\":{$props}}")?
+    assert !many.is_empty() && many.len() <= 100
+}
+
+test "integer bounds that are not whole move to the next whole number" {
+    let (g, _) = field(r#"{"type":"integer","exclusiveMinimum":0.5,"maximum":3.0}"#)?
+    assert matches(g, "1") && matches(g, "3") && !matches(g, "0") && !matches(g, "4")
+    let (low, _) = field(r#"{"type":"integer","minimum":-1.5,"exclusiveMaximum":1.5}"#)?
+    assert matches(low, "-1") && matches(low, "1") && !matches(low, "-2") && !matches(low, "2")
+}
+
+@timeout(ms: 20000)
+test "many costly patterns are refused, not worked through" {
+    let costly = "^${repeated("[a]{1900}", 400)}$"
+    let props = ""
+    for i in 0..500 { props.push("${if i > 0 { "," } else { "" }}\"p$i\":{\"pattern\":\"$costly\"}") }
+    assert refused("{\"properties\":{$props}}")
+}

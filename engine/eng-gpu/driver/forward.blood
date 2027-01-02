@@ -4,7 +4,7 @@ namespace eng_gpu
 
 priv struct Projections {
     router: u64,
-    prompt: u64, prefill: u64, serial: u64, single: u64, twos: u64, threes: u64, fours: u64, many: u64, vectors: u64,
+    prompt: u64, prefill: u64, serial: u64, single: u64, twos: u64, threes: u64, fours: u64, eights: u64, many: u64, vectors: u64,
     batched: u64, lookup: u64, unpack: u64, gather: u64, rms_small: u64, rms_large: u64, split_rotate: u64,
 }
 
@@ -21,6 +21,7 @@ priv fn load_projections(api: Api, module: u64) -> Projections needs { Driver, s
         twos: function(api, module, c"vector_rows_2")?,
         threes: function(api, module, c"vector_rows_3")?,
         fours: function(api, module, c"vector_rows_4")?,
+        eights: function(api, module, c"vector_rows_8")?,
         many: function(api, module, c"project_many")?,
         vectors: function(api, module, c"vector_many")?,
         batched: function(api, module, c"batched_rows")?,
@@ -53,6 +54,21 @@ priv fn cast_space(s: Scratch, x: u64, y: u64, rows: u64, k: u64, batch: u64) ->
     if first == 0 || first % 16 != 0 || end <= first || bytes > end-first ||
         overlaps(first, bytes, x, batch*k*4) || overlaps(first, bytes, y, batch*rows*4) { return 0 }
     first
+}
+
+priv fn full_projection_tile(rows: u64, k: u64, batch: u64) -> bool {
+    rows % 128 == 0 && batch % 64 == 0 && k % 32 == 0
+}
+
+// Q4_1, Q5_1 and Q2_K have no integer prompt product. A full prefill
+// tile unpacks each weight once for 64 tokens, half_gemm once per eight.
+priv fn prefer_prefill(kind: u64, rows: u64, k: u64, batch: u64) -> bool {
+    if (kind != 3 && kind != 7 && kind != 10) || !full_projection_tile(rows, k, batch) { return false }
+    // Thresholds measured on an RTX 3090. At 56 tiles with k=3072, keeping
+    // half_gemm cost 14.54% on Q5_1 and 1.45% on Q4_1 versus prefill.
+    // At 48 tiles with k=8192 it cost 2.21% on Q5_1.
+    let minimum = if k >= 4096 { 56u64 } else { 64u64 }
+    (rows / 128) * (batch / 64) >= minimum
 }
 
 /// A preceding projection on this same input can leave its Q8 groups
@@ -108,7 +124,7 @@ priv fn project(api: Api, m: Resident, w: RawMatrix, x: u64, y: u64, rows: u64, 
         enqueue(api, kernel, [w.ptr, x, y, rows, k, w.kind], rows * batch / outputs)?
         return
     }
-    if m.fast.gemm != 0 && batch > 1 && k % 16 == 0 {
+    if m.fast.gemm != 0 && batch > 1 && k % 16 == 0 && !prefer_prefill(w.kind, rows, k, batch) {
         let warps = ((rows + 15) / 16) * ((batch + 7) / 8)
         enqueue(api, m.fast.gemm, [w.ptr, x, y, rows, k, batch, w.kind], warps * 32)?
         return
@@ -124,7 +140,7 @@ priv fn prompt_tile(kind: u64, w: u64, x: u64, k: u64) -> bool {
 
 priv fn launch_projection(api: Api, p: Projections, w: RawMatrix, x: u64, y: u64, rows: u64, k: u64, batch: u64)
     needs { Driver, std.Unsafe } fails { Error } {
-    if rows % 128 == 0 && batch % 64 == 0 && k % 32 == 0 {
+    if full_projection_tile(rows, k, batch) {
         if prompt_tile(w.kind, w.ptr, x, k) {
             return enqueue(api, p.prompt, [w.ptr, x, y, rows, k, batch, w.kind], rows * batch / 64)?
         }
@@ -299,6 +315,13 @@ priv fn residual(api: Api, m: Resident, w: RawMatrix, x: u64, k: u64, batch: u64
     }
 }
 
+// Exact projections use 64-token tiles. Leave any partial tile for the
+// last pass. The score bound still uses the entire reserved context.
+priv fn prompt_piece(left: u64, limit: u64, exact: bool) -> u64 {
+    let n = std.num.min(left, limit)
+    if exact && n >= 64 { n / 64 * 64 } else { n }
+}
+
 /// A single input token travels in the launch parameters. Later greedy
 /// steps read their input from the previous argmax on the same stream.
 priv fn predict(api: Api, m: Resident, pos: u64, tokens: [u32], count: u64, replay: Replay, mut stats: Stats, interruptible: bool, cancelled: || -> bool)
@@ -321,7 +344,7 @@ priv fn predict(api: Api, m: Resident, pos: u64, tokens: [u32], count: u64, repl
         // appended to a long cache. The score stride includes the prefix.
         let limit = chunk_size(m.capacity, m.fast.flash != 0, m.config.heads)
         while at < tokens.len() {
-            last = std.num.min(tokens.len() - at, limit)
+            last = prompt_piece(tokens.len() - at, limit, m.fast.quant == 0)
             advance(api, m, m.scratch, pos + at, last, tokens[at].to_u64(), ids + at * 4)?
             at += last
             if interruptible && at < tokens.len() {

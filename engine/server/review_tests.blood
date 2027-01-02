@@ -1,0 +1,11 @@
+namespace server
+
+test "review 19 a Gemma reply keeps a final less than sign in both channels" {
+    let r = tool_reply(false)?
+    for (prefix, thinking) in [("", false), ("<|channel>thought\n", true)] {
+        let o = ToolOutput.new(r, .Gemma, "")
+        let _ = o.push(r, "${prefix}a <")?
+        let _ = o.finish(r, "", .Length, eng_api.Usage {})?
+        assert (if thinking { o.response.reasoning } else { o.response.content }) == "a <"
+    }
+}

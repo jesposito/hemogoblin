@@ -1,0 +1,219 @@
+namespace eng_gpu
+
+test "gpu reading rows: tiles from 64 words on, near the exact products and alike in every call size there" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let (rows, k, most) = (1536u64, 3072u64, 512u64)
+        let s = new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let x = s.alloc_f32(most * k)?
+        let out = s.alloc_f32(most * rows + 2)?
+        let w = s.alloc_bytes(8 * 1024 * 1024)?
+        let seed: u64 = 321
+        let input: Vec<f32> = Vec.with_capacity(x.len())
+        for _ in 0..x.len() { input.push((gg_random(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+        s.upload(x.offset(), input)?
+        for kind in [16u32, 17, 18, 21, 22, 23, 8] {
+            let .Some(layout) = gguf.block_layout(kind) else { fail Error { message: "no layout" } }
+            let data = iq_fixture(kind, layout.bytes, rows * k / layout.elements)
+            for i in 0..rows * k / layout.elements { data.put_u16_le(i * layout.bytes, 0x0c00) }
+            s.upload_bytes(w.offset(), data)?
+            let m = Matrix { data: w.slice(0, data.len())?, kind: kind.to_u64(), rows, k }
+            let y = out.slice(1, most * rows)?
+            s.vector_rows(m, x, y, most)?
+            let exact = s.download(y.offset(), most * rows)?
+            let wide: Vec<f32> = []
+            for n in [most, 256, 128, 65, 64, 63] {
+                s.upload(out.offset(), Vec.filled(most * rows + 2, -125.5f32))?
+                s.reading_rows(m, x, y, n, true)?
+                let got = s.download(out.offset(), most * rows + 2)?
+                assert got[0] == -125.5 && got[n * rows + 1] == -125.5
+                let (peak, worst, other) = (0.0f32, 0.0f32, 0u64)
+                for i in 0..n * rows {
+                    assert got[i + 1].is_finite() && exact[i].is_finite()
+                    peak = std.f32.max(peak, exact[i].abs())
+                    worst = std.f32.max(worst, (got[i + 1] - exact[i]).abs())
+                    if got[i + 1].to_bits() != exact[i].to_bits() { other += 1 }
+                    if n >= 64 && n < most { assert got[i + 1].to_bits() == wide[i].to_bits() }
+                }
+                // Below 64 words, and without `fast`, the exact products run.
+                if n < 64 { assert other == 0 } else { assert other > 0 && worst < 0.02 * peak }
+                if n == most { for i in 0..n * rows { wide.push(got[i + 1]) } }
+            }
+            s.reading_rows(m, x, y, most, false)?
+            let plain = s.download(y.offset(), most * rows)?
+            for i in 0..plain.len() { assert plain[i].to_bits() == exact[i].to_bits() }
+            let times: Vec<u64> = []
+            for fast in [false, true] {
+                s.reading_rows(m, x, y, 256, fast)?
+                s.sync()?
+                let at = std.perf.now_ns()
+                for _ in 0u64..8 { s.reading_rows(m, x, y, 256, fast)? }
+                s.sync()?
+                times.push((std.perf.now_ns() - at) / 8000)
+            }
+            std.sys.Stdio.eprintln("reading rows: kind $kind rows $rows k $k words 256: exact ${times[0]} us, tiles ${times[1]} us")
+        }
+    }
+}
+
+test "gpu reading rows: an odd row count, 65 words, a full quantizer buffer and a call in two pieces" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let x = s.alloc_f32(512 * 12288)?
+        let out = s.alloc_f32(512 * 67 + 2)?
+        let w = s.alloc_bytes(67 * 12288)?
+        let seed: u64 = 99
+        let input: Vec<f32> = Vec.with_capacity(x.len())
+        for _ in 0..x.len() { input.push((gg_random(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+        s.upload(x.offset(), input)?
+        for kind in [16u32, 17, 18, 21, 22] {
+            let .Some(layout) = gguf.block_layout(kind) else { fail Error { message: "no layout" } }
+            for (k, n) in [(3072u64, 65u64), (8192, 512), (12288, 512)] {
+                let rows: u64 = 67
+                let data = iq_fixture(kind, layout.bytes, rows * k / layout.elements)
+                for i in 0..rows * k / layout.elements { data.put_u16_le(i * layout.bytes, 0x0c00) }
+                s.upload_bytes(w.offset(), data)?
+                let m = Matrix { data: w.slice(0, data.len())?, kind: kind.to_u64(), rows, k }
+                let y = out.slice(1, n * rows)?
+                s.vector_rows(m, x, y, n)?
+                let exact = s.download(y.offset(), n * rows)?
+                s.upload(out.offset(), Vec.filled(out.len(), -125.5f32))?
+                s.reading_rows(m, x, y, n, true)?
+                let got = s.download(out.offset(), n * rows + 2)?
+                let (peak, worst, other) = (0.0f32, 0.0f32, 0u64)
+                for i in 0..n * rows {
+                    assert got[i + 1].is_finite() && exact[i].is_finite()
+                    peak = std.f32.max(peak, exact[i].abs())
+                    worst = std.f32.max(worst, (got[i + 1] - exact[i]).abs())
+                    if got[i + 1].to_bits() != exact[i].to_bits() { other += 1 }
+                }
+                std.sys.Stdio.eprintln("reading rows: kind $kind rows $rows k $k words $n: worst $worst of peak $peak")
+                assert got[0] == -125.5 && got[n * rows + 1] == -125.5
+                // The imported tiles take row counts that are a multiple of 128 only. The exact products run here.
+                if kind == 16 || kind == 17 { assert s.uses_mmq(m, x, n) && other > 0 && worst < 0.02 * peak }
+                else { assert !s.uses_mmq(m, x, n) && other == 0 }
+            }
+        }
+    }
+}
+
+test "gpu reading rows: a call of any length is cut into tiles with the bits of calls of 256" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let (rows, k) = (1536u64, 3072u64)
+        let s = new_session(128 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let x = s.alloc_f32(2049 * k)?
+        let out = s.alloc_f32(2049 * rows + 2)?
+        let w = s.alloc_bytes(8 * 1024 * 1024)?
+        let seed: u64 = 321
+        let input: Vec<f32> = Vec.with_capacity(x.len())
+        for _ in 0..x.len() { input.push((gg_random(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+        s.upload(x.offset(), input)?
+        let y = out.slice(1, 2049 * rows)?
+        for kind in [18u32, 17, 23] {
+            let .Some(layout) = gguf.block_layout(kind) else { fail Error { message: "no layout" } }
+            let data = iq_fixture(kind, layout.bytes, rows * k / layout.elements)
+            for i in 0..rows * k / layout.elements { data.put_u16_le(i * layout.bytes, 0x0c00) }
+            s.upload_bytes(w.offset(), data)?
+            let m = Matrix { data: w.slice(0, data.len())?, kind: kind.to_u64(), rows, k }
+            for i in 0..8u64 { s.reading_rows(m, x.slice(i * 256 * k, 256 * k)?, y.slice(i * 256 * rows, 256 * rows)?, 256, true)? }
+            let want = s.download(y.offset(), 2048 * rows)?
+            // Token 2,048 as the last of a call of 256.
+            s.reading_rows(m, x.slice(1793 * k, 256 * k)?, y.slice(0, 256 * rows)?, 256, true)?
+            want.append_copy(s.download(y.offset() + 255 * rows * 4, rows)?)
+            for n in [513u64, 1366, 2048, 2049] {
+                s.upload(out.offset(), Vec.filled(out.len(), -125.5f32))?
+                let before = s.stats().exact_reads
+                // Without the cut only the first of these would reach the tiles.
+                assert s.uses_mmq(m, x, n) == (n == 513)
+                s.reading_rows(m, x, y, n, true)?
+                let got = s.download(out.offset(), n * rows + 2)?
+                let other: u64 = 0
+                for i in 0..n * rows { if got[i + 1].to_bits() != want[i].to_bits() { other += 1 } }
+                std.sys.Stdio.eprintln("reading rows: kind $kind words $n: other bits $other, exact reads ${s.stats().exact_reads - before}")
+                assert other == 0 && s.stats().exact_reads == before
+                assert got[0] == -125.5 && got[n * rows + 1] == -125.5
+            }
+        }
+        // No tile takes a plain matrix, and the count says so.
+        let plain = Matrix { data: w.slice(0, 64 * k * 4)?, kind: 0, rows: 64, k }
+        let before = s.stats().exact_reads
+        s.reading_rows(plain, x, y, 64, true)?
+        s.reading_rows(plain, x, y, 64, false)?
+        assert s.stats().exact_reads == before + 1
+        // Neither a refused product nor a recorded one counts.
+        assert (try s.reading_rows(plain, x, y.slice(0, 8)?, 64, true)).is_err()
+        let step = ReadingStep { m: plain, x, y }
+        let _ = s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "capture refused" }
+        assert s.stats().exact_reads == before + 1
+        // Weights under a later piece of the output: refused before the first piece writes.
+        let few: u64 = 128
+        let size = few * row_bytes(18, k)?
+        let under: DevicePtr<u8> = DevicePtr { owner: w.owner, epoch: w.epoch, start: y.start + 1600 * few * 4, count: size, stride: 1 }
+        let hidden = Matrix { data: under, kind: 18, rows: few, k }
+        assert s.uses_mmq(hidden, x, 512) && !s.uses_mmq(hidden, x, 2048)
+        s.upload(y.offset(), Vec.filled(2048 * few, -125.5f32))?
+        assert (try s.reading_rows(hidden, x, y, 2048, true)).is_err()
+        for v in s.download(y.offset(), 2048 * few)? { assert v == -125.5 }
+    }
+}
+
+priv struct ReadingStep { m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32> }
+
+priv fn ReadingStep.encode_step(r: ReadingStep, mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    s.reading_rows(r.m, r.x, r.y, 64, true)?
+}
+
+test "gpu reading rows: widths that are never cut keep their tiles" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(64 * 1024 * 1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let x = s.alloc_f32(MV_LIMIT)?
+        let y = s.alloc_f32(330 * 1024)?
+        let w = s.alloc_bytes(1024 * 12352 / 32 * 34)?
+        let seed: u64 = 55
+        let input: Vec<f32> = Vec.with_capacity(x.len())
+        for _ in 0..x.len() { input.push((gg_random(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+        s.upload(x.offset(), input)?
+        for (kind, rows, k, n) in [(8u32, 1024u64, 12352u64, 330u64), (18, 128, 65536, 64)] {
+            let .Some(layout) = gguf.block_layout(kind) else { fail Error { message: "no layout" } }
+            let data = iq_fixture(kind, layout.bytes, rows * k / layout.elements)
+            for i in 0..rows * k / layout.elements { data.put_u16_le(i * layout.bytes, 0x0c00) }
+            s.upload_bytes(w.offset(), data)?
+            let m = Matrix { data: w.slice(0, data.len())?, kind: kind.to_u64(), rows, k }
+            s.fast_rows(m, x, y, n, .None, 1, 1, false)?
+            let want = s.download(y.offset(), n * rows)?
+            s.vector_rows(m, x, y, n)?
+            let exact = s.download(y.offset(), n * rows)?
+            let before = s.stats().exact_reads
+            s.reading_rows(m, x, y, n, true)?
+            let got = s.download(y.offset(), n * rows)?
+            let (other, slow) = (0u64, 0u64)
+            for i in 0..n * rows {
+                if got[i].to_bits() != want[i].to_bits() { other += 1 }
+                if got[i].to_bits() == exact[i].to_bits() { slow += 1 }
+            }
+            std.sys.Stdio.eprintln("reading rows: kind $kind rows $rows k $k words $n: $other other bits than the tiles, $slow of ${n * rows} as the exact rows")
+            assert s.uses_mmq(m, x, n) && other == 0 && slow < n * rows && s.stats().exact_reads == before
+        }
+    }
+}
+
+test "the pieces of a long prompt call cover it and none is too short for a tile" {
+    for k in [768u64, 3072, 8192, 12288, 32768] {
+        for tokens in [64u64, 65, 128, 300, 512, 513, 575, 576, 1366, 2048, 2049, 4096] {
+            let at: u64 = 0
+            while at < tokens {
+                let n = reading_piece(k, tokens - at)
+                assert n >= 64 && n <= 512 && n * k <= MV_LIMIT
+                at += n
+            }
+            assert at == tokens
+        }
+    }
+}

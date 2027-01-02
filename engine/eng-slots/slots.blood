@@ -5,10 +5,10 @@ namespace slots
 pub struct Config {
     /// A non-empty common prefix must have `prefix / prompt` above this value.
     pub min_similarity: f32,
-    /// Capture after at least this many new tokens; zero disables periodic snapshots.
-    pub checkpoint_interval: u64,
     /// Oldest snapshots are evicted beyond this count; zero disables snapshots.
     pub max_checkpoints: u64,
+    /// A prompt that leaves a chat before its latest turn gets a slot of its own.
+    pub fork: bool = false,
 }
 
 pub trait State {
@@ -24,25 +24,14 @@ pub struct Checkpoint<S> {
     pub state: S,
 }
 
-pub struct Saved<S> {
-    pub tokens: Vec<u32>,
-    pub state: S,
-    pub checkpoints: Vec<Checkpoint<S>>,
-}
-
-/// A file-backed implementation can map path to its serialized slot. The
-/// manager itself performs no file I/O or serialization.
-pub trait Store<S> {
-    fn save(mut store: Self, path: str, saved: Saved<S>) fails { std.sys.IoError }
-    fn restore(store: Self, path: str) -> Option<Saved<S>> fails { std.sys.IoError }
-}
-
 pub struct Slot<S> {
     pub tokens: Vec<u32>,
     pub state: S,
     priv initial: S,
     priv checkpoints: Vec<Checkpoint<S>>,
     priv last_used: u64,
+    priv turn: u64 = 0,
+    priv chat: u64 = 0,
 }
 
 pub struct Manager<S> {
@@ -75,8 +64,7 @@ pub fn common_prefix(a: [u32], b: [u32]) -> u64 {
 }
 
 pub fn Manager.new<S: State + std.Clone>(move states: Vec<S>, config: Config) -> Manager<S> fails { Error } {
-    if states.is_empty() || !config.min_similarity.is_finite() || config.min_similarity < 0.0 ||
-        config.min_similarity > 1.0 || config.checkpoint_interval > 0 && config.max_checkpoints == 0 {
+    if states.is_empty() || !config.min_similarity.is_finite() || config.min_similarity < 0.0 || config.min_similarity > 1.0 {
         fail .BadConfig
     }
     let slots: Vec<Slot<S>> = Vec.with_capacity(states.len())
@@ -149,12 +137,67 @@ priv fn Manager.rollback<S: State + std.Clone>(mut manager: Manager<S>, choice: 
     0
 }
 
+/// An empty slot, or else the one unused for longest.
+pub fn Manager.spare<S>(manager: Manager<S>) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..manager.slots.len() {
+        if manager.slots[i].tokens.is_empty() { return .Some(i) }
+        if found.is_none() || manager.slots[i].last_used < manager.slots[found ?? 0].last_used { found = .Some(i) }
+    }
+    found
+}
+
+pub fn Manager.used_before<S>(manager: Manager<S>, a: u64, b: u64) -> bool { manager.slots[a].last_used < manager.slots[b].last_used }
+
+pub fn Manager.len<S>(manager: Manager<S>) -> u64 { manager.slots.len() }
+
+pub fn Manager.push<S: State + std.Clone>(mut manager: Manager<S>, move state: S) fails { Error } {
+    if state.len() != 0 { fail .StateLength }
+    let initial = state.snapshot()
+    manager.slots.push(Slot { tokens: [], state, initial, checkpoints: [], last_used: 0 })
+}
+
+/// The caller's number for the chat in this slot, or 0 when another chat has begun there.
+pub fn Manager.chat<S>(manager: Manager<S>, slot: u64) -> u64 fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    manager.slots[slot].chat
+}
+
+/// Name the chat, and say where its latest turn begins.
+pub fn Manager.settle<S>(mut manager: Manager<S>, slot: u64, turn: u64, chat: u64) fails { Error } {
+    if slot >= manager.slots.len() { fail .BadSlot }
+    manager.slots[slot].turn = turn
+    manager.slots[slot].chat = chat
+}
+
+/// Copy a chat, up to what the new prompt shares with it, to another slot. The first chat stays whole.
+priv fn Manager.branch<S: State + std.Clone + std.Storable>(mut manager: Manager<S>, from: Choice, to: u64) {
+    let tokens = manager.slots[from.slot].tokens.clone()
+    let state = manager.slots[from.slot].state.snapshot()
+    let checkpoints: Vec<Checkpoint<S>> = []
+    for c in manager.slots[from.slot].checkpoints {
+        if c.len <= from.common { checkpoints.push(Checkpoint { len: c.len, state: c.state.snapshot() }) }
+    }
+    std.mem.volatile_zero_slice(mut manager.slots[to].tokens)
+    manager.slots[to].tokens = move tokens
+    manager.slots[to].state = move state
+    manager.slots[to].checkpoints = move checkpoints
+    manager.slots[to].turn = 0
+    manager.slots[to].chat = 0
+}
+
 /// Select a slot and make its state valid for the longest reusable prefix.
 /// The returned suffix is prompt[keep..]. A failed truncation uses the nearest
 /// checkpoint at or before the common prefix, or the slot's initial state.
-pub fn Manager.prepare<S: State + std.Clone>(mut manager: Manager<S>, prompt: [u32]) -> Decision fails { Error } {
+pub fn Manager.prepare<S: State + std.Clone + std.Storable>(mut manager: Manager<S>, prompt: [u32]) -> Decision fails { Error } {
     if prompt.is_empty() { fail .EmptyPrompt }
     let choice = manager.choose(prompt)
+    let evicted = false
+    if manager.config.fork && choice.reused && choice.common < manager.slots[choice.slot].turn && manager.spare() is .Some(to) && to != choice.slot {
+        evicted = !manager.slots[to].tokens.is_empty()
+        manager.branch(choice, to)
+        choice.slot = to
+    }
     let was_occupied = !manager.slots[choice.slot].tokens.is_empty()
     let keep = manager.rollback(choice)
     if manager.slots[choice.slot].state.len() != keep { fail .StateLength }
@@ -166,10 +209,11 @@ pub fn Manager.prepare<S: State + std.Clone>(mut manager: Manager<S>, prompt: [u
         if checkpoint.len <= keep { valid += 1 }
     }
     manager.slots[choice.slot].checkpoints.truncate(valid)
+    if keep == 0 { manager.slots[choice.slot].turn = 0; manager.slots[choice.slot].chat = 0 }
     manager.touch(choice.slot)
     Decision {
         slot: choice.slot, common: choice.common, keep, evaluate: prompt.len() - keep,
-        evicted: was_occupied && !choice.reused, restored: keep != choice.common || choice.common == 0 && was_occupied,
+        evicted: evicted || was_occupied && !choice.reused, restored: keep != choice.common || choice.common == 0 && was_occupied,
     }
 }
 
@@ -219,43 +263,6 @@ pub fn Manager.advance<S: State + std.Clone>(mut manager: Manager<S>, slot: u64,
     for token in tokens { manager.slots[slot].tokens.push(token) }
     if manager.slots[slot].state.len() != manager.slots[slot].tokens.len() { fail .StateLength }
     manager.touch(slot)
-    let interval = manager.config.checkpoint_interval
-    if interval > 0 && manager.slots[slot].tokens.len() > 0 {
-        let previous = if manager.slots[slot].checkpoints.is_empty() { 0 } else {
-            manager.slots[slot].checkpoints[manager.slots[slot].checkpoints.len() - 1].len
-        }
-        if manager.slots[slot].tokens.len() - previous >= interval { manager.checkpoint(slot)? }
-    }
-}
-
-pub fn Manager.save<S: State + std.Clone, T: Store<S>>(manager: Manager<S>, slot: u64, mut store: T, path: str)
-    fails { Error, std.sys.IoError } {
-    if slot >= manager.slots.len() { fail .BadSlot }
-    store.save(path, Saved {
-        tokens: manager.slots[slot].tokens.clone(), state: manager.slots[slot].state.snapshot(),
-        checkpoints: manager.slots[slot].checkpoints.clone(),
-    })?
-}
-
-/// Install a saved in-memory state after validating all token positions.
-pub fn Manager.install<S: State>(mut manager: Manager<S>, slot: u64, move saved: Saved<S>) fails { Error } {
-    if slot >= manager.slots.len() { fail .BadSlot }
-    let Saved { tokens, state, checkpoints } = move saved
-    if state.len() != tokens.len() { fail .StateLength }
-    for checkpoint in checkpoints {
-        if checkpoint.len > tokens.len() || checkpoint.state.len() != checkpoint.len { fail .StateLength }
-    }
-    manager.slots[slot].tokens = tokens
-    manager.slots[slot].state = state
-    manager.slots[slot].checkpoints = checkpoints
-    manager.touch(slot)
-}
-
-pub fn Manager.restore<S: State + std.Clone, T: Store<S>>(mut manager: Manager<S>, slot: u64, store: T, path: str)
-    fails { Error, std.sys.IoError } {
-    if slot >= manager.slots.len() { fail .BadSlot }
-    let .Some(saved) = store.restore(path)? else { return }
-    manager.install(slot, move saved)?
 }
 
 /// Count live token IDs, active state and saved checkpoint states. The
@@ -286,4 +293,6 @@ pub fn Manager.clear<S: State>(mut manager: Manager<S>, slot: u64, wipe: (mut S)
     manager.slots[slot].checkpoints.clear()
     manager.slots[slot].state = manager.slots[slot].initial.snapshot()
     manager.slots[slot].last_used = 0
+    manager.slots[slot].turn = 0
+    manager.slots[slot].chat = 0
 }

@@ -1,0 +1,120 @@
+namespace server
+
+/// Sends one completion request and leaves the connection open.
+priv fn ask(port: u16, prompt: str, model: str = "") -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None)?
+    let body = "{\"model\":\"$model\",\"prompt\":\"$prompt\",\"max_tokens\":1,\"temperature\":0}"
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, "POST $TEXT HTTP/1.1\r\nHost: localhost:$port\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    move fd
+}
+
+priv fn shut(move fd: Option<std.os.Fd>) needs { std.sys.Net } {
+    if move fd is .Some(open) { std.sys.Net.close_quiet(move open) }
+}
+
+/// One client leaves while its prompt is read, one that waits behind it only stops sending, a
+/// third closes while it waits. The fourth gets its whole answer, and only its prompt was read.
+priv fn leaving(port: u16, ctx: Context) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let reading: Option<std.os.Fd> = .Some(ask(port, std.text.repeat("word ", 1800))?)
+    defer shut(move reading)
+    std.sys.Clock.sleep(std.time.millis(300))
+    let half = ask(port, std.text.repeat("half ", 300))?
+    defer std.sys.Net.close_quiet(move half)
+    let waiting: Option<std.os.Fd> = .Some(ask(port, std.text.repeat("wait ", 300))?)
+    defer shut(move waiting)
+    std.sys.Clock.sleep(std.time.millis(100))
+    let early = ctx.counts(0).0
+    shut(std.mem.replace(mut reading, .None))
+    shut(std.mem.replace(mut waiting, .None))
+    std.sys.Net.shutdown_write(half)?
+    let last = ask(port, "Once")?
+    defer std.sys.Net.close_quiet(move last)
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("\"usage\"") {
+        if std.sys.Net.recv_upto(last, mut got, 4096)? == 0 { break }
+    }
+    if early != 0 { return "the long prompt was read before its client could leave" }
+    let text = std.text.from_utf8_lossy(got.view_of())
+    if !text.contains("200 OK") || !text.contains("\"completion_tokens\":1") { return "no whole answer: $text" }
+    let cancelled = ctx.board.with { mut b => b.stats[0].cancelled }
+    let (read, _) = ctx.counts(0)
+    if cancelled != 3 || read > 2 { return "cancelled=$cancelled prompt_tokens=$read" }
+    ""
+}
+
+test "a client that closes while its prompt is read or still waits is noticed, and the next one is served" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory, tier.Disk } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted(MODEL)?])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, [stem(MODEL)], 2048, false, false, 0, "", true)
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+priv fn whole_reply(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(got.view_of()).contains("}") {
+        if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Two long prompts wait for their first word. A question to the other model, the chat list and
+/// forgetting must all be answered before the first long prompt is read.
+priv fn behind_two(port: u16, ctx: Context) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let one = ask(port, std.text.repeat("word ", 1800), "slow")?
+    defer std.sys.Net.close_quiet(move one)
+    let two = ask(port, std.text.repeat("more ", 1800), "slow")?
+    defer std.sys.Net.close_quiet(move two)
+    std.sys.Clock.sleep(std.time.millis(200))
+    let other = ask(port, "Once", "quick")?
+    defer std.sys.Net.close_quiet(move other)
+    let said = whole_reply(other)?
+    if !said.contains("200 OK") { return "the other model: $said" }
+    for (path, body) in [("/chats", ""), ("/forget", "{\"model\":\"quick\",\"wait_ms\":2000}")] {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let verb = if body.is_empty() { "GET" } else { "POST" }
+        std.sys.Net.send(fd, "$verb $path HTTP/1.1\r\nHost: localhost:$port\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+        let said = whole_reply(fd)?
+        if !said.contains("200 OK") { return "$path: $said" }
+    }
+    if ctx.counts(0).0 != 0 { return "answered only after a long prompt was read" }
+    ""
+}
+
+test "two long prompts hold up neither another model nor the chat list nor forgetting" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory, tier.Disk } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        for _ in 0..2 { files.push_linear(eng_model.open([rooted(MODEL)?])?) }
+        let why = eng_model.with_models(files.view_linear(), 1) { models =>
+            // As with a card whose models fell back to the processor: every request waits for its prompt.
+            let ctx = Context.new(models, ["slow", "quick"], 2048, .PreferGpu) catch { Bad { message } => return message }
+            defer ctx.close()
+            let (srv, handle) = bind(0) catch { std.sys.IoError { .. } => return "no port" }
+            defer handle.release()
+            provide { http.Ticker.None } {
+                scope {
+                    let asking = fork {
+                        let found = behind_two(handle.port(), ctx) catch { std.sys.IoError { kind, .. } => "$kind" }
+                        handle.shutdown()
+                        found.clone()
+                    }
+                    let ended: Result<(), Bad> = try front(ctx, move srv, handle) { => ctx.owners(models, .None, "", handle, 0, 2, 0) }
+                    let found = asking.join_ok()
+                    if ended.is_err() { "the server failed" } else { move found }
+                }
+            }
+        }?
+        if !why.is_empty() { std.sys.Stdio.eprintln(why) }
+        assert why.is_empty()
+    }
+}

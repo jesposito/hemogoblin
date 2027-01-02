@@ -35,8 +35,10 @@ curl -N http://127.0.0.1:8095/v1/chat/completions \
 ```
 
 Add `--gpu` to use the card. A model the GPU path does not support is refused with an error.
-On the card the server allows 512 tokens for the prompt and answer together unless you set
-`--context`. `--fast` turns on the faster mode for models that support it. All the flags are in
+The server picks how long a chat may get so that it fits your card; set `--context` to choose
+yourself. A larger `--context` takes more card memory. Fast mode is on. It rounds a little, as
+llama.cpp does, so some answers are worded differently. Use `--exact` for full precision. All the
+flags are in
 [server/README.md](server/README.md).
 
 ## Find your way around
@@ -56,6 +58,7 @@ On the card the server allows 512 tokens for the prompt and answer together unle
 | `eng-q35` | Qwen3.5, Qwen3.6, Qwen3.8 and Ornith |
 | `eng-q4*` | Qwen4, one package per part, with `-gpu` twins |
 | `eng-nano*` | The Nano hybrid mixture-of-experts model, laid out the same way |
+| `eng-vulkan` | An early experiment towards cards that are not NVIDIA |
 
 ## Test it
 

@@ -231,3 +231,23 @@ test "the top of a row is the start of the sorted row, ties included" {
         for i in 0..c.len() { assert c[i].token == all[i].token && c[i].logit == all[i].logit }
     }
 }
+
+test "a prefix that reaches below min-p draws like the full row" {
+    let rng = std.rand.seeded(7)
+    let closed: u64 = 0
+    for round in 0..40 {
+        let row: Vec<f32> = []
+        for _ in 0..500 { row.push((rng.unit_f32() * 40.0).floor() * 0.5) }
+        if round % 2 == 0 { row[round] = 24.0 }
+        let s = Sampling.plain()
+        s.min_p = 0.005
+        let prefix = top(row, 64)
+        if !reaches(prefix, s.min_p) { continue }
+        closed += 1
+        let a = std.rand.seeded(round)
+        let b = std.rand.seeded(round)
+        assert sample(row, [], s, mut a) == sample_top(move prefix, s, mut b)
+        assert a.unit_f32() == b.unit_f32()
+    }
+    assert closed >= 10 && closed < 40
+}

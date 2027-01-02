@@ -98,7 +98,7 @@ priv fn lent_chat(mut c: Card, models: [eng_model.Model], path: str)
     let _ = c.eval(0, m, prefix)?
     c.finish(0, true)?
     let .Idle { device, .. } = c.holders[0] else { fail eng_gpu.Error { message: "missing idle owner" } }
-    let saved = device.suspend(mut c.session, mut c.suspended, 0)?
+    let saved = device.suspend(mut c.session, mut c.suspended, mut c.marks, 0)?
     assert saved > 0 && c.suspended.bytes_for(0) == saved
     let (pos, n) = c.lend(0, 4096)?
     c.session.wipe_bytes(pos, n)?

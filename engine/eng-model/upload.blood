@@ -57,8 +57,15 @@ pub struct Source {
     priv stat: std.sys.Stat,
 }
 
+/// The file a path leads to. `Fs.stat` describes a link itself, and download caches are full of links.
+priv fn stat_target(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer { std.sys.Fs.close_quiet(move fd) }
+    std.sys.Fs.stat_fd(fd)?
+}
+
 pub fn Source.new(path: str) -> Source needs { std.sys.Fs } fails { Error } {
-    let stat = std.sys.Fs.stat(path) catch { _ => fail Error { message: "cannot stat $path" } }
+    let stat = stat_target(path) catch { _ => fail Error { message: "cannot stat $path" } }
     Source { path: path.clone(), stat }
 }
 
@@ -70,7 +77,7 @@ pub fn Source.identity(source: Source) -> u64 {
 }
 
 pub fn Source.unchanged(source: Source) -> bool needs { std.sys.Fs } {
-    let current = std.sys.Fs.stat(source.path) catch { std.sys.IoError { .. } => return false }
+    let current = stat_target(source.path) catch { std.sys.IoError { .. } => return false }
     current == source.stat
 }
 
@@ -245,6 +252,23 @@ test "the upload source rejects a replaced or truncated first shard" {
         fresh.verify(next)?
         std.sys.Fs.write(path, b"x")?
         assert (try fresh.verify(next)).is_err()
+    }
+}
+
+test "a model reached through a link opens, and a link that now leads elsewhere is noticed" {
+    provide { std.sys.SystemFs } {
+        let dir = std.r#test.TempDir.new_in(std.sys.Fs.resolve(".")?, "link-")?
+        defer { std.r#test.TempDir.close_quiet(move dir) }
+        let (one, two, link) = (dir.join("one")?, dir.join("two")?, dir.join("link")?)
+        std.sys.Fs.write(one, b"first")?
+        std.sys.Fs.write(two, b"other")?
+        std.sys.Fs.symlink(one, link)?
+        let linked = Source.new(link)?
+        std.sys.Fs.close_quiet(linked.reopen()?)
+        assert linked.identity() == Source.new(one)?.identity()
+        std.sys.Fs.remove(link)?
+        std.sys.Fs.symlink(two, link)?
+        assert !linked.unchanged() && (try { std.sys.Fs.close_quiet(linked.reopen()?) }).is_err()
     }
 }
 

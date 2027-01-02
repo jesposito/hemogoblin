@@ -1,0 +1,87 @@
+/// The expert products of a long call with 8-bit inputs: an expert's weights are unpacked once for
+/// up to `TILE` tokens. Needs a card of the Ampere generation or later.
+namespace nanomoe_gpu
+
+/// The most routes one tile may carry, and the most places one launch may have. A tile starts at a
+/// multiple of `GROUP` places. Places between two tiles are unused and have the route `NO_ROUTE`.
+pub const TILE: u64 = 64
+pub const PLACES: u64 = 2560
+pub const GROUP: u64 = 8
+pub const NO_ROUTE: u32 = 0xffffffffu32
+
+pub struct Experts {
+    priv shape: Shape,
+    priv pack: eng_gpu.Kernel,
+    priv up: eng_gpu.Kernel,
+    priv down: eng_gpu.Kernel,
+    priv sum: eng_gpu.Kernel,
+}
+
+priv fn up_name(kind: u64) -> std.ffi.CStr {
+    match kind { 16 => c"experts_up_16", 17 => c"experts_up_17", 18 => c"experts_up_18", 21 => c"experts_up_21", _ => c"experts_up_22" }
+}
+
+priv fn down_name(kind: u64) -> std.ffi.CStr {
+    match kind { 16 => c"experts_down_16", 17 => c"experts_down_17", 18 => c"experts_down_18", 21 => c"experts_down_21", _ => c"experts_down_22" }
+}
+
+/// The kernels for a block whose banks have these kinds, or none if a product does not fit them.
+pub fn experts(mut s: eng_gpu.Session, shape: Shape, up_kind: u64, down_kind: u64) -> Option<Experts>
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if !unit(up_kind, shape.latent) || !unit(down_kind, shape.ff) || shape.latent % 64 != 0 || shape.ff % 64 != 0 { return .None }
+    let module = s.load_module(experts_ptx())?
+    .Some(Experts {
+        shape, pack: s.lookup(module, c"experts_pack")?, up: s.lookup(module, up_name(up_kind))?, down: s.lookup(module, down_name(down_kind))?,
+        sum: s.lookup(module, c"experts_sum")?,
+    })
+}
+
+/// Floats which the packed inputs of `places` places take: 8-bit codes and a scale for each 32.
+pub fn packed_len(width: u64, places: u64) -> u64 { places * width / 32 * 9 }
+
+/// h[place] = act(up . z of the place's token), packed. `routes` are token * used + place in the token,
+/// `tiles` a pool slot, its first place and its count each. `scratch` takes the packed z of every place.
+pub fn Experts.up(x: Experts, mut s: eng_gpu.Session, pool: eng_gpu.ExpertPool, z: eng_gpu.DevicePtr<f32>, routes: eng_gpu.DevicePtr<u32>,
+    tiles: eng_gpu.DevicePtr<u32>, h: eng_gpu.DevicePtr<f32>, scratch: eng_gpu.DevicePtr<f32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let (stride, _) = pool.strides()
+    up_tiles(x, mut s, pool.up, stride, z, routes, tiles, h, scratch)?
+}
+
+/// part[place] = down . h[place], without a weight. Unused places keep what `part` held.
+pub fn Experts.down(x: Experts, mut s: eng_gpu.Session, pool: eng_gpu.ExpertPool, h: eng_gpu.DevicePtr<f32>, places: u64,
+    tiles: eng_gpu.DevicePtr<u32>, part: eng_gpu.DevicePtr<f32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let (_, stride) = pool.strides()
+    down_tiles(x, mut s, pool.down, stride, h, places, tiles, part)?
+}
+
+priv fn check_tiles(places: u64, tiles: u64) fails { eng_gpu.Error } {
+    if places == 0 || places > PLACES || places % GROUP != 0 || tiles == 0 || tiles > places * 3 || tiles % 3 != 0 {
+        fail eng_gpu.Error { message: "invalid expert tiles" }
+    }
+}
+
+priv fn up_tiles(x: Experts, mut s: eng_gpu.Session, bank: eng_gpu.Matrix, stride: u64, z: eng_gpu.DevicePtr<f32>, routes: eng_gpu.DevicePtr<u32>,
+    tiles: eng_gpu.DevicePtr<u32>, h: eng_gpu.DevicePtr<f32>, scratch: eng_gpu.DevicePtr<f32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let (k, rows, places, n) = (x.shape.latent, x.shape.ff, routes.len(), tiles.len() / 3)
+    check_tiles(places, tiles.len())?
+    if bank.k != k || z.offset() % 16 != 0 { fail eng_gpu.Error { message: "invalid expert inputs" } }
+    let codes = scratch.slice(0, places * k / 4)?
+    let scales = scratch.slice(places * k / 4, places * k / 32)?
+    let packed = h.slice(0, places * rows / 4)?
+    let peaks = h.slice(places * rows / 4, places * rows / 32)?
+    s.dispatch(x.pack, [z.arg(), routes.arg(), codes.arg(), scales.arg(), value(k), value(places), value(x.shape.used)], places * k / 4)?
+    s.dispatch(x.up, [bank.data.arg(), codes.arg(), scales.arg(), tiles.arg(), packed.arg(), peaks.arg(), value(k), value(rows), value(n), value(stride)],
+        n * (rows / 64) * 256, 256)?
+}
+
+priv fn down_tiles(x: Experts, mut s: eng_gpu.Session, bank: eng_gpu.Matrix, stride: u64, h: eng_gpu.DevicePtr<f32>, places: u64,
+    tiles: eng_gpu.DevicePtr<u32>, part: eng_gpu.DevicePtr<f32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let (k, rows, n) = (x.shape.ff, x.shape.latent, tiles.len() / 3)
+    check_tiles(places, tiles.len())?
+    if bank.k != k { fail eng_gpu.Error { message: "invalid expert inputs" } }
+    let codes = h.slice(0, places * k / 4)?
+    let scales = h.slice(places * k / 4, places * k / 32)?
+    let out = part.slice(0, places * rows)?
+    s.dispatch(x.down, [bank.data.arg(), codes.arg(), scales.arg(), tiles.arg(), value(0), out.arg(), value(k), value(rows), value(n), value(stride)],
+        n * (rows / 64) * 256, 256)?
+}

@@ -1,0 +1,44 @@
+namespace server
+
+test "sampling takes missing fields from the server and preserves explicit zeroes at every level" {
+    let stats = Stats { model: "model" }
+    let request = decode(std.bytes.of_str(r#"{"prompt":"x"}"#), false)?
+    stats.init_sampling(eng_model.SamplingHints {}, SamplingFlags {}, .Standard)
+    let old = stats.options(request, false)
+    assert old.temperature == 0.8 && old.top_k == 40 && old.top_p == 0.95 && old.min_p == 0.05 && old.presence_penalty == 0.0
+    let file = eng_model.SamplingHints { temp: .Some(1.0), top_k: .Some(0), min_p: .Some(0.005) }
+    stats.init_sampling(file, SamplingFlags { temp: .Some(0.8), min_p: .Some(0.0) }, .Standard)
+    let base = stats.sampling_profiles[0].clone()
+    assert base.temp == 0.8 && base.top_p == 0.95 && base.top_k == 0 && base.min_p == 0.0
+    assert base.sources.temp == "startup flag" && base.sources.top_p == "server default"
+    assert base.sources.top_k == "model file" && base.sources.min_p == "startup flag"
+    stats.apply(Settings { model: "model", temp: .Some(0.0), top_k: .Some(20) })
+    let explicit = decode(std.bytes.of_str(r#"{"prompt":"x","temperature":0.4,"top_k":0,"presence_penalty":-0.5}"#), false)?
+    let choice = stats.options(explicit, false)
+    assert choice.temperature == 0.4 && choice.top_k == 0 && choice.min_p == 0.0 && choice.presence_penalty == -0.5
+    assert stats.temp == 0.0 && stats.top_k == 20 && stats.sampling_profiles[0].sources.temp == "saved settings"
+}
+
+test "only the Qwen4 template with off gets two profiles and completions use the first" {
+    let file = eng_model.SamplingHints { temp: .Some(1.0), top_p: .Some(0.95), top_k: .Some(20) }
+    let s = Stats { model: "test" }
+    let asked = decode(std.bytes.of_str(r#"{"messages":[{"role":"user","content":"hi"}],"reasoning_effort":"off"}"#), true)?
+    s.init_sampling(file, SamplingFlags {}, .Standard)
+    let other = s.options(asked, true)
+    assert other.temperature == 1.0 && other.presence_penalty == 0.0 && other.min_p == 0.05
+    s.init_sampling(file, SamplingFlags {}, .Qwen4WithOff)
+    let normal = s.options(asked, false)
+    assert normal.temperature == 1.0 && normal.top_p == 0.95 && normal.top_k == 20 && normal.min_p == 0.0 && normal.presence_penalty == 0.0
+    let off = s.options(asked, true)
+    assert off.temperature == 0.7 && off.top_p == 0.8 && off.top_k == 20 && off.min_p == 0.0 && off.presence_penalty == 1.5
+    for row in s.sampling_profiles { assert row.sources.min_p == "recommended for this model" }
+    s.init_sampling(file, SamplingFlags { top_k: .Some(0), min_p: .Some(0.05) }, .Qwen4WithOff)
+    s.apply(Settings { model: "test", temp: .Some(0.0) })
+    for row in s.sampling_profiles {
+        assert row.top_k == 0 && row.min_p == 0.05 && row.temp == 0.0
+        assert row.sources.min_p == "startup flag" && row.sources.temp == "saved settings"
+    }
+    let override = decode(std.bytes.of_str(r#"{"messages":[{"role":"user","content":"hi"}],"model_options":{"reasoning_effort":"off"},"presence_penalty":0}"#), true)?
+    let chosen = s.options(override, true)
+    assert chosen.top_p == 0.8 && chosen.temperature == 0.0 && chosen.presence_penalty == 0.0
+}

@@ -9,7 +9,44 @@ priv struct Converter {
     errors: Vec<str>,
     /// Set apart the `$ref` rules of one schema from another's in the same grammar.
     ref_tag: str,
+    /// Schemas being visited inside one another, and the work done so far, about one per byte.
+    depth: u64,
+    spent: u64,
+    /// The tool whose schema is visited, and what its rule names start with.
+    tool: str,
+    prefix: str,
+    /// Repetitions that `minLength` and the like have asked for.
+    counted: u64,
+    /// One sentence for each field that is held less tightly than its schema asks.
+    loosened: Vec<str>,
 }
+
+/// A grammar, and one sentence for each field it holds less tightly than the schema asks.
+pub struct Made {
+    gbnf: str,
+    loosened: Vec<str>,
+}
+
+/// The most a repetition may count to in a grammar, see `MAX_REPETITION`.
+priv const MOST_COUNTED: u64 = 1999
+/// What all counted fields of a request may count to together.
+priv const MOST_COUNTED_ALL: u64 = 250000
+/// Work that a byte of a pattern counts for: it may repeat what it holds.
+priv const PATTERN_WORK: u64 = 512
+/// Sentences kept about loosened fields.
+priv const MOST_LOOSENED: u64 = 100
+/// Levels of a schema, refs followed. Each takes stack.
+priv const DEEPEST: u64 = 128
+/// Groups inside one another in a pattern.
+priv const DEEPEST_GROUP: u64 = 100
+/// Work for one request. Refs and `type` lists can ask for far more than they are long.
+priv const MOST_WORK: u64 = 67108864
+/// What a visited schema counts beside the rule it makes.
+priv const VISIT_WORK: u64 = 1000
+/// Bytes of a finished grammar.
+priv const LONGEST_GRAMMAR: u64 = 4194304
+/// A property name beside `additionalProperties`: each byte is a level of its rule.
+priv const LONGEST_NAME: u64 = 256
 
 /// One piece of a pattern being translated: literal text, or grammar text.
 priv struct Piece {
@@ -22,6 +59,17 @@ priv struct Pattern {
     i: u64,
     ids: Map<str, str>,
     name: str,
+    depth: u64,
+    /// The pattern is valid, but this cannot express it.
+    beyond: bool,
+    /// A lookaround was left out.
+    skipped: bool,
+}
+
+/// Gives the pattern up as valid but not expressible.
+priv fn Pattern.give_up(mut p: Pattern) {
+    p.beyond = true
+    p.i = p.pat.len()
 }
 
 priv fn space_rule() -> str { r#"| " " | "\n"{1,2} [ \t]{0,20}"# }
@@ -341,7 +389,7 @@ priv fn min_max_int(min: i64, max: i64, mut out: str, decimals_left: u64, top_le
 }
 
 priv fn Converter.new() -> Converter {
-    let c = Converter { rules: Map.new(), refs: Map.new(), resolving: Set.new(), errors: [], ref_tag: "" }
+    let c = Converter { rules: Map.new(), refs: Map.new(), resolving: Set.new(), errors: [], ref_tag: "", depth: 0, spent: 0, tool: "", prefix: "", counted: 0, loosened: [] }
     c.rules.insert("space", space_rule())
     c
 }
@@ -352,7 +400,10 @@ priv fn Converter.finish(c: Converter) -> str fails { Bad } {
     let names = c.rules.keys()
     names.sort()
     let out = ""
-    for name in names { out.push("$name ::= ${c.rules.lookup_str(name) ?? ""}\n") }
+    for name in names {
+        out.push("$name ::= ${c.rules.lookup_str(name) ?? ""}\n")
+        if out.len() > LONGEST_GRAMMAR { fail Bad { why: "JSON schema is too large" } }
+    }
     out
 }
 
@@ -363,6 +414,7 @@ priv fn Converter.differs(c: Converter, name: str, rule: str) -> bool {
 
 /// Stores `rule` under `name`, or under `name` plus a number when that name holds another rule.
 priv fn Converter.add_rule(mut c: Converter, name: str, rule: str) -> str {
+    c.spent += rule.len()
     let esc = rule_name_of(name)
     if !c.differs(esc, rule) {
         c.rules.insert(esc.clone(), rule.clone())
@@ -370,6 +422,7 @@ priv fn Converter.add_rule(mut c: Converter, name: str, rule: str) -> str {
     }
     let i: u64 = 0
     while c.differs("$esc$i", rule) { i += 1 }
+    c.spent += i * 100
     let key = "$esc$i"
     c.rules.insert(key.clone(), rule.clone())
     key
@@ -442,9 +495,15 @@ priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
         } else if ch == '(' {
             p.i += 1
             if p.i < n && p.pat[p.i] == '?' {
-                if p.i + 1 < n && p.pat[p.i + 1] == ':' {
+                let next = if p.i + 1 < n { p.pat[p.i + 1] } else { 0u8 }
+                let after = if p.i + 2 < n { p.pat[p.i + 2] } else { 0u8 }
+                if next == ':' {
                     p.i += 2
+                } else if !(next == '=' || next == '!' || (next == '<' && (after == '=' || after == '!'))) {
+                    p.give_up()
+                    continue
                 } else {
+                    p.skipped = true
                     // Lookaround has no grammar form: llama.cpp skips the group, and so do we.
                     let depth: u64 = 1
                     while p.i < n && depth > 0 {
@@ -458,11 +517,18 @@ priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
                     continue
                 }
             }
+            if p.depth >= DEEPEST_GROUP {
+                c.errors.push("Pattern has more than $DEEPEST_GROUP groups inside one another")
+                p.i = n
+                return Piece { text: "", lit: false }
+            }
+            p.depth += 1
             let inner = c.transform(mut p)
+            p.depth -= 1
             seq.push(Piece { text: "(${to_rule(inner)})", lit: false })
         } else if ch == ')' {
             p.i += 1
-            if start > 0 && p.pat[start - 1] != '(' && (start < 2 || p.pat[start - 2] != '?' || p.pat[start - 1] != ':') {
+            if start == 0 {
                 c.errors.push("Unbalanced parentheses")
             }
             return join_seq(seq)
@@ -489,7 +555,7 @@ priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
         } else if ch == '{' {
             let from = p.i + 1
             while p.i < n && p.pat[p.i] != '}' { p.i += 1 }
-            if p.i >= n { c.errors.push("Unbalanced curly brackets") }
+            if p.i >= n { p.give_up(); continue }
             let nums = text_of(p.pat.view_of()[std.num.min(from, n)..std.num.min(p.i, n)]).split(",")
             p.i += 1
             let min: u64 = 0
@@ -510,8 +576,8 @@ priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
                 }
             }
             if !ok {
-                c.errors.push("Invalid number in curly brackets")
-                return Piece { text: "", lit: false }
+                p.give_up()
+                continue
             }
             let .Some(last) = (try seq.pop()).ok() else {
                 c.errors.push("Pattern repeats nothing")
@@ -536,6 +602,12 @@ priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
                     if !(next == '^' || next == '$' || non_literal(next)) { lit.push(x) }
                     lit.push(next)
                     p.i += 2
+                } else if x == '\\' {
+                    c.errors.push("Pattern ends in a lone backslash")
+                    p.i += 1
+                } else if x == '^' || x == '$' {
+                    p.give_up()
+                    lit.push(x)
                 } else if x == '"' {
                     lit.push('\\')
                     lit.push('"')
@@ -550,25 +622,58 @@ priv fn Converter.transform(mut c: Converter, mut p: Pattern) -> Piece {
             if lit.len() > 0 {
                 seq.push(Piece { text: text_of(lit), lit: true })
             } else {
-                c.errors.push("Unsupported pattern syntax")
-                p.i += 1
+                p.give_up()
             }
         }
     }
+    // A group begins behind its bracket, and only its closing one ends it.
+    if start > 0 && !p.beyond { c.errors.push("Unbalanced parentheses") }
     join_seq(seq)
 }
 
-/// A rule for a JSON string matching `pattern`, which must run from `^` to `$`.
-priv fn Converter.visit_pattern(mut c: Converter, pattern: str, name: str) -> str {
-    if pattern.len() < 2 || !pattern.starts_with("^") || !pattern.ends_with(r#"$"#) {
-        c.errors.push(r#"Pattern must start with '^' and end with '$'"#)
-        return ""
-    }
-    let bytes = std.bytes.of_str(pattern)
-    let p = Pattern { pat: bytes.slice(1, bytes.len() - 1), i: 0, ids: Map.new(), name: name.clone() }
-    let body = to_rule(c.transform(mut p))
-    c.add_rule(name, "\"\\\"\" ($body) \"\\\"\"")
+/// The body of a JSON string that matches `pattern` from `^` to `$`. Where one of them is missing
+/// any text may stand there.
+priv fn Converter.pattern_body(mut c: Converter, mut p: Pattern, open: bool, closed: bool) -> str {
+    let body = "(${to_rule(c.transform(mut p))})"
+    if open && closed { return body }
+    let any = "${c.add_primitive("char", "char")}*"
+    "${if open { "" } else { "$any " }}$body${if closed { "" } else { " $any" }}"
 }
+
+/// A rule for a JSON string matching `pattern`, or none where a grammar cannot express it.
+priv fn Converter.visit_pattern(mut c: Converter, pattern: str, name: str) -> Option<str> {
+    c.spent += pattern.len() * PATTERN_WORK
+    if c.stopped() { return .Some("") }
+    let bytes = std.bytes.of_str(pattern)
+    let open = pattern.starts_with("^")
+    let from: u64 = if open { 1 } else { 0 }
+    let to = bytes.len()
+    let closed = to > from && bytes[to - 1] == '$'
+    if closed {
+        // Behind an odd number of backslashes it is a plain dollar sign.
+        let i = to - 1
+        while i > from && bytes[i - 1] == '\\' { i -= 1 }
+        closed = (to - 1 - i) % 2 == 0
+    }
+    if closed { to -= 1 }
+    // On its own first: one rule the reader refuses would refuse the whole request.
+    let alone = Converter.new()
+    let p = Pattern { pat: bytes.slice(from, to), i: 0, ids: Map.new(), name: name.clone(), depth: 0, beyond: false, skipped: false }
+    let trial = alone.pattern_body(mut p, open, closed)
+    if alone.errors.len() > 0 { c.errors.push(alone.errors[0].clone()); return .Some("") }
+    let _ = alone.add_rule("root", trial)
+    if p.beyond || (try alone.read()).is_err() {
+        c.loosen(name, "takes any text", "its pattern cannot be expressed here")
+        return .None
+    }
+    if p.skipped { c.loosen(name, "is not held to all of its pattern", "a lookahead or lookbehind cannot be expressed here") }
+    let again = Pattern { pat: bytes.slice(from, to), i: 0, ids: Map.new(), name: name.clone(), depth: 0, beyond: false, skipped: false }
+    let body = c.pattern_body(mut again, open, closed)
+    .Some(c.add_rule(name, "\"\\\"\" $body \"\\\"\""))
+}
+
+/// What is here as the grammar reader takes it.
+priv fn Converter.read(c: Converter) -> Grammar fails { Bad } { Grammar.parse(c.finish()?)? }
 
 /// The alternatives of a trie node: the strings in `strs`, which agree up to byte `d`.
 priv fn not_strings_node(mut out: str, strs: [str], d: u64, char_rule: str) {
@@ -612,6 +717,10 @@ priv fn Converter.not_strings(mut c: Converter, strings: [str]) -> str {
     let has_empty = false
     for s in strings {
         has_empty = has_empty || s.is_empty()
+        if s.len() > LONGEST_NAME {
+            c.errors.push("additionalProperties beside a property name of more than $LONGEST_NAME bytes is not supported")
+            return ""
+        }
         for i in 0..s.len() {
             if s.byte(i) >= 128 {
                 c.errors.push("additionalProperties beside the non-ASCII property name '$s' is not supported")
@@ -640,9 +749,9 @@ priv fn Converter.resolve_ref(mut c: Converter, target: str) -> str {
     name
 }
 
-priv fn Converter.optional_refs(mut c: Converter, ks: [str], from: u64, first_is_optional: bool, kv: Map<str, str>, name: str) -> str {
-    if from >= ks.len() { return "" }
-    let k = ks[from]
+/// Optional property `i` and, by its rule in `rests`, those after it.
+priv fn optional_item(ks: [str], rests: [str], i: u64, first_is_optional: bool, kv: Map<str, str>) -> str {
+    let k = ks[i]
     let kv_name = kv.lookup_str(k) ?? ""
     let comma_ref = "( \",\" space $kv_name )"
     let res = if first_is_optional {
@@ -652,11 +761,7 @@ priv fn Converter.optional_refs(mut c: Converter, ks: [str], from: u64, first_is
     } else {
         kv_name.clone()
     }
-    if ks.len() - from > 1 {
-        let rest = c.optional_refs(ks, from + 1, true, kv, name)
-        let rest_name = c.add_rule("${sub_name(name, k)}-rest", rest)
-        res.push(" $rest_name")
-    }
+    if i + 1 < ks.len() { res.push(" ${rests[i]}") }
     res
 }
 
@@ -697,9 +802,14 @@ priv fn Converter.object_rule(mut c: Converter, props: [Member], required: Set<s
     if optional_props.len() > 0 {
         rule.push(" (")
         if required_props.len() > 0 { rule.push(" \",\" space ( ") }
+        let rests: Vec<str> = Vec.filled(optional_props.len(), "")
+        for back in 1..optional_props.len() {
+            let i = optional_props.len() - 1 - back
+            rests[i] = c.add_rule("${sub_name(name, optional_props[i])}-rest", optional_item(optional_props, rests, i + 1, true, kv))
+        }
         for i in 0..optional_props.len() {
             if i > 0 { rule.push(" | ") }
-            rule.push(c.optional_refs(optional_props, i, false, kv, name))
+            rule.push(optional_item(optional_props, rests, i, false, kv))
         }
         if required_props.len() > 0 { rule.push(" )") }
         rule.push(" )?")
@@ -709,23 +819,27 @@ priv fn Converter.object_rule(mut c: Converter, props: [Member], required: Set<s
 }
 
 /// Records every `$ref` under `n` with the schema it points to inside `root`.
-priv fn Converter.resolve_refs(mut c: Converter, n: std.json.Value, root: std.json.Value) {
+priv fn Converter.resolve_refs(mut c: Converter, n: std.json.Value, root: std.json.Value, depth: u64 = 0) {
+    if c.stopped() { return }
+    if depth > 4 * DEEPEST { c.errors.push("JSON schema is nested too deeply"); return }
     if n.is_array() {
-        for x in jitems(n) { c.resolve_refs(x, root) }
+        for x in jitems(n) { c.resolve_refs(x, root, depth + 1) }
         return
     }
     if !n.is_object() { return }
-    let .Some(r) = jget(n, r#"$ref"#) else {
-        for m in jmembers(n) { c.resolve_refs(m.value, root) }
-        return
-    }
-    let target = r.as_str() ?? ""
+    if jget(n, r#"$ref"#) is .Some(r) { c.find_ref(r.as_str() ?? "", root) }
+    for m in jmembers(n) { c.resolve_refs(m.value, root, depth + 1) }
+}
+
+/// Records the schema that `target` points to inside `root`.
+priv fn Converter.find_ref(mut c: Converter, target: str, root: std.json.Value) {
     if c.refs.contains_str(target) { return }
     if !target.starts_with("#/") {
         // ponytail: local refs only. Fetching a remote schema needs an HTTP client passed in.
         c.errors.push("Unsupported ref: $target")
         return
     }
+    c.spent += root.encode().len()
     let found = root.clone()
     let tokens = target.split("/")
     for i in 1..tokens.len() {
@@ -739,14 +853,20 @@ priv fn Converter.resolve_refs(mut c: Converter, n: std.json.Value, root: std.js
             return
         }
     }
-    c.refs.insert(target, move found)
+    c.refs.insert(target.clone(), move found)
 }
 
-priv fn Converter.all_of_part(mut c: Converter, comp: std.json.Value, is_required: bool, mut props: Vec<Member>, mut required: Set<str>, mut enums: Map<str, u64>) {
-    if jget(comp, r#"$ref"#) is .Some(r) {
-        let target = c.refs.lookup_str(r.as_str() ?? "") ?? std.json.Value.Null
-        c.all_of_part(target, is_required, mut props, mut required, mut enums)
-    } else if jget(comp, "properties") is .Some(ps) {
+priv fn Converter.all_of_part(mut c: Converter, part: std.json.Value, is_required: bool, mut props: Vec<Member>, mut required: Set<str>, mut enums: Map<str, u64>) {
+    let comp = part.clone()
+    let hops: u64 = 0
+    while jget(comp, r#"$ref"#) is .Some(r) {
+        // More steps than there are refs: they point at each other.
+        if hops > c.refs.len() { c.errors.push("allOf follows refs in a circle"); return }
+        comp = c.refs.lookup_str(r.as_str() ?? "") ?? std.json.Value.Null
+        hops += 1
+        c.spent += VISIT_WORK
+    }
+    if jget(comp, "properties") is .Some(ps) {
         for m in jmembers(ps) {
             if is_required { let _ = required.insert(m.key.clone()) }
             props.push(Member { key: m.key.clone(), value: m.value.clone() })
@@ -760,14 +880,72 @@ priv fn Converter.all_of_part(mut c: Converter, comp: std.json.Value, is_require
     }
 }
 
+/// The start of `s`, quoted, for a log line.
+priv fn short(s: str) -> str {
+    let end = std.num.min(s.len(), 64)
+    while !s.is_char_boundary(end) { end -= 1 }
+    std.json.encode(if end < s.len() { "${s[0..end]}..." } else { s.clone() })
+}
+
+/// The whole number at `v`, or the next one above (`up`) or below it.
+priv fn whole(v: std.json.Value, up: bool) -> Option<i64> {
+    if v.as_i64() is .Some(x) { return .Some(x) }
+    let x = v.as_f64()?
+    if !(x > -9.0e15 && x < 9.0e15) { return .None }
+    let t = x.to_i64()
+    let back = t.to_f64()
+    .Some(if up && back < x { t + 1 } else if !up && back > x { t - 1 } else { t })
+}
+
 priv fn bound(c: std.json.Value, key: str, fallback: u64) -> u64 {
     if jget(c, key) is .Some(v) { return v.as_u64() ?? fallback }
     fallback
 }
 
+/// Notes that the field of rule `name` is held less tightly: it `how`, because `why`.
+priv fn Converter.loosen(mut c: Converter, name: str, how: str, why: str) {
+    if c.loosened.len() >= MOST_LOOSENED { return }
+    let field = name.clone()
+    if !c.prefix.is_empty() && name.starts_with(c.prefix) { field = name[c.prefix.len()..name.len()].clone() }
+    let place = if c.tool.is_empty() { "" } else { " of the tool ${short(c.tool)}" }
+    c.loosened.push("the field ${short(rule_name_of(field))}$place $how, because $why")
+}
+
+/// The least and the most of `schema` that a grammar can count to, in place of `low` and `high`.
+priv fn Converter.counts(mut c: Converter, schema: std.json.Value, low: str, high: str, name: str) -> (u64, u64) {
+    let min = bound(schema, low, 0)
+    let max = bound(schema, high, std.u64.MAX)
+    let least = std.num.min(min, MOST_COUNTED)
+    let most = if max > MOST_COUNTED { std.u64.MAX } else { max }
+    let cost = if most == std.u64.MAX { least } else { most }
+    if c.counted + cost > MOST_COUNTED_ALL {
+        c.loosen(name, "may have any length", "the lengths of this request are too many to count")
+        return (0, std.u64.MAX)
+    }
+    c.counted += cost
+    if least != min || most != max { c.loosen(name, "is not held to its $low or $high", "a length above $MOST_COUNTED cannot be counted here") }
+    (least, most)
+}
+
+/// Whether to do no more: after the first error, or when the work is used up.
+priv fn Converter.stopped(mut c: Converter) -> bool {
+    if c.errors.len() == 0 && c.spent > MOST_WORK { c.errors.push("JSON schema is too large") }
+    c.errors.len() > 0
+}
+
 /// Adds the rule for `schema` as `name` (the root when empty) and returns the name it got.
 /// `forced` stands in for the schema's `type`, for one member of a `type` list.
 priv fn Converter.visit(mut c: Converter, schema: std.json.Value, name: str, forced: Option<str>) -> str {
+    c.spent += VISIT_WORK
+    if c.stopped() { return "" }
+    if c.depth >= DEEPEST { c.errors.push("JSON schema is nested more than $DEEPEST levels deep"); return "" }
+    c.depth += 1
+    let out = c.visit_inside(schema, name, forced)
+    c.depth -= 1
+    out
+}
+
+priv fn Converter.visit_inside(mut c: Converter, schema: std.json.Value, name: str, forced: Option<str>) -> str {
     let rule_name = if reserved(name) { "$name-" } else if name.is_empty() { "root" } else { name.clone() }
     if jget(schema, r#"$ref"#) is .Some(r) {
         let target = c.resolve_ref(r.as_str() ?? "")
@@ -848,12 +1026,15 @@ priv fn Converter.visit(mut c: Converter, schema: std.json.Value, name: str, for
             return c.add_rule(rule_name, rule)
         }
         let item_rule = c.visit(items, sub_name(name, "item"), .None)
-        let list = repetition(item_rule, bound(schema, "minItems", 0), bound(schema, "maxItems", std.u64.MAX), "\",\" space")
+        let (least, most) = c.counts(schema, "minItems", "maxItems", rule_name)
+        let list = repetition(item_rule, least, most, "\",\" space")
         return c.add_rule(rule_name, "\"[\" space $list space \"]\"")
     }
     if (untyped || ty == "string") && jhas(schema, "pattern") {
-        let pattern = (jget(schema, "pattern") ?? std.json.Value.Null).as_str() ?? ""
-        return c.visit_pattern(pattern, rule_name)
+        let .Some(pattern) = (jget(schema, "pattern") ?? std.json.Value.Null).as_str() else { c.errors.push("pattern must be text"); return "" }
+        if c.visit_pattern(pattern, rule_name) is .Some(rule) { return rule }
+        ty = "string"
+        untyped = false
     }
     let format = (jget(schema, "format") ?? std.json.Value.Null).as_str() ?? ""
     if untyped || ty == "string" {
@@ -867,26 +1048,34 @@ priv fn Converter.visit(mut c: Converter, schema: std.json.Value, name: str, for
     }
     if ty == "string" && (jhas(schema, "minLength") || jhas(schema, "maxLength")) {
         let char_rule = c.add_primitive("char", "char")
-        let chars = repetition(char_rule, bound(schema, "minLength", 0), bound(schema, "maxLength", std.u64.MAX), "")
+        let (least, most) = c.counts(schema, "minLength", "maxLength", rule_name)
+        let chars = repetition(char_rule, least, most, "")
         return c.add_rule(rule_name, "\"\\\"\" $chars \"\\\"\"")
     }
     if ty == "integer" && (jhas(schema, "minimum") || jhas(schema, "exclusiveMinimum") || jhas(schema, "maximum") || jhas(schema, "exclusiveMaximum")) {
         let min = std.i64.MIN
         let max = std.i64.MAX
         if jget(schema, "minimum") is .Some(v) {
-            min = v.as_i64() ?? min
+            min = whole(v, true) ?? min
         } else if jget(schema, "exclusiveMinimum") is .Some(v) {
-            min = (v.as_i64() ?? min - 1) + 1
+            if whole(v, false) is .Some(x) {
+                if x == std.i64.MAX { c.errors.push("no integer is above exclusiveMinimum"); return "" }
+                min = x + 1
+            }
         }
         if jget(schema, "maximum") is .Some(v) {
-            max = v.as_i64() ?? max
+            max = whole(v, false) ?? max
         } else if jget(schema, "exclusiveMaximum") is .Some(v) {
-            max = (v.as_i64() ?? max) - 1
+            if whole(v, true) is .Some(x) {
+                if x == std.i64.MIN { c.errors.push("no integer is below exclusiveMaximum"); return "" }
+                max = x - 1
+            }
         }
         if min == std.i64.MIN && max == std.i64.MAX {
-            c.errors.push("integer bounds must be whole numbers")
+            c.errors.push("integer bounds must be numbers within 64 bits")
             return ""
         }
+        if min > max || max == std.i64.MIN { c.errors.push("no integer fits between the bounds"); return "" }
         let out = "("
         min_max_int(min, max, mut out, 16, true)
         out.push(")")
@@ -909,12 +1098,15 @@ priv fn Converter.visit(mut c: Converter, schema: std.json.Value, name: str, for
 
 /// The GBNF grammar for JSON that satisfies `schema_json`, as llama.cpp writes it: what OpenAI's
 /// `response_format` `json_schema` and tool `parameters` carry. Refs must be local (`#/...`).
-pub fn schema_to_gbnf(schema_json: str) -> str fails { Bad } {
+pub fn schema_to_gbnf(schema_json: str) -> str fails { Bad } { schema_rules(schema_json)?.gbnf }
+
+/// `schema_to_gbnf`, and which fields are held less tightly than the schema asks.
+pub fn schema_rules(schema_json: str) -> Made fails { Bad } {
     let .Some(schema) = (try std.json.Value.parse(schema_json)).ok() else { fail Bad { why: "schema is not valid JSON" } }
     let c = Converter.new()
     c.resolve_refs(schema, schema)
     let _ = c.visit(schema, "", .None)
-    c.finish()?
+    Made { gbnf: c.finish()?, loosened: c.loosened }
 }
 
 /// How a model writes tool calls. Each is a form `eng_api.StreamParser` reads back.
@@ -935,7 +1127,10 @@ pub enum ToolFormat {
 /// `tools` is the OpenAI request's list: `{"type":"function","function":{"name":..,
 /// "parameters":..}}`, or the function object alone. Start it with `Session.lazy` and the
 /// format's opening tag as the trigger to let the model answer in prose.
-pub fn tools_gbnf(tools: [std.json.Value], format: ToolFormat) -> str fails { Bad } {
+pub fn tools_gbnf(tools: [std.json.Value], format: ToolFormat) -> str fails { Bad } { tools_rules(tools, format)?.gbnf }
+
+/// `tools_gbnf`, and which fields are held less tightly than their schema asks.
+pub fn tools_rules(tools: [std.json.Value], format: ToolFormat) -> Made fails { Bad } {
     if tools.len() == 0 { fail Bad { why: "no tools to build a grammar from" } }
     let c = Converter.new()
     let calls: Vec<str> = []
@@ -946,6 +1141,8 @@ pub fn tools_gbnf(tools: [std.json.Value], format: ToolFormat) -> str fails { Ba
         let params = jget(f, "parameters") ?? std.json.Value.parse("{\"type\":\"object\"}") ?? std.json.Value.Null
         c.refs = Map.new()
         c.ref_tag = "-t$i"
+        c.tool = name.clone()
+        c.prefix = "tool-$i-args-"
         c.resolve_refs(params, params)
         let args = c.visit(params, "tool-$i-args", .None)
         let name_lit = literal(std.json.encode(name))
@@ -964,7 +1161,7 @@ pub fn tools_gbnf(tools: [std.json.Value], format: ToolFormat) -> str fails { Ba
         let _ = c.add_rule("tool-call", "\"<tool_call>\" space $call space \"</tool_call>\"")
     }
     let _ = c.add_rule("root", root)
-    c.finish()?
+    Made { gbnf: c.finish()?, loosened: c.loosened }
 }
 
 /// `tools_gbnf` for the Hermes form.

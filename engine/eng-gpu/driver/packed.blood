@@ -106,6 +106,13 @@ pub fn upload_gguf(bytes: [u8], c: forward.Config, capacity: u64, adapter: Adapt
     create(.Packed { bytes, info }, c, capacity, total, adapter, mode)?
 }
 
+priv fn activation_offset(work: u64, payload: u64, mode: Mode) -> u64 fails { Error } {
+    let used = work + (payload + 3) / 4 * 4
+    if used > std.u64.MAX - 15 { fail Error { message: "GGUF device arena exceeds budget" } }
+    // pack_mm writes 16-byte activation groups.
+    if mode == .Fast { (used + 15) / 16 * 16 } else { used }
+}
+
 priv fn inspect_plan(bytes: [u8], c: forward.Config, capacity: u64, mode: Mode) -> (gguf.Info, u64) fails { Error } {
     let flash = fused_heads(c, mode)
     let work = scratch_bytes(c, capacity, flash)?
@@ -131,10 +138,6 @@ priv fn inspect_plan(bytes: [u8], c: forward.Config, capacity: u64, mode: Mode) 
             if gguf.find_kv(bytes, key).is_some() && gguf.get_u32(bytes, key) != .Some(head_width(c).to_u32()) {
                 fail Error { message: "incompatible GPU metadata $key" }
             }
-        }
-        if gguf.find_kv(bytes, "$arch.rope.scaling.type").is_some() &&
-            gguf.get_str(bytes, "$arch.rope.scaling.type") != .Some("none") {
-            fail Error { message: "unsupported RoPE scaling" }
         }
     }
     for key in ["$arch.rope.scaling.attn_factor", "$arch.attention.sliding_window", "$arch.final_logit_softcapping"] {
@@ -162,7 +165,7 @@ priv fn inspect_plan(bytes: [u8], c: forward.Config, capacity: u64, mode: Mode) 
     let _ = packed_factors(bytes, info, c, rplan.long)?
     let payload = bytes.len() - info.data_offset
     if payload > std.u64.MAX - work - extra - 3 { fail Error { message: "GGUF device arena exceeds budget" } }
-    (info, work + (payload + 3) / 4 * 4)
+    (info, activation_offset(work, payload, mode)?)
 }
 
 /// Validate all required tensor bindings without CUDA. Fast reports the
@@ -181,17 +184,44 @@ priv fn validate_factors(values: [f32], c: forward.Config) fails { Error } {
     }
 }
 
+/// The type and factor of a file's RoPE scaling. Checked here too, because callers can plan and upload
+/// without the engine's own check.
+priv fn linear_rope(bytes: [u8]) -> (Option<str>, Option<f32>) fails { Error } {
+    let arch = gguf.get_str(bytes, "general.architecture") ?? ""
+    let kind = gguf.get_str(bytes, "$arch.rope.scaling.type")
+    let typed = gguf.find_kv(bytes, "$arch.rope.scaling.type").is_some()
+    if typed && kind != .Some("none") && kind != .Some("linear") { fail Error { message: "unsupported RoPE scaling" } }
+    // Use the older key only when the modern key is absent. A present key must be F32.
+    let key = "$arch.rope.scaling.factor"
+    if gguf.find_kv(bytes, key).is_none() { key = "$arch.rope.scale_linear" }
+    let factor = if gguf.find_kv(bytes, key).is_none() { 1.0f32 } else { gguf.get_f32(bytes, key) ?? fail Error { message: "expected F32 $key" } }
+    if kind != .Some("none") && factor != 0.0 && factor != 1.0 {
+        // llama.cpp gives the layers inside a sliding window a scale of their own.
+        if !factor.is_finite() || factor < 0.0 || gpu_integer(bytes, "$arch.attention.sliding_window", 0)? != 0 {
+            fail Error { message: "unsupported RoPE scaling factor" }
+        }
+    }
+    (kind, .Some(factor))
+}
+
 priv fn packed_factors(bytes: [u8], info: gguf.Info, c: forward.Config, long: bool = false) -> Vec<f32> fails { Error } {
     let name = if c.rope_split && !c.qk_norm && !c.attn_bias {
         if long { "rope_factors_long.weight" } else { "rope_factors_short.weight" }
     } else { "rope_freqs.weight" }
-    let .Some(t) = gguf.find_tensor(bytes, info, name) else { return [] }
+    let (kind, factor) = linear_rope(bytes)?
+    let pairs = head_width(c) / 2
+    let .Some(t) = gguf.find_tensor(bytes, info, name) else {
+        let out = forward.linear_divisors([], pairs, kind, factor)
+        validate_factors(out, c)?
+        return out
+    }
     if t.elem_type != 0 || t.n_dims != 1 || t.dims[0] != head_width(c) / 2 {
         fail Error { message: "expected one F32 RoPE divisor per pair" }
     }
     let span = gguf.tensor_data_span(info, t) ?? fail Error { message: "invalid RoPE tensor range" }
     let out: Vec<f32> = []
     for i in 0..t.dims[0] { out.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, span.offset + 4*i))) }
-    validate_factors(out, c)?
-    out
+    let scaled = forward.linear_divisors(out, pairs, kind, factor)
+    validate_factors(scaled, c)?
+    scaled
 }

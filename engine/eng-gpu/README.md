@@ -195,7 +195,10 @@ at a time and downloads only the last logits. Query row `i` can
 attend to the existing prefix and rows 0 through `i`. The default score buffer
 reserves `heads × capacity × chunk_rows` floats. The driver reduces the
 chunk size to keep that product within 134,217,728 elements. For 32 heads
-at 32,768 tokens it processes 128 rows at a time.
+at 32,768 tokens it processes 128 rows at a time. In exact mode, when at
+least 64 rows fit, each pass takes a multiple of 64 and leaves the tail
+for a separate pass. With 16 heads and capacity 22,528 the score buffer
+fits 372 rows, so a 372-token prompt runs as 320 rows followed by 52.
 For Qwen2.5 the three projection biases are applied before rotation.
 
 GGUF loading copies the tensor data including padding once. Each matrix
@@ -205,7 +208,11 @@ IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS and BF16 into registers.
 Norm vectors can be F32, F16 or BF16. The default uses F32 activations.
 Complete tiles of 128 outputs by 64 tokens reuse decoded weights and inputs
 through shared memory. Tiled accumulation changes the order of floating-point
-operations. A prompt split across tiles may have slightly different logits.
+operations. On Qwen3 0.6B Q4_K_M, reading 372 tokens in one pass or in
+passes of 320 and 52 changed the final logits by at most 0.000048 in one
+test. The automatic split matched the explicit split bit for bit. All
+eight greedy choices on the same histories agreed, but a close tie can
+change the chosen token.
 For other batches with more than one token, the shared `batched_rows`
 kernel decodes a row once per group of up to eight input vectors.
 
@@ -279,9 +286,14 @@ again after loading the modules.
 Fast mode keeps the original GGUF payload resident. It quantises activations
 in groups of 32 for Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K and the supported IQ
 matrices. Larger batches use signed int8 tensor-core instructions. The
-smaller matrix-vector path uses packed byte dot products. For other formats
-with a suitable inner dimension, batched projections round operands to
-F16 and accumulate into F32. Irregular widths fall back to F32.
+smaller matrix-vector path uses packed byte dot products. Q2_K, Q4_1 and
+Q5_1 use the normal F32 projection when the output divides evenly into
+tiles of 128 rows by 64 tokens and there are at least 64 tiles, or 56
+for inputs at least 4,096 values wide. Smaller batches and partial tiles
+keep the half-precision product for multi-token calls. A change
+in rounding can affect which token wins a close tie.
+Other batched projections with a suitable inner dimension round operands
+to F16 and accumulate into F32. Irregular widths fall back to F32.
 See [prompt kernels by width and tensor type](widths.md) for the tile
 sizes and the measurements on SmolLM2 135M.
 
@@ -616,6 +628,14 @@ last bits of fast-mode sums. Exact mode keeps its original order.
 For a dense comparison, `s.fast_rows(m, x, y, n, .None, 1, 1, false)?`
 disables Stream-K and uses the original token chunks. See the
 [rounding measurements](widths.md#stream-k-rounding-in-fast-mode).
+
+`s.reading_rows(m, x, y, n, fast)?` chooses for a prompt: with `fast` and from 64 tokens on, 8-bit
+tiles without Stream-K where there is one for the shape, and `vector_rows` otherwise. A token's floats
+do not change with the other tokens of such a call. A call too long for
+the tiles runs in pieces of 64 to 512 tokens, if the width is a multiple of 256 up to 32,768.
+`Stats.exact_reads` counts the successfully queued products of 64 or more tokens that asked for `fast`
+and still ran `vector_rows`. IQ2_XXS and IQ2_XS have no llama.cpp tile, so from
+64 tokens on `fast_rows` takes the 64 x 64 tile of `kernels/fast.cu` for them.
 
 The generic fast driver selects MMQ for Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ3_XXS,
 IQ3_S, IQ2_S, IQ4_NL and IQ4_XS with more than eight tokens, a width divisible by

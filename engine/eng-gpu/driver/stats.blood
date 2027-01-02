@@ -15,6 +15,9 @@ pub struct Stats {
     pub uploads: u64 = 0,
     pub heads: u64 = 0,
     pub downloads: u64 = 0,
+    /// Products of a fast prompt which no 8-bit tile takes, so that the slower exact rows ran.
+    /// Like `launches`, without those a step capture only recorded.
+    pub exact_reads: u64 = 0,
 }
 
 pub fn Session.stats(s: Session) -> Stats { s.counts.clone() }

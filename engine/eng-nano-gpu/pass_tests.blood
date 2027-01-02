@@ -1,0 +1,96 @@
+/// A prompt read block by block in one pass against steps of one token. Needs `HEMO_GPU_TEST=1`.
+namespace nano_gpu
+
+priv fn passes(mut s: eng_gpu.Session, m: nano.Model, path: str, tensors: [weights.Tensor], ids: [u32])
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } {
+    // Pieces of three tokens, passes of up to eight, and fewer card slots than a pass has experts.
+    let g = upload(mut s, m, 3, 64, 3, false, 8)?
+    assert !g.fast
+    let st = State.new(mut s, g, m, 1)?
+    let why = st.open_tier(mut s, m, path, tensors, 4 * 1048576)
+    if !why.is_empty() { fail fault("no tier: $why") }
+    assert ids.len() > 9
+    let want = singly(mut s, g, m, mut st, ids)?
+    for n in [4u64, 7, 8] {
+        st.reset()?
+        let before = st.passes
+        let at: u64 = 0
+        while at < ids.len() {
+            let end = std.num.min(ids.len(), at + n)
+            let got: Vec<u32> = []
+            for v in g.eval(mut s, m, mut st, ids[at..end])? { got.push(v.to_bits()) }
+            assert got.view_of() == want[(end - 1) * g.vocab..end * g.vocab]
+            at = end
+        }
+        assert st.passes > before && st.len() == ids.len()
+    }
+    // A place copied after piece two equals one made by stopping there, and differs from the last piece.
+    st.reset()?
+    let _ = g.eval(mut s, m, mut st, ids[0..6])?
+    let expected = st.mark(mut s)?
+    st.reset()?
+    let (_, found) = g.eval_keep(mut s, m, mut st, ids[0..8], 6) { => false }?
+    let .Some(place) = move found else { fail fault("finished pass lost its inside place") }
+    let whole = st.mark(mut s)?
+    assert place.pos == 6 && place.delta.same(expected.delta) && !place.delta.same(whole.delta)
+    st.rewind(mut s, place)?
+    assert st.len() == 6
+    for c in st.cells { assert c.len() == 6 }
+    let resumed: Vec<u32> = []
+    for v in g.eval(mut s, m, mut st, ids[6..12])? { resumed.push(v.to_bits()) }
+    assert resumed.view_of() == want[11 * g.vocab..12 * g.vocab]
+    place.wipe()
+    expected.wipe()
+    whole.wipe()
+    // Stopped before any block, in the middle and before the last one, after text that was read whole:
+    // the torn state is refused, and the same prompt read again from a mark or from its start gives
+    // the same logits.
+    for blocks in [0u64, 1, g.layers / 2, g.layers - 1] {
+        st.reset()?
+        let _ = g.eval(mut s, m, mut st, ids[0..4])?
+        let place = st.mark(mut s)?
+        let asked: u64 = 0
+        let stopped: Result<(Vec<f32>, Option<Mark>), eng_gpu.Error> = try g.eval_keep(mut s, m, mut st, ids[4..12], 6) { =>
+            asked += 1
+            asked > blocks
+        }
+        assert stopped is .Err(_) && asked == blocks + 1
+        assert (try g.eval(mut s, m, mut st, ids[4..5])).is_err() && (try st.mark(mut s)).is_err() && (try st.save(mut s)).is_err()
+        for again in [false, true] {
+            if again {
+                st.reset()?
+                let _ = g.eval(mut s, m, mut st, ids[0..4])?
+            } else { st.rewind(mut s, place)? }
+            assert st.len() == 4
+            for c in st.cells { assert c.len() == 4 }
+            let got: Vec<u32> = []
+            for v in g.eval(mut s, m, mut st, ids[4..12])? { got.push(v.to_bits()) }
+            assert got.view_of() == want[11 * g.vocab..12 * g.vocab]
+        }
+        place.wipe()
+    }
+    // Too long for a pass: refused, and nothing was read.
+    st.reset()?
+    assert (try g.eval(mut s, m, mut st, Vec.filled(9, ids[0]))).is_err() && st.len() == 0
+    std.sys.Stdio.eprintln("GPU nano pass: ${ids.len()} tokens in passes of 4, 7 and 8 give the last logits of single steps")
+}
+
+test "GPU Nano: a pass over blocks gives the logits of single steps" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"
+        let ids: Vec<u32> = []
+        for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        let s = eng_gpu.new_session(required(m, 3, 3, 8) + state_bytes(m, 3, 64, 1, 8)? + 4 * 1048576)?
+        let done: Result<(), eng_gpu.Error> = try passes(mut s, m, "$root/tiny.gguf", file.tensors(), ids)
+        s.close()?
+        if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano pass failed: ${e.message}") }
+        done?
+    }
+}

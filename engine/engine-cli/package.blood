@@ -5,7 +5,7 @@ Package {
     version: "0.1.0"
     entry: "engine_cli.main"
     caps: [.Fs, .Stdio, .Env, .Scheduler]
-    test_caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "engine", caps: [.Fs] }
         Dep { name: "forward", caps: [] }

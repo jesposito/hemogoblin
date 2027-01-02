@@ -1,0 +1,43 @@
+namespace eng_gpu
+
+test "usable memory fits the maximum request down to whole words" {
+    assert arena_bytes(std.u64.MAX, DEFAULT_HEADROOM + 7, true)? == 4
+    assert arena_bytes(std.u64.MAX, 11, true, 0)? == 8
+    assert arena_bytes(std.u64.MAX, 11, true, 3)? == 8
+    assert (try arena_bytes(std.u64.MAX, 11, true, 8)) is .Err(_)
+    assert (try arena_bytes(std.u64.MAX, 11, true, std.u64.MAX)) is .Err(_)
+}
+
+test "gpu usable memory leaves the arena unallocated and restores the caller" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let adapter = Adapter.Index { index: 0 }
+        let budget = usable_memory()?
+        assert budget >= 4096 && budget % 4 == 0
+        let s = new_session(4096, adapter, true)?
+        defer { assert (try s.close()) is .Ok(_) }
+        assert s.capacity() == 4096
+        s.upload_u32(0, [17, 41])?
+        // Keep a context current across both error paths and a successful probe.
+        enter(s)?
+        let checks: Result<u64, Error> = try {
+            assert (try usable_memory(.Index { index: std.u32.MAX })) is .Err(_)
+            assert (try usable_memory(adapter, std.u64.MAX)) is .Err(_)
+            let measured = usable_memory(adapter, 0)?
+            assert measured > 0 && measured % 4 == 0
+            assert graph_free(s.api)? > 0
+            measured
+        }
+        let again = leave(s, move checks)?
+        let PreparedSession { lib, api, owner, setup, .. } = prepare_session(.None, adapter, true, 0)?
+        defer { let _ = Driver.close(lib) }
+        let empty = owner.a == 0
+        release_owner(api, move owner)?
+        assert empty && setup.bytes > 0
+        assert s.download_u32(0, 2)? == [17u32, 41]
+        std.sys.Stdio.eprintln("usable bytes with default headroom $budget, zero headroom with a live session $again")
+    }
+}

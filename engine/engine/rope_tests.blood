@@ -41,16 +41,41 @@ test "rope_freqs.weight divides the angles of a LLaMA-style file, as llama.cpp d
     provide { std.sys.SystemFs, std.tasks.PoolTasks } { assert against_llama("llama_freqs", 256)? < 1.0e-4 }
 }
 
-test "the decoded model reads rope_freqs.weight too" {
+test "a linear RoPE factor without a type divides the positions, as llama.cpp does" {
     provide { std.sys.SystemFs, std.tasks.PoolTasks } {
-        let root = rooted("engine/testdata/llama_freqs")?
-        let file = open("$root.gguf")?
+        assert against_llama("llama_linear", 256)? < 1.0e-4
+        assert against_llama("llama_linear_old", 256)? < 1.0e-4
+    }
+}
+
+test "scaling the forward pass has no code for is refused" {
+    provide { std.sys.SystemFs } {
+        let file = open("${rooted("engine/testdata/llama_freqs")?}.gguf")?
         defer { file.close() ?? () }
-        let ref = floats(std.sys.Fs.read("$root.f32")?)
-        let dense = model(file)?
-        let all = dense.eval(mut forward.Cache.new(dense.config.layers), [1, 7, 19, 4, 8, 13, 3, 27, 13, 25, 1, 29])?
-        let n = dense.config.vocab
-        for j in 0..n { assert (all[j] - ref[ref.len() - n + j]).abs() < 1.0e-4 }
+        let cases: [(Option<str>, f32, u32, bool); 9] = [(.None, 2.0, 0, false), (.Some("linear"), 2.0, 0, false), (.Some("none"), 2.0, 64, false),
+            (.None, 0.0, 64, false), (.None, 1.0, 64, false), (.None, 2.0, 64, true), (.None, -2.0, 0, true), (.Some("yarn"), 2.0, 0, true), (.Some("yarn"), 1.0, 0, true)]
+        for (kind, factor, window, refused) in cases {
+            let meta = file.metadata()?
+            meta.rope_scaling_type = kind.clone()
+            meta.rope_scaling_factor = .Some(factor)
+            meta.sliding_window = .Some(window)
+            assert (try features(file.tensors(), meta)) is .Err(_) == refused
+        }
+    }
+}
+
+test "the decoded model reads rope_freqs.weight and a linear factor too" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        for name in ["llama_freqs", "llama_linear", "llama_linear_old"] {
+            let root = rooted("engine/testdata/$name")?
+            let file = open("$root.gguf")?
+            defer { file.close() ?? () }
+            let ref = floats(std.sys.Fs.read("$root.f32")?)
+            let dense = model(file)?
+            let all = dense.eval(mut forward.Cache.new(dense.config.layers), [1, 7, 19, 4, 8, 13, 3, 27, 13, 25, 1, 29])?
+            let n = dense.config.vocab
+            for j in 0..n { assert (all[j] - ref[ref.len() - n + j]).abs() < 1.0e-4 }
+        }
     }
 }
 

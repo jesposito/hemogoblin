@@ -13,6 +13,7 @@ pub fn Gpu.state_bytes(g: Gpu) -> u64 {
 pub fn Gpu.wipe(mut g: Gpu, mut s: eng_gpu.Session)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     g.pos = 0
+    g.live.clear()
     g.pending = false
     g.state.wipe(mut s)?
     g.kv.wipe(mut s)?

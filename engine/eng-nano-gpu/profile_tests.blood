@@ -56,8 +56,7 @@ priv fn timed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, to
     }
     st.pos += n
     g.logits(mut s, n, 1)?
-    s.dispatch(g.argmax, [g.scores.arg(), word(g.vocab), g.ids.arg()], 128)?
-    let id = s.download_u32(g.ids.offset(), 1)?[0]
+    let id = g.likeliest(mut s)?
     t.head += lap(mut s, mut at)?
     id
 }

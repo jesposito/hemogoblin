@@ -12,6 +12,7 @@ pub fn DeviceImage.same(a: DeviceImage, b: DeviceImage) -> bool {
 }
 
 impl Image for DeviceImage {
+    fn nearest(_image: DeviceImage, _limit: u64) -> u64 { 0 }
     fn bytes(image: DeviceImage) -> u64 {
         match image {
             .Coder(saved) => saved.bytes(),
@@ -29,21 +30,53 @@ impl Image for DeviceImage {
     }
 }
 
+/// A saved chat takes its checkpoints along. They name places in this chat and no other.
+pub struct DeviceChat {
+    pub image: DeviceImage,
+    priv points: Vec<Point<DeviceMark>> = [],
+}
+
+impl Image for DeviceChat {
+    fn bytes(chat: DeviceChat) -> u64 {
+        let size = chat.image.bytes()
+        for point in chat.points { size += point.data.bytes() }
+        size
+    }
+
+    fn nearest(chat: DeviceChat, limit: u64) -> u64 {
+        let at: u64 = 0
+        for point in chat.points { if point.at <= limit { at = std.num.max(at, point.at) } }
+        at
+    }
+
+    fn wipe(mut chat: DeviceChat) {
+        chat.image.wipe()
+        for i in 0..chat.points.len() { chat.points[i].data.wipe() }
+        chat.points.clear()
+    }
+}
+
 pub fn Device.forget(mut d: Device) {
     std.mem.volatile_zero_slice(mut d.held)
     d.held.clear()
+    d.chat = 0
+    d.turn = 0
 }
 
 /// Only call for a settled idle sequence. Count ids too, and evict older
-/// images before checking available RAM and starting the device transfer.
-pub fn Device.suspend(d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceImage>, owner: u64, reserved: u64 = 0, returning: bool = false) -> u64
+/// images before checking available RAM and starting the device transfer. Checkpoints beyond `shared`
+/// go with the chat. `reserved` is what else counts against the limit, apart from checkpoints.
+pub fn Device.suspend(d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceChat>, mut marks: Marks<DeviceMark>, owner: u64, reserved: u64 = 0, returning: bool = false, shared: u64 = 0) -> u64
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
     if d.held.is_empty() || shelf.budget == 0 { return 0 }
     let bytes = d.suspend_bytes()
     if bytes == 0 { return 0 }
     if !d.key.current() { fail eng_gpu.Error { message: "model file changed" } }
-    if reserved > shelf.budget || bytes > shelf.budget - reserved || !shelf.reserve(owner, bytes + reserved) {
-        fail eng_gpu.Error { message: "conversation too large, bytes=$bytes budget_bytes=${shelf.budget}" }
+    shelf.replace(owner, d.key, d.held)
+    if reserved <= shelf.budget && bytes <= shelf.budget - reserved { marks.trim(shelf.budget - reserved - bytes) }
+    let other = reserved + marks.used
+    if other > shelf.budget || bytes > shelf.budget - other || !shelf.reserve(bytes + other) {
+        fail eng_gpu.Error { message: "chat too large to keep, bytes=$bytes budget_bytes=${shelf.budget}, a larger --suspend-mib makes room" }
     }
     if !host_room(bytes) { fail eng_gpu.Error { message: "saving $bytes bytes would risk the 6 GB host reserve" } }
     if returning { s.activate_return(owner)? } else { s.activate(owner)? }
@@ -56,35 +89,32 @@ pub fn Device.suspend(d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<Device
         saved.wipe()
         fail eng_gpu.Error { message: "unexpected conversation size" }
     }
-    if !shelf.put(owner, d.key, d.held, move saved) {
+    if !shelf.put(owner, d.key, d.held, DeviceChat { image: move saved, points: marks.leave(owner, shared) }, d.chat, d.turn) {
         fail eng_gpu.Error { message: "cannot retain conversation" }
     }
     bytes
 }
 
-/// The caller has activated a fresh sequence. A rejected image leaves
-/// that sequence empty. A failed transfer resets it before returning.
-pub fn Device.resume(mut d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceImage>, owner: u64, prompt: [u32], context: u64, rewind: u64 = 0) -> u64
+/// Replace the sequence on the card by a saved one, which stays with the caller. A failed transfer
+/// resets the sequence before returning.
+pub fn Device.bring(mut d: Device, mut s: eng_gpu.Session, chat: Saved<DeviceChat>)
     needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs } fails { eng_gpu.Error } {
-    if !d.held.is_empty() || !(d.decoder is .Qwen4 { .. } || d.decoder is .Nano { .. }) { return 0 }
-    let .Some(chat) = shelf.take(owner, d.key, prompt, context, rewind) else { return 0 }
-    defer { chat.wipe() }
     if !d.key.current() { fail eng_gpu.Error { message: "model file changed" } }
     let restored: Result<(), eng_gpu.Error> = .Err(eng_gpu.Error { message: "wrong model family for saved chat" })
     d.decoder = match std.mem.replace(mut d.decoder, Resident.Empty) {
         .Qwen4 { model, state, plan } => {
-            if chat.image is .Coder(saved) { restored = try state.restore(mut s, saved) }
+            if chat.image.image is .Coder(saved) { restored = try state.restore(mut s, saved) }
             Resident.Qwen4 { model: move model, state: move state, plan }
         },
         .Nano { model, state } => {
-            if chat.image is .Nano(saved) { restored = try state.restore(mut s, saved) }
+            if chat.image.image is .Nano(saved) { restored = try state.restore(mut s, saved) }
             Resident.Nano { model: move model, state: move state }
         },
         other => move other,
     }
     restored?
+    d.forget()
     d.held = chat.ids.clone()
-    d.held.len()
 }
 
 pub fn Device.suspend_bytes(d: Device) -> u64 {

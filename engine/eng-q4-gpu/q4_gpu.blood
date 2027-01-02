@@ -186,10 +186,13 @@ pub fn upload(mut s: eng_gpu.Session, m: q4.Model, first: [u8], capacity: u64, o
     let whole = only.len() == 0
     let scores = score_elements(m.vocab, capacity, score_rows)?
     let loan_start = s.used()
+    let more = false
     for i in 0..m.layers {
         if !whole && !listed(only, i) { continue }
         let b = m.blocks[i]
         at[i] = blocks.len()
+        // From the file's formats: a pooled block's matrices on the card are stand-ins.
+        more = more || q4moe_gpu.needs_more(b.gate.kind().to_u64(), b.down.kind().to_u64(), b.shared_down.kind().to_u64())
         let branch = if b.recurrent { rec.len() } else { idx.len() }
         if b.recurrent {
             rec.push(recurrent_gpu.upload_gguf(mut s, first, m.delta, i)?)
@@ -235,7 +238,9 @@ pub fn upload(mut s: eng_gpu.Session, m: q4.Model, first: [u8], capacity: u64, o
     }
     let embd: Option<eng_gpu.Matrix> = if whole && !host_embedding { .Some(resident(mut s, m.embd)?) } else { .None }
     let head: Option<Head> = if whole { .Some(Head { mixer: mixer(mut s, m.head)?, output: resident(mut s, m.output)? }) } else { .None }
-    let work = q4moe_gpu.Work.new(mut s, shape(m, capacity), rows is .Fast)?
+    let work_shape = shape(m, capacity)
+    work_shape.more = more
+    let work = q4moe_gpu.Work.new(mut s, work_shape, rows is .Fast)?
     let branch = work.branch(mut s)?
     Model {
         loan_start, loan_end,

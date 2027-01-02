@@ -12,6 +12,7 @@ pub struct Mark {
 }
 
 pub fn Mark.bytes(at: Mark) -> u64 { 16 + at.delta.bytes() }
+pub fn Mark.position(at: Mark) -> u64 { at.pos }
 
 /// Overwrites the contents with zeros. `rewind` refuses the mark from then on.
 pub fn Mark.wipe(mut at: Mark) {
@@ -25,6 +26,7 @@ pub fn State.mark_bytes(st: State) -> u64 { 16 + st.delta.snapshot_bytes(0) }
 
 /// Notes the present place. Any number of marks may be held at once.
 pub fn State.mark(mut st: State, mut s: eng_gpu.Session) -> Mark needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if st.torn { fail fault("a torn sequence has no place to note") }
     let delta = st.delta.snapshot(mut s, 0)?
     // Later than every mark before it, in this state and in any other.
     let serial = std.perf.now_ns()
@@ -49,6 +51,7 @@ pub fn State.rewind(mut st: State, mut s: eng_gpu.Session, at: Mark) needs { eng
     if done.is_err() { st.reset()? }
     done?
     st.pos = at.pos
+    st.torn = false
     let live: Vec<u64> = []
     for serial in st.live { if serial <= at.serial { live.push(serial) } }
     st.live = move live

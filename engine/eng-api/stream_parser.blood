@@ -172,13 +172,15 @@ priv fn drain(mut parser: StreamParser, eof: bool) -> Vec<StreamEvent> fails { E
                 let rest = end
                 while rest < parser.buffer.len() && (parser.buffer.byte(rest) == ' ' || parser.buffer.byte(rest) == '\t' || parser.buffer.byte(rest) == '\r' || parser.buffer.byte(rest) == '\n') { rest += 1 }
                 let remaining = parser.buffer.len() - rest
-                if remaining < 12 {
-                    if "</tool_call>".starts_with(parser.buffer[rest..parser.buffer.len()]) && !eof { return out }
+                let close = "</tool_call>"
+                let suffix = parser.buffer[rest..parser.buffer.len()]
+                if remaining < close.len() && close.starts_with(suffix) {
                     if eof { fail Error { message: "unclosed tool_call" } }
+                    return out
                 }
-                if parser.buffer[rest..rest + 12] != "</tool_call>" { fail Error { message: "tool_call needs a closing tag" } }
+                if !suffix.starts_with(close) { fail Error { message: "tool_call needs a closing tag" } }
                 let call = tool_call(take_prefix(mut parser, end))?
-                let _ = take_prefix(mut parser, rest - end + 12)
+                let _ = take_prefix(mut parser, rest - end + close.len())
                 out.push(.ToolCall(call))
                 parser.mode = .Content
             },

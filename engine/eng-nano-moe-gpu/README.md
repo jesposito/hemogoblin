@@ -49,6 +49,17 @@ One call runs these steps, once each when the batch's experts fit the pool at on
    their sum. With `Shape.units` off, steps 1 and 5 are one launch each, `nmoe_first` and
    `nmoe_out`.
 
+With `Shape.fast`, calls of 64 tokens and more take the driver's 8-bit tiles for the latent and shared
+products. The router stays exact, and so do the experts outside a pass.
+
+A `Pass` holds what a block keeps of up to 8,192 tokens between routing, experts and sum, so that every
+expert is copied to the card at most once for all of them. `Pass.experts_checked` also asks for cancellation between expert rounds. Experts already on the card run first, then
+those that will not stay, then those the last 256 tokens used most, which are left on the card for the
+tokens that follow. Long calls multiply the experts in integer tiles of 64 rows by up to 64 tokens
+(`kernels/experts.cu`): the weights are unpacked once for each tile, and `up` writes its result already
+rounded and packed for `down`. Tiles begin at every eighth place, the gaps hold `NO_ROUTE`. The layout
+follows an idea of OrtariaCore, see `THIRD_PARTY.md`.
+
 The inputs must be 16-byte aligned, as whole session allocations are. A token then gets the same
 floats, bit for bit, alone or in any batch.
 

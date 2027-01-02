@@ -1,4 +1,5 @@
 /// Plain Qwen4Exp speculative decoding with device-resident residuals.
+/// Planned: nothing uses this package yet. Drafting runs on the processor, in `eng_model`.
 namespace q4_draft_gpu
 
 pub struct State {

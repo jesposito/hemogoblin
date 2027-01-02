@@ -1,0 +1,60 @@
+namespace server
+
+priv fn resting(mut c: Card, ctx: Context, models: [eng_model.Model])
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let limits = [64u64, 64]
+    let held = c.session.capacity()
+    let want = cached_turn(mut c, models[0], 4)?
+    c.idle(ctx, models, limits)?
+    assert c.session.contains(0) && c.session.capacity() == held
+    for round in 0..3u64 {
+        c.evict(0)?
+        // Somebody waits, or a model is to load by itself: the memory stays.
+        ctx.board.with { mut b => b.flights.insert(50, Flight { model: 1 }) }
+        c.idle(ctx, models, limits)?
+        ctx.board.with { mut b => let _ = b.flights.remove(50); b.stats[1].idle_load = true }
+        assert c.session.capacity() == held
+        c.idle(ctx, models, limits)?
+        assert c.session.capacity() == held
+        ctx.board.with { mut b => b.stats[1].idle_load = false }
+        if c.session.contains(1) { c.evict(1)? }
+        c.idle(ctx, models, limits)?
+        assert c.session.capacity() == 0 && c.room() == held
+        // At rest the server still reports itself ready, and resting on changes nothing.
+        c.idle(ctx, models, limits)?
+        c.report(ctx, models, limits)
+        assert ctx.board.with { mut b => b.unavailable.is_empty() && b.plans[0].capacity == held }
+        // As if the card came back with another size: the plan is made again.
+        if round == 1 { c.given = held + 16 }
+        c.take_back(models, limits)?
+        assert c.session.capacity() == held
+        assert cached_turn(mut c, models[0], 4)? == want
+    }
+    c.evict(0)?
+    c.idle(ctx, models, limits)?
+    assert c.session.capacity() == 0
+    std.sys.Stdio.eprintln("memory given back and taken again")
+}
+
+test "GPU memory goes back to the card while nothing is loaded, and the next request takes it again" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu, "", [], 0, Defaults { exact: true }) catch { Bad { message } => fail eng_gpu.Error { message } }
+                defer ctx.close()
+                let c = Card.open(models, [64, 64], Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try resting(mut c, ctx, models)
+                c.close()?
+                result?
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}

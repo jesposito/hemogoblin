@@ -1,5 +1,6 @@
 /// Header reader for the six-section NemoChonk DMTP5 v3.1 companion.
 /// All returned offsets are absolute file positions. No payloads are decoded.
+/// Planned for Nano drafting: only tests use it yet.
 namespace nano
 
 @derive(Copy, Eq, Show)

@@ -1,0 +1,112 @@
+namespace eng_tokens
+
+/// A vocabulary of pieces that meet at every awkward place: spaces, apostrophes, contractions,
+/// split characters, stray bytes and a control token.
+priv fn seams(model: str, pre: str, pieces: [(str, u32)]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    out.push_u32_le(gguf.MAGIC_LE)
+    out.push_u32_le(3)
+    out.push_u64_le(0)
+    out.push_u64_le(6)
+    fixture_head(mut out, "tokenizer.ggml.model", .String)
+    fixture_str(mut out, model)
+    fixture_head(mut out, "tokenizer.ggml.pre", .String)
+    fixture_str(mut out, pre)
+    fixture_head(mut out, "tokenizer.ggml.tokens", .Array)
+    out.push_u32_le(gguf.ValueType.String.to_u32())
+    out.push_u64_le(pieces.len())
+    for (text, _) in pieces { fixture_str(mut out, text) }
+    fixture_head(mut out, "tokenizer.ggml.scores", .Array)
+    out.push_u32_le(gguf.ValueType.Float32.to_u32())
+    out.push_u64_le(pieces.len())
+    for _ in pieces { out.push_u32_le(0) }
+    fixture_head(mut out, "tokenizer.ggml.token_type", .Array)
+    out.push_u32_le(gguf.ValueType.Int32.to_u32())
+    out.push_u64_le(pieces.len())
+    for (_, ty) in pieces { out.push_u32_le(ty) }
+    fixture_head(mut out, "tokenizer.ggml.merges", .Array)
+    out.push_u32_le(gguf.ValueType.String.to_u32())
+    out.push_u64_le(0)
+    out
+}
+
+/// After every token the grown text is the full decode, and what was fixed stays as it was.
+priv fn same_as_decode(t: Tokenizer, ids: [u32]) -> bool {
+    let r = Reply.new()
+    let sent = ""
+    for i in 0..ids.len() {
+        t.push(mut r, ids[i])
+        let raw = t.decode_bytes(ids[0..i + 1])
+        let want = std.text.from_utf8_lossy(raw.view_of()[0..std.bytes.utf8_safe_prefix_len(raw, raw.len())])
+        if "${r.text}${r.rest}" != want || !r.text.starts_with(sent) { return false }
+        sent = r.text.clone()
+    }
+    true
+}
+
+priv fn drawn(mut t: std.Tape, from: [u32], max: u64) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for _ in 0..t.pick(max) { ids.push(from[t.pick(from.len())]) }
+    ids
+}
+
+test "a reply grown token by token equals the full decode" (seed: u64, mut tape: std.Tape) {
+    let bytes: [(str, u32)] = [("<unk>", 2), ("</s>", 3), ("<0x20>", 6), ("<0x27>", 6), ("<0xE2>", 6), ("<0x96>", 6), ("<0x81>", 6), ("<0xF0>", 6), ("<0xFF>", 6), ("<0x2E>", 6)]
+    let plain: [str] = [".", ",", "?", "!", "'", "s", "m", "r", "v", "e", "re", "ve", "'s", "'re", "a", "é"]
+    for (model, pre, space) in [("gpt2", "gpt-2", "Ġ"), ("gpt2", "smollm", "Ġ"), ("gpt2", "qwen2", "Ġ"), ("llama", "default", "▁")] {
+        let pieces = bytes.to_vec()
+        for p in plain { pieces.push((p.clone(), 1)); pieces.push(("$space$p", 1)) }
+        pieces.push((space.clone(), 1))
+        pieces.push(("$space$space", 1))
+        let t = Tokenizer.from_gguf(seams(model, pre, pieces).view_of())?
+        assert t.clean_spaces == (pre == "gpt-2") && t.add_space_prefix == (model == "llama")
+        let all: Vec<u32> = []
+        for i in 0..pieces.len() { all.push(i.to_u32()) }
+        assert same_as_decode(t, drawn(mut tape, all, 24))
+    }
+}
+
+test "a space that the next token may remove is not fixed yet" {
+    let t = Tokenizer.from_gguf(seams("gpt2", "gpt-2", [("<unk>", 2), ("a", 1), ("Ġ", 1), (".", 1)]).view_of())?
+    let r = Reply.new()
+    t.push(mut r, 1)
+    t.push(mut r, 2)
+    assert r.text == "a" && r.rest == " "
+    t.push(mut r, 3)
+    assert r.text == "a." && r.rest == ""
+}
+
+/// Every vocabulary under `models/`, one per tokenizer type. Half of the tokens are short ones,
+/// where the awkward places are.
+@timeout(ms: 120000)
+test "a reply grown token by token equals the full decode for the real vocabularies" {
+    provide { std.sys.Host } {
+        let tried: u64 = 0
+        for name in [
+            "SmolLM2-135M-Instruct-Q4_0.gguf", "Llama-3.2-1B-Instruct-IQ3_M.gguf", "zoo/Qwen3-0.6B-Q4_K_M.gguf",
+            "zoo/Phi-3.5-mini-instruct-Q2_K.gguf", "zoo/gemma-3-270m-it-Q4_K_M.gguf", "zoo/tinymistral-248m.q4_k_m.gguf",
+            "ref-build-eng-q4-ple/vocab.gguf", "ref-build-eng-tokens-nano/vocab.gguf", "ref-gemma4/vocab.gguf",
+            "ref-inkling/vocab.gguf", "ref-muse/vocab.gguf", "ref-qwen35/tiny.gguf",
+        ] {
+            let path = if std.sys.Fs.exists("models/$name") ?? false { "models/$name" } else { "../models/$name" }
+            if !(std.sys.Fs.exists(path) ?? false) { continue }
+            let file = std.sys.Fs.read(path)?
+            let t = Tokenizer.from_gguf(file.view_of())?
+            tried += 1
+            let all: Vec<u32> = []
+            let short: Vec<u32> = []
+            for i in 0..t.tokens.len() {
+                all.push(i.to_u32())
+                if t.decode_bytes([i.to_u32()]).len() < 3 { short.push(i.to_u32()) }
+            }
+            let tape = std.tape.fresh(tried)
+            for _ in 0..200 {
+                let ids: Vec<u32> = []
+                for _ in 0..40 { ids.push(if tape.bool() { short[tape.pick(short.len())] } else { all[tape.pick(all.len())] }) }
+                assert same_as_decode(t, ids)
+            }
+            std.sys.Stdio.eprintln("reply: $name clean_spaces=${t.clean_spaces} space_prefix=${t.add_space_prefix}")
+        }
+        if tried == 0 { std.test.skip("no vocabulary under models/") }
+    }
+}

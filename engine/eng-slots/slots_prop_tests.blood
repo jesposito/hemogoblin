@@ -6,7 +6,6 @@ test "prepare always leaves a true prefix of the prompt" (seed: u64, mut t: std.
     let max = t.pick(4)
     let c = Config {
         min_similarity: t.pick(4).to_f32() / 4.0,
-        checkpoint_interval: if max == 0 { 0 } else { t.pick(4) },
         max_checkpoints: max,
     }
     let m = manager(t.pick(3) + 1, t.pick(2) == 0, c)?
@@ -21,6 +20,7 @@ test "prepare always leaves a true prefix of the prompt" (seed: u64, mut t: std.
         assert common_prefix(m.tokens(d.slot)?, prompt) == d.keep
         assert common_prefix(m.state(d.slot)?.history, prompt) == d.keep && m.state(d.slot)?.history.len() == d.keep
         m = feed(move m, d.slot, prompt[d.keep..prompt.len()])?
+        if t.pick(2) == 0 { m.checkpoint(d.slot)? }
         assert m.state(d.slot)?.history == prompt
         let marks = m.checkpoint_positions(d.slot)?
         assert marks.len() <= c.max_checkpoints

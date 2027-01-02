@@ -93,3 +93,31 @@ test "expert count and pool ratios must admit the requested selection budgets" {
     m.expert_used_count = .Some(9)
     assert (try identify(m)) is .Err(.InvalidSchedule)
 }
+
+test "only the n-gram table may come from a split with another count" {
+    let (a, b) = (weights.Split { no: 0, count: 2, tensor_count: 3 }, weights.Split { no: 1, count: 2, tensor_count: 9 })
+    let first = [tensor("token_embd.weight", 16), tensor("output.weight", 16)]
+    let table = [tensor("per_layer_token_embd.weight", 4)]
+    let other = [tensor("blk.0.ssm_a", 4)]
+    assert pairs(a, b, first, table)
+    assert !pairs(a, b, first, other)
+    assert pairs(a, weights.Split { no: 1, count: 2, tensor_count: 3 }, first, other)
+    // The first shard's own count, the order and the number of shards still have to fit.
+    assert !pairs(weights.Split { no: 0, count: 2, tensor_count: 4 }, b, first, table)
+    assert !pairs(b, a, first, table)
+    assert !pairs(a, weights.Split { no: 1, count: 3, tensor_count: 9 }, first, table)
+}
+
+test "four stored dimensions are read as two when the last ones are 1" {
+    let ts: Vec<weights.Tensor> = [
+        tensor("token_embd.weight", 16), tensor("output.weight", 16), tensor("blk.0.ssm_a", 1),
+        tensor("blk.1.attn_k.weight", 4), tensor("blk.1.attn_v.weight", 4),
+    ]
+    for i in 0..ts.len() { ts[i].n_dims = 4 }
+    let a = describe(tiny(), ts)?
+    assert !a.tied_head && a.vocab == 16
+    ts[1].dims = [8, 8, 2, 1]
+    assert (try describe(tiny(), ts)) is .Err(.InvalidTensor)
+    ts[0].dims = [8, 8, 2, 1]
+    assert (try describe(tiny(), ts)) is .Err(.InvalidTensor)
+}

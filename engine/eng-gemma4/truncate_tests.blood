@@ -1,0 +1,63 @@
+namespace gemma4
+
+/// One token a call, so that both ways make the same calls.
+priv fn steps(mut g: Gpu, mut s: eng_gpu.Session, ids: [u32]) -> Vec<f32> needs { std.Unsafe, eng_gpu.Driver } fails { Error, eng_gpu.Error } {
+    let out: Vec<f32> = []
+    for id in ids { for x in g.eval(mut s, [id])? { out.push(x) } }
+    out
+}
+
+/// What a fresh sequence says to `other` after `ids`.
+priv fn fresh(mut g: Gpu, mut s: eng_gpu.Session, ids: [u32], other: [u32]) -> Vec<f32> needs { std.Unsafe, eng_gpu.Driver } fails { Error, eng_gpu.Error } {
+    g.reset()
+    let _ = steps(mut g, mut s, ids)?
+    steps(mut g, mut s, other)?
+}
+
+/// The small files see 5 tokens back and hold 26 rows, so the 27th token drops 22.
+priv fn both_sides(path: str, fast: bool) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, std.r#test.Asserts, std.tasks.Tasks }
+    fails { Error, std.sys.IoError, weights.Error, quant.Error, arch.Error, eng_gpu.Error } {
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let m = load(file)?
+    let s = eng_gpu.new_session(m.gpu_bytes(64, 16)?)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let g = m.upload(mut s, 64, 16, fast)?
+    let ids: Vec<u32> = []
+    for t in 0u32..40u32 { ids.push((t * 37 + 7) % 256) }
+    let other = [201u32, 17, 99, 4, 63, 142]
+    let near = fresh(mut g, mut s, ids[0..26], other)?
+    let past = fresh(mut g, mut s, ids[0..25], other)?
+    let early = fresh(mut g, mut s, ids[0..3], other)?
+
+    // Nothing dropped yet: any length will do.
+    g.reset()
+    let _ = steps(mut g, mut s, ids[0..20])?
+    assert g.tail == 20 && !g.truncate(21) && g.truncate(3) && g.len() == 3
+    assert same_words(steps(mut g, mut s, other)?, early)
+
+    g.reset()
+    let all = steps(mut g, mut s, ids)?
+    assert g.pos - g.tail == 22
+    // One token too far back. A refusal changes nothing.
+    assert !g.truncate(25) && g.len() == 40 && g.tail == 18
+    assert g.truncate(26) && g.len() == 26
+    assert same_words(steps(mut g, mut s, other)?, near)
+    // Back to the same place, and on with the first text.
+    assert g.truncate(26)
+    let vocab = m.config.vocab
+    assert same_words(steps(mut g, mut s, ids[26..40])?, all.view_of()[26 * vocab..40 * vocab])
+    // Without the refusal the next token would miss a row, and the scores show it.
+    g.pos = 25
+    g.tail = 3
+    assert !same_words(steps(mut g, mut s, other)?, past)
+    std.sys.Stdio.eprintln("shortened $path fast=$fast: 26 of 40 kept, 25 refused")
+}
+
+test "gpu history shortens while the window holds its rows and refuses one token further" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let root = std.sys.Env.var("GEMMA4_REF") ?? "models/ref-gemma4"
+        for fast in [false, true] { for name in ["dense", "experts", "dense_packed"] { both_sides("$root/$name.gguf", fast)? } }
+    }
+}

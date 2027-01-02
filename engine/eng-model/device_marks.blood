@@ -1,12 +1,14 @@
 namespace eng_model
 
-pub enum DeviceMark { Empty, Coder(q4_gpu.Mark), Nano(nano_gpu.Mark) }
+pub enum DeviceMark { Empty, Coder(q4_gpu.Mark), Nano(nano_gpu.Mark), Dense(q35.Mark) }
 
 impl Image for DeviceMark {
+    fn nearest(_image: DeviceMark, _limit: u64) -> u64 { 0 }
     fn bytes(image: DeviceMark) -> u64 {
         match image {
             .Coder(mark) => mark.bytes(),
             .Nano(mark) => mark.bytes(),
+            .Dense(mark) => mark.bytes(),
             .Empty => 0,
         }
     }
@@ -15,15 +17,20 @@ impl Image for DeviceMark {
         match std.mem.replace(mut image, DeviceMark.Empty) {
             .Coder(mark) => mark.wipe(),
             .Nano(mark) => mark.wipe(),
+            .Dense(mark) => mark.wipe(),
             .Empty => {},
         }
     }
 }
 
+/// Whether the card can go back to a place in the middle of a chat of this model.
+pub fn Model.keeps_places(m: Model) -> bool { m.family() == .Qwen4 || m.family() == .Nano || m.family() == .Qwen35 }
+
 pub fn Device.mark_bytes(d: Device) -> u64 {
     match d.decoder {
         .Qwen4 { state, .. } => state.mark_bytes(),
         .Nano { state, .. } => state.mark_bytes(),
+        .Qwen35(model) => model.mark_bytes(),
         _ => 0,
     }
 }
@@ -44,6 +51,12 @@ pub fn Device.mark(mut d: Device, mut s: eng_gpu.Session, mut marks: Marks<Devic
             marks.push(i, d.held.len(), kind, DeviceMark.Nano(saved?))
             return
         },
+        .Qwen35(model) => {
+            let saved: Result<q35.Mark, eng_gpu.Error> = try model.mark(mut s)
+            d.decoder = .Qwen35(move model)
+            marks.push(i, d.held.len(), kind, DeviceMark.Dense(saved?))
+            return
+        },
         other => move other,
     }
 }
@@ -60,29 +73,101 @@ priv fn Device.rewind(mut d: Device, mut s: eng_gpu.Session, point: Point<Device
         let done: Result<(), eng_gpu.Error> = try state.rewind(mut s, mark)
         d.decoder = .Nano { model: move model, state: move state }
         done?
+    } else if point.data is .Dense(mark) && d.decoder is .Qwen35(_) {
+        let .Qwen35(model) = std.mem.replace(mut d.decoder, Resident.Empty) else { return }
+        let done: Result<(), eng_gpu.Error> = try model.rewind(mut s, mark)
+        d.decoder = .Qwen35(move model)
+        done?
     } else { fail eng_gpu.Error { message: "wrong checkpoint family" } }
     std.mem.volatile_zero_slice(mut d.held[point.at..d.held.len()])
     d.held.truncate(point.at)
 }
 
-/// Match token IDs before changing a live or suspended sequence. An
-/// interrupted restore can only fall back to a cold prompt.
-pub fn Device.start(mut d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceImage>, mut marks: Marks<DeviceMark>, i: u64, prompt: [u32], context: u64) -> u64
-    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } requires prompt.len() > 0 {
-    let p = prefix(d.held, prompt, 0)
-    if d.held.is_empty() {
-        for chat in shelf.chats {
-            if chat.owner == i { p = prefix(chat.ids, prompt, 0); break }
+/// After a prompt that was not read to its end: back to tokens whose state is whole. Llama keeps all
+/// that was held before the prompt. The others go to their last saved place, or start empty without one. Returns the tokens kept. An error leaves no usable model.
+pub fn Device.fall_back(mut d: Device, mut s: eng_gpu.Session, mut marks: Marks<DeviceMark>, i: u64) -> u64
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if d.decoder is .Llama(_) {
+        let .Llama(model) = std.mem.replace(mut d.decoder, Resident.Empty) else { return 0 }
+        let cut: Result<(), eng_gpu.Error> = try model.truncate(d.held.len())
+        d.decoder = .Llama(move model)
+        cut?
+        return d.held.len()
+    }
+    let at = marks.nearest(i, d.held.len())
+    let done = false
+    for point in marks.points {
+        if at > 0 && point.owner == i && point.at == at {
+            done = (try d.rewind(mut s, point)).is_ok()
+            break
         }
     }
-    let limit = std.num.min(p.common, prompt.len() - 1)
-    p.nearest = marks.nearest(i, limit)
-    let restored = d.resume(mut s, mut shelf, i, prompt, context, p.nearest) catch {
-        eng_gpu.Error { .. } => { std.sys.Stdio.eprintln("prefix model_index=$i restore_failed=1"); 0u64 },
+    if !done { d.erase(mut s)? }
+    marks.cut(i, d.held.len())
+    d.held.len()
+}
+
+/// Saving a chat shorter than this costs more than reading it again, and pushes longer ones out.
+pub const WORTH: u64 = 256
+
+/// What the live chat gives this prompt: the tokens kept, and whether the prompt goes on with it.
+priv fn Device.offer(d: Device, marks: Marks<DeviceMark>, i: u64, prompt: [u32]) -> (u64, bool) {
+    let limit = std.num.min(slots.common_prefix(d.held, prompt), prompt.len() - 1)
+    if d.held.is_empty() { return (0, false) }
+    if d.held.len() <= limit { return (d.held.len(), true) }
+    let keep = marks.nearest(i, limit)
+    (keep, keep != 0 && goes_on(d.turn, limit))
+}
+
+/// Go on with the chat, live or saved, that spares the most reading. A live chat that is not this
+/// one is saved first. An interrupted restore can only fall back to a cold prompt. `begun` is what
+/// a saved beginning spares, for less work than a saved chat.
+pub fn Device.start(mut d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<DeviceChat>, mut marks: Marks<DeviceMark>, i: u64, prompt: [u32], context: u64, reserved: u64 = 0, begun: u64 = 0, worth: u64 = WORTH) -> u64
+    needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio } fails { eng_gpu.Error } requires prompt.len() > 0 {
+    let (live, same) = d.offer(marks, i, prompt)
+    let found = shelf.find(i, d.key, prompt, context)
+    if found is .Some(f) && f.keep <= std.num.max(live, begun) { found = .None }
+    // A chat that goes on leaves the shelf first, so that saving the live one cannot evict it.
+    let back: Option<Saved<DeviceChat>> = .None
+    if found is .Some(f) && f.whole { back = shelf.remove(f.at) }
+    let lost = d.held.len() - (if found.is_some() { 0u64 } else { live })
+    if (found.is_some() || !same) && lost >= worth && d.suspend_bytes() != 0 {
+        let aside = reserved + (if back is .Some(chat) { chat.bytes() } else { 0u64 })
+        let size = d.suspend(mut s, mut shelf, mut marks, i, aside, false, if found.is_some() { 0 } else { live }) catch {
+            eng_gpu.Error { message } => { std.sys.Stdio.eprintln("server: skipping conversation save model_index=$i ($message)"); 0u64 },
+        }
+        if size != 0 { std.sys.Stdio.eprintln("server: set aside model_index=$i bytes=$size") }
     }
-    if limit < d.held.len() && p.nearest > 0 {
+    let p = prefix(d.held, prompt, live)
+    let restored = false
+    if move back is .Some(chat) {
+        marks.cut(i, 0)
+        p = prefix(chat.ids, prompt, 0)
+        let done: Result<(), eng_gpu.Error> = try d.bring(mut s, chat)
+        if done.is_ok() {
+            marks.join(std.mem.take(mut chat.image.points))
+            d.chat = chat.chat
+            d.turn = chat.turn
+            restored = true
+        } else { std.sys.Stdio.eprintln("prefix model_index=$i restore_failed=1") }
+        chat.wipe()
+    } else if found.is_some() && shelf.find(i, d.key, prompt, context) is .Some(f) {
+        // Another chat with the same beginning: copy it and leave that chat on the shelf.
+        marks.cut(i, 0)
+        p = prefix(shelf.chats[f.at].ids, prompt, f.keep)
+        let done: Result<(), eng_gpu.Error> = try {
+            d.bring(mut s, shelf.chats[f.at])?
+            for point in shelf.chats[f.at].image.points {
+                if point.at == f.keep && f.keep < d.held.len() { d.rewind(mut s, point)?; break }
+            }
+        }
+        if done.is_ok() { restored = true } else { std.sys.Stdio.eprintln("prefix model_index=$i restore_failed=1") }
+    } else if !same { d.chat = 0; d.turn = 0 }
+    let limit = std.num.min(slots.common_prefix(d.held, prompt), prompt.len() - 1)
+    if limit < d.held.len() {
+        p.nearest = marks.nearest(i, limit)
         for point in marks.points {
-            if point.owner == i && point.at == p.nearest {
+            if p.nearest > 0 && point.owner == i && point.at == p.nearest {
                 d.rewind(mut s, point) catch {
                     eng_gpu.Error { .. } => std.sys.Stdio.eprintln("prefix model_index=$i rewind_failed=1"),
                 }
@@ -92,7 +177,9 @@ pub fn Device.start(mut d: Device, mut s: eng_gpu.Session, mut shelf: Shelf<Devi
     }
     let kept = d.prepare(prompt)?
     marks.cut(i, kept)
-    if restored != 0 { std.sys.Stdio.eprintln("server: restored model_index=$i tokens=$kept") }
+    if kept == 0 { d.chat = 0 }
+    if kept < d.turn { d.turn = 0 }
+    if restored { std.sys.Stdio.eprintln("server: restored model_index=$i tokens=$kept") }
     p.report(i, true, kept)
     kept
 }

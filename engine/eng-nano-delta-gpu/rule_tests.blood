@@ -1,0 +1,96 @@
+namespace nano_delta_gpu
+
+priv fn apart(got: [f32], want: [f32]) -> f64 {
+    let gap: f64 = 0.0
+    let size: f64 = 0.0
+    for i in 0..want.len() {
+        let d = got[i].to_f64()-want[i].to_f64()
+        gap += d*d
+        size += want[i].to_f64()*want[i].to_f64()
+    }
+    (gap/size).sqrt()
+}
+
+/// Two caches take the same words, one with the exact launches and one with the rules.
+priv fn ruled_equals(mut s: eng_gpu.Session, root: str, bench: bool)
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, weights.Error, arch.Error, nano.Error, std.sys.IoError } {
+    let file = weights.open("$root/tiny.gguf")?
+    defer { file.close() ?? () }
+    let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes() })?
+    let .Gdp { slot, w } = m.blocks[0].mixer else { assert false; return }
+    let layer = upload(mut s, w)?
+    let e = layer.output.rows
+    let c = m.layout.shape
+    let exact = Cache.new(mut s, c, m.route.eps, slot+1, 1, 512)?
+    let rule = Cache.new(mut s, c, m.route.eps, slot+1, 1, 512, true)?
+    // Only the matrix may differ: the products before and after it stay exact here.
+    rule.fast = false
+    let .Some(small) = rule.rule else { assert false; return }
+    small.from = 64
+    rule.rule = .Some(small)
+    let x = s.alloc_f32(512*e)?
+    let y = s.alloc_f32(512*e)?
+    let seed: u64 = 1
+    let input: Vec<f32> = Vec.with_capacity(512*e)
+    for _ in 0..512*e {
+        seed = (seed*48271) % 2147483647
+        input.push((seed%20001).to_f32()/10000.0-1.0)
+    }
+    s.upload(x.offset(), input)?
+    // Cold, going on, a broken last piece, one round and several, and a short exact call between.
+    for n in [64u64, 79, 7, 160, 161, 512] {
+        exact.eval(mut s, slot, 0, layer, x, y, n)?
+        let want = s.download(y.offset(), n*e)?
+        rule.eval(mut s, slot, 0, layer, x, y, n)?
+        let gap = apart(s.download(y.offset(), n*e)?, want)
+        std.sys.Stdio.eprintln("gdp rules words=$n apart $gap")
+        assert gap < 0.00005
+        if n == 64 { assert gap > 0.0 }
+    }
+    // Negative control: one word more is another result.
+    exact.eval(mut s, slot, 0, layer, x, y, 64)?
+    let want = s.download(y.offset(), 64*e)?
+    rule.eval(mut s, slot, 0, layer, x, y, 1)?
+    rule.eval(mut s, slot, 0, layer, x, y, 64)?
+    assert apart(s.download(y.offset(), 64*e)?, want) > 0.00005
+    if !bench { return }
+    for n in [64u64, 128, 256, 512] {
+        let times: Vec<f64> = []
+        for which in 0..2 {
+            let best = std.f64.INFINITY
+            for _ in 0..7 {
+                s.sync()?
+                let start = std.perf.now_ns()
+                for _ in 0..4 {
+                    if which == 0 { exact.eval(mut s, slot, 0, layer, x, y, n)? } else { rule.eval(mut s, slot, 0, layer, x, y, n)? }
+                }
+                s.sync()?
+                best = std.f64.min(best, (std.perf.now_ns()-start).to_f64()/4000000.0)
+            }
+            times.push(best)
+        }
+        std.sys.Stdio.eprintln("gdp block words=$n exact=${times[0]} rules=${times[1]} ms")
+    }
+}
+
+test "the rules of a long batch agree with the exact launches" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("Set HEMO_GPU_TEST=1 after reserving the card"); return }
+        let wide = std.sys.Env.var("NANO_GEOM") ?? "../models/ref-nano/geom"
+        if !std.sys.Fs.exists("$wide/tiny.gguf")? { std.test.skip("no full-width fixture"); return }
+        let s = eng_gpu.new_session(256*1024*1024)?
+        defer { assert (try s.close()) is .Ok(_) }
+        // What an older card does with these kernels: an error, and the session goes on.
+        assert (try s.load_module(c"not a kernel")) is .Err(_)
+        ruled_equals(mut s, wide, (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") == "1")?
+    }
+}
+
+test "only fast mode on full-width heads reserves room for the rules" {
+    let c = nano.Shape { heads: 24, dk: 128, dv: 64 }
+    assert rules(c, 512, false) == 0 && rules(c, 255, true) == 0
+    assert rules(c, 256, true) == 10 && rules(c, 512, true) == 10
+    assert rules(nano.Shape { heads: 2, dk: 32, dv: 16 }, 512, true) == 0
+    assert cache_bytes(c, 1, 1, 512, true)?-cache_bytes(c, 1, 1, 512)? == 11815680+15
+}

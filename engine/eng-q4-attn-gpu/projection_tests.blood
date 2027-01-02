@@ -130,30 +130,31 @@ test "dense 256 channel fast attention uses packed products in prefill and decod
     }
 }
 
-// Q4_K must keep using the exact product for an indexed cache or a
-// smaller dense head even when the caller selects fast attention.
+// Fast Q4_K takes the prompt tile for an indexed cache from 64 tokens, and from
+// 9 when the matrix has 1024 rows. A smaller dense head keeps the exact product.
 priv fn unchanged_projection(mut s: eng_gpu.Session)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let matrix = projection_fixture(mut s, 12, 128, 1024)?
     let rng = std.rand.seeded(428)
     let data: Vec<f32> = []
     for _ in 0..64*1024 { data.push(rng.range_i32(-30000,30000).to_f32()/30000.0f32) }
     let x = floats(mut s, data)?
-    let y = s.alloc_f32(64 * 128)?
-    let target: Vec<Target> = [Target { m: matrix, y }]
-    for indexed in [true, false] {
+    let y = s.alloc_f32(64 * 1024)?
+    for (indexed, rows) in [(true, 128u64), (true, 1024), (false, 128), (false, 1024)] {
+        let matrix = projection_fixture(mut s, 12, rows, 1024)?
+        let target: Vec<Target> = [Target { m: matrix, y }]
         let heads: u64 = if indexed { 4 } else { 8 }
         let c = attention.Config { embed: 1024, heads, kv_heads: 2, head_size: 1024/heads,
             rope_dim: 64, rope_base: 1.0e7, norm_eps: 1.0e-6 }
         let index: Option<attention.Indexer> = if indexed { .Some(attention.Indexer { heads: 4, head_size: 128, top_k: 32 }) } else { .None }
         let cache = Cache.new(mut s, c, index, 64, 1, 1, 64)?
-        for n in [1u64, 64u64] {
+        for n in [1u64, 8, 40, 64] {
             projected(mut s, cache, x, target, n)?
-            let bits = s.download_u32(y.offset(), n * 128)?
+            let bits = s.download_u32(y.offset(), n * rows)?
             s.fast_rows(matrix, x, y, n)?
-            assert bits != s.download_u32(y.offset(), n * 128)?
+            let fast_bits = s.download_u32(y.offset(), n * rows)?
+            assert fast_bits != bits
             projected(mut s, cache, x, target, n, true)?
-            assert bits == s.download_u32(y.offset(), n * 128)?
+            assert s.download_u32(y.offset(), n * rows)? == (if indexed && (n == 64 || (n == 40 && rows == 1024)) { fast_bits } else { bits })
         }
     }
 }

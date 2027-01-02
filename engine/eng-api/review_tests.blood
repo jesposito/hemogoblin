@@ -1,0 +1,23 @@
+namespace eng_api
+
+test "review 6 an invalid or incomplete Hermes end gives an error at a split" {
+    for tail in ["{}x", "{} </t?", "{}文", "{} </tool_call!"] {
+        let parser = StreamParser.new()
+        let _ = parser.push("<tool_call>")?
+        assert (try parser.push(tail)).is_err()
+    }
+    let parser = StreamParser.new()
+    let _ = parser.push("<tool_call>{}</tool_")?
+    assert (try parser.finish()).is_err()
+}
+
+test "review 13 a text part cannot hide an image" {
+    for kind in ["image_url", "input_image", "image"] {
+        let body = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"Read this"},{"type":"KIND","image_url":{"url":"omitted-private-url"}}]}]}"#.replace("KIND", kind)
+        let .Err(problem) = try chat_request(std.bytes.of_str(body)) else { assert false; return }
+        assert problem.message.contains("image") && !problem.message.contains("omitted-private-url")
+        assert (try anthropic_request(std.bytes.of_str(body))).is_err()
+    }
+    let text = chat_request(std.bytes.of_str(r#"{"messages":[{"role":"user","content":[{"type":"text","text":"image_url"}]}]}"#))?
+    assert text.messages[0].content == "image_url"
+}

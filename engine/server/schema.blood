@@ -1,0 +1,52 @@
+/// A schema and the tool argument grammars may both define "root", "space"
+/// and many other names. Join parsed rules by id so neither can change the other.
+namespace server
+
+priv fn either(move answer: grammar.Grammar, calls: grammar.Grammar) -> grammar.Grammar {
+    let offset = answer.rules.len().to_u32()
+    for i in 0..calls.rules.len() {
+        let rule = calls.rules[i].clone()
+        for j in 0..rule.len() {
+            if rule[j].kind == .RuleRef { rule[j].value += offset }
+        }
+        answer.rules.push(move rule)
+        answer.names.push("calls-${calls.names[i]}")
+    }
+    let root = answer.rules.len().to_u32()
+    answer.rules.push([
+        grammar.Element { kind: .RuleRef, value: answer.root },
+        grammar.Element { kind: .Alt, value: 0 },
+        grammar.Element { kind: .RuleRef, value: offset + calls.root },
+        grammar.Element { kind: .End, value: 0 },
+    ])
+    answer.names.push("reply-or-call")
+    answer.root = root
+    move answer
+}
+
+priv fn structured(schema: Option<str>, choice: str, tools: [std.json.Value], style: ToolStyle) -> grammar.Session fails { grammar.Bad } {
+    let loosened: Vec<str> = []
+    let result = if choice == "required" {
+        if tools.is_empty() { fail grammar.Bad { why: "Supply tools for tool_choice required, or use auto." } }
+        let (calls, _) = tool_grammar(tools, style, true, mut loosened)?
+        move calls
+    } else {
+        let .Some(body) = schema else { fail grammar.Bad { why: "Supply a schema object in response_format.json_schema.schema." } }
+        let made = grammar.schema_rules(body)?
+        loosened = made.loosened
+        let answer = match style {
+            .Muse => muse_json(made.gbnf)?,
+            .Inkling => inkling_rules([], .Some(made.gbnf))?,
+            _ => grammar.Grammar.parse(made.gbnf)?,
+        }
+        if tools.is_empty() || choice == "none" {
+            move answer
+        } else {
+            let (calls, _) = tool_grammar(tools, style, true, mut loosened)?
+            either(move answer, calls)
+        }
+    }
+    let session = grammar.Session.new(result)
+    session.loosened = move loosened
+    session
+}

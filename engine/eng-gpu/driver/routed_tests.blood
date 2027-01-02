@@ -45,20 +45,20 @@ priv fn fence_holds(mut s: Session, all: DevicePtr<f32>) -> bool needs { Driver,
     true
 }
 
-priv fn routed_rounds(mut s: Session, kind: u64, down_kind: u64, tokens: u64) needs { Driver, std.Unsafe, std.test.Asserts, std.sys.Stdio } fails { Error } {
+priv fn routed_rounds(mut s: Session, kind: u64, down_kind: u64, tokens: u64, most: f64) needs { Driver, std.Unsafe, std.test.Asserts, std.sys.Stdio } fails { Error } {
     let d = 2048u64
     let ff = 512u64
     let n = tokens * 2
-    let gate = gg_fixture(mut s, s.alloc_bytes(4 * d * ff)?, kind, 4 * ff, d)?
+    let gate = gg_fixture(mut s, s.alloc_bytes(5 * d * ff)?, kind, 4 * ff, d)?
     // One row further into the same noise, so no up row equals its gate row.
     let row = row_bytes(kind, d)?
     let longer = gg_fixture(mut s, s.alloc_bytes(8 * d * ff)?, kind, 4 * ff + 1, d)?
     let up = Matrix { kind, rows: 4 * ff, k: d, data: longer.data.slice(row, 4 * ff * row)? }
-    // Q6_K blocks need two bytes of alignment, the others four.
-    let shift = if down_kind == 14 { 2u64 } else { 0 }
-    let room = s.alloc_bytes(4 * d * ff + 4)?
-    let down = gg_fixture(mut s, room.slice(shift, 4 * d * ff)?, down_kind, 4 * d, ff)?
-    if down_kind == 14 {
+    // Q4_K and Q5_K blocks need four bytes of alignment, the others two.
+    let shift = if affine_group(down_kind) { 0u64 } else { 2 }
+    let room = s.alloc_bytes(5 * d * ff + 4)?
+    let down = gg_fixture(mut s, room.slice(shift, 5 * d * ff)?, down_kind, 4 * d, ff)?
+    if shift == 2 {
         let odd = Matrix { kind: down_kind, rows: 4 * d, k: ff, data: room.slice(1, down.data.len())? }
         assert !s.supports_fast_experts(gate, up, odd, 4, 2, n)
     }
@@ -104,7 +104,7 @@ priv fn routed_rounds(mut s: Session, kind: u64, down_kind: u64, tokens: u64) ne
     let ref = s.download(y.offset(), y.len())?
     let error = routed_difference(ref, full)
     std.sys.Stdio.eprintln("routed MMQ kind $kind, down kind $down_kind, relative L2 $error")
-    assert error < 0.05
+    assert error < most
 
     s.upload(a.offset(), Vec.filled(a.len(), -19.0f32))?
     s.upload(b.offset(), Vec.filled(b.len(), -19.0f32))?
@@ -143,10 +143,11 @@ test "routed MMQ resident and pooled bits agree across missing and partial tiles
     provide { std.sys.Host, std.Unsafe, Driver } {
         if !enabled() { return }
         for tokens in [9u64, 31, 32, 33, 63, 64, 65] {
-            for (kind, down) in [(21u64, 12u64), (23, 12), (23, 13), (12, 13), (13, 14)] {
+            // Each limit is half as much again as the largest error measured on the card.
+            for (kind, down, most) in [(21u64, 12u64, 0.0132f64), (23, 12, 0.0073), (23, 13, 0.007), (12, 13, 0.00034), (13, 14, 0.005), (14, 14, 0.0125), (8, 8, 0.0119), (8, 12, 0.0095), (18, 18, 0.0109), (21, 21, 0.0109)] {
                 let s = new_session(48 * 1024 * 1024)?
                 defer { assert (try s.close()) is .Ok(_) }
-                routed_rounds(mut s, kind, down, tokens)?
+                routed_rounds(mut s, kind, down, tokens, most)?
             }
         }
     }

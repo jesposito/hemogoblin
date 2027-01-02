@@ -1,0 +1,117 @@
+/// Keep absence separate from an explicit zero, including when saving a different setting.
+namespace server
+
+@derive(Copy)
+pub struct SamplingFlags {
+    pub temp: Option<f32> = .None,
+    pub top_p: Option<f32> = .None,
+    pub top_k: Option<u64> = .None,
+    pub min_p: Option<f32> = .None,
+}
+
+pub fn SamplingFlags.validate(flags: SamplingFlags) fails { Bad } {
+    let p = Params { temp: flags.temp ?? 0.0, top_p: flags.top_p ?? 1.0, min_p: flags.min_p ?? 0.0 }
+    p.validate()?
+}
+
+priv const FILE: str = "model file"
+priv const SERVER: str = "server default"
+priv const RECOMMENDED: str = "recommended for this model"
+priv const FLAG: str = "startup flag"
+priv const SAVED: str = "saved settings"
+
+@derive(std.Json)
+pub struct SamplingSources {
+    temp: str = SERVER,
+    top_p: str = SERVER,
+    top_k: str = SERVER,
+    min_p: str = SERVER,
+    presence_penalty: str = SERVER,
+}
+
+@derive(std.Json)
+pub struct Profile {
+    mode: str,
+    temp: f32,
+    top_p: f32,
+    top_k: u64,
+    min_p: f32,
+    presence_penalty: f32 = 0.0,
+    sources: SamplingSources = SamplingSources {},
+    why: str = "",
+}
+
+/// The GGUF describes the usual mode. Qwen4's other set applies only to a
+/// chat whose template actually takes off. Both use the recommended min p.
+priv fn profile(file: eng_model.SamplingHints, flags: SamplingFlags, qwen4: bool, mode: str) -> Profile {
+    let p = Params {}
+    let off = mode == "off"
+    let row = Profile {
+        mode: mode.clone(),
+        temp: flags.temp ?? (if off { 0.7 } else { file.temp ?? p.temp }),
+        top_p: flags.top_p ?? (if off { 0.8 } else { file.top_p ?? p.top_p }),
+        top_k: flags.top_k ?? (if off { 20 } else { file.top_k ?? p.top_k }),
+        min_p: flags.min_p ?? (if qwen4 { 0.0 } else { file.min_p ?? p.min_p }),
+        presence_penalty: if off { 1.5 } else { 0.0 },
+    }
+    row.sources.temp = origin(flags.temp.is_some(), off, file.temp.is_some())
+    row.sources.top_p = origin(flags.top_p.is_some(), off, file.top_p.is_some())
+    row.sources.top_k = origin(flags.top_k.is_some(), off, file.top_k.is_some())
+    row.sources.min_p = origin(flags.min_p.is_some(), qwen4, file.min_p.is_some())
+    if off { row.sources.presence_penalty = RECOMMENDED }
+    row
+}
+
+priv fn origin(flag: bool, recommended: bool, present: bool) -> str {
+    if flag { FLAG } else if recommended { RECOMMENDED } else if present { FILE } else { SERVER }
+}
+
+pub fn Stats.init_sampling(mut s: Stats, file: eng_model.SamplingHints, flags: SamplingFlags, mode: eng_model.SamplingMode) {
+    let qwen4 = mode != .Standard
+    let switchable = mode == .Qwen4WithOff
+    s.sampling_warnings = file.warnings.clone()
+    let usual = profile(file, flags, qwen4, if switchable { "thinking" } else { "default" })
+    s.temp = usual.temp
+    s.top_p = usual.top_p
+    s.top_k = usual.top_k
+    s.min_p = usual.min_p
+    s.sampling_profiles = [move usual]
+    if switchable { s.sampling_profiles.push(profile(file, flags, qwen4, "off")) }
+}
+
+pub fn Profile.apply(mut p: Profile, row: Settings) {
+    if row.temp is .Some(x) { p.temp = x; p.sources.temp = SAVED }
+    if row.top_p is .Some(x) { p.top_p = x; p.sources.top_p = SAVED }
+    if row.top_k is .Some(x) { p.top_k = x; p.sources.top_k = SAVED }
+    if row.min_p is .Some(x) { p.min_p = x; p.sources.min_p = SAVED }
+}
+
+/// Format only for startup and health, outside the board lock.
+pub fn Profile.explain(p: Profile) -> str {
+    let groups: Vec<str> = []
+    for source in [FILE, RECOMMENDED, SERVER, FLAG, SAVED] {
+        let fields: Vec<str> = []
+        if p.sources.temp == source { fields.push("temperature ${p.temp}") }
+        if p.sources.top_p == source { fields.push("top p ${p.top_p}") }
+        if p.sources.top_k == source { fields.push("top k ${p.top_k}") }
+        if p.sources.min_p == source { fields.push("min p ${p.min_p}") }
+        if p.sources.presence_penalty == source { fields.push("presence penalty ${p.presence_penalty}") }
+        if !fields.is_empty() { groups.push("${std.text.join(fields, ", ")} ($source)") }
+    }
+    let when = if p.mode == "off" { " with thinking off" } else if p.mode == "thinking" { " with thinking on" } else { "" }
+    "uses ${std.text.join(groups, ", ")}$when. To change a value for one reply, set it in the request."
+}
+
+pub fn Stats.options(s: Stats, r: eng_api.Request, chat: bool) -> forward.Sampling {
+    if chat && r.reasoning_effort == .Some("off") {
+        for p in s.sampling_profiles {
+            if p.mode == "off" {
+                let params = Params { temp: p.temp, top_p: p.top_p, top_k: p.top_k, min_p: p.min_p }
+                let choice = sampling(r, params)
+                choice.presence_penalty = r.presence_penalty ?? p.presence_penalty
+                return choice
+            }
+        }
+    }
+    sampling(r, s.params())
+}

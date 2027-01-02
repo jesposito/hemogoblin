@@ -1,72 +1,76 @@
 /// `server MODEL.gguf`: serves the model on 127.0.0.1 with OpenAI-style endpoints.
 namespace server
 
-/// Serve open GGUF models on this machine’s loopback address.
+/// Serve open GGUF models on this machine’s loopback address, or put fit before the files to only see what fits the card.
 @derive(cli.Command)
 pub struct Cli {
     @cli.Command(positional: true, value_name: "MODEL.gguf", help: "one or more [NAME=]FILE[,SECOND_SHARD] arguments")
     models: Vec<str>,
-    @cli.Command(last_wins: true, default: "8095", value_name: "PORT", help: "port on 127.0.0.1")
+    @cli.Command(last_wins: true, default: "8095", value_name: "PORT", help: "Listen on this local port, or use 0 to choose a free port and print it.")
     port: u16,
-    @cli.Command(default: "127.0.0.1", help: "loopback only (127.0.0.1 or localhost)")
+    @cli.Command(default: "127.0.0.1", help: "Use 127.0.0.1 or localhost to serve only this computer.")
     host: str,
-    @cli.Command(help: "private file containing the required bearer token for all routes")
+    @cli.Command(help: "Read the bearer token for all requests from this private file.")
     key_file: Option<str>,
-    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "most tokens in a prompt and its reply; 0 uses the model's own limit")
+    @cli.Command(last_wins: true, default: "0", value_name: "N", help: "most tokens in a prompt and its reply; 0 takes the model's own limit, on the card what fits")
     context: u64,
-    @cli.Command(default: "0.8", help: "default temperature, zero for greedy")
-    temp: f64,
-    @cli.Command(default: "0.95", help: "default cumulative probability limit")
-    top_p: f64,
-    @cli.Command(default: "40", help: "default number of candidates, zero for all")
-    top_k: u64,
-    @cli.Command(default: "0.05", help: "default minimum probability relative to the best")
-    min_p: f64,
+    @cli.Command(help: "Set how much answers vary, or use 0 to choose the most likely token each time.")
+    temp: Option<f64>,
+    @cli.Command(help: "Keep the most likely tokens up to this share of the total probability.")
+    top_p: Option<f64>,
+    @cli.Command(help: "Choose from this many of the most likely tokens, or use 0 for no limit.")
+    top_k: Option<u64>,
+    @cli.Command(help: "Skip tokens less likely than this fraction of the most likely token.")
+    min_p: Option<f64>,
     @cli.Command(help: "GPU cache storage for compatible models (f32 or f16), default f16 for Qwen3.5 in fast mode and f32 for others")
     cache: Option<str>,
-    @cli.Command(default: "swap", help: "GPU overflow policy (swap or ram)")
+    @cli.Command(default: "swap", help: "Allow idle models to leave the card with swap, or keep some Qwen4 experts in RAM with ram.")
     overflow: str,
-    @cli.Command(help: "try page-locked host weights for Qwen4 RAM overflow")
+    @cli.Command(help: "Try to keep Qwen4 experts used for RAM overflow in physical memory.")
     lock_experts: bool,
-    @cli.Command(help: "learn and save host expert miss counts for filling while idle")
+    @cli.Command(help: "Remember which experts were missing and load those first while idle.")
     learned_fill: bool,
-    @cli.Command(default: "0", help: "optional smaller context limit for Nano")
+    @cli.Command(default: "0", help: "Set a shorter limit in tokens for Nano only, or use 0 to keep the usual limit.")
     nano_context: u64,
-    @cli.Command(last_wins: true, default: "8", value_name: "N", help: "threads, 1 to 8")
+    @cli.Command(last_wins: true, default: "8", value_name: "N", help: "Use 1 to 8 processor threads.")
     threads: u64,
-    @cli.Command(help: "use GGML activation rounding for CPU models that support it")
+    @cli.Command(help: "Use GGML rounding for supported processor calculations.")
     ggml: bool,
-    @cli.Command(help: "require device residency before accepting requests")
+    @cli.Command(help: "Run on the graphics card instead of the processor.")
     gpu: bool,
-    @cli.Command(help: "enable int8 products on supported GPU models without a saved setting")
+    @cli.Command(help: "fast mode on the card: rounds a little, as llama.cpp does, so some answers are worded differently; on by default where it helps")
     fast: bool,
-    @cli.Command(help: "time three loopback streams against model 1, model 2, then model 1 and exit")
+    @cli.Command(help: "full precision on the card instead of fast mode; reads and writes slower")
+    exact: bool,
+    @cli.Command(help: "Time three streamed replies across two models on a free local port and exit.")
     switch_probe: bool,
-    @cli.Command(help: "probe only, GPU memory kept free in MiB (default 512)")
+    @cli.Command(help: "Leave this many MiB free on the card during a GPU switching probe.")
     gpu_headroom_mib: Option<u64>,
-    @cli.Command(help: "expert slots per Nano block (default 16, 64 on a loan)")
+    @cli.Command(help: "Set the target number of experts per Nano block on the card, trading more memory for quicker answers.")
     nano_slots: Option<u64>,
-    @cli.Command(help: "allow CPU generation if GPU admission fails")
+    @cli.Command(default: "8", help: "Let a Dory 2 model answer up to this many chats at once, from 1 to 64. It takes fewer if card memory is short.")
+    chats: u64,
+    @cli.Command(help: "Let the processor answer if the graphics card cannot take a request.")
     cpu_fallback: bool,
-    @cli.Command(default: "0", help: "seconds to keep a recently used model before a swap")
+    @cli.Command(default: "0", help: "Protect a recently used model from eviction for this many seconds while another waits.")
     linger_s: u64,
-    @cli.Command(default: "30", help: "seconds to wait for a busy device")
+    @cli.Command(default: "30", help: "Wait up to this many seconds for a busy card.")
     drain_s: u64,
-    @cli.Command(default: "0", help: "evict after this many idle seconds (0 keeps the model)")
+    @cli.Command(default: "0", help: "Unload a model after this many idle seconds, which frees the card for games; 0 keeps it loaded.")
     ttl_s: u64,
-    @cli.Command(default: "0", help: "erase each idle conversation after this many minutes (0 keeps it)")
+    @cli.Command(default: "0", help: "Erase chats after this many idle minutes, or use 0 to turn off the timer.")
     forget_after_minutes: u32,
-    @cli.Command(default: "4096", help: "MiB of host memory for evicted Qwen4 and Nano GPU conversations (0 disables)")
+    @cli.Command(default: "4096", help: "most MiB of RAM for the chats the server keeps and the places it can go back to in them; 0 keeps only the latest chat")
     suspend_mib: u32,
-    @cli.Command(help: "model to load during idle periods, repeat for multiple models")
+    @cli.Command(help: "Name a model to load into spare card memory while idle, repeating the flag for each model.")
     idle_load: Vec<str>,
-    @cli.Command(help: "host expert order or initial learned miss counts, repeat MODEL=FILE per model")
+    @cli.Command(help: "Give MODEL=FILE to load these experts into RAM first while idle, once per model.")
     routing: Vec<str>,
-    @cli.Command(help: "fixed expert order for empty card slots, repeat MODEL=FILE per model")
+    @cli.Command(help: "Give MODEL=FILE to fill empty expert slots on the card first, once per model.")
     routing_slots: Vec<str>,
-    @cli.Command(default: "30", help: "seconds without requests before loading idle models")
+    @cli.Command(default: "30", help: "Wait this many quiet seconds before loading idle models.")
     idle_after_s: u64,
-    @cli.Command(default: "idle-load.json", help: "persistent settings for named models")
+    @cli.Command(default: "idle-load.json", help: "Read and save settings for named models in this file.")
     idle_load_file: str,
 }
 
@@ -85,6 +89,17 @@ priv layer Ticker.Signals(watcher: std.sys.SignalWatcher): http.Ticker needs { s
     }
 }
 
+priv fn one_mode(fast: bool, exact: bool) fails { Bad } {
+    if fast && exact { fail Bad { message: "--fast and --exact are opposites. Use --exact for full precision, or leave both out for fast mode" } }
+}
+
+test "--fast and --exact together are refused, each alone and neither are fine" {
+    assert (try one_mode(true, true)) is .Err(Bad { message }) && message.contains("opposites")
+    one_mode(true, false)?
+    one_mode(false, true)?
+    one_mode(false, false)?
+}
+
 priv fn headroom(gpu: bool, probe: bool, requested: Option<u64>) -> u64 fails { Bad } {
     if requested is .Some(mib) && (!gpu || !probe || mib > 65536) {
         fail Bad { message: "--gpu-headroom-mib requires --switch-probe --gpu and at most 65536 MiB" }
@@ -100,19 +115,12 @@ test "headroom overrides apply only to GPU probes" {
     assert (try headroom(true, true, .Some(std.u64.MAX))).is_err()
 }
 
-priv fn serving_context(gpu: bool, requested: u64) -> u64 {
-    if gpu && requested == 0 { GPU_CONTEXT } else { requested }
-}
-
-test "GPU context defaults to 512 and honours explicit larger limits" {
-    assert serving_context(true, 0) == 512 && serving_context(false, 0) == 0
-    assert serving_context(true, 65536) == 65536 && serving_context(true, 128) == 128
-}
-
-priv fn run(c: Cli)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { Bad } {
+priv fn run(c: Cli, only_fit: bool = false)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { Bad } {
     if c.host != "127.0.0.1" && !c.host.eq_ignore_ascii_case("localhost") { fail Bad { message: "--host must be 127.0.0.1 or localhost" } }
-    if c.nano_slots is .Some(slots) && (slots == 0 || slots > 512) { fail Bad { message: "--nano-slots must be in 1..512" } }
+    if c.nano_slots is .Some(slots) && (slots == 0 || slots > 512) { fail Bad { message: "--nano-slots must be from 1 to 512. Leave it out to use the default." } }
+    one_mode(c.fast, c.exact)?
+    if c.chats == 0 || c.chats > 64 { fail Bad { message: "--chats must be from 1 to 64. Leave it out to use the default." } }
     if c.switch_probe && c.models.len() != 2 { fail Bad { message: "--switch-probe needs two model specifications" } }
     let files = Vec.new_linear<eng_model.Files>()
     defer { files.drain_with { move f => f.close() } }
@@ -121,27 +129,48 @@ priv fn run(c: Cli)
         let fields = spec.split("=")
         let spec = fields[fields.len() - 1].split("@")
         let paths = spec[0].split(",")
-        let passes = if spec.len() == 1 { 1u32 } else { std.num.parse_u32(spec[1]) ?? fail Bad { message: "invalid pass count" } }
-        if spec.len() > 2 || passes > 8 { fail Bad { message: "invalid loop specification" } }
+        let passes = if spec.len() == 1 { 1u32 } else { std.num.parse_u32(spec[1]) ?? fail Bad { message: "Give the pass count as a whole number, for example @2." } }
+        if spec.len() > 2 || passes > 8 { fail Bad { message: "Use one @ and a valid pass count for the loop file, for example @2." } }
         if fields.len() > 2 || paths.is_empty() { fail Bad { message: "expected [NAME=]FILE[,SECOND_SHARD]" } }
         names.push(if fields.len() == 2 { fields[0].clone() } else { stem(paths[0]) })
-        let file = eng_model.open(paths, passes) catch { eng_model.Error { message } => fail Bad { message } }
+        let file = eng_model.open(paths, passes) catch { eng_model.Error { message } => fail Bad { message: if only_fit { "this version cannot read the model: $message" } else { message } } }
         files.push_linear(move file)
     }
-    let limit = serving_context(c.gpu, c.context)
-    let served: Result<(), Bad> = eng_model.with_models(files.view_linear(), c.threads, c.ggml, limit) { models =>
-        try listen(c, names, models)
-    } catch { eng_model.Error { message } => fail Bad { message } }
+    let served: Result<(), Bad> = eng_model.with_models(files.view_linear(), c.threads, c.ggml, c.context) { models =>
+        if only_fit { try tell_fit(c, names, models) } else { try listen(c, names, models) }
+    } catch { eng_model.Error { message } => fail Bad { message: if only_fit { "this version cannot read the model: $message" } else { message } } }
     served?
 }
 
+/// What a start with these options chooses. `room` is the card memory the chats may be fitted to.
+priv fn Cli.context_for(c: Cli, names: [str], models: [eng_model.Model], room: u64) -> Context needs { std.sys.Fs } fails { Bad } {
+    let defaults = Defaults { suspend_mib: c.suspend_mib, chats: c.chats, nano_slots: c.nano_slots, params: SamplingFlags { temp: c.temp.map { move x => x.to_f32() }, top_p: c.top_p.map { move x => x.to_f32() }, top_k: c.top_k, min_p: c.min_p.map { move x => x.to_f32() } }, fast: c.fast, exact: c.exact, learned_fill: c.learned_fill, cache: c.cache.clone(), overflow: c.overflow.clone() }
+    Context.new(models, names, 0, if !c.gpu { .Cpu } else if c.cpu_fallback { .PreferGpu } else { .Gpu }, c.idle_load_file, c.idle_load, c.nano_context, defaults, c.routing, c.key_file, c.routing_slots, room)?
+}
+
+priv fn tell_fit(c: Cli, names: [str], models: [eng_model.Model]) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver } fails { Bad } {
+    let room = eng_gpu.usable_memory(.Index { index: 0 }, headroom(true, false, .None)? * 1048576) catch {
+        eng_gpu.Error { message } => fail Bad { message: "cannot ask the graphics card: $message" },
+        e => fail e,
+    }
+    let ctx = c.context_for(names, models, if c.context == 0 { room } else { 0 })?
+    defer ctx.close()
+    let rows = ctx.board.with { mut b => b.stats.clone() }
+    for line in fit_lines(names, models, rows, c.context == 0, room, eng_model.host_available_kib() * 1024) {
+        std.sys.Stdio.write_out("$line\n") catch { _ => fail Bad { message: "cannot write the answer" } }
+    }
+}
+
 priv fn listen(c: Cli, names: [str], models: [eng_model.Model])
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { Bad } {
-    if c.idle_load_file.is_empty() { fail Bad { message: "expected a settings file path" } }
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Random, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { Bad } {
+    if c.idle_load_file.is_empty() { fail Bad { message: "Give --idle-load-file a file name or omit it for idle-load.json." } }
     let headroom_mib = headroom(c.gpu, c.switch_probe, c.gpu_headroom_mib)?
-    let policy = Policy { forget_after_minutes: c.forget_after_minutes, learned_fill: c.learned_fill, lock_experts: c.lock_experts, suspend_mib: c.suspend_mib, nano_slots: (c.nano_slots ?? 16).to_u32(), headroom_mib: headroom_mib.to_u32(), trace: c.switch_probe, idle_after_s: c.idle_after_s, linger_s: c.linger_s, ttl_s: c.ttl_s, drain_s: c.drain_s }
-    let defaults = Defaults { nano_slots: c.nano_slots, params: Params { temp: c.temp.to_f32(), top_p: c.top_p.to_f32(), top_k: c.top_k, min_p: c.min_p.to_f32() }, fast: c.fast, learned_fill: c.learned_fill, cache: c.cache.clone(), overflow: c.overflow.clone() }
-    let ctx = Context.new(models, names, 0, if !c.gpu { .Cpu } else if c.cpu_fallback { .PreferGpu } else { .Gpu }, c.idle_load_file, c.idle_load, c.nano_context, defaults, c.routing, c.key_file, c.routing_slots)?
+    let policy = Policy { chats: c.chats.to_u32(), forget_after_minutes: c.forget_after_minutes, learned_fill: c.learned_fill, lock_experts: c.lock_experts, suspend_mib: c.suspend_mib, nano_slots: (c.nano_slots ?? 16).to_u32(), headroom_mib: headroom_mib.to_u32(), trace: c.switch_probe, idle_after_s: c.idle_after_s, linger_s: c.linger_s, ttl_s: c.ttl_s, drain_s: c.drain_s }
+    // Without `--context` the chats get what fits the card. If it can not be asked, opening it says why.
+    let room = if c.gpu && c.context == 0 { eng_gpu.usable_memory(.Index { index: 0 }, headroom_mib * 1048576) catch { eng_gpu.Error { .. } => 0 } } else { 0 }
+    let ctx = c.context_for(names, models, room)?
+    let warning = ctx.settings_warning()
+    if !warning.is_empty() { std.sys.Stdio.eprintln(warning) }
     let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int]) catch {
         e => {
             ctx.close()
@@ -151,7 +180,7 @@ priv fn listen(c: Cli, names: [str], models: [eng_model.Model])
     defer ctx.close()
     defer { let _closed: Option<()> = try std.sys.Signals.close(move signals) }
     let (srv, handle) = bind(if c.switch_probe { 0 } else { c.port }) catch {
-        std.sys.IoError { kind, .. } => fail Bad { message: "could not listen on 127.0.0.1:${c.port}: $kind" },
+        std.sys.IoError { kind, .. } => fail Bad { message: "Could not listen on 127.0.0.1:${c.port} ($kind). Use --port 0 for a free port." },
     }
     defer handle.release()
     std.sys.Stdio.eprintln("server: ${std.text.join(names.to_vec(), ", ")} on 127.0.0.1:${handle.port()}")
@@ -181,8 +210,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net,
         if done is .Err(e) { std.sys.Stdio.eprintln("server: ${e.message}"); return 1 }
         return 0
     }
-    let c = cli.parse<Cli>(args) catch { u => return cli.report(u) }
-    let result: Result<(), Bad> = provide { std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } { try run(c) }
+    let only_fit = !args.is_empty() && args[0] == "fit"
+    let c = cli.parse<Cli>(if only_fit { args.view_of()[1..args.len()].to_vec() } else { move args }) catch { u => return cli.report(u) }
+    if only_fit { c.gpu = true }
+    let result: Result<(), Bad> = provide { std.sys.Random.Live, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } { try run(c, only_fit) }
     if result is .Err(e) {
         std.sys.Stdio.eprintln("server: ${e.message}")
         return 1

@@ -1,0 +1,74 @@
+/// The next token chosen on the card against the same choice from the whole row on the host.
+/// Needs `HEMO_GPU_TEST=1`.
+namespace nano_gpu
+
+priv fn chosen(mut s: eng_gpu.Session, m: nano.Model, ids: [u32]) -> (u64, u64)
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let g = upload(mut s, m, 3, 64)?
+    let st = State.new(mut s, g, m, 16)?
+    let rows: Vec<Vec<f32>> = []
+    for t in 0..ids.len() { rows.push(g.eval(mut s, m, mut st, ids[t..t + 1])?) }
+    let few: u64 = 0
+    let whole: u64 = 0
+    for (k, min_p) in [(0u64, 0.0f32), (0, 0.005), (8, 0.0), (8, 0.9), (8, 0.005), (64, 0.005), (64, 0.000001)] {
+        st.reset()?
+        let plan = forward.Sampling.plain()
+        plan.temperature = if k == 0 { 0.0 } else { 1.0 }
+        plan.min_p = min_p
+        plan.top_k = if min_p > 0.0 { 0 } else { k }
+        for t in 0..ids.len() {
+            let a = std.rand.seeded(t)
+            let b = std.rand.seeded(t)
+            // Every other step the two most likely tokens are forbidden, as a thinking limit may do.
+            let without: Vec<u32> = []
+            let allowed = rows[t].clone()
+            if t % 2 == 1 {
+                for _ in 0..2 {
+                    let best = forward.greedy(allowed)
+                    without.push(best)
+                    allowed[best.to_u64()] = std.f32.NEG_INFINITY
+                }
+            }
+            let want = forward.sample(allowed, [], plan, mut a)
+            let got = match g.predict(mut s, m, mut st, ids[t..t + 1], k, min_p, without)? {
+                .Greedy(id) => id,
+                .Top(c) => {
+                    few += 1
+                    forward.sample_top(move c, plan, mut b)
+                },
+                .Row(row) => {
+                    whole += 1
+                    if k == 0 { fail fault("the likeliest token took the whole row") }
+                    for i in 0..row.len() { assert row[i].to_bits() == rows[t][i].to_bits() }
+                    for x in without { row[x.to_u64()] = std.f32.NEG_INFINITY }
+                    forward.sample(row, [], plan, mut b)
+                },
+            }
+            if got != want { fail fault("token $t, k $k, min-p $min_p: $got on the card, $want on the host") }
+            if k > 0 { assert a.unit_f32() == b.unit_f32() }
+        }
+    }
+    (few, whole)
+}
+
+test "GPU Nano: the next token chosen on the card is the host's choice from the whole row" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        let root = std.sys.Env.var("NANO_QUANT_REF") ?? "../models/ref-nano-quant"
+        let ids: Vec<u32> = []
+        for line in std.sys.Fs.read_text("$root/tokens.txt")?.trim().split("\n") { ids.push(std.num.parse_u64(line)?.to_u32()) }
+        let file = weights.open("$root/tiny.gguf")?
+        defer { file.close() ?? () }
+        let m = nano.bind(arch.describe(file.metadata()?, file.tensors())?, nano.File { bytes: file.bytes(), kernel: .Ordered })?
+        let s = eng_gpu.new_session(2 * (required(m, 3) + state_bytes(m, 3, 64, 16)?) + 4 * 1048576)?
+        let done: Result<(u64, u64), eng_gpu.Error> = try chosen(mut s, m, ids)
+        s.close()?
+        if done is .Err(e) { std.sys.Stdio.eprintln("GPU nano choice failed: ${e.message}") }
+        let (few, whole) = done?
+        std.sys.Stdio.eprintln("GPU nano choice: $few draws from the best few, $whole from the whole row, ${ids.len()} greedy, vocabulary ${m.vocab}")
+        assert few > 0 && whole > 0
+    }
+}

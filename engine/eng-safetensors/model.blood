@@ -1,3 +1,4 @@
+/// Planned: nothing uses this package yet. Models load from GGUF.
 namespace safetensors
 
 @derive(Eq, Show)

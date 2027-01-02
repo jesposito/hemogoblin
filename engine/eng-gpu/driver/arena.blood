@@ -1,0 +1,45 @@
+/// The session's one large block can go back to the card while no model uses it. The context, the
+/// kernels and all page-locked memory stay.
+namespace eng_gpu
+
+/// No model may be resident. `capacity` is 0 afterwards, and every `reserve` fails until
+/// `reserve_arena`. Join all workers that upload for this session first.
+pub fn Session.release_arena(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    check_idle(s)?
+    if s.owner.a == 0 { return }
+    if !s.pool.slots.is_empty() || !s.pool.loans.is_empty() || s.epoch != 0 || s.cursor != 0 {
+        fail Error { message: "the session's memory is in use" }
+    }
+    s.sync()?
+    enter_wipe(s)?
+    let freed = try {
+        // Recorded graphs hold addresses inside the block, also after their model has left.
+        install_graph(s.api, mut s.owner, Replay {})?
+        replace_step(mut s, Replay {})?
+        check_status("cuMemFree", Driver.release(s.api.free, s.owner.a))?
+        s.owner.a = 0
+        s.base = 0
+        s.total = 0
+        s.bytes = 0
+    }
+    leave(s, move freed)?
+}
+
+/// Takes a block again, perhaps of another size. If the card has no room, the session stays without
+/// one and can try again. Old pointers stay refused, because epochs go on counting.
+pub fn Session.reserve_arena(mut s: Session, bytes: u64, fit: bool = false, headroom: u64 = DEFAULT_HEADROOM)
+    needs { Driver, std.Unsafe } fails { Error } {
+    check_idle(s)?
+    if bytes == 0 { fail Error { message: "invalid session arena size" } }
+    if s.owner.a != 0 { fail Error { message: "the session has its memory already" } }
+    enter_wipe(s)?
+    let taken = try {
+        let size = size_arena(s.api, bytes, fit, headroom)?
+        s.owner.a = allocate(s.api, (size + 3) / 4)?
+        s.base = s.owner.a
+        s.total = size
+        // Once models have come and gone, only `reserve` opens a region.
+        s.bytes = if s.pool.clock == 0 { size } else { 0 }
+    }
+    leave(s, move taken)?
+}

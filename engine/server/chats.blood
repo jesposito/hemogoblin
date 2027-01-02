@@ -14,8 +14,8 @@ priv struct Kept {
 priv struct Lane {
     active: u64 = 0,
     clearing: bool = false,
-    cpu: Kept = Kept {},
-    gpu: Kept = Kept {},
+    cpu: Vec<Kept> = [],
+    gpu: Vec<Kept> = [],
 }
 
 @derive(std.Json)
@@ -39,7 +39,8 @@ priv struct Forget {
 priv struct Removed { forgotten: u64 = 0, bytes: u64 = 0 }
 
 @derive(Copy)
-priv struct Erase { cpu: bool, gpu: bool, counts: bool }
+/// `chat` 0 means every chat of the model.
+priv struct Erase { cpu: bool, gpu: bool, counts: bool, chat: u64 = 0 }
 
 priv enum Work { Generate(Job), Clear(Erase) }
 @derive(Copy)
@@ -54,23 +55,70 @@ pub struct Registry {
     automatic: bool = false,
 }
 
-pub fn Registry.note(mut r: Registry, i: u64, gpu: bool, tokens: u64, bytes: u64, reused: u64, now: u64) {
-    let prior = if gpu { r.lanes[i].gpu } else { r.lanes[i].cpu }
-    let kept = Kept {}
+/// What a model does with earlier chats, for the start log and /health/models.
+priv fn chats_kept(family: eng_model.Family, gpu: bool, mib: u32) -> str {
+    if family == .Dory { return signpost("reads each chat from the start", "this kind of model keeps nothing after its answer", "") }
+    let latest = "keeps only its latest chat ready"
+    if gpu && family != .Qwen4 && family != .Nano { return signpost(latest, "this kind of model cannot set earlier ones aside on the card", "") }
+    if mib == 0 { return signpost(latest, "--suspend-mib is 0", "To keep more, set --suspend-mib to a number of MiB, such as 4096.") }
+    let what = if gpu { "keeps earlier chats ready in RAM, up to $mib MiB for all models together" } else { "keeps up to $CPU_CHATS chats ready in up to $mib MiB of RAM" }
+    signpost(what, if mib == 4096 { "this is the default" } else { "--suspend-mib says so" }, "To change it, set --suspend-mib, where 0 keeps only the latest.")
+}
+
+/// The places in a chat the card can go back to, written behind `chats_kept`.
+priv fn places_kept(mib: u32) -> str {
+    if mib == 0 { return signpost(" It reads a chat again when its earlier text changes", "--suspend-mib is 0", "To keep places to come back to, set --suspend-mib.") }
+    signpost(" It keeps places to come back to in each chat, in up to $mib MiB of RAM shared with saved chats", "chat programs change or leave out earlier text", "To change it, set --suspend-mib; 0 turns it off.")
+}
+
+test "the sentence about kept chats fits the model, the device and the setting" {
+    assert chats_kept(.Llama, false, 4096) == "keeps up to 8 chats ready in up to 4096 MiB of RAM, because this is the default. To change it, set --suspend-mib, where 0 keeps only the latest."
+    assert chats_kept(.Nano, true, 900).starts_with("keeps earlier chats ready in RAM, up to 900 MiB for all models together, because --suspend-mib says so. ")
+    assert chats_kept(.Qwen4, true, 0) == chats_kept(.Llama, false, 0) && chats_kept(.Nano, true, 0).contains("because --suspend-mib is 0")
+    // No promise where the setting changes nothing.
+    assert !chats_kept(.Gemma4, true, 4096).contains("--suspend-mib") && !chats_kept(.Dory, false, 4096).contains("--suspend-mib")
+}
+
+/// Every chat of the model, on the processor and on the card.
+priv fn Lane.rows(lane: Lane) -> Vec<Kept> {
+    let out = lane.cpu.clone()
+    for k in lane.gpu { out.push(k) }
+    out
+}
+
+priv fn without(rows: [Kept], id: u64) -> Vec<Kept> {
+    let out: Vec<Kept> = []
+    for k in rows { if k.id != id { out.push(k) } }
+    out
+}
+
+/// Record a chat after its turn. Number 0 is a new chat; the number it then has is returned.
+pub fn Registry.note(mut r: Registry, i: u64, gpu: bool, chat: u64, tokens: u64, bytes: u64, now: u64) -> u64 {
+    let rows = without(if gpu { r.lanes[i].gpu } else { r.lanes[i].cpu }, chat)
+    let id = chat
     if tokens != 0 {
-        if reused == 0 || prior.id == 0 { r.serial += 1; kept.id = r.serial } else { kept.id = prior.id }
-        kept.tokens = tokens
-        kept.bytes = bytes
-        kept.touched = now
+        if id == 0 { r.serial += 1; id = r.serial }
+        rows.push(Kept { id, tokens, bytes, touched: now })
     }
-    if gpu { r.lanes[i].gpu = kept } else { r.lanes[i].cpu = kept }
+    if gpu { r.lanes[i].gpu = rows } else { r.lanes[i].cpu = rows }
+    id
+}
+
+/// Keep only the chats that still exist, each given as its number and size.
+pub fn Registry.retain(mut r: Registry, i: u64, gpu: bool, held: [(u64, u64)]) {
+    let rows: Vec<Kept> = []
+    for k in (if gpu { r.lanes[i].gpu } else { r.lanes[i].cpu }) {
+        for (id, bytes) in held {
+            if id == k.id { rows.push(Kept { id, tokens: k.tokens, bytes, touched: k.touched }); break }
+        }
+    }
+    if gpu { r.lanes[i].gpu = rows } else { r.lanes[i].cpu = rows }
 }
 
 pub fn Registry.list(r: Registry, names: [str], now: u64) -> Vec<Listing> {
     let rows: Vec<Listing> = []
     for i in 0..names.len() {
-        for k in [r.lanes[i].cpu, r.lanes[i].gpu] {
-            if k.id == 0 { continue }
+        for k in r.lanes[i].rows() {
             rows.push(Listing { chat: k.id, model: names[i].clone(), tokens: k.tokens, bytes: k.bytes,
                 age_s: (std.num.max(now, k.touched) - k.touched) / 1000000000 })
         }
@@ -80,8 +128,10 @@ pub fn Registry.list(r: Registry, names: [str], now: u64) -> Vec<Listing> {
 
 priv fn Forget.target(f: Forget, name: str, lane: Lane) -> Option<Erase> {
     if f.all || (f.model is .Some(m) && m == name) { return .Some(Erase { cpu: true, gpu: true, counts: f.all }) }
-    if f.chat is .Some(id) && id != 0 && (id == lane.cpu.id || id == lane.gpu.id) {
-        return .Some(Erase { cpu: id == lane.cpu.id, gpu: id == lane.gpu.id, counts: false })
+    if f.chat is .Some(id) && id != 0 {
+        let cpu = lane.cpu.view_of().any { k => k.id == id }
+        let gpu = lane.gpu.view_of().any { k => k.id == id }
+        if cpu || gpu { return .Some(Erase { cpu, gpu, counts: false, chat: id }) }
     }
     .None
 }
@@ -93,8 +143,8 @@ priv fn Registry.release(mut r: Registry) {
 
 pub fn Registry.ack(mut r: Registry, i: u64, command: Erase, ok: bool) {
     if !ok { r.failed = true }
-    if command.cpu { r.lanes[i].cpu = Kept {} }
-    if command.gpu { r.lanes[i].gpu = Kept {} }
+    if command.cpu { r.lanes[i].cpu = if command.chat == 0 { [] } else { without(r.lanes[i].cpu, command.chat) } }
+    if command.gpu { r.lanes[i].gpu = if command.chat == 0 { [] } else { without(r.lanes[i].gpu, command.chat) } }
     r.waiting -= 1
     if r.automatic && r.waiting == 0 { r.release() }
 }
@@ -107,8 +157,8 @@ priv fn Context.begin_clear(ctx: Context, mut b: Board, f: Forget, automatic: bo
         let lane: view Lane = b.registry.lanes[i]
         let .Some(command) = f.target(ctx.names[i], lane) else { continue }
         if lane.active > 0 || (b.flights.values_view().any { flight => flight.model == i }) { return .Busy }
-        for k in [lane.cpu, lane.gpu] {
-            if k.id != 0 && (f.chat.is_none() || f.chat == .Some(k.id)) {
+        for k in lane.rows() {
+            if f.chat.is_none() || f.chat == .Some(k.id) {
                 result.forgotten += 1
                 result.bytes += k.bytes
             }
@@ -132,10 +182,10 @@ priv fn Context.begin_clear(ctx: Context, mut b: Board, f: Forget, automatic: bo
 }
 
 pub fn Context.forget(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.Clock } {
-    let f = std.json.decode_bytes<Forget>(body) catch { std.json.Bad { .. } => return refuse(400u16, "invalid forget request") }
-    if f.wait_ms > 300000 { return refuse(400u16, "wait_ms exceeds five minutes") }
+    let f = std.json.decode_bytes<Forget>(body) catch { std.json.Bad { .. } => return refuse(400u16, "expected JSON with one of \"model\":\"NAME\", \"chat\":NUMBER or \"all\":true") }
+    if f.wait_ms > 300000 { return refuse(400u16, "wait_ms can be at most 300000, which is five minutes") }
     if (f.all && (f.model.is_some() || f.chat.is_some())) || (!f.all && f.model.is_some() == f.chat.is_some()) {
-        return refuse(400u16, "choose exactly one model, chat or all=true")
+        return refuse(400u16, "name exactly one of \"model\":\"NAME\", \"chat\":NUMBER or \"all\":true")
     }
     let start = std.sys.Clock.now()
     let removed = Removed {}
@@ -145,11 +195,11 @@ pub fn Context.forget(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.
         if ctx.stopping.load(std.sync.Ordering.Acquire) { return refuse(503u16, "server stopping") }
         let decision = ctx.board.with { mut b => ctx.begin_clear(mut b, f, false) }
         match move decision {
-            .Missing => return refuse(404u16, "unknown chat or model"),
+            .Missing => return refuse(404u16, "no such chat or model, GET /chats lists the chats and GET /v1/models the models"),
             .Busy => {
                 let elapsed = std.sys.Clock.now() - start
                 let budget = f.wait_ms * 1000000
-                if elapsed >= budget { return refuse(409u16, "model busy") }
+                if elapsed >= budget { return refuse(409u16, "the model is busy and nothing was forgotten, try again or send a longer wait_ms") }
                 let _ = ticket.with { flag => flag.wait_timeout(budget - elapsed) }
             },
             .Started(result) => { removed = move result; break },
@@ -166,7 +216,7 @@ pub fn Context.forget(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.
         }
         if done is .Some(ok) {
             ctx.changes.signal()
-            if !ok { return refuse(500u16, "could not erase all requested state") }
+            if !ok { return refuse(500u16, "some chats could not be erased, stop the server to clear them, they are only in its memory") }
             return .Reply(http.Response.json(200u16, removed))
         }
         if !(ticket.with { flag => flag.wait_cancel(.None) }) { break }
@@ -185,8 +235,8 @@ pub fn Context.expire(ctx: Context, minutes: u32, now: u64) {
     ctx.board.with { mut b =>
         if b.registry.clearing { return }
         for i in 0..ctx.names.len() {
-            for k in [b.registry.lanes[i].cpu, b.registry.lanes[i].gpu] {
-                if k.id == 0 || now <= k.touched || (now - k.touched) / 60000000000 < minutes.to_u64() { continue }
+            for k in b.registry.lanes[i].rows() {
+                if now <= k.touched || (now - k.touched) / 60000000000 < minutes.to_u64() { continue }
                 let request = Forget { chat: .Some(k.id) }
                 if ctx.begin_clear(mut b, request, true) is .Started(_) { return }
             }
@@ -196,17 +246,24 @@ pub fn Context.expire(ctx: Context, minutes: u32, now: u64) {
 
 test "chat identity survives continuation but expires on a fresh sequence" {
     let r = Registry { lanes: Vec.filled(2, Lane {}) }
-    r.note(0, true, 7, 8200, 0, 1000000000)
-    let id = r.lanes[0].gpu.id
-    r.note(0, true, 8, 9200, 6, 2000000000)
-    r.note(0, false, 4, 417, 0, 1000000000)
+    let id = r.note(0, true, 0, 7, 8200, 1000000000)
+    assert r.note(0, true, id, 8, 9200, 2000000000) == id
+    let _ = r.note(0, false, 0, 4, 417, 1000000000)
     let rows = r.list(["x", "y"], 4000000000)
     assert rows.len() == 2 && rows[0].chat != id && rows[1].chat == id
     assert rows[1].tokens == 8 && rows[1].bytes == 9200 && rows[1].age_s == 2
     let f = Forget { chat: .Some(id) }
-    assert f.target("x", r.lanes[0]) is .Some(cmd) && cmd.gpu && !cmd.cpu && !cmd.counts
-    r.note(0, true, 8, 9200, 0, 5000000000)
-    assert f.target("x", r.lanes[0]).is_none()
+    assert f.target("x", r.lanes[0]) is .Some(cmd) && cmd.gpu && !cmd.cpu && !cmd.counts && cmd.chat == id
+    // A second chat of the model has its own number, and forgetting one leaves the other.
+    let other = r.note(0, true, 0, 9, 700, 5000000000)
+    assert other != id && r.list(["x", "y"], 5000000000).len() == 3
+    r.waiting = 1
+    r.ack(0, Erase { cpu: false, gpu: true, counts: false, chat: id }, true)
+    assert f.target("x", r.lanes[0]).is_none() && r.lanes[0].gpu.len() == 1 && r.lanes[0].gpu[0].id == other
+    r.retain(0, true, [(other, 650)])
+    assert r.lanes[0].gpu[0].bytes == 650 && r.lanes[0].gpu[0].tokens == 9
+    r.retain(0, true, [])
+    assert r.lanes[0].gpu.is_empty() && r.lanes[0].cpu.len() == 1
 }
 
 test "a busy second model prevents every wipe and expiry respects the idle boundary" {
@@ -221,10 +278,12 @@ test "a busy second model prevents every wipe and expiry respects the idle bound
             let ctx = Context.new(models, ["coder", "voice"], 64) catch { Bad { .. } => return false }
             defer ctx.close()
             ctx.board.with { mut b =>
-                b.registry.note(0, false, 20, 500, 0, 100)
-                b.registry.note(1, true, 15, 800, 0, 100)
+                let _ = b.registry.note(0, false, 0, 20, 500, 100)
+                let _ = b.registry.note(1, true, 0, 15, 800, 100)
                 b.registry.lanes[1].active = 1
             }
+            let shown = ctx.status_rows()
+            assert shown.len() == 2 && shown[1].model == "voice" && shown[1].chats_kept.starts_with("keeps up to 8 chats")
             let all = std.bytes.of_str(r#"{"all":true}"#)
             assert ctx.forget(all) is .Reply(resp) && resp.status == 409
             assert ctx.forget(std.bytes.of_str(r#"{"model":"voice","wait_ms":1}"#)) is .Reply(resp) && resp.status == 409
@@ -235,7 +294,7 @@ test "a busy second model prevents every wipe and expiry respects the idle bound
             ctx.expire(1, 60000000099)
             ctx.board.with { mut b =>
                 assert !b.registry.clearing && b.registry.waiting == 0
-                assert b.registry.lanes[0].cpu.tokens == 20 && b.registry.lanes[1].gpu.tokens == 15
+                assert b.registry.lanes[0].cpu[0].tokens == 20 && b.registry.lanes[1].gpu[0].tokens == 15
                 b.registry.lanes[1].active = 0
                 b.flights.insert(8, Flight { model: 1 })
             }
@@ -246,7 +305,7 @@ test "a busy second model prevents every wipe and expiry respects the idle bound
             ctx.board.with { mut b =>
                 assert b.registry.lanes[0].clearing
                 b.registry.ack(0, command, true)
-                assert !b.registry.clearing && b.registry.lanes[0].cpu.id == 0 && b.registry.lanes[1].gpu.id != 0
+                assert !b.registry.clearing && b.registry.lanes[0].cpu.is_empty() && b.registry.lanes[1].gpu.len() == 1
             }
             // Hold the owner's acknowledgement across shutdown. This
             // exercises both a waiter already parked and a notify before park.
@@ -268,4 +327,9 @@ test "a busy second model prevents every wipe and expiry respects the idle bound
         }?
         assert ok
     }
+}
+
+test "the sentence about places names the memory and the way out" {
+    assert places_kept(4096) == " It keeps places to come back to in each chat, in up to 4096 MiB of RAM shared with saved chats, because chat programs change or leave out earlier text. To change it, set --suspend-mib; 0 turns it off."
+    assert places_kept(0).contains("because --suspend-mib is 0")
 }

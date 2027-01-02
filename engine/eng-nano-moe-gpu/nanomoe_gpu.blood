@@ -29,6 +29,8 @@ pub struct Shape {
     /// tokens. Off, the call is cut into runs of tokens, and an expert may be copied again for
     /// a later run. The floats are the same.
     pub by_expert: bool = true,
+    /// Let calls of 64 tokens and more take the driver's 8-bit tiles for the latent and shared products.
+    pub fast: bool = false,
 }
 
 /// The different experts in `ids`, in order of first use: those in the pool, then the rest.
@@ -113,6 +115,11 @@ pub struct Work {
     /// After `moe`: their routing weights.
     pub weights: eng_gpu.DevicePtr<f32>,
 }
+
+/// The rows a block keeps of each token between routing, experts and sum: `Work`'s own, or a pass's.
+priv struct Rows { z: eng_gpu.DevicePtr<f32>, ids: eng_gpu.DevicePtr<u32>, weights: eng_gpu.DevicePtr<f32>, parts: eng_gpu.DevicePtr<f32> }
+
+priv fn own(w: Work) -> Rows { Rows { z: w.z, ids: w.ids, weights: w.weights, parts: w.parts } }
 
 pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = shape
@@ -231,8 +238,8 @@ priv fn first_pick(mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, x_sc: eng
         // The driver's row kernels, which are faster than the sum compiled in here.
         router(mut s, w, m, x_sc, tokens)?
         s.dispatch(w.sigmoid, [w.probs.arg(), value(tokens * n.experts)], tokens * n.experts)?
-        s.vector_rows(m.latent_down, x_sc, w.z, tokens)?
-        s.vector_rows(m.shared_up, x_sh, w.shared, tokens)?
+        s.reading_rows(m.latent_down, x_sc, w.z, tokens, n.fast)?
+        s.reading_rows(m.shared_up, x_sh, w.shared, tokens, n.fast)?
         s.dispatch(w.act, [w.shared.arg(), value(tokens * n.shared_ff)], tokens * n.shared_ff)?
     } else {
         s.dispatch(w.first, [m.router.data.arg(), m.latent_down.data.arg(), m.shared_up.data.arg(), x_sc.arg(), x_sh.arg(), w.probs.arg(), w.z.arg(), w.shared.arg(),
@@ -246,7 +253,7 @@ priv fn first_pick(mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, x_sc: eng
 /// the weighted latent sum, then the norm, `latent_up` and the shared branch.
 priv fn finish(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, out: eng_gpu.DevicePtr<f32>, first: u64, count: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    hidden(mut s, w, pool, first, count)?
+    hidden(mut s, w, pool, first, count, own(w))?
     latent(mut s, w, pool, first, count)?
     output(mut s, w, m, c, out, first, count)?
 }
@@ -263,14 +270,15 @@ priv fn cols(mut s: eng_gpu.Session, w: Work, m: eng_gpu.Matrix, stride: u64, x:
         value(fan), value(m.kind), value(stride), flag(act)], count * n.used * ((rows + size - 1) / size) * 128)?
 }
 
-priv fn hidden(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+priv fn hidden(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64, r: Rows)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
     let (up_stride, _) = pool.strides()
     if n.units && unit(pool.up.kind, n.latent) {
-        cols(mut s, w, pool.up, up_stride, w.z.slice(first * n.latent, count * n.latent)?, w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?, first, count, n.used, true)?
+        cols(mut s, w, pool.up, up_stride, r.z.slice(first * n.latent, count * n.latent)?, w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?, first, count, n.used, true)?
         return
     }
-    s.dispatch(w.hidden, [pool.up.data.arg(), w.z.slice(first * n.latent, count * n.latent)?.arg(), w.slots.slice(first * n.used, count * n.used)?.arg(),
+    s.dispatch(w.hidden, [pool.up.data.arg(), r.z.slice(first * n.latent, count * n.latent)?.arg(), w.slots.slice(first * n.used, count * n.used)?.arg(),
         w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?.arg(), value(n.latent), value(n.ff), value(n.used), value(count),
         value(split(n.latent, [pool.up.kind])), value(pool.up.kind), value(up_stride)], count * n.used * n.ff * 128)?
 }
@@ -279,18 +287,19 @@ priv fn hidden(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first:
 priv fn parted(n: Shape, pool: eng_gpu.ExpertPool) -> bool { n.units && unit(pool.down.kind, n.ff) }
 
 /// Each route's latent row, where its slot is not missing. Needs `parted`.
-priv fn downs(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+priv fn downs(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64, r: Rows)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
     let (_, down_stride) = pool.strides()
     let h = w.h.slice(first * n.used * n.ff, count * n.used * n.ff)?
-    let parts = w.parts.slice(first * n.used * n.latent, count * n.used * n.latent)?
+    let parts = r.parts.slice(first * n.used * n.latent, count * n.used * n.latent)?
     cols(mut s, w, pool.down, down_stride, h, parts, first, count, 1, false)?
 }
 
 /// The weighted sum of the rows `downs` left.
-priv fn mixed(mut s: eng_gpu.Session, w: Work, first: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+priv fn mixed(mut s: eng_gpu.Session, w: Work, first: u64, count: u64, r: Rows) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
-    s.dispatch(w.mix, [w.parts.slice(first * n.used * n.latent, count * n.used * n.latent)?.arg(), w.weights.slice(first * n.used, count * n.used)?.arg(),
+    s.dispatch(w.mix, [r.parts.slice(first * n.used * n.latent, count * n.used * n.latent)?.arg(), r.weights.slice(first * n.used, count * n.used)?.arg(),
         w.sum.slice(first * n.latent, count * n.latent)?.arg(), value(n.latent), value(n.used), value(count),
         w.slots.slice(first * n.used, count * n.used)?.arg()], count * n.latent)?
 }
@@ -298,8 +307,8 @@ priv fn mixed(mut s: eng_gpu.Session, w: Work, first: u64, count: u64) needs { e
 priv fn latent(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, first: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
     if parted(n, pool) {
-        downs(mut s, w, pool, first, count)?
-        mixed(mut s, w, first, count)?
+        downs(mut s, w, pool, first, count, own(w))?
+        mixed(mut s, w, first, count, own(w))?
         return
     }
     let (_, down_stride) = pool.strides()
@@ -316,8 +325,8 @@ priv fn output(mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, out: eng_gpu.
         s.dispatch(w.norm, [sum.arg(), m.routed_norm.arg(), value(n.latent), value(count), real(c.eps)], count * 128)?
         let a = w.tmp.slice(first * n.d, count * n.d)?
         let b = w.tmp.slice((n.tokens + first) * n.d, count * n.d)?
-        s.vector_rows(m.latent_up, sum, a, count)?
-        if !c.aside { s.vector_rows(m.shared_down, w.shared.slice(first * n.shared_ff, count * n.shared_ff)?, b, count)? }
+        s.reading_rows(m.latent_up, sum, a, count, n.fast)?
+        if !c.aside { s.reading_rows(m.shared_down, w.shared.slice(first * n.shared_ff, count * n.shared_ff)?, b, count, n.fast)? }
         else if first == 0 { s.join_aside()? }
         s.dispatch(w.add, [a.arg(), b.arg(), out.slice(first * n.d, count * n.d)?.arg(), value(count * n.d)], count * n.d)?
         return
@@ -439,21 +448,27 @@ priv fn matched(n: Shape, m: Moe, pool: eng_gpu.ExpertPool, x_sc: eng_gpu.Device
 /// The first launches of a call that need only the shortcut input: router, `latent_down`, pick.
 pub fn start(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>,
     out: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    routed(mut s, w, m, pool, c, x_sc, x_sh, out, tokens, own(w))?
+}
+
+/// `start` into `r`.
+priv fn routed(mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, tokens: u64, r: Rows) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
     if !n.units { fail eng_gpu.Error { message: "nanomoe_gpu: this shape computes the shared branch with the router" } }
     matched(n, m, pool, x_sc, x_sh, out, tokens)?
     router(mut s, w, m, x_sc, tokens)?
     s.dispatch(w.sigmoid, [w.probs.arg(), value(tokens * n.experts)], tokens * n.experts)?
-    s.vector_rows(m.latent_down, x_sc, w.z, tokens)?
-    s.dispatch(w.pick, [w.probs.arg(), m.bias.arg(), w.ids.arg(), w.weights.arg(), value(n.experts), value(n.used), value(tokens), real(c.scale)], tokens * 128)?
+    s.reading_rows(m.latent_down, x_sc, r.z, tokens, n.fast)?
+    s.dispatch(w.pick, [w.probs.arg(), m.bias.arg(), r.ids.arg(), r.weights.arg(), value(n.experts), value(n.used), value(tokens), real(c.scale)], tokens * 128)?
 }
 
 /// The shared branch up to its rows for `output`. Shares no buffer with `start` or the experts.
 pub fn shared(mut s: eng_gpu.Session, w: Work, m: Moe, x_sh: eng_gpu.DevicePtr<f32>, tokens: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let n = w.shape
-    s.vector_rows(m.shared_up, x_sh, w.shared, tokens)?
+    s.reading_rows(m.shared_up, x_sh, w.shared, tokens, n.fast)?
     s.dispatch(w.act, [w.shared.arg(), value(tokens * n.shared_ff)], tokens * n.shared_ff)?
-    s.vector_rows(m.shared_down, w.shared, w.tmp.slice(n.tokens * n.d, tokens * n.d)?, tokens)?
+    s.reading_rows(m.shared_down, w.shared, w.tmp.slice(n.tokens * n.d, tokens * n.d)?, tokens, n.fast)?
 }
 
 /// Checks the call and routes its tokens.
@@ -546,14 +561,14 @@ priv fn settled(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.Exper
         }
         let tokens = ids.len() / n.used
         s.upload_u32(w.slots.offset(), slots)?
-        hidden(mut s, w, pool, 0, tokens)?
-        downs(mut s, w, pool, 0, tokens)?
+        hidden(mut s, w, pool, 0, tokens, own(w))?
+        downs(mut s, w, pool, 0, tokens, own(w))?
         p.launches += 2
         if t.at == t.absent.len() {
             for id in ids { if !t.ran[id.to_u64()] { fail eng_gpu.Error { message: "nanomoe_gpu: expert $id had no round" } } }
             // Every route has its row now: one sum in route order, as for a single round.
             s.upload_u32(w.slots.offset(), Vec.filled(ids.len(), 0u32))?
-            mixed(mut s, w, 0, tokens)?
+            mixed(mut s, w, 0, tokens, own(w))?
             output(mut s, w, m, c, out, 0, tokens)?
             p.launches += 2
         }
@@ -576,6 +591,57 @@ priv fn settled(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.Exper
 /// fills, and how many tasks read.
 pub struct Source { pub up: u64, pub down: u64, pub key: u64, pub memory: eng_gpu.HostRegion, pub workers: u64 = 4 }
 
+priv fn read_batch(room: u64, remaining: u64, stoppable: bool) -> u64 {
+    let available = std.num.max(1, room)
+    std.num.min(if stoppable { std.num.min(8, available) } else { available }, remaining)
+}
+
+test "an interruptible drive round asks at least every eight experts" {
+    let at: u64 = 0
+    let longest: u64 = 0
+    let batches: u64 = 0
+    while at < 65 {
+        let n = read_batch(64, 65 - at, true)
+        longest = std.num.max(longest, n)
+        batches += 1
+        at += n
+    }
+    assert longest == 8 && batches == 9
+    assert read_batch(64, 65, false) == 64
+}
+
+/// Copies `missing` through the tier into the pool's coldest slots. `queued` says whether copies out
+/// of the tier may still be running.
+priv fn fetch(mut s: eng_gpu.Session, mut pool: eng_gpu.ExpertPool, mut host: tier.HostTier, from: Source, missing: [u32], mut queued: bool)
+    needs { eng_gpu.Driver, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let (up_stride, down_stride) = pool.strides()
+    let at: u64 = 0
+    while at < missing.len() {
+        // One call may not ask for more than the tier holds, and it may write over what the
+        // last one delivered, so those copies must be done.
+        if queued { s.settle()? }
+        let room = host.room_for(tier.slot_bytes(up_stride, down_stride), missing.len() - at)
+        let count = read_batch(room, missing.len() - at, false)
+        let batch = missing[at..at + count]
+        let wants: Vec<tier.Want> = Vec.with_capacity(batch.len())
+        for id in batch {
+            let e = id.to_u64()
+            wants.push(tier.Want { key: from.key + e, up_offset: from.up + e * up_stride, up_len: up_stride, down_offset: from.down + e * down_stride, down_len: down_stride })
+        }
+        queued = true
+        // Each expert is queued for the card as soon as it is read, in the order of `batch`.
+        try {
+            host.fetch_each<eng_gpu.Error>(wants, from.workers) { i, got =>
+                pool.load_host_async(mut s, pool.coldest(), batch[i].to_u64(), from.memory, got.up, got.down)?
+            }?
+        } catch {
+            tier.Error { message } => fail eng_gpu.Error { message },
+            eng_gpu.Error { message } => fail eng_gpu.Error { message },
+        }
+        at += batch.len()
+    }
+}
+
 /// `moe_timed` with missing experts read from the model file through a host tier instead of
 /// a mapping: a round's misses are read together, then copied to their slots. `timed` waits
 /// for the device around each part so that the profile's times are separate. Copies may still be
@@ -594,29 +660,7 @@ pub fn moe_tiered(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.Exp
     while opened(mut t, w.shape, mut pool, ids, mut missing) {
         if timed { s.sync()? }
         let before = std.perf.now_ns()
-        let at: u64 = 0
-        while at < missing.len() {
-            // One call may not ask for more than the tier holds, and it may write over what the
-            // last one delivered, so those copies must be done.
-            if queued { s.settle()? }
-            let batch = missing[at..std.num.min(missing.len(), at + std.num.max(1, host.room_for(tier.slot_bytes(up_stride, down_stride), missing.len() - at)))]
-            let wants: Vec<tier.Want> = Vec.with_capacity(batch.len())
-            for id in batch {
-                let e = id.to_u64()
-                wants.push(tier.Want { key: from.key + e, up_offset: from.up + e * up_stride, up_len: up_stride, down_offset: from.down + e * down_stride, down_len: down_stride })
-            }
-            queued = true
-            // Each expert is queued for the card as soon as it is read, in the order of `batch`.
-            try {
-                host.fetch_each<eng_gpu.Error>(wants, from.workers) { i, got =>
-                    pool.load_host_async(mut s, pool.coldest(), batch[i].to_u64(), from.memory, got.up, got.down)?
-                }?
-            } catch {
-                tier.Error { message } => fail eng_gpu.Error { message },
-                eng_gpu.Error { message } => fail eng_gpu.Error { message },
-            }
-            at += batch.len()
-        }
+        fetch(mut s, mut pool, mut host, from, missing, mut queued)?
         if timed { s.sync()? }
         p.fetch_ns += std.perf.now_ns() - before
         p.fetches += missing.len()

@@ -5,8 +5,9 @@ namespace q4_attn_gpu
 priv fn projected(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32>, to: [Target], tokens: u64, fast: bool = false,
     norm: Option<eng_gpu.RowNorm> = .None)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    // Qwen3.5 uses dense attention with 256 channels per head. Keep
-    // indexed attention on its original Q8 prefill and exact step paths.
+    // Qwen3.5 uses dense attention with 256 channels per head. Indexed
+    // attention takes the prompt tile in every format uses_mmq accepts,
+    // which leaves 8 tokens or fewer exact.
     let dense = fast && cache.indexer.is_none() && cache.config.head_size == 256
     if dense && tokens == 1 {
         let matrices: Vec<eng_gpu.Matrix> = []
@@ -33,7 +34,7 @@ priv fn projected(mut s: eng_gpu.Session, cache: Cache, x: eng_gpu.DevicePtr<f32
     let packed = false
     for t in to {
         if (dense && eng_gpu.supports_fast_rows(t.m.kind, k, tokens)) ||
-            (fast && t.m.kind == 8 && s.uses_mmq(t.m, x, tokens)) {
+            (fast && (t.m.kind == 8 || cache.indexer.is_some()) && s.uses_mmq(t.m, x, tokens)) {
             s.fast_rows(t.m, x, t.y, tokens)?
         } else if t.m.kind == 30 && k == 2048 && order is .Four &&
             (t.m.rows == 512 || t.m.rows == 128) && tokens % 8 == 0 &&

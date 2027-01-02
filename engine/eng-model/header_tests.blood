@@ -161,3 +161,93 @@ test "Nano forwards low high and max, defaults to high and prefills a closed blo
         assert off[off.len() - 2] == 34 && off[off.len() - 1] == 35
     }
 }
+
+/// The real template opens the answer with a thinking block and leaves it out of every earlier answer.
+test "a thinking chat of Qwen3.5 comes back to the place before the last answer" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models/ref-qwen35" } else { "../models/ref-qwen35" }
+        let path = "$root/llama.cpp/models/templates/Qwen3.5-4B.jinja"
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires the Qwen3.5 template"); return }
+        let template = std.sys.Fs.read_text(path)?
+        let files = Vec.new_linear<Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(open(["$root/tiny.gguf"])?)
+        let ok = with_models(files.view_linear(), 1) { models =>
+            try {
+                let text = models[0].text
+                let header = text.words.encode("<|im_start|>assistant", eng_tokens.EncodeOptions { parse_special: true })
+                for thinking in [true, false] {
+                    let options = eng_tokens.ChatOptions { add_generation_prompt: true }
+                    options.variables.push(eng_tokens.TemplateVariable { name: "enable_thinking", value: .Bool { value: thinking } })
+                    let talk: Vec<eng_tokens.Message> = [eng_tokens.Message { role: "user", content: "Sea?" }]
+                    let last: Vec<u32> = []
+                    for answer in ["Blue.", "Blue too.", "Warm."] {
+                        let ids = text.words.encode(eng_tokens.render_chat(template, talk, options)?, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+                        let at = text.reply_start(ids)
+                        assert at + header.len() < ids.len() && ids[at..at + header.len()].to_vec() == header
+                        if !last.is_empty() {
+                            let place = text.reply_start(last)
+                            let common = slots.common_prefix(last, ids)
+                            // What was read does not fit any more, the place before the answer does.
+                            assert common < last.len() && place <= common && place > 0 && place < at
+                        }
+                        last = move ids
+                        talk.push(eng_tokens.Message { role: "assistant", content: answer.clone() })
+                        talk.push(eng_tokens.Message { role: "user", content: "Sky?" })
+                    }
+                    // Whatever a template writes behind the header, Dory 2's two ways among them.
+                    let asked = "<|im_start|>user\nSea<|im_end|>\n"
+                    let enc = eng_tokens.EncodeOptions { parse_special: true }
+                    for ending in ["\n", "\n<think>", "\n<think>\n", "\n<think></think>", "\n<think>\n\n</think>\n\n"] {
+                        assert text.reply_start(text.words.encode("$asked<|im_start|>assistant$ending", enc)) == text.words.encode(asked, enc).len()
+                    }
+                    // An open message of the user has no answer to come back to.
+                    let open = text.words.encode("<|im_start|>assistant\nHi<|im_end|>\n<|im_start|>user\nSea", eng_tokens.EncodeOptions { parse_special: true })
+                    assert text.reply_start(open) == open.len()
+                }
+                true
+            } catch {
+                eng_tokens.TemplateError.Invalid(why) => { std.sys.Stdio.eprintln("invalid template: $why"); false },
+                eng_tokens.TemplateError.Unsupported(why) => { std.sys.Stdio.eprintln("unsupported template: $why"); false },
+                eng_tokens.TemplateError.Exception(why) => { std.sys.Stdio.eprintln("template refused: $why"); false },
+            }
+        }?
+        assert ok
+    }
+}
+
+/// Checks what each effort writes into the prompt. "" stands for the template's default.
+priv fn efforts(bytes: [u8], cases: [(str, str)]) needs { std.test.Asserts } fails { eng_tokens.Error, Error } {
+    let words = eng_tokens.Tokenizer.from_gguf(bytes)?
+    let text = Text { words, stop: [248046], bos: "", bos_id: .None, eos: "<|im_end|>", qwen: true }
+    let messages = [eng_tokens.Message { role: "user", content: "Hi" }]
+    for (asked, shown) in cases {
+        let level: Option<str> = if asked.is_empty() { .None } else { .Some(asked.clone()) }
+        let prompt = text.words.decode(text.chat(messages, [], .None, level)?)
+        assert prompt.starts_with("<|im_start|>system\nReasoning effort is set to $shown.")
+        assert prompt.ends_with("<think></think>") == (asked == "off")
+        assert prompt.ends_with("<think>") == (asked != "off")
+    }
+}
+
+test "the coder takes the efforts its template lists and ignores the others" {
+    provide { std.sys.SystemFs } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let path = "$root/ref-build-eng-q4-ple/vocab.gguf"
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires the Qwen4 vocabulary"); return }
+        let bytes = std.sys.Fs.read(path)?
+        efforts(bytes.view_of(), [("", "high"), ("off", "off"), ("low", "low"), ("high", "high"), ("xhigh", "xhigh"),
+            ("medium", "high"), ("minimal", "high"), ("user", "high")])?
+    }
+}
+
+test "Agnes takes low, medium and high, and its template shows medium as high" {
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("AGNES_FIRST") else { std.test.skip("AGNES_FIRST is not set"); return }
+        let file = weights.open(path)?
+        defer { file.close() ?? () }
+        efforts(file.bytes(), [("", "xhigh"), ("off", "off"), ("low", "low"), ("medium", "high"), ("high", "high"), ("xhigh", "xhigh"),
+            ("minimal", "xhigh"), ("user", "xhigh")])?
+    }
+}

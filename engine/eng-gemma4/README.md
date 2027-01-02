@@ -25,7 +25,7 @@ let g = m.upload(mut s, 8192, 512)?
 let logits = g.eval(mut s, ids)?
 ```
 
-`gpu_bytes` and `upload` take the longest sequence and the most tokens a call may bring. A `Gpu` holds one sequence. Call `reset` to start over, also after an error, or `wipe` to zero what the sequence left on the card as well. It cannot drop only the last tokens.
+`gpu_bytes` and `upload` take the longest sequence and the most tokens a call may bring. A `Gpu` holds one sequence. Call `reset` to start over, also after an error, or `wipe` to zero what the sequence left on the card as well. `truncate(len)` forgets only the tokens after the first `len`. It says false and changes nothing if a windowed layer has already dropped rows the next token must see, and then `reset` and reading again is the way.
 
 A windowed layer keeps room for two windows and one call. When that fills, the rows still in sight move to the front, so its memory stops growing with the context. The other layers keep every row.
 

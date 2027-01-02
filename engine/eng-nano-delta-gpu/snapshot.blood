@@ -20,6 +20,17 @@ pub fn Cache.snapshot_bytes(cache: Cache, sequence: u64) -> u64 {
     cache.history.snapshot_bytes(sequence)
 }
 
+pub fn Cache.empty_snapshot(cache: Cache, sequence: u64) -> Snapshot fails { eng_gpu.Error } {
+    Snapshot { shape: cache.shape, eps: cache.eps, rows: cache.history.empty_snapshot(sequence)? }
+}
+
+pub fn Cache.copy_snapshot(cache: Cache, mut s: eng_gpu.Session, sequence: u64, slot: u64, mut saved: Snapshot)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    errdefer { saved.wipe() }
+    check_snapshot(cache, saved)?
+    cache.history.copy_snapshot(mut s, sequence, slot, mut saved.rows)?
+}
+
 pub fn Cache.snapshot(cache: Cache, mut s: eng_gpu.Session, sequence: u64) -> Snapshot
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     Snapshot { shape: cache.shape, eps: cache.eps, rows: cache.history.snapshot(mut s, sequence)? }

@@ -1,0 +1,78 @@
+namespace server
+
+priv fn allows_reply(r: eng_api.Request, style: ToolStyle, text: str) -> bool fails { grammar.Bad } {
+    let rules = constraints(r, style)?
+    if rules.len() != 1 || rules[0].waiting() { return false }
+    if (try rules[0].accept_piece(0, std.bytes.of_str(text))).is_err() { return false }
+    rules[0].complete()
+}
+
+test "a schema constrains chat and completion output, including non-object roots" {
+    let chat = decode(std.bytes.of_str(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"answer","strict":true,"schema":{"type":"object","properties":{"answer":{"enum":["yes","no"]}},"required":["answer"],"additionalProperties":false}}}}"#), true)?
+    assert allows_reply(chat, .Xml, r#"{"answer":"yes"}"#)?
+    for bad in ["{}", r#"{"answer":1}"#, r#"{"answer":"maybe"}"#, r#"{"answer":"yes","x":0}"#] {
+        assert !allows_reply(chat, .Xml, bad)?
+    }
+    let raw = decode(std.bytes.of_str(r#"{"prompt":"hi","response_format":{"type":"json_schema","json_schema":{"schema":{"const":[1,2]}}}}"#), false)?
+    assert allows_reply(raw, .Hermes, "[1,2]")?
+    assert !allows_reply(raw, .Hermes, "{}")?
+    let missing = decode(std.bytes.of_str(r#"{"prompt":"hi","response_format":{"type":"json_schema","json_schema":{"name":"x"}}}"#), false)?
+    assert (try constraints(missing)).is_err()
+}
+
+test "schema with tools permits an answer or a real call, and respects none and required" {
+    for choice in ["auto", "none", "required"] {
+        let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{},"additionalProperties":false}}}],"tool_choice":"CHOICE","response_format":{"type":"json_schema","json_schema":{"name":"answer","schema":{"const":{"ok":true}}}}}"#.replace("CHOICE", choice)
+        let r = decode(std.bytes.of_str(body), true)?
+        for (style, head, tail, call) in [
+            (ToolStyle.Xml, "", "", "<tool_call><function=now></function></tool_call>"),
+            (.Hermes, "", "", r#"<tool_call>{"name":"now","arguments":{}}</tool_call>"#),
+            (.Llama, "", "", r#"<|python_tag|>{"name":"now","parameters":{}}"#),
+            (.Gemma, "", "", "<|tool_call>call:now{}<tool_call|>"),
+            (.Nano, "", "", "[TOOL_CALLS]now[ARGS]{}"),
+            (.Mistral, "", "", r#"[TOOL_CALLS][{"name":"now","arguments":{}}]"#),
+            (.Muse, " to=user<|message|>", "", r#" to=now<|message|><atem:function_calls><atem:invoke name="now"></atem:invoke></atem:function_calls>"#),
+            (.Inkling, "<|message_model|><|content_text|>", "<|end_message|>", r#"<|message_model|>now<|content_invoke_tool_json|>{"name":"now","args":{}}<|end_message|>"#),
+        ] {
+            assert allows_reply(r, style, "${head}{\"ok\":true}$tail")? == (choice != "required")
+            let ok = allows_reply(r, style, call)?
+            if ok != (choice != "none") { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln("Unexpected decision for $choice $call") } }
+            assert ok == (choice != "none")
+            assert !allows_reply(r, style, "${head}{}$tail")?
+            assert !allows_reply(r, style, "${head}plain$tail")?
+            assert !allows_reply(r, style, call.replace("now", "unknown"))?
+        }
+    }
+}
+
+test "a tag inside a structured answer stays text at every stream split" {
+    let body = r#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"now"}}],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"array"}}}}"#
+    let request = decode(std.bytes.of_str(body), true)?
+    let r = Reply { id: "chatcmpl-7", model: "tiny", created: 7, chat: true, asked: move request }
+    let text = r#"["<tool_call>","[TOOL_CALLS]"]"#
+    for style in [ToolStyle.Xml, .Nano, .Hermes, .Gemma, .Llama, .Mistral] {
+        for split in 0..text.len() + 1 {
+            let o = ToolOutput.new(r, style, "<think>")
+            let _ = o.push(r, text[0..split])?
+            let _ = o.finish(r, text[split..text.len()], .Stop, eng_api.Usage {})?
+            assert o.response.content == text && o.response.tool_calls.is_empty()
+        }
+    }
+}
+
+test "a schema reports only the fields of the answer and tools that can be chosen" {
+    let tool = std.json.Value.parse(r#"{"function":{"name":"go","parameters":{"properties":{"id":{"type":"string","pattern":"^\\d$"}}}}}"#)?
+    let body = r#"{"type":"object","properties":{"code":{"type":"string","pattern":"^\\d$"}}}"#
+    let answer = r#"the field "code" takes any text, because its pattern cannot be expressed here"#
+    let call = r#"the field "id" of the tool "go" takes any text, because its pattern cannot be expressed here"#
+    let only = structured(.Some(body.clone()), "auto", [], .Hermes)?
+    assert only.loosened == [answer.clone()]
+    let both = structured(.Some(body.clone()), "auto", [tool.clone()], .Hermes)?
+    assert both.loosened == [answer.clone(), call.clone()]
+    let none = structured(.Some(body.clone()), "none", [tool.clone()], .Hermes)?
+    assert none.loosened == [answer.clone()]
+    let required = structured(.None, "required", [tool.clone()], .Hermes)?
+    assert required.loosened == [call.clone()]
+    let bad = r#"{"type":"string","pattern":"^(a$"}"#
+    assert (try structured(.Some(bad), "auto", [tool], .Hermes)).is_err()
+}

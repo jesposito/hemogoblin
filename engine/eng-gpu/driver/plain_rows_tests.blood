@@ -1,0 +1,104 @@
+namespace eng_gpu
+
+/// Full mantissas and mixed signs and sizes, so that another order of sums shows in the bits.
+priv fn rough(n: u64, start: u64) -> Vec<f32> {
+    let seed = start
+    let v: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n {
+        let r = gg_random(mut seed)
+        v.push(std.f32.from_bits(((r & 0x007fffff) | ((120 + (r >> 23) % 8) << 23) | ((r >> 27 & 1) << 31)).to_u32()))
+    }
+    v
+}
+
+/// The launch of `vector_rows` for plain floats before they shared rows: a warp for one row and one token.
+priv fn lone_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, batch: u64) needs { Driver, std.Unsafe } fails { Error } {
+    enter(s)?
+    leave(s, try enqueue(s.api, s.projections.single, [s.base + m.data.start, s.base + x.start, s.base + y.start, m.rows, m.k, batch, m.kind], m.rows * batch * 32))?
+}
+
+test "plain rows shared by eight tokens have the bits of one warp for each, and HEMO_GPU_BENCH times both" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let bench = (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") == "1"
+        for (rows, k) in [(37u64, 96u64), (4, 32), (128, 2816), (512, 3072)] {
+            let s = new_session(64 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let m = Matrix { data: s.alloc_bytes(rows * k * 4)?, kind: 0, rows, k }
+            s.upload(m.data.offset(), rough(rows * k, 17))?
+            let x = s.alloc_f32(512 * k)?
+            s.upload(x.offset(), rough(x.len(), 23))?
+            let y = s.alloc_f32(513 * rows)?
+            for tokens in [1u64, 4, 5, 7, 8, 9, 16, 33, 64, 256, 512] {
+                let blank = Vec.filled(y.len(), -19.0f32)
+                s.upload(y.offset(), blank)?
+                lone_rows(mut s, m, x, y, tokens)?
+                let want = s.download(y.offset(), y.len())?
+                s.upload(y.offset(), blank)?
+                s.vector_rows(m, x, y, tokens)?
+                let got = s.download(y.offset(), y.len())?
+                std.sys.Stdio.eprintln("plain rows, $rows of $k, $tokens tokens: equal ${same_bits(want, got)}, shared kernel loaded ${s.plain_rows != 0}")
+                assert same_bits(want, got)
+                assert got[tokens * rows] == -19.0f32 && got[0] != -19.0f32
+                assert (s.plain_rows != 0) == (tokens > 4)
+                if !bench || tokens < 5 || rows < 128 { continue }
+                let lone: Vec<f64> = []
+                let shared: Vec<f64> = []
+                let times = 4096 / tokens
+                for r in 0..8 {
+                    for new in [false, true] {
+                        s.sync()?
+                        let start = std.perf.now_ns()
+                        for _ in 0..times { if new { s.vector_rows(m, x, y, tokens)? } else { lone_rows(mut s, m, x, y, tokens)? } }
+                        s.sync()?
+                        let took = (std.perf.now_ns() - start).to_f64() / 1000.0 / times.to_f64()
+                        if r > 0 { if new { shared.push(took) } else { lone.push(took) } }
+                    }
+                }
+                lone.sort()
+                shared.sort()
+                std.sys.Stdio.eprintln("plain rows, $rows of $k, $tokens tokens: today ${lone[3]} us (${lone[0]} to ${lone[6]}), new ${shared[3]} us (${shared[0]} to ${shared[6]}), share ${shared[3] / lone[3]}")
+            }
+        }
+    }
+}
+
+priv struct PlainStep { m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, tokens: u64 }
+
+priv fn PlainStep.encode_step(t: PlainStep, mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    s.vector_rows(t.m, t.x, t.y, t.tokens)?
+}
+
+test "plain rows load outside a step capture only, keep their bits in one, and are not the caller's module" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        for tokens in [5u64, 9] {
+            let s = new_session(1048576)?
+            defer { assert (try s.close()) is .Ok(_) }
+            let (rows, k) = (37u64, 96u64)
+            let m = Matrix { data: s.alloc_bytes(rows * k * 4)?, kind: 0, rows, k }
+            s.upload(m.data.offset(), rough(rows * k, 17))?
+            let x = s.alloc_f32(tokens * k)?
+            s.upload(x.offset(), rough(x.len(), 23))?
+            let y = s.alloc_f32(tokens * rows)?
+            let blank = Vec.filled(y.len(), -19.0f32)
+            lone_rows(mut s, m, x, y, tokens)?
+            let want = s.download(y.offset(), y.len())?
+            let step = PlainStep { m, x, y, tokens }
+            for warm in [false, true] {
+                if warm {
+                    s.upload(y.offset(), blank)?
+                    step.encode_step(mut s)?
+                    assert same_bits(want, s.download(y.offset(), y.len())?)
+                }
+                let key = s.capture_step(|mut dst: Session| { try step.encode_step(mut dst) })? ?? fail Error { message: "capture refused" }
+                assert (s.plain_rows != 0) == warm
+                s.upload(y.offset(), blank)?
+                s.launch_step(key)?
+                let same = same_bits(want, s.download(y.offset(), y.len())?)
+                std.sys.Stdio.eprintln("captured plain rows, $tokens tokens, loaded before $warm: equal $same")
+                assert same && (try s.initial()).is_err()
+            }
+        }
+    }
+}

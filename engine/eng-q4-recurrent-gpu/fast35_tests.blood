@@ -22,9 +22,16 @@ priv fn fast35_matrix(mut s: eng_gpu.Session, kind: u64, rows: u64) -> Projectio
     Projection { data: m.data, kind, rows }
 }
 
-priv fn check_fast35(mut s: eng_gpu.Session)
+// The product the layer must have chosen: Qwen4Exp is exact for a single token.
+priv fn expected_rows(mut s: eng_gpu.Session, family: recurrent.Family, m: eng_gpu.Matrix,
+    x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, n: u64)
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if family == .Qwen4Exp && n == 1 { s.project_into(m.kind, m.data, x, y, m.rows, m.k, n)? } else { s.fast_rows(m, x, y, n)? }
+}
+
+priv fn check_fast35(mut s: eng_gpu.Session, family: recurrent.Family)
     needs { std.Unsafe, eng_gpu.Driver, std.sys.Stdio } fails { eng_gpu.Error, recurrent.Error } {
-    let c = recurrent.Config { family: .Qwen35, embed: 256, head_size: 128,
+    let c = recurrent.Config { family, embed: 256, head_size: 128,
         key_heads: 1, value_heads: 2, norm_eps: 1.0e-6 }
     let taps = samples(4*512, 51)
     let norm = Vec.filled(128, 1.0f32)
@@ -56,9 +63,9 @@ priv fn check_fast35(mut s: eng_gpu.Session)
         let zm = eng_gpu.Matrix { data: z.data, kind: 8, rows: 256, k: 256 }
         let om = eng_gpu.Matrix { data: out.data, kind: 14, rows: 256, k: 256 }
         assert s.uses_mmq(qm, x, n) == (n == 64)
-        s.fast_rows(qm, x, work, n)?
+        expected_rows(mut s, family, qm, x, work, n)?
         let a = s.download(work.offset(), n*512)?
-        s.fast_rows(zm, x, work, n)?
+        expected_rows(mut s, family, zm, x, work, n)?
         let b = s.download(work.offset(), n*256)?
         s.project_into(0, controls.data, x, work, 4, 256, n)?
         let ba = s.download(work.offset(), n*4)?
@@ -73,23 +80,26 @@ priv fn check_fast35(mut s: eng_gpu.Session)
         }
         let state = difference(cpu.matrix(0, 0)?, gpu.state(mut s, 0, 0)?)
         let gate = difference(expected, s.download(gpu.gated.offset(), n*256)?)
-        s.fast_rows(om, gpu.gated, work, n)?
+        expected_rows(mut s, family, om, gpu.gated, work, n)?
         let got = s.download(y.offset(), n*256)?
         assert got == s.download(work.offset(), n*256)?
         s.project_into(14, out.data, gpu.gated, work, 256, 256, n)?
-        assert got != s.download(work.offset(), n*256)?
-        std.sys.Stdio.eprintln("Qwen35 fast rows $n max state $state gated $gate")
+        assert (got == s.download(work.offset(), n*256)?) == (family == .Qwen4Exp && n == 1)
+        let name = if family == .Qwen35 { "Qwen35" } else { "Qwen4Exp" }
+        std.sys.Stdio.eprintln("$name fast rows $n max state $state gated $gate")
     }
 }
 
-test "Qwen35 fast projections with mixed Q5_K Q8_0 F32 and Q6_K" {
+test "fast projections with mixed Q5_K Q8_0 F32 and Q6_K in both families" {
     provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
         if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
             std.test.skip("HEMO_GPU_TEST is not 1")
             return
         }
-        let s = eng_gpu.new_session(8*1024*1024)?
-        defer { assert (try s.close()) is .Ok(_) }
-        check_fast35(mut s)?
+        for family in [recurrent.Family.Qwen35, recurrent.Family.Qwen4Exp] {
+            let s = eng_gpu.new_session(8*1024*1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            check_fast35(mut s, family)?
+        }
     }
 }

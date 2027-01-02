@@ -11,12 +11,14 @@ pub fn Model.forget(g: Model, mut s: eng_gpu.Session, mut st: State) needs { eng
     std.mem.volatile_zero_slice(mut st.live)
     st.live.clear()
     st.pos = 0
+    st.torn = false
     for i in 0..st.cells.len() { st.cells[i].reset() }
     st.wipe_asked()
     st.delta.wipe(mut s)?
     for i in 0..st.cells.len() { st.cells[i].wipe(mut s)? }
     if g.attention is .Some(w) { w.wipe(mut s)? }
     if g.experts is .Some(w) { w.wipe(mut s)? }
+    if g.pass is .Some(p) { p.wipe(mut s)? }
     for p in [g.x, g.mixed, g.input, g.shortcut, g.out, g.hidden, g.scores] { s.wipe(p)? }
     s.wipe(g.ids)?
 }

@@ -22,8 +22,11 @@ authors. The three source commits are `4066b9d406ec1dd4f82809cd735f515adca607ce`
 | `eng-gemma4/kernels/attend.cu` and its generated PTX | `ggml/src/ggml-cuda/fattn-common.cuh`: the uniform stream-k reduction | 4066b9d | follows the algorithm | `eng-gpu/kernels/LICENSE-ggml` |
 | `eng-gemma4/kernels/attend.cu` and its generated PTX | `ggml/src/ggml-cuda/fattn.cu` and `fattn-mma-f16.cuh` | 6db905f | adapts the query head grouping schedule | MIT, `eng-gpu/kernels/LICENSE-ggml` |
 | `eng-q4-recurrent-gpu/kernels/chunk.cu` and its generated PTX | `ggml/src/ggml-cuda/gated-delta-net-mma.cu` and `mma.cuh` | 4066b9d | adapts the 16-token state update, eight-warp projection split and Q/K prefetch | `eng-q4-recurrent-gpu/kernels/LICENSE-ggml` |
+| `eng-nano-delta-gpu/kernels/rule.cu` and its generated PTX | `gdp3_v3_prepare` and `gdp3_v3_state` in `patches/chonk-v2.4.patch`, <https://github.com/V3sr/chonk.cpp>, MIT, Copyright (c) 2026 V3sr | 7310c976acd0 | adapts the two passes: a rule for every 16 words, then the state through the rules | `eng-nano-delta-gpu/kernels/LICENSE-chonk` |
+| `eng-q4-recurrent-gpu/kernels/pairs.cuh`, also in the PTX of `eng-nano-delta-gpu/kernels/rule.cu` | `ggml/src/ggml-cuda/mma.cuh` | 4066b9d | adapts the tiles and products of BF16 pairs | `eng-q4-recurrent-gpu/kernels/LICENSE-ggml`, `eng-nano-delta-gpu/kernels/LICENSE-ggml` |
 | `eng-q4-recurrent/recurrent.blood` (`ggml_silu` and the dot beside it) | `ggml/src/ggml-cpu/vec.h` lines 1280-1326 | 4066b9d | follows the algorithm | `eng-q4-recurrent/LICENSE-ggml` |
 | `eng-gpu/kernels/grids.cuh` (made by `eng-gpu/kernels/grids.py`), `eng-gpu/kernels/weight.cuh` | the same codebooks, through `eng-quant` | 4066b9d | tables copied | `eng-gpu/kernels/LICENSE-ggml` |
+| `eng-nano-moe-gpu/kernels/codebooks.cuh` (made by `codebooks.py`) | `ggml/src/ggml-common.h`: the IQ2 and IQ3 codebooks | 4066b9d | tables repacked to two or three bits a weight | `eng-gpu/kernels/LICENSE-ggml` |
 | `eng-gpu/kernels/block.cu` and `eng-gpu/driver/block_ptx.blood` | `ggml/src/ggml-cuda/norm.cu` and `common.cuh` | 050ee92 | follows the fast RMS normalization and block reduction | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
 | `eng-gpu/kernels/fast.cu` and the PTX built from it in `eng-gpu/driver/fast_ptx.blood` | `ggml/src/ggml-cuda/quantize.cu`, `mmq.cuh`, `mma.cuh`, `vecdotq.cuh` | 050ee92 | follows the algorithm | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
 | `eng-gpu/kernels/upstream.cu`, `upstream.py`, `eng-gpu/driver/upstream.blood`, `eng-gpu/driver/fast_rows.blood` and `eng-gpu/driver/upstream_ptx.blood` | `ggml/src/ggml-cuda/mmq.cuh`, `mmvq.cu`, `quantize.cu` and included headers | 050ee92 | imports the matrix, paired SwiGLU, activation and stream-k fixup kernels, adapts the launch policy | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
@@ -31,6 +34,8 @@ authors. The three source commits are `4066b9d406ec1dd4f82809cd735f515adca607ce`
 | `eng-gpu/kernels/few.cu`, `upstream.py`, `eng-gpu/driver/few.blood` and `eng-gpu/driver/few_ptx.blood` | `ggml/src/ggml-cuda/mmq-few.cu`, `quantize.cu`, `mma.cuh`, `cp-async.cuh` and included headers | 6db905f | imports the kernel for 4 to 24 vectors and its packer for Q4_K, Q5_K and Q6_K, adapts the launch policy | `eng-gpu/kernels/LICENSE-ggml`, `eng-gpu/NOTICE` |
 | `eng-grammar/gbnf.blood`, `session.blood`, `schema.blood` | `src/llama-grammar.cpp`, `common/json-schema-to-grammar.cpp` | 050ee92 | ported | `eng-grammar/LICENSE-ggml`, `eng-grammar/NOTICE` |
 | `eng-grammar/gbnf_tests.blood`, `match_golden_tests.blood`, `schema_match_tests.blood`, `schema_golden_tests.blood` | `tests/test-grammar-parser.cpp`, `tests/test-grammar-integration.cpp`, `tests/test-json-schema-to-grammar.cpp` | 050ee92 | test cases ported | `eng-grammar/LICENSE-ggml`, `eng-grammar/NOTICE` |
+| `server/tools.blood` | `common/chat-peg-parser.cpp` lines 163-182 | 4066b9d | adapts Python-literal conversion for XML tool values | `eng-grammar/LICENSE-ggml` |
+| `eng-vulkan/shaders/*.comp`, `*.glsl`, and the SPIR-V built from them | `ggml/src/ggml-vulkan/vulkan-shaders` | 050ee92 | copied unchanged | `eng-vulkan/shaders/LICENSE` |
 
 ```text
 MIT License
@@ -64,6 +69,7 @@ Source: <https://github.com/turboderp-org/exllamav3>, commit `a7c9ade`. MIT lice
 | Our files | Upstream | Kind | Licence text |
 | --- | --- | --- | --- |
 | `eng-q4-ple-gpu/kernels/bf16.cu` and `eng-q4-ple-gpu/bf16_ptx.blood` | `exllamav3/exllamav3_ext/hgemm_f16acc.cu` | adapted the 64 by 64 tile for BF16 through `hgemm.cuh` | `eng-q4-ple-gpu/kernels/LICENSE-exllamav3`, `eng-gpu/NOTICE` |
+| `eng-nano-attn-gpu/tiles_ptx.blood` | `exllamav3/exllamav3_ext/hgemm_f16acc.cu` | built from `eng-q4-ple-gpu/kernels/bf16.cu` | `eng-q4-ple-gpu/kernels/LICENSE-exllamav3`, `eng-gpu/NOTICE` |
 | `eng-gpu/kernels/hgemm.cuh` and the PTX built from it in `eng-gpu/driver/fast_ptx.blood` | `exllamav3/exllamav3_ext/hgemm_f16acc.cu` | adapted | `eng-gpu/kernels/LICENSE-exllamav3`, `eng-gpu/NOTICE` |
 
 ### Arm Optimized Routines
@@ -92,6 +98,20 @@ use, copy, modify and distribute as long as the notice is kept; the file carries
 ggml's `exp` in `vec.h`, which `eng-forward/ggml.blood` and `eng-q4-recurrent/recurrent.blood`
 follow, is itself adapted from Arm Optimized Routines.
 
+### OrtariaCore
+
+Source: <https://github.com/OrtariaCore/OrtariaCore>, commit
+`7aad5d66782f84865c125df28826d8a69cb5ecf1`. MIT licence, Copyright (c) 2026 The ds4.c authors,
+Copyright (c) 2023-2026 The ggml authors, Copyright (c) 2023 DeepSeek.
+
+`eng-nano-moe-gpu/kernels/experts.cu` and its generated PTX follow the idea of its grouped expert
+kernels: packed inputs laid out as the integer products read them, and one launch that multiplies,
+activates and rounds for the next product. That project credits the joined activation and rounding
+to Strata 0.2.42, MIT, Copyright (c) 2026 Niko1221 and the Strata contributors. No lines are copied.
+Licence text: `eng-nano-moe-gpu/kernels/LICENSE-ortaria`. The integer tile itself follows
+`ggml/src/ggml-cuda/quantize.cu`, `mmq.cuh` and `mma.cuh` of llama.cpp at 050ee92, see
+`eng-gpu/kernels/LICENSE-ggml`.
+
 ## Behaviour followed, no code taken
 
 These projects were read to make the engine load the same files and give the same numbers. The
@@ -117,4 +137,7 @@ code and are not part of the engine.
   templates stored in public model files (SmolLM2, Qwen2.5, Llama 3.2), kept as expected output.
 - `engine/testdata/*.gguf` and `*.f32`: small synthetic models with seeded random weights, made
   by the Python scripts beside them, and llama.cpp's logits for them.
+- `eng-grammar/e2e/github_tools.json`, `opencode_tools.json`: the tool lists of the GitHub MCP server
+  (Copyright (c) 2025 GitHub) and of OpenCode (Copyright (c) 2025 opencode), MIT licence, without
+  their descriptions, see `eng-grammar/NOTICE`.
 - `eng-forward/testdata/*.f32`: numbers printed by ggml's CPU functions for fixed inputs.

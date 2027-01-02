@@ -1,0 +1,59 @@
+/// Schemas a client may send. Each must give a grammar or an error, and never end the process.
+namespace grammar
+
+/// A grammar for `schema` that takes `yes` and not `no`, or a refusal.
+priv fn refused_or(schema: str, yes: str, no: str) -> bool {
+    match try made(schema) {
+        .Ok(g) => matches(g, yes) && !matches(g, no),
+        .Err(_) => true,
+    }
+}
+
+test "an exclusive minimum that is no whole number" {
+    assert refused_or(r#"{"type":"integer","exclusiveMinimum":0.5}"#, "1", "0")
+}
+
+test "an exclusive minimum at the top of the range" {
+    assert refused_or(r#"{"type":"integer","exclusiveMinimum":9223372036854775807}"#, "9223372036854775808", "1")
+}
+
+test "an exclusive maximum at the bottom of the range" {
+    assert refused_or(r#"{"type":"integer","exclusiveMaximum":-9223372036854775808}"#, "-9223372036854775809", "1")
+}
+
+test "a reference to itself inside allOf" {
+    assert (try schema_to_gbnf(r##"{"allOf":[{"$ref":"#/$defs/a"}],"$defs":{"a":{"$ref":"#/$defs/a"}}}"##)).is_err()
+}
+
+test "a pattern of nested brackets" {
+    let n: u64 = 100000
+    let schema = "{\"type\":\"string\",\"pattern\":\"^"
+    for _ in 0..n { schema.push("(") }
+    schema.push("a")
+    for _ in 0..n { schema.push(")") }
+    schema.push("$\"}")
+    assert (try schema_to_gbnf(schema)).is_err()
+}
+
+/// `n` definitions, each allowing the next one twice.
+priv fn chain(n: u64) -> str {
+    let out = "{\"anyOf\":[{\"$$ref\":\"#/$$defs/r0\"}],\"$$defs\":{"
+    for i in 0..n {
+        let next = "{\"$$ref\":\"#/$$defs/r${i + 1}\"}"
+        out.push("\"r$i\":{\"anyOf\":[$next,$next]},")
+    }
+    out.push("\"r$n\":{\"type\":\"boolean\"}}}")
+    out
+}
+
+@timeout(ms: 5000)
+test "40 definitions that each name the next one twice" {
+    assert matches(Grammar.parse(schema_to_gbnf(chain(40))?)?, "true")
+}
+
+test "a reference inside a definition that the top reference names" {
+    let text = schema_to_gbnf(r##"{"$ref":"#/$defs/a","$defs":{"a":{"type":"array","items":{"$ref":"#/$defs/b"}},"b":{"type":"boolean"}}}"##)?
+    let g = Grammar.parse(text)?
+    assert matches(g, "[true]")
+    assert !matches(g, "[7]")
+}

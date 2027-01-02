@@ -6,8 +6,13 @@ pub struct Credit {
     enabled: bool = true,
     auto_slots: bool = false,
     auto_tier: bool = false,
+    /// Experts per block to load without a setting where there is room.
+    exact_wide: u64 = 0,
+    fast_wide: u64 = 0,
     last_tier_target: u64 = 0,
     borrowed_slots: u64 = 0,
+    /// Experts per block when the model got more than its target, 0 otherwise.
+    wide_slots: u64 = 0,
     held: Option<eng_model.Loan> = .None,
     borrower: Option<u64> = .None,
     returning_ns: u64 = 0,
@@ -17,6 +22,7 @@ pub fn Credit.clear(mut slot: Credit) {
     if std.mem.take(mut slot.held) is .Some(loan) { loan.wipe() }
     slot.borrower = .None
     slot.borrowed_slots = 0
+    slot.wide_slots = 0
     slot.returning_ns = 0
 }
 

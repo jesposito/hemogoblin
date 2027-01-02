@@ -80,7 +80,7 @@ pub fn rankings(settings: str, names: [str], modes: [Modes], seeds: [str], enabl
             if parts.len() != 2 || parts[1].is_empty() { fail Bad { message: "routing lists expect MODEL=FILE" } }
             let i: u64 = 0
             while i < names.len() && names[i] != parts[0] { i += 1 }
-            if i == names.len() || !modes[i].host || used[i] { fail Bad { message: "unknown, unsupported or repeated routing model" } }
+            if i == names.len() || !modes[i].host || used[i] { fail Bad { message: "Use each Nano model name once per list type and start with --gpu." } }
             used[i] = true
             let rows = seed(parts[1])?
             if card { result[i].slots = rows.map { row => (row.block, row.expert) } }

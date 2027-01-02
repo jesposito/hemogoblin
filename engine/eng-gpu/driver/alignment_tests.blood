@@ -1,0 +1,103 @@
+namespace eng_gpu
+
+priv fn gguf_files(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        let path = "$dir/${entry.name}"
+        if entry.kind == std.sys.FileKind.Dir {
+            gguf_files(path, mut out)?
+        } else if entry.kind == std.sys.FileKind.File && entry.name.ends_with(".gguf") {
+            out.push(path.clone())
+        }
+    }
+}
+
+priv fn check_dense(path: str, mut failures: u64, mut checked: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let opened: Option<weights.Model> = try weights.open(path)
+    let .Some(file) = opened else { return }
+    defer { file.close() ?? () }
+    let metadata: Option<weights.Metadata> = try file.metadata()
+    let .Some(metadata) = metadata else { return }
+    let architectures: Vec<str> = ["llama", "qwen2", "qwen3", "phi3", "gemma3"]
+    if !architectures.contains(metadata.architecture) { return }
+    let tensor: Option<view weights.Tensor> = try file.tensor("token_embd.weight")
+    let .Some(tensor) = tensor else { return }
+    let c = forward.Config {
+        attn_bias: metadata.architecture == "qwen2",
+        qk_norm: metadata.architecture == "qwen3" || metadata.architecture == "gemma3",
+        rope_split: metadata.architecture != "llama",
+        head_size: if metadata.key_length is .Some(width) && width.to_u64() * metadata.head_count.to_u64() != metadata.embedding_length.to_u64() { width } else { 0 },
+        layers: metadata.block_count.to_u64(), heads: metadata.head_count.to_u64(), kv_heads: metadata.head_count_kv.to_u64(),
+        embed: metadata.embedding_length.to_u64(), ff: (metadata.feed_forward_length ?? 0).to_u64(), vocab: tensor.dims[1],
+        rope_base: metadata.rope_freq_base ?? 10000.0, norm_eps: metadata.layer_norm_rms_epsilon ?? 1.0e-5,
+    }
+    let info = gguf.inspect(file.bytes(), file.bytes().len())
+    if info.data_offset >= file.bytes().len() { return }
+    let payload = file.bytes().len() - info.data_offset
+    let flash = fused_heads(c, .Fast)
+    let local_base = gguf.get_f32(file.bytes(), "${metadata.architecture}.rope.freq_base_swa") ?? 0.0
+    let local_angles = local_base > 0.0 && local_base != c.rope_base
+    checked += 1
+    for capacity in 1..4201 {
+        let batch = chunk_size(capacity, flash, c.heads)
+        let head = head_width(c)
+        let row = 4 * c.embed * batch
+        let projection = 4 * c.heads * head * batch
+        let cache = (if flash { 2u64 } else { 4u64 }) * capacity * c.layers * head * c.kv_heads
+        let temp = if flash { 4 * batch * head * c.kv_heads } else { 0 }
+        let scores = if flash { 0 } else { 4 * batch * capacity * c.heads }
+        let addresses: Vec<(str, u64, u64)> = []
+        let at: u64 = 0
+        for (name, bytes, needed) in [
+            ("dense/flash x", row, 16u64), ("dense h", row, 16u64), ("dense/flash q", projection, 16u64),
+            ("dense/flash out", projection, 16u64), ("dense gate", 4 * c.ff * batch, 16u64),
+            ("dense up", 4 * c.ff * batch, 16u64), ("dense logits", 4 * c.vocab, 8u64),
+            ("flash temporary keys", temp, if flash { 16u64 } else { 4 }), ("flash temporary values", temp, if flash { 16u64 } else { 4 }),
+            ("token ids", ids_bytes(capacity, flash), 4u64), ("attention scores", scores, 4u64),
+            ("flash keys", cache, if flash { 16u64 } else { 4 }), ("flash values", cache, if flash { 16u64 } else { 4 }),
+            ("rotation table", head * capacity * 4, 4u64),
+            ("local rotation table", if local_angles { head * capacity * 4 } else { 0 }, 4u64),
+        ] {
+            addresses.push((name.clone(), at, needed))
+            at += bytes
+        }
+        // The packed activation base follows the actual scratch buffers.
+        let groups: Option<u64> = try activation_offset(at, payload, .Fast)
+        let .Some(groups) = groups else { continue }
+        addresses.push(("few/pack_mm activations", groups, 16u64))
+        for (name, address, needed) in addresses {
+            if address % needed != 0 {
+                failures += 1
+                if failures <= 10 {
+                    std.sys.Stdio.eprintln("$name needs $needed-byte alignment; $path capacity $capacity uses $address, remainder ${address % needed}")
+                }
+            }
+        }
+    }
+}
+
+test "fast dense activation bases meet pack_mm alignment" {
+    assert ids_bytes(37, true) == 160
+    assert ids_bytes(37999, true) == 152000
+    assert ids_bytes(38000, true) == 152000
+    provide { std.sys.Host } {
+        let root = std.os.env("HEMO_GPU_ROOT") ?? if std.sys.Fs.exists("models")? { "." } else { "../.." }
+        if !std.sys.Fs.exists("$root/models")? { std.test.skip("no models directory"); return }
+        let files: Vec<str> = []
+        gguf_files("$root/models", mut files)?
+        let failures: u64 = 0
+        let checked: u64 = 0
+        for path in files { check_dense(path, mut failures, mut checked) }
+        if checked == 0 { std.test.skip("no dense GGUF file under models"); return }
+        std.sys.Stdio.eprintln("checked $checked dense GGUF headers at 4200 capacities")
+        assert failures == 0
+    }
+}
+
+test "padded token IDs are counted in bytes" {
+    let c = forward.Config { layers: 2, heads: 3, kv_heads: 1, embed: 12, ff: 16, vocab: 32, rope_base: 10000.0, norm_eps: 1.0e-5 }
+    for capacity in 33..81u64 {
+        let batch = chunk_size(capacity, true, 3)
+        let used = 4 * (batch * (2 * 12 + 2 * 12 + 2 * 16 + 2 * 4) + 32 + capacity * 4) + 2 * 2 * capacity * 2 * 4
+        assert scratch_bytes(c, capacity, true)? == used + (4 * capacity + 15) / 16 * 16
+    }
+}

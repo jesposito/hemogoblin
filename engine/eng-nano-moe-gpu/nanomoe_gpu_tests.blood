@@ -355,7 +355,7 @@ priv fn timed(mut s: eng_gpu.Session, w: Work, m: Moe, mut pool: eng_gpu.ExpertP
         let b = std.perf.now_ns()
         let _ = s.download_u32(w.ids.offset(), w.shape.used)?
         let c = std.perf.now_ns()
-        hidden(mut s, w, pool, 0, 1)?
+        hidden(mut s, w, pool, 0, 1, own(w))?
         s.sync()?
         let d = std.perf.now_ns()
         latent(mut s, w, pool, 0, 1)?
@@ -397,7 +397,7 @@ priv fn summed(mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, z: [f3
     s.upload(w.z.offset(), z)?
     s.upload_u32(w.slots.offset(), slots)?
     s.upload(w.weights.offset(), [0.75f32, 0.25])?
-    hidden(mut s, w, pool, 0, 1)?
+    hidden(mut s, w, pool, 0, 1, own(w))?
     latent(mut s, w, pool, 0, 1)?
     s.download(w.sum.offset(), w.shape.latent)?
 }

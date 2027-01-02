@@ -1,0 +1,46 @@
+/// Tool lists that real programs send, in every form of a tool call.
+namespace grammar_e2e
+
+priv fn list(name: str) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.NotFound } {
+    let path = name.clone()
+    for dir in ["eng-grammar/e2e", "e2e"] {
+        if std.sys.Fs.exists("$dir/$name")? { path = "$dir/$name" }
+    }
+    let all = std.json.Value.parse(std.sys.Fs.read_text(path)?)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() { out.push(all.at(i)?) }
+    out
+}
+
+priv fn takes(g: grammar.Grammar, text: str) -> bool {
+    let s = grammar.Session.new(g)
+    (try s.accept_piece(0, std.bytes.of_str(text))).is_ok() && s.complete()
+}
+
+test "the tools of OpenCode give a grammar, and a session id keeps its start" {
+    provide { std.sys.Host } {
+        let tools = list("opencode_tools.json")?
+        for format in [grammar.ToolFormat.Hermes, .Llama, .Mistral, .Nano] {
+            let made = grammar.tools_rules(tools, format)?
+            assert made.loosened.is_empty()
+            let _ = grammar.Grammar.parse(made.gbnf)?
+        }
+        let g = grammar.Grammar.parse(grammar.tools_gbnf(tools, .Nano)?)?
+        let call = r#"[TOOL_CALLS]subagent[ARGS]{"agent":"a","description":"b","prompt":"c","sessionID":"#
+        assert takes(g, "$call\"ses_12\"}")
+        assert takes(g, "$call\"ses\"}")
+        assert !takes(g, "$call\"12\"}")
+    }
+}
+
+test "the tools of the GitHub MCP server give a grammar, and one length is not held" {
+    provide { std.sys.Host } {
+        let tools = list("github_tools.json")?
+        for format in [grammar.ToolFormat.Hermes, .Llama, .Mistral, .Nano] {
+            let made = grammar.tools_rules(tools, format)?
+            assert made.loosened.len() == 1
+            assert made.loosened[0].contains("\"run_automation\"") && made.loosened[0].contains("maxLength")
+            let _ = grammar.Grammar.parse(made.gbnf)?
+        }
+    }
+}

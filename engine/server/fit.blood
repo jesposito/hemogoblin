@@ -1,0 +1,180 @@
+/// `server fit FILE...`: says what fits the card now, by the sizes a start plans with, and loads nothing.
+namespace server
+
+/// How one model fits. Sizes in bytes.
+@derive(Copy)
+priv struct Fit {
+    limit: u64,
+    /// The least card memory it runs in with `limit` tokens.
+    least: u64,
+    /// Read from RAM or the file while it answers, 0 if it is whole on the card.
+    beside: u64 = 0,
+    /// Some experts stay in RAM, which takes `--overflow ram`.
+    spills: bool = false,
+}
+
+priv fn fit_all(models: [eng_model.Model], limits: [u64], rows: [Stats], room: u64) -> Vec<Fit> {
+    let formats = rows.map { row => row.format() }
+    let ram = rows.map { row => row.overflow == "ram" }
+    let floor: u64 = 0
+    for m in models { floor = std.num.max(floor, m.minimum_slots()) }
+    // One chat at a time is enough to run a model whose chats share steps.
+    let sizes: Vec<u64> = []
+    for i in 0..models.len() { sizes.push(size(models[i], limits[i], floor, formats[i], 1)) }
+    let pools = plan_pools(models, limits, sizes, floor, formats, ram, room)
+    let found: Vec<Fit> = []
+    let minimums: Vec<u64> = []
+    for i in 0..models.len() {
+        let (_, least, _) = batch_size(models[i..i + 1], limits[i..i + 1], sizes[i..i + 1], 1, floor, formats[i..i + 1], pools[i..i + 1])
+        let (_, whole, _) = batch_size(models[i..i + 1], limits[i..i + 1], sizes[i..i + 1], 1, floor, formats[i..i + 1], [PoolPlan {}])
+        minimums.push(least)
+        found.push(Fit { limit: limits[i], least, beside: models[i].left_in_file() + (whole - least), spills: pools[i].slots > 0 })
+    }
+    let targets = rows.map { row => row.nano_slots_target }
+    let use_wide = wide_plan(models, limits, sizes, targets, floor, room, true, true)
+    for i in 0..models.len() {
+        if !rows[i].nano_slots_auto { continue }
+        let least = found[i].least
+        let left = room - std.num.min(kept_free(minimums, i, least, room), room)
+        let span = if rows[i].fast && use_wide { eng_model.NanoSpan.Wide } else { eng_model.NanoSpan.Standard }
+        let wide = most_slots(models[i], limits[i], rows[i].fast, left, span)
+        found[i].least = aligned(models[i].device_bytes(limits[i], rows[i].fast, wide, eng_model.Q4_BATCH, .F32, 0, .Standard, span) ?? least)
+    }
+    found
+}
+
+/// One sentence for each model, and one about all of them if there are several. `free` tells whether
+/// the server chose the chat lengths itself.
+priv fn fit_lines(names: [str], models: [eng_model.Model], rows: [Stats], free: bool, room: u64, ram_free: u64) -> Vec<str> {
+    let limits = rows.map { row => row.context }
+    let fits = fit_all(models, limits, rows, room)
+    let lines: Vec<str> = ["The graphics card has ${gib(room)} GiB for models now. The server always leaves 0.5 GiB of it free."]
+    let total: u64 = 0
+    let largest: u64 = 0
+    for i in 0..models.len() {
+        let f = fits[i]
+        total += f.least
+        largest = std.num.max(largest, f.least)
+        let (low, high) = models[i].expert_range()
+        if f.least > room && !f.spills && high > low {
+            // It may fit with experts in RAM, and then with another length.
+            let row = [rows[i].clone()]
+            row[0].overflow = "ram"
+            let alone = models[i..i + 1]
+            let chosen: Vec<u64> = if free { lengths(alone, [models[i].context], row, room) } else { [limits[i]] }
+            let other = fit_all(alone, chosen, row, room)[0]
+            if other.least <= room { f = other }
+        }
+        lines.push(fit_line(names[i], f, rows[i].overflow == "ram", free, room, ram_free))
+    }
+    if models.len() > 1 && largest <= room {
+        let short = free
+        for i in 0..models.len() { if limits[i] >= std.num.min(SHORT_CHAT, models[i].context) { short = false } }
+        lines.push(together_line(total <= room, rows.any { row => row.overflow == "ram" }, short))
+    }
+    lines
+}
+
+/// Chats below this are cut short by an ordinary coding prompt.
+priv const SHORT_CHAT: u64 = 8192
+
+priv fn together_line(fit: bool, ram_on: bool, short: bool) -> str {
+    if fit && short { return "All of them fit on the card together, but only with short chats. For longer ones set --context, for example --context 32768. They may then take turns on the card." }
+    if fit { return "All of them fit on the card together." }
+    if ram_on { return "They do not fit together, and --overflow ram needs that. Leave it out to let them take turns, or serve fewer models." }
+    "They do not all fit on the card together, so they take turns. Changing to another model means loading it."
+}
+
+priv fn fit_line(name: str, f: Fit, ram_on: bool, free: bool, room: u64, ram_free: u64) -> str {
+    if f.least == 0 { return "$name cannot run on the card in this version. Leave out --gpu to use the processor." }
+    if f.least > room {
+        let what = if free { "even a short chat of ${f.limit} tokens" } else { "a chat of ${f.limit} tokens" }
+        let next = if free { "Choose a smaller file" } else { "Choose a smaller --context or a smaller file" }
+        return "$name does not fit: $what needs ${gib(f.least)} GiB and ${gib(room)} GiB are free. $next, or leave out --gpu to use the processor."
+    }
+    // A small table beside the card costs nobody anything worth a sentence.
+    if !f.spills && f.beside < GIB { return "$name fits whole on the card, with up to ${f.limit} tokens in a chat." }
+    let short = if f.beside > ram_free { " Only ${gib(ram_free)} GiB of RAM are free, so parts are read from the drive again and again, which is slow." } else { "" }
+    if f.spills && !ram_on {
+        return "$name does not fit as it is set. With --overflow ram, it would fit with part of it beside the card: at least ${gib(f.least)} GiB on the card and ${gib(f.beside)} GiB in RAM, with up to ${f.limit} tokens in a chat.$short"
+    }
+    "$name fits with part of it beside the card: at least ${gib(f.least)} GiB on the card and ${gib(f.beside)} GiB in RAM, with up to ${f.limit} tokens in a chat.$short"
+}
+
+/// With one decimal, rounded down.
+priv fn gib(bytes: u64) -> str { "${bytes / GIB}.${bytes % GIB * 10 / GIB}" }
+
+test "each answer says what fits and what to do" {
+    let line: fn(Fit, bool) -> str = { f, free => fit_line("m", f, false, free, 22 * GIB, 30 * GIB) }
+    assert line(Fit { limit: 8192, least: 5 * GIB }, true) == "m fits whole on the card, with up to 8192 tokens in a chat."
+    let big = line(Fit { limit: 512, least: 31 * GIB + GIB / 2 }, true)
+    assert big.contains("even a short chat of 512 tokens needs 31.5 GiB and 22.0 GiB are free") && big.contains("Choose a smaller file")
+    assert line(Fit { limit: 9000, least: 23 * GIB }, false).contains("smaller --context")
+    let spill = Fit { limit: 4096, least: 20 * GIB, beside: 12 * GIB, spills: true }
+    let offered = line(spill, true)
+    assert offered.starts_with("m does not fit as it is set. With --overflow ram, it would fit with part of it beside the card:")
+    assert offered.contains("at least 20.0 GiB on the card and 12.0 GiB in RAM")
+    assert !fit_line("m", spill, true, true, 22 * GIB, 30 * GIB).contains("--overflow")
+    assert fit_line("m", spill, true, true, 22 * GIB, 8 * GIB).contains("Only 8.0 GiB of RAM are free")
+    assert line(Fit { limit: 512, least: 0 }, true).contains("cannot run on the card")
+    assert line(Fit { limit: 56320, least: 19 * GIB, beside: GIB / 5 }, true).contains("fits whole")
+    assert line(Fit { limit: 4096, least: 8 * GIB, beside: 32 * GIB }, true).contains("part of it beside the card")
+    assert together_line(true, false, true).contains("--context 32768") && !together_line(true, false, false).contains("--context")
+    assert together_line(false, false, true).contains("take turns") && together_line(false, true, false).contains("Leave it out")
+    assert gib(GIB - 1) == "0.9" && gib(0) == "0.0"
+}
+
+test "fit names the length a start chooses, and sees when models take turns or nothing fits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        for _ in 0..2 { files.push_linear(eng_model.open(["$root/SmolLM2-135M-Instruct-Q8_0.gguf"])?) }
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let names = ["a", "b"]
+            let least: u64 = 0
+            for room in [23 * GIB, GIB / 4, GIB / 64] {
+                let .Ok(start) = (try Context.new(models, names, 0, .Gpu, "", [], 0, Defaults {}, [], .None, [], room)) else { return false }
+                defer start.close()
+                let rows = start.board.with { mut b => b.stats.clone() }
+                let fits = fit_all(models, start.limits(), rows, room)
+                least = std.num.max(least, fits[0].least)
+                let lines = fit_lines(names, models, rows, true, room, 30 * GIB)
+                let n = start.limits()[0]
+                if room == 23 * GIB {
+                    assert lines[1] == "a fits whole on the card, with up to $n tokens in a chat." && lines[3].starts_with("All of them fit")
+                } else if room == GIB / 4 {
+                    assert fits[0].least <= room && 2 * fits[0].least > room && lines[1].contains("up to $n tokens") && lines[3].contains("take turns")
+                } else {
+                    assert lines[1].contains("does not fit") && lines[2].contains("does not fit") && lines.len() == 3
+                }
+            }
+            least > 0
+        }?
+        assert ok
+    }
+}
+
+test "fit proposes experts in RAM only where the whole model is too large" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let path = "$root/ref-qwen4/tiny.gguf"
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires the small reference models"); return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([path])?)
+        let ok = eng_model.with_models(files.view_linear(), 1, false, 64) { models =>
+            let .Ok(start) = (try Context.new(models, ["coder"], 0, .Gpu)) else { return false }
+            defer start.close()
+            let rows = start.board.with { mut b => b.stats.clone() }
+            let whole = fit_all(models, start.limits(), rows, GIB)[0]
+            assert !whole.spills && whole.least > 0
+            rows[0].overflow = "ram"
+            let spilled = fit_all(models, start.limits(), rows, whole.least - 1)[0]
+            assert spilled.spills && spilled.least < whole.least && spilled.beside == whole.beside + (whole.least - spilled.least)
+            true
+        }?
+        assert ok
+    }
+}

@@ -5,10 +5,10 @@ namespace q4moe_gpu
 priv struct One {
     pack: eng_gpu.Kernel,
     pick: eng_gpu.Kernel,
-    /// By the gate and up rows' format: Q4_K, Q5_K, IQ3_S, IQ4_XS.
-    hidden: [eng_gpu.Kernel; 4],
-    /// By the down rows' format: Q4_K, Q5_K, Q6_K.
-    out: [eng_gpu.Kernel; 3],
+    /// By the gate and up rows' format, see `one_hidden_at`. The last ones only if `more` was loaded.
+    hidden: Vec<eng_gpu.Kernel>,
+    /// By the down rows' format, see `one_out_at`, in the same way.
+    out: Vec<eng_gpu.Kernel>,
     /// The router for a whole call.
     tile: eng_gpu.Kernel,
     tile_sum: eng_gpu.Kernel,
@@ -17,13 +17,21 @@ priv struct One {
     up: eng_gpu.Kernel,
 }
 
-priv fn one_load(mut s: eng_gpu.Session) -> One needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+priv fn one_load(mut s: eng_gpu.Session, more: bool) -> One needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let module = s.load_module(one_ptx())?
     let router = s.load_module(router_ptx())?
+    let hidden: Vec<eng_gpu.Kernel> = []
+    let out: Vec<eng_gpu.Kernel> = []
+    for name in [c"one_hidden_12", c"one_hidden_13", c"one_hidden_21", c"one_hidden_23"] { hidden.push(s.lookup(module, name)?) }
+    for name in [c"one_out_12", c"one_out_13", c"one_out_14"] { out.push(s.lookup(module, name)?) }
+    if more {
+        let extra = s.load_module(more_ptx())?
+        for name in [c"one_hidden_14", c"one_hidden_8", c"one_hidden_18"] { hidden.push(s.lookup(extra, name)?) }
+        for name in [c"one_out_8", c"one_out_18", c"one_out_21"] { out.push(s.lookup(extra, name)?) }
+    }
     One {
-        pack: s.lookup(module, c"one_pack")?, pick: s.lookup(module, c"one_pick")?, 
-        hidden: [s.lookup(module, c"one_hidden_12")?, s.lookup(module, c"one_hidden_13")?, s.lookup(module, c"one_hidden_21")?, s.lookup(module, c"one_hidden_23")?],
-        out: [s.lookup(module, c"one_out_12")?, s.lookup(module, c"one_out_13")?, s.lookup(module, c"one_out_14")?],
+        pack: s.lookup(module, c"one_pack")?, pick: s.lookup(module, c"one_pick")?,
+        hidden: move hidden, out: move out,
         tile: s.lookup(router, c"router_tile")?, tile_sum: s.lookup(router, c"router_sum")?,
         norm: s.lookup(module, c"one_norm")?, down: s.lookup(module, c"one_down")?,
         up: s.lookup(module, c"one_up")?,
@@ -33,16 +41,31 @@ priv fn one_load(mut s: eng_gpu.Session) -> One needs { eng_gpu.Driver, std.Unsa
 /// Bytes of a packed group of 32 inputs.
 priv const GROUP: u64 = 36
 
-/// Where a format's kernel is in `One.hidden`, and in `One.out`.
-priv fn one_hidden_at(kind: u64) -> Option<u64> { match kind { 12 => .Some(0), 13 => .Some(1), 21 => .Some(2), 23 => .Some(3), _ => .None } }
-priv fn one_out_at(kind: u64) -> Option<u64> { match kind { 12 => .Some(0), 13 => .Some(1), 14 => .Some(2), _ => .None } }
+/// Where a format's kernel is in `One.hidden`, and in `One.out`. Places from `HIDDEN_BASE` and `OUT_BASE`
+/// on are in the module that `more` loads.
+priv const HIDDEN_BASE: u64 = 4
+priv const OUT_BASE: u64 = 3
+priv fn one_hidden_at(kind: u64) -> Option<u64> { match kind { 12 => .Some(0), 13 => .Some(1), 21 => .Some(2), 23 => .Some(3), 14 => .Some(4), 8 => .Some(5), 18 => .Some(6), _ => .None } }
+priv fn one_out_at(kind: u64) -> Option<u64> { match kind { 12 => .Some(0), 13 => .Some(1), 14 => .Some(2), 8 => .Some(3), 18 => .Some(4), 21 => .Some(5), _ => .None } }
+
+/// Whether a block with these formats needs the less common kernels. `Work.new` loads them on request,
+/// and without them such a block takes the exact way.
+pub fn needs_more(gate: u64, down: u64, shared_down: u64) -> bool {
+    let .Some(g) = one_hidden_at(gate) else { return false }
+    let .Some(o) = one_out_at(down) else { return false }
+    shared_down == 8 && (g >= HIDDEN_BASE || o >= OUT_BASE)
+}
+
+/// Bytes a format's blocks are aligned to.
+priv fn one_base(kind: u64) -> u64 { match kind { 8 | 14 | 18 | 21 => 2, _ => 4 } }
 
 /// Whether these kernels read `m`'s formats and shape. The caller checked the matrices' sizes.
 priv fn one_takes(w: Work, m: Moe, x: eng_gpu.DevicePtr<f32>) -> bool {
+    let .Some(k) = w.one else { return false }
     let c = w.shape
-    let base = if m.gate.kind == 21 { 2u64 } else { 4u64 }
-    let down_base = if m.down.kind == 14 { 2u64 } else { 4u64 }
-    one_hidden_at(m.gate.kind).is_some() && m.up.kind == m.gate.kind && one_out_at(m.down.kind).is_some() && m.shared_down.kind == 8
+    let base = one_base(m.gate.kind)
+    let down_base = one_base(m.down.kind)
+    (one_hidden_at(m.gate.kind) ?? k.hidden.len()) < k.hidden.len() && m.up.kind == m.gate.kind && (one_out_at(m.down.kind) ?? k.out.len()) < k.out.len() && m.shared_down.kind == 8
         && c.d % 256 == 0 && c.ff % 256 == 0 && c.shared_ff % 256 == 0
         && c.experts % 32 == 0 && c.experts <= 512 && c.used <= 32
         && m.gate.data.offset() % base == 0 && m.up.data.offset() % base == 0 && m.down.data.offset() % down_base == 0 && m.shared_down.data.offset() % 2 == 0
@@ -67,6 +90,7 @@ priv fn one_pack_input(k: One, mut s: eng_gpu.Session, w: Work, x: eng_gpu.Devic
 priv fn one_hidden(k: One, mut s: eng_gpu.Session, w: Work, m: Moe, banks: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = w.shape
     let .Some(at) = one_hidden_at(m.gate.kind) else { fail eng_gpu.Error { message: "no one-token kernel for these gate rows" } }
+    if at >= k.hidden.len() { fail eng_gpu.Error { message: "no one-token kernel for these gate rows" } }
     s.dispatch(k.hidden[at],
         [m.gate.data.arg(), m.up.data.arg(), w.u.arg(), w.ids.arg(), w.a.arg(), value(c.d), value(c.ff), value(c.used), value(banks)],
         c.used * c.ff * 16)?
@@ -80,6 +104,7 @@ priv fn one_pack_hidden(k: One, mut s: eng_gpu.Session, w: Work) needs { eng_gpu
 priv fn one_sum(k: One, mut s: eng_gpu.Session, w: Work, m: Moe, out: eng_gpu.DevicePtr<f32>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let c = w.shape
     let .Some(at) = one_out_at(m.down.kind) else { fail eng_gpu.Error { message: "no one-token kernel for these down rows" } }
+    if at >= k.out.len() { fail eng_gpu.Error { message: "no one-token kernel for these down rows" } }
     s.dispatch(k.out[at],
         [m.down.data.arg(), m.shared_down.data.arg(), w.u.arg(), w.shared_gate.arg(), w.ids.arg(), w.weights.arg(), out.arg(),
             value(c.d), value(c.ff), value(c.shared_ff), value(c.used)],

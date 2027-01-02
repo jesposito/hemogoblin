@@ -11,13 +11,14 @@ This is a source audit of project and launch_projection in [forward.blood](drive
 | Fast mode | A | B | C |
 |---|---|---|---|
 | F32, F16 | dense_half64 | dense_half | dense_half |
-| BF16, Q4_1, Q5_1 | half_gemm | half_gemm | half_gemm |
+| BF16 | half_gemm | half_gemm | half_gemm |
+| Q4_1, Q5_1 | half_gemm | prefill | prefill |
 | Q4_0, Q5_0 | local MMQ | local MMQ | local MMQ |
 | IQ4_NL | local MMQ | local MMQ | upstream MMQ |
 | Q8_0 | local MMQ | upstream MMQ, final half step | upstream MMQ |
 | Q4_K, Q5_K, Q6_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS | invalid | invalid | upstream MMQ |
 | IQ2_XXS, IQ2_XS | invalid | invalid | local MMQ |
-| Q2_K | invalid | invalid | half_gemm |
+| Q2_K | invalid | invalid | prefill |
 | Q3_K | invalid | invalid | upstream MMQ |
 
 | Exact mode | A | B | C |
@@ -32,6 +33,20 @@ For a rectangular projection, take the block validity from k, the input width. A
 At a single token, plain_f16 and plain_f32 handle these widths in both modes. Each warp preserves the original dot order by keeping the same lane assignment and issuing 16 terms per lane before the remainder. For fused Q/K/V the query width must equal the embedding width and the three weights must use the same format. The final vocabulary projection uses one token even after a prompt.
 
 The reference at llama.cpp 050ee92d0 rejects these prompt lengths in ggml/src/ggml-cuda/mmf.cu line 176 and calls cuBLAS in ggml-cuda.cu lines 2629, 1739 and 1775. For single-token F16 and F32, mmvf.cu lines 128, 160 and 433–451 use paired reads and one block per row. The 64-row kernel reuses the local panel loader and the existing F32 accumulate instruction. No new upstream code was copied.
+
+## Phi-3.5 mini Q2_K prompt measurements
+
+For Q2_K, Q4_1 and Q5_1, fast mode uses the normal F32 prefill kernel when the output divides evenly into tiles of 128 rows by 64 tokens and there are enough tiles to keep the card busy. The minimum is 56 tiles for input widths of 4,096 or more and 64 tiles for narrower inputs. It unpacks each weight once for 64 tokens. The half_gemm kernel unpacks it once per eight tokens. Fast mode keeps that kernel for multi-token calls with fewer tiles or a partial tile.
+
+On Phi-3.5 mini Q2_K with a 1,024-token context, the projections affected by this rule all have input width 3,072. These are median prompt times in milliseconds on an RTX 3090, using repeated prompt IDs and rotating the order of the runs.
+
+| Tokens | Normal | Fast with half_gemm | Fast with the tile rule | Timed trials per mode |
+|---|---:|---:|---:|---:|
+| 64 | 426.7 | 153.2 | 160.9 | 9 |
+| 128 | 432.8 | 264.6 | 204.1 | 5 |
+| 512 | 724.2 | 1,162.9 | 534.2 | 5 |
+
+The 64-token case took 5% longer than the previous fast path after five seconds of warm-up. Both fast versions matched normal mode on eight greedy choices per length given the same histories. At 512 tokens the largest absolute logit difference from normal mode rose from 0.377 to 0.476. Other prompts can give different choices.
 
 ## SmolLM2 135M prompt measurements
 

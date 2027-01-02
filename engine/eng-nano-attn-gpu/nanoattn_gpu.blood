@@ -21,6 +21,9 @@ pub struct Shape {
     /// codes stored for a given input are the reference's. Off, the rows use the faster
     /// regrouped sum and a code can land one step away.
     pub ordered: bool = false,
+    /// Let calls of 64 tokens and more round their inputs: the driver's 8-bit tiles for the query and the
+    /// output, and a BF16 tile for keys, values and the indexer. Their stored codes then depend on the call.
+    pub fast: bool = false,
 }
 
 /// One block's attention weights. The four norm buffers are the indexer's LayerNorm weights
@@ -120,13 +123,39 @@ pub fn Cache.flips(c: Cache, mut s: eng_gpu.Session, keys: [f32], values: [f32],
 }
 
 /// The look back over the stored cells, spread over the card: the same floats as the one-block kernels.
-priv struct Lookback { score: eng_gpu.Kernel, select: eng_gpu.Kernel, dots: eng_gpu.Kernel, blend: eng_gpu.Kernel }
+/// From `many` tokens a call on, the heads of a token share the keys and values they read.
+priv struct Lookback {
+    score: eng_gpu.Kernel, select: eng_gpu.Kernel, dots: eng_gpu.Kernel, blend: eng_gpu.Kernel,
+    dots_all: eng_gpu.Kernel, blend_four: eng_gpu.Kernel, many: u64,
+}
+
+priv const MANY: u64 = 16
 
 priv fn lookback(mut s: eng_gpu.Session, c: Shape) -> Option<Lookback> needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if c.index_heads != 4 || c.heads % 4 != 0 || c.head_size != 256 || c.index_size % 16 != 0 || c.top_k > 2048 { return .None }
     let module = s.load_module(lookback_ptx())?
     .Some(Lookback { score: s.lookup(module, c"look_score")?, select: s.lookup(module, c"look_select")?, dots: s.lookup(module, c"look_dots")?,
-        blend: s.lookup(module, c"look_blend")? })
+        blend: s.lookup(module, c"look_blend")?, dots_all: s.lookup(module, c"look_dots_all")?, blend_four: s.lookup(module, c"look_blend_four")?,
+        many: if c.heads == 16 { MANY } else { std.u64.MAX } })
+}
+
+/// From this many tokens a call on, the projections share their weights and inputs between tokens.
+/// On an RTX 3090 that lost at 16 tokens and won at 32.
+priv const LONG: u64 = 24
+
+priv struct Long { rows: eng_gpu.Kernel, ordered: eng_gpu.Kernel, from: u64 }
+
+/// Fast mode's kernels for the rows of many tokens.
+priv struct Tiles { four: eng_gpu.Kernel, store: eng_gpu.Kernel }
+
+priv fn tiles(mut s: eng_gpu.Session) -> Tiles needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(tiles_ptx())?
+    Tiles { four: s.lookup(module, c"nattn_four")?, store: s.lookup(module, c"nattn_store")? }
+}
+
+priv fn long(mut s: eng_gpu.Session) -> Long needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let module = s.load_module(project_ptx())?
+    Long { rows: s.lookup(module, c"nattn_rows")?, ordered: s.lookup(module, c"nattn_ordered")?, from: LONG }
 }
 
 /// The kernels and the working buffers, made once per session and shape.
@@ -139,6 +168,8 @@ pub struct Work {
     priv select: eng_gpu.Kernel,
     priv attend: eng_gpu.Kernel,
     priv spread: Option<Lookback>,
+    priv long: Long,
+    priv tiles: Option<Tiles>,
     priv xn: eng_gpu.DevicePtr<f32>,
     priv q: eng_gpu.DevicePtr<f32>,
     priv raw: eng_gpu.DevicePtr<f32>,
@@ -170,6 +201,8 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape) -> Work needs { eng_gpu.Dr
         select: s.lookup(module, c"nattn_select")?,
         attend: s.lookup(module, c"nattn_attend")?,
         spread: lookback(mut s, c)?,
+        long: long(mut s)?,
+        tiles: if c.fast { .Some(tiles(mut s)?) } else { .None },
         xn: s.alloc_f32(t * c.embed)?,
         q: s.alloc_f32(t * c.heads * c.head_size)?,
         raw: s.alloc_f32(t * c.index_size)?,
@@ -227,9 +260,67 @@ priv fn split(k: u64, kinds: [u64]) -> u64 {
 
 priv fn fits(m: eng_gpu.Matrix, inputs: u64, outputs: u64) -> bool { m.k == inputs && m.rows == outputs }
 
+priv fn long_rows(mut s: eng_gpu.Session, w: Work, a: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64, pieces: u64, scale: f32)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.dispatch(w.long.rows, [a.data.arg(), x.arg(), out.arg(), value(a.k), value(a.rows), value(tokens), value(a.kind), value(pieces), real(scale)],
+        (tokens + 7) / 8 * ((a.rows + 7) / 8) * 128)?
+}
+
+/// Whether `nattn_four` takes the rows of `a`.
+priv fn tiled(a: eng_gpu.Matrix) -> bool { a.kind == 30 && a.rows % 64 == 0 && a.k % 32 == 0 && a.data.offset() % 16 == 0 }
+
+/// The key, value and indexer rows of a call, in one launch or, for a long call, in five or more.
+priv fn project(mut s: eng_gpu.Session, w: Work, m: Weights, cache: Cache, x: eng_gpu.DevicePtr<f32>, tokens: u64, pieces: u64)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let niq = c.index_heads * c.index_size
+    let base = cache.len
+    let head_scale = 1.0f32 / niq.to_f32().sqrt()
+    if c.fast && tokens >= 64 && c.embed % 128 == 0 && c.heads >= 2 && w.tiles is .Some(t) {
+        if tiled(m.k) && tiled(m.v) && tiled(m.index_k) && tiled(m.index_q) && m.k.rows == m.v.rows && x.offset() % 16 == 0 && w.xn.offset() % 16 == 0 {
+            // Whole groups of 64, then the last 64 tokens again if some are left.
+            let whole = tokens / 64 * 64
+            for (at, n) in [(0u64, whole), (tokens - 64, if whole < tokens { 64u64 } else { 0 })] {
+                if n == 0 { continue }
+                let (rows, index, query) = (m.k.rows, m.index_k.rows, m.index_q.rows)
+                s.dispatch(t.four, [m.k.data.arg(), m.v.data.arg(), m.index_k.data.arg(), m.index_q.data.arg(),
+                    x.slice(at * c.embed, n * c.embed)?.arg(), w.xn.slice(at * c.embed, n * c.embed)?.arg(),
+                    cache.keys.slice(2 * (base + at) * rows, 2 * n * rows)?.arg(), cache.values.slice(2 * (base + at) * rows, 2 * n * rows)?.arg(),
+                    w.raw.slice(at * index, n * index)?.arg(), w.iq.slice(at * query, n * query)?.arg(),
+                    value(rows), value(index), value(query), value(c.embed), value(n / 64)], n / 64 * ((2 * rows + index + query) / 64) * 128)?
+            }
+        } else {
+            for (a, out) in [(m.k, cache.keys), (m.v, cache.values)] {
+                // `attended` is free until the look back.
+                let rows = w.attended.slice(0, tokens * a.rows)?
+                s.reading_rows(a, x, rows, tokens, true)?
+                s.dispatch(t.store, [rows.arg(), out.slice(2 * base * a.rows, 2 * tokens * a.rows)?.arg(), value(tokens * a.rows)], tokens * a.rows)?
+            }
+            s.reading_rows(m.index_k, x, w.raw, tokens, true)?
+            s.reading_rows(m.index_q, w.xn, w.iq, tokens, true)?
+        }
+        return long_rows(mut s, w, m.index_proj, x, w.head, tokens, pieces, head_scale)?
+    }
+    if tokens >= w.long.from && c.ordered && c.embed % 128 == 0 {
+        for (a, out) in [(m.k, cache.keys), (m.v, cache.values)] {
+            s.dispatch(w.long.ordered, [a.data.arg(), x.arg(), out.slice(2 * base * a.rows, 2 * tokens * a.rows)?.arg(), value(a.k), value(a.rows), value(tokens),
+                value(a.kind)], (tokens + 15) / 16 * ((a.rows + 7) / 8) * 128)?
+        }
+        for (a, input, out, scale) in [(m.index_k, x, w.raw, 1.0f32), (m.index_q, w.xn, w.iq, 1.0f32), (m.index_proj, x, w.head, head_scale)] {
+            long_rows(mut s, w, a, input, out, tokens, pieces, scale)?
+        }
+        return
+    }
+    // No heads: the query rows are computed elsewhere, and each would start an empty block.
+    s.dispatch(w.project, [m.q.data.arg(), m.k.data.arg(), m.v.data.arg(), m.index_k.data.arg(), m.index_q.data.arg(), m.index_proj.data.arg(), x.arg(), w.xn.arg(),
+        w.q.arg(), cache.keys.arg(), cache.values.arg(), w.raw.arg(), w.iq.arg(), w.head.arg(), value(c.embed), value(0), value(c.head_size), value(c.index_heads),
+        value(c.index_size), value(tokens), value(base), value(pieces), real(head_scale), value(m.q.kind), value(m.k.kind), value(m.v.kind), value(m.index_k.kind),
+        value(m.index_q.kind), value(m.index_proj.kind), value(if c.ordered { 1 } else { 0 }), value(1)], tokens * (2 * c.head_size + c.index_size + niq + c.index_heads) * 128)?
+}
+
 /// `nanoattn.Cache.eval`: `tokens` consecutive rows of `x` (`embed` floats each) join `cache`
 /// and `out` gets one `attn_output` row a token. A row sees itself and every earlier cell.
-/// Six or seven launches and two matrix products. `x` and `out` may not overlap, and `x` must be 16-byte
+/// Six or seven launches, or four more for a long call, and two matrix products. `x` and `out` may not overlap, and `x` must be 16-byte
 /// aligned: then a token gets the same floats in any batch.
 pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
@@ -246,21 +337,41 @@ pub fn eval(mut s: eng_gpu.Session, w: Work, m: Weights, mut cache: Cache, x: en
     let base = cache.len
     let span = base + tokens
     let pieces = split(c.embed, [m.q.kind, m.k.kind, m.v.kind, m.index_k.kind, m.index_q.kind, m.index_proj.kind])
-    let head_scale = 1.0f32 / niq.to_f32().sqrt()
     s.dispatch(w.xnorm, [x.arg(), m.index_q_norm.arg(), m.index_q_bias.arg(), w.xn.arg(), value(c.embed), value(tokens), real(c.ln_eps)], tokens * 128)?
-    s.dispatch(w.project, [m.q.data.arg(), m.k.data.arg(), m.v.data.arg(), m.index_k.data.arg(), m.index_q.data.arg(), m.index_proj.data.arg(), x.arg(), w.xn.arg(),
-        w.q.arg(), cache.keys.arg(), cache.values.arg(), w.raw.arg(), w.iq.arg(), w.head.arg(), value(c.embed), value(c.heads), value(c.head_size), value(c.index_heads),
-        value(c.index_size), value(tokens), value(base), value(pieces), real(head_scale), value(m.q.kind), value(m.k.kind), value(m.v.kind), value(m.index_k.kind),
-        value(m.index_q.kind), value(m.index_proj.kind), value(if c.ordered { 1 } else { 0 }), value(1)], tokens * (nq + 2 * c.head_size + c.index_size + niq + c.index_heads) * 128)?
-    s.vector_rows(m.q, x, w.q, tokens)?
+    project(mut s, w, m, cache, x, tokens, pieces)?
+    s.reading_rows(m.q, x, w.q, tokens, c.fast)?
     s.dispatch(w.key, [w.raw.arg(), m.index_k_norm.arg(), m.index_k_bias.arg(), cache.index.arg(), value(c.index_size), value(tokens), value(base), real(c.ln_eps)], tokens * 128)?
     look(mut s, w, cache, tokens, base)?
-    s.vector_rows(m.output, w.attended, out, tokens)?
+    s.reading_rows(m.output, w.attended, out, tokens, c.fast)?
     cache.len = span
 }
 
 /// Up to this many cells the one-block kernels are quicker: one launch fewer and little to share out.
 priv const NEAR: u64 = 24
+
+/// The queries times the chosen keys, into `probs`. `shared` takes the kernel for many tokens, whose
+/// `probs` only the shared `blend` reads.
+priv fn dots(mut s: eng_gpu.Session, w: Work, k: Lookback, cache: Cache, tokens: u64, most: u64, shared: bool) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let scale = 1.0f32 / c.head_size.to_f32().sqrt()
+    if shared {
+        return s.dispatch(k.dots_all, [w.q.arg(), cache.keys.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), value(tokens), value(c.top_k), value(most),
+            real(scale)], tokens * ((most + 127) / 128) * 128)?
+    }
+    s.dispatch(k.dots, [w.q.arg(), cache.keys.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), value(c.heads), value(c.head_size), value(tokens),
+        value(c.top_k), value(most), real(scale)], tokens * (c.heads / 4) * most)?
+}
+
+/// The softmax of `probs` and the weighted sums of the values.
+priv fn blend(mut s: eng_gpu.Session, w: Work, k: Lookback, cache: Cache, tokens: u64, shared: bool) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    if shared {
+        return s.dispatch(k.blend_four, [cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(tokens), value(c.top_k)],
+            tokens * 4 * 128)?
+    }
+    s.dispatch(k.blend, [cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(c.heads), value(c.head_size),
+        value(tokens), value(c.top_k)], tokens * c.heads * 128)?
+}
 
 /// Chooses the cells each token attends and sums their values into `attended`. The cache holds the
 /// call's own cells already.
@@ -276,10 +387,8 @@ priv fn look(mut s: eng_gpu.Session, w: Work, cache: Cache, tokens: u64, base: u
             }
             s.dispatch(k.select, [w.scores.arg(), w.selected.arg(), w.count.arg(), value(tokens), value(base), value(span), value(c.top_k)], tokens * 128)?
             let most = std.num.min(span, c.top_k)
-            s.dispatch(k.dots, [w.q.arg(), cache.keys.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), value(c.heads), value(c.head_size), value(tokens),
-                value(c.top_k), value(most), real(scale)], tokens * (c.heads / 4) * most)?
-            s.dispatch(k.blend, [cache.values.arg(), w.selected.arg(), w.count.arg(), w.probs.arg(), w.attended.arg(), value(c.heads), value(c.head_size),
-                value(tokens), value(c.top_k)], tokens * c.heads * 128)?
+            dots(mut s, w, k, cache, tokens, most, tokens >= k.many)?
+            blend(mut s, w, k, cache, tokens, tokens >= k.many)?
             return
         }
     }

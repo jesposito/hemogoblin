@@ -12,23 +12,80 @@ test "RoPE tables divide each pair angle by its own factor" {
     assert (try validate_factors(f, c)) is .Err(_)
 }
 
-test "gpu Llama frequency factors match twelve llama.cpp steps" {
+test "gpu Llama frequency factors and linear scaling match twelve llama.cpp steps" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.Unsafe, Driver } {
         if !enabled() { return }
         let root = std.os.env("HEMO_GPU_ROOT") ?? "."
-        let file = weights.open("$root/engine/testdata/llama_freqs.gguf")?
-        defer { file.close() ?? () }
-        let c = config(file)?
-        let d = upload_gguf(file.bytes(), c, 256)?
-        defer { assert (try d.close()) is .Ok(_) }
-        let ref = std.sys.Fs.read("$root/engine/testdata/llama_freqs.f32")?
-        let ids: Vec<u32> = [1,7,19,4,8,13,3,27,13,25,1,29]
-        assert ref.len() == ids.len() * c.vocab * 4
-        for i in 0..ids.len() {
-            let row = d.eval([ids[i]])?
-            assert compare_row(ref, i, row) < 0.0001
+        for name in ["llama_freqs", "llama_linear", "llama_linear_old"] {
+            let file = weights.open("$root/engine/testdata/$name.gguf")?
+            defer { file.close() ?? () }
+            let c = config(file)?
+            let d = upload_gguf(file.bytes(), c, 256)?
+            defer { assert (try d.close()) is .Ok(_) }
+            let ref = std.sys.Fs.read("$root/engine/testdata/$name.f32")?
+            let ids: Vec<u32> = [1,7,19,4,8,13,3,27,13,25,1,29]
+            assert ref.len() == ids.len() * c.vocab * 4
+            for i in 0..ids.len() {
+                let row = d.eval([ids[i]])?
+                assert compare_row(ref, i, row) < 0.0001
+            }
+            d.reset()
+            assert compare_row(ref, 11, d.eval(ids)?) < 0.0001
         }
-        d.reset()
-        assert compare_row(ref, 11, d.eval(ids)?) < 0.0001
+    }
+}
+
+/// `b` with one more setting in front. A filler setting keeps the tensors on their alignment.
+priv fn with_setting(b: [u8], key: str, kind: u64, value: [u8]) -> Vec<u8> {
+    let out = b[0..24].to_vec()
+    let count = std.bytes.load_u64_le(b, 16) + 2
+    for i in 0..8 { out[16 + i] = ((count >> (8 * i)) & 255).to_u8() }
+    let used = 12 + key.len() + value.len()
+    let filler = "f".repeat(32 - (used + 16) % 32)
+    for (name, tag, bytes) in [(key.clone(), kind, value), (filler, 4u64, [0u8, 0, 0, 0][..])] {
+        for i in 0..8 { out.push(((name.len() >> (8 * i)) & 255).to_u8()) }
+        for x in std.bytes.of_str(name) { out.push(x) }
+        for i in 0..4 { out.push(((tag >> (8 * i)) & 255).to_u8()) }
+        for x in bytes { out.push(x) }
+    }
+    for x in b[24..b.len()] { out.push(x) }
+    out
+}
+
+test "a plan refuses RoPE scaling this pass has no code for, without the engine's check" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = split_root()?
+        let four = [0u8, 0, 128, 64]
+        let one = [0u8, 0, 128, 63]
+        let window = [64u8, 0, 0, 0]
+        let linear = [6u8, 0, 0, 0, 0, 0, 0, 0, 108, 105, 110, 101, 97, 114]
+        let yarn = [4u8, 0, 0, 0, 0, 0, 0, 0, 121, 97, 114, 110]
+        for name in ["phi3_short", "gemma3"] {
+            let arch = if name == "gemma3" { "gemma3" } else { "phi3" }
+            let file = weights.open("$root/engine/testdata/$name.gguf")?
+            defer { file.close() ?? () }
+            let c = config(file)?
+            let b = file.bytes()
+            let (now, old, kind) = ("$arch.rope.scaling.factor", "$arch.rope.scale_linear", "$arch.rope.scaling.type")
+            for none in [one, [0u8, 0, 0, 0]] { assert (try plan_gguf(with_setting(b, now, 6, none), c, 256)).is_ok() }
+            assert (try plan_gguf(with_setting(b, kind, 8, linear), c, 256)).is_ok()
+            assert (try plan_gguf(with_setting(b, kind, 8, yarn), c, 256)).is_err()
+            // A factor of the wrong type is an error, not a missing one.
+            assert (try plan_gguf(with_setting(b, now, 4, one), c, 256)).is_err()
+            assert (try plan_gguf(with_setting(with_setting(b, old, 6, one), now, 4, one), c, 256)).is_err()
+            for key in [now, old] {
+                let scaled = with_setting(b, key, 6, four)
+                // Gemma's file has a sliding window of its own.
+                assert (try plan_gguf(scaled, c, 256)).is_ok() == (name != "gemma3")
+                if name == "gemma3" { continue }
+                assert (try plan_gguf(with_setting(scaled, "$arch.attention.sliding_window", 4, window), c, 256)).is_err()
+                let (before, _) = inspect_plan(b, c, 256, .Exact)?
+                let (after, _) = inspect_plan(scaled, c, 256, .Exact)?
+                let plain = packed_factors(b, before, c)?
+                let got = packed_factors(scaled, after, c)?
+                assert got.len() == plain.len() && got.len() == head_width(c) / 2
+                for i in 0..plain.len() { assert got[i] == plain[i] * 4.0 }
+            }
+        }
     }
 }

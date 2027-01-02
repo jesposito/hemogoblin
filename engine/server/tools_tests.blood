@@ -174,3 +174,21 @@ test "Muse JSON constrains the user answer after the reasoning channel" {
     wrong[0].accept_piece(0, std.bytes.of_str(header))?
     assert (try wrong[0].accept_piece(0, std.bytes.of_str("oops"))).is_err()
 }
+
+
+test "refused tool calls log only their name and reason" {
+    provide { std.sys.Stdio.Capture } {
+        for stream in [true, false] {
+            let r = tool_reply(stream)?
+            let output = ToolOutput.new(r, .Xml, "")
+            let body = "<tool_call><function=read><parameter=path>\nsecret.txt\n</parameter><parameter=limit>\n3.5\n</parameter></function></tool_call>"
+            let .Err(problem) = try output.finish(r, body, .Stop, eng_api.Usage {}) else { assert false; return }
+            let packet = output.error(stream, problem)
+            assert packet.contains("invalid_tool_call") && !packet.contains("secret.txt")
+        }
+        let log = std.sys.Stdio.Capture.stderr_text()?
+        assert log.lines().len() == 2
+        assert log.contains("server: tool call \"read\" refused: \"wrong type for tool parameter limit\"")
+        assert !log.contains("secret.txt") && !log.contains("3.5") && !log.contains("check")
+    }
+}

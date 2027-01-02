@@ -39,6 +39,15 @@ the grammar is in a state. Calling `constrain` on every step also works and is s
   arrays with `items`, `prefixItems`, `minItems`, `maxItems`; integer ranges; strings with
   `minLength`, `maxLength`, `pattern` and the `date`, `time`, `date-time` and `uuid` formats;
   `anyOf`, `oneOf`, `allOf`; a list of types; local `$ref` (`#/...`).
+  A `pattern` without `^` or `$` allows any text on that side. A valid pattern that a grammar cannot
+  express (`\d`, a repetition above 1,999) leaves its field any text, and a length above 1,999 is
+  not held. `schema_rules` and `tools_rules` also say which fields that were.
+  A schema comes from a request, so a bad one costs little and gives `Bad` with the first problem
+  found. Refused are more than 128 schemas inside one another with refs followed, refs that lead
+  in a circle inside `allOf`, integer bounds no number fits, more than 100 groups inside one
+  another in a `pattern`, a property name of more than 256 bytes beside `additionalProperties`,
+  and a finished grammar of more than 4 MiB. `Grammar.parse` takes up to 500 parentheses inside
+  one another, 2,000 repetitions of one item and about a million repeated elements in all.
 - `tools_gbnf(tools: [std.json.Value], format: ToolFormat) -> str fails { Bad }`: the GBNF for
   one or more tool calls where the name is one of the tools and the arguments satisfy that
   tool's `parameters` (any object when it has none). `tools` is the OpenAI request's list.

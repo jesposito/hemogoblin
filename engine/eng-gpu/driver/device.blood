@@ -64,6 +64,10 @@ priv fn head_width(c: forward.Config) -> u64 {
     (try c.head_width()).ok() ?? 0u64
 }
 
+priv fn ids_bytes(capacity: u64, flash: bool) -> u64 {
+    if flash { (4 * capacity + 15) / 16 * 16 } else { 4 * capacity }
+}
+
 priv fn scratch_bytes(c: forward.Config, capacity: u64, flash: bool = false) -> u64 fails { Error } {
     let head = head_width(c)
     if c.rope_split {
@@ -92,7 +96,7 @@ priv fn scratch_bytes(c: forward.Config, capacity: u64, flash: bool = false) -> 
     let cache = if flash { c.layers * kv } else { 2 * c.layers * kv }
     let temp = if flash { 2 * kv } else { 0 }
     let work = capacity * (1 + cache + head) + batch * (2 * e + 2 * query + 2 * c.ff + temp) + c.vocab + score_count
-    work * 4
+    work * 4 + ids_bytes(capacity, flash) - 4 * capacity
 }
 
 priv fn plan(c: forward.Config, capacity: u64, storage: Storage, tied: bool, mode: Mode = .Exact) -> u64 fails { Error } {
@@ -170,7 +174,7 @@ priv fn make_scratch(mut arena: Arena, c: forward.Config, capacity: u64, flash: 
         x: reserve_bytes(mut arena, row)?, h: reserve_bytes(mut arena, row)?, q: reserve_bytes(mut arena, projection)?, a: reserve_bytes(mut arena, projection)?,
         g: reserve_bytes(mut arena, 4 * c.ff * batch)?, u: reserve_bytes(mut arena, 4 * c.ff * batch)?, logits: reserve_bytes(mut arena, 4 * c.vocab)?,
         temp_k: reserve_bytes(mut arena, temp)?, temp_v: reserve_bytes(mut arena, temp)?,
-        ids: reserve_bytes(mut arena, 4 * capacity)?, scores: reserve_bytes(mut arena, scores)?, keys: reserve_bytes(mut arena, cache)?, values: reserve_bytes(mut arena, cache)?,
+        ids: reserve_bytes(mut arena, ids_bytes(capacity, flash))?, scores: reserve_bytes(mut arena, scores)?, keys: reserve_bytes(mut arena, cache)?, values: reserve_bytes(mut arena, cache)?,
         policy: r.variant,
         angles: arena.put(rotations(c, capacity, factors, r.multiplier), head * capacity, .F32)?,
         local_angles: if separate_angles(r, c) {
@@ -256,7 +260,7 @@ priv fn open_model(lib: u64, api: Api, mut r: Resources, source: Source, c: forw
         .Dense { model, storage } => dense_parameters(mut arena, model, storage)?,
         .Packed { bytes: file, info } => packed_parameters(mut arena, c, file, info)?,
     }
-    if arena.next != arena.end { fail Error { message: "incomplete model upload" } }
+    if arena.next > arena.end || arena.end - arena.next > 15 { fail Error { message: "incomplete model upload" } }
     // Only prompts and outputs cross the bus during inference. One page-locked
     // staging buffer serves both directions since copies are synchronous.
     let elements = if capacity > c.vocab { capacity } else { c.vocab }

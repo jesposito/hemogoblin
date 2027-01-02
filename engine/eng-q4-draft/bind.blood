@@ -43,7 +43,10 @@ priv fn mapped_matrix(model: Mapped, name: str, rank: u32 = 2)
         if t.offset > model.bytes.len() || t.byte_len > model.bytes.len() - t.offset {
             fail weights.Error.InvalidTensor
         }
-        if t.n_dims == 0 || t.n_dims > 4 || (rank != 0 && t.n_dims != rank) {
+        // Some writers store every tensor with four dimensions, the last ones 1.
+        let used = t.n_dims
+        while used > rank && used > 1 && used <= 4 && t.dims[(used - 1).to_u64()] == 1 { used -= 1 }
+        if t.n_dims == 0 || t.n_dims > 4 || (rank != 0 && used != rank) {
             fail quant.Error.Shape
         }
         let rows = 1u64

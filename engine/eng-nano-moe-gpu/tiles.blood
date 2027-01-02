@@ -1,0 +1,114 @@
+/// The expert routes of a long call, sorted so that each expert is used once for all its tokens.
+namespace nanomoe_gpu
+
+/// Routes (token * used + place) sorted by expert, tokens rising: expert `e` has
+/// `order[first[e]..first[e + 1]]`.
+pub struct Routes { pub order: Vec<u32>, pub first: Vec<u64> }
+
+/// One launch's work. `tiles` holds slot, first and count of each tile. They cover `routes` in
+/// order; each begins at a multiple of `GROUP`, and the gap before it has `NO_ROUTE`.
+pub struct Launch { pub routes: Vec<u32>, pub tiles: Vec<u32> }
+
+/// `ids` are the experts chosen, `used` a token, each below `experts`.
+pub fn sorted(ids: [u32], experts: u64) -> Routes {
+    let first: Vec<u64> = Vec.filled(experts + 1, 0)
+    for id in ids { first[id.to_u64() + 1] += 1 }
+    for e in 0..experts { first[e + 1] += first[e] }
+    let at: Vec<u64> = first.clone()
+    let order: Vec<u32> = Vec.filled(ids.len(), 0u32)
+    for i in 0..ids.len() {
+        let e = ids[i].to_u64()
+        order[at[e]] = i.to_u32()
+        at[e] += 1
+    }
+    Routes { order: move order, first: move first }
+}
+
+/// `n` rounded up to whole groups of places.
+priv fn grouped(n: u64) -> u64 { (n + GROUP - 1) / GROUP * GROUP }
+
+/// The launches for experts `need`, expert `need[i]` being in slot `slots[i]`: tiles of at most
+/// `tile` routes, launches of at most `most` places, a multiple of `GROUP`, and no tile in two launches.
+pub fn launches(r: Routes, need: [u32], slots: [u32], tile: u64, most: u64) -> Vec<Launch> {
+    assert need.len() == slots.len() && tile > 0 && most >= tile && most % GROUP == 0
+    let done: Vec<Launch> = []
+    let routes: Vec<u32> = []
+    let tiles: Vec<u32> = []
+    for i in 0..need.len() {
+        let e = need[i].to_u64()
+        let at = r.first[e]
+        while at < r.first[e + 1] {
+            let n = std.num.min(tile, r.first[e + 1] - at)
+            if routes.len() + grouped(n) > most {
+                done.push(Launch { routes: std.mem.take(mut routes), tiles: std.mem.take(mut tiles) })
+            }
+            tiles.push(slots[i])
+            tiles.push(routes.len().to_u32())
+            tiles.push(n.to_u32())
+            for k in at..at + n { routes.push(r.order[k]) }
+            while routes.len() % GROUP != 0 { routes.push(NO_ROUTE) }
+            at += n
+        }
+    }
+    if routes.len() > 0 { done.push(Launch { routes: move routes, tiles: move tiles }) }
+    done
+}
+
+/// Adds the routes of `l` to `places`, which says for each route where its row lies when the rows
+/// of all launches follow each other. `done` rows came before; returns their number after `l`.
+pub fn Launch.place(l: Launch, mut places: Vec<u32>, done: u64) -> u64 {
+    for i in 0..l.routes.len() {
+        if l.routes[i] != NO_ROUTE { places[l.routes[i].to_u64()] = (done + i).to_u32() }
+    }
+    done + l.routes.len()
+}
+
+/// What decides which experts stay after a pass: how often its last tokens used them.
+priv const RECENT: u64 = 256
+
+/// The rounds of a pass, and the experts its pool shall hold afterwards, the least wanted first.
+pub struct Order { pub rounds: Vec<Vec<u32>>, pub keep: Vec<u32> }
+
+/// Each chosen expert in one round: first those in the pool, then the missing ones that shall not
+/// stay, through as few slots as possible, then the missing ones that shall. The caller touches
+/// `keep` and then the round before it copies.
+pub fn lined_up(ids: [u32], used: u64, resident: [bool], slots: u64) -> Order {
+    let late: Vec<u64> = Vec.filled(resident.len(), 0)
+    let all: Vec<u64> = Vec.filled(resident.len(), 0)
+    let tail = ids.len() - std.num.min(ids.len(), RECENT * used)
+    for i in 0..ids.len() {
+        all[ids[i].to_u64()] += 1
+        if i >= tail { late[ids[i].to_u64()] += 1 }
+    }
+    // By late uses, then all uses, then whether it is there already.
+    let order: Vec<u64> = []
+    for e in 0..resident.len() {
+        if all[e] > 0 { order.push(late[e] << 44u64 | all[e] << 20u64 | (if resident[e] { 65536u64 } else { 0u64 }) | e) }
+    }
+    order.sort()
+    let gone = order.len() - std.num.min(order.len(), slots)
+    let keep: Vec<u32> = []
+    let (here, rare, wanted): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    let free = slots
+    for i in 0..order.len() {
+        let e = order[i] & 65535u64
+        if i >= gone {
+            keep.push(e.to_u32())
+            if resident[e] { free -= 1 }
+        }
+        if resident[e] { here.push(e.to_u32()) } else if i < gone { rare.push(e.to_u32()) } else { wanted.push(e.to_u32()) }
+    }
+    // Slots for wanted experts are free until their round. With next to none, an eighth of the pool is used.
+    let size = std.num.max(std.num.max(free, slots / 8), 1)
+    let rounds: Vec<Vec<u32>> = []
+    if here.len() > 0 { rounds.push(move here) }
+    for some in [rare, wanted] {
+        let at: u64 = 0
+        while at < some.len() {
+            let end = std.num.min(some.len(), at + size)
+            rounds.push(some[at..end].to_vec())
+            at = end
+        }
+    }
+    Order { rounds: move rounds, keep: move keep }
+}

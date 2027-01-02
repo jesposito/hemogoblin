@@ -1,0 +1,181 @@
+namespace nanoattn_gpu
+
+/// What one call's projections leave, in bits: key and value codes of its cells, then the indexer's floats.
+priv fn projections(mut s: eng_gpu.Session, w: Work, m: Weights, cache: Cache, x: eng_gpu.DevicePtr<f32>, tokens: u64) -> (Vec<u8>, Vec<u32>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    for p in [cache.keys, cache.values] { s.wipe(p)? }
+    for p in [w.raw, w.iq, w.head] { s.wipe(p)? }
+    project(mut s, w, m, cache, x, tokens, 4)?
+    let codes = s.download_bytes(cache.keys.offset(), cache.keys.len())?
+    codes.append_copy(s.download_bytes(cache.values.offset(), cache.values.len())?)
+    let rows: Vec<u32> = []
+    for (p, n) in [(w.raw, c.index_size), (w.iq, c.index_heads * c.index_size), (w.head, c.index_heads)] { rows.append_copy(bits(s.download(p.offset(), tokens * n)?)) }
+    (move codes, move rows)
+}
+
+/// The first `rows` rows of a stored matrix.
+priv fn top_rows(m: eng_gpu.Matrix, rows: u64) -> eng_gpu.Matrix { eng_gpu.Matrix { rows, ..m } }
+
+/// Rows `first` and after of a stored BF16 matrix.
+priv fn rows_from(m: eng_gpu.Matrix, first: u64, rows: u64) -> eng_gpu.Matrix fails { eng_gpu.Error } {
+    eng_gpu.Matrix { rows, data: m.data.slice(2 * first * m.k, 2 * rows * m.k)?, ..m }
+}
+
+priv fn long_equals(mut s: eng_gpu.Session, root: str, bench: bool) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let tokens: u64 = if bench { 512 } else { 41 }
+    let base: u64 = 3
+    let c = Shape { embed: 3072, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 64, ln_eps: 1.0e-6, tokens, cells: tokens + 5, ordered: true }
+    let mats: Vec<eng_gpu.Matrix> = []
+    for name in NAMES { mats.push(resident(mut s, model, "blk.1.$name.weight")?) }
+    let norms: Vec<eng_gpu.DevicePtr<f32>> = []
+    for name in NORMS { norms.push(floats(mut s, model.values("blk.1.$name")?)?) }
+    let m = weights_of(mats, norms)
+    let other = resident(mut s, model, "blk.0.attn_k.weight")?
+    let g = Guards { floats: [], words: [], bytes: [] }
+    let w = work(mut s, mut g, c)?
+    let cells = cache(mut s, mut g, c, c.cells)?
+    cells.len = base
+    let seed: u64 = 88172645463325252
+    let x = floats(mut s, noise(mut seed, tokens * c.embed))?
+    s.upload(w.xn.offset(), noise(mut seed, tokens * c.embed))?
+    // The formats of the fixture, then two more: every matrix in the first 128 rows' layout of another.
+    let swapped = Weights { k: top_rows(m.q, 256), v: top_rows(other, 256), index_k: top_rows(m.q, 128), index_q: top_rows(other, 512), ..m }
+    let counts: Vec<u64> = if bench { [1, 2, 4, 8, 16, 32, 128, 512] } else { [1, 8, 9, 16, 41] }
+    for (weights, name) in [(m.clone(), "fixture formats"), (swapped, "swapped formats")] {
+        for n in counts {
+            w.long.from = std.u64.MAX
+            let (codes, rows) = projections(mut s, w, weights, cells, x, n)?
+            let old = if bench { clock(mut s, w, weights, cells, x, n)? } else { 0.0 }
+            w.long.from = 1
+            let (shared, sums) = projections(mut s, w, weights, cells, x, n)?
+            assert codes == shared && rows == sums
+            assert intact(mut s, g)?
+            if bench { std.sys.Stdio.eprintln("project $name tokens=$n now=$old long=${clock(mut s, w, weights, cells, x, n)?} ms") }
+        }
+    }
+    // Negative control: another input gives other codes and sums.
+    let (codes, rows) = projections(mut s, w, m, cells, x, 8)?
+    let (shifted, sums) = projections(mut s, w, m, cells, x.slice(4, 8 * c.embed)?, 8)?
+    assert codes != shifted && rows != sums
+    std.sys.Stdio.eprintln("long projections verified, every bit")
+}
+
+priv fn clock(mut s: eng_gpu.Session, w: Work, m: Weights, cells: Cache, x: eng_gpu.DevicePtr<f32>, tokens: u64) -> f64 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let best = std.f64.INFINITY
+    for _ in 0..5 {
+        s.sync()?
+        let start = std.perf.now_ns()
+        for _ in 0..4 { project(mut s, w, m, cells, x, tokens, 4)? }
+        s.sync()?
+        best = std.f64.min(best, (std.perf.now_ns() - start).to_f64() / 4000000.0)
+    }
+    best
+}
+
+test "GPU long calls store the same key, value and indexer bits as the one-row launch" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("Set HEMO_GPU_TEST=1 after reserving the card"); return }
+        let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+        let root = std.sys.Env.var("NANO_GEOM_REF") ?? "$local/ref-nano/geom"
+        if !(std.sys.Fs.exists("$root/tiny.gguf") ?? false) { std.test.skip("requires the real-width fixture"); return }
+        let s = eng_gpu.new_session(384 * 1024 * 1024)?
+        let result = try { long_equals(mut s, root, (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") == "1")?; true } catch {
+            eng_gpu.Error { message } => { std.sys.Stdio.eprintln(message); false },
+            weights.Error.UnknownTensor { name } => { std.sys.Stdio.eprintln("no tensor $name"); false },
+            _ => { std.sys.Stdio.eprintln("cannot read the fixture"); false },
+        }
+        s.close()?
+        assert result
+    }
+}
+
+/// Fast mode's rows against the exact ones: near them, no others for a token in a longer call, and not taken under 64 tokens.
+priv fn tiles_near(mut s: eng_gpu.Session, root: str, bench: bool) needs { eng_gpu.Driver, std.Unsafe, std.sys.Fs, std.sys.Stdio }
+    fails { eng_gpu.Error, weights.Error, std.sys.IoError } {
+    let model = weights.open("$root/tiny.gguf")?
+    defer { model.close() ?? () }
+    let tokens: u64 = if bench { 512 } else { 100 }
+    let c = Shape { embed: 3072, heads: 16, head_size: 256, index_heads: 4, index_size: 128, top_k: 64, ln_eps: 1.0e-6, tokens, cells: tokens + 5, ordered: true, fast: true }
+    let mats: Vec<eng_gpu.Matrix> = []
+    for name in NAMES { mats.push(resident(mut s, model, "blk.1.$name.weight")?) }
+    let norms: Vec<eng_gpu.DevicePtr<f32>> = []
+    for name in NORMS { norms.push(floats(mut s, model.values("blk.1.$name")?)?) }
+    let m = weights_of(mats, norms)
+    let g = Guards { floats: [], words: [], bytes: [] }
+    let w = work(mut s, mut g, c)?
+    let cells = cache(mut s, mut g, c, c.cells)?
+    cells.len = 3
+    let seed: u64 = 88172645463325252
+    let x = floats(mut s, noise(mut seed, tokens * c.embed))?
+    s.upload(w.xn.offset(), noise(mut seed, tokens * c.embed))?
+    // The real file stores all four as BF16.
+    assert m.index_q.kind == 30 && m.k.kind != 30
+    // Other rows for each, so that no two of them can be exchanged unseen.
+    let real = Weights { k: top_rows(m.index_q, 256), v: rows_from(m.index_q, 256, 256)?, index_k: rows_from(m.index_q, 128, 128)?, ..m }
+    let counts: Vec<u64> = if bench { [64, 512] } else { [63, 64, 100] }
+    for (weights, name) in [(real, "BF16"), (m.clone(), "mixed formats")] {
+        for n in counts {
+            w.shape.fast = false
+            let (codes, rows) = projections(mut s, w, weights, cells, x, n)?
+            let old = if bench { clock(mut s, w, weights, cells, x, n)? } else { 0.0 }
+            w.shape.fast = true
+            let (near, sums) = projections(mut s, w, weights, cells, x, n)?
+            assert intact(mut s, g)?
+            if n < 64 { assert codes == near && rows == sums; continue }
+            assert codes != near && rows != sums
+            // Keys, values, index keys, index queries, index heads.
+            let (half, iq) = (cells.keys.len(), n * c.index_size)
+            let head = iq * (1 + c.index_heads)
+            let errors: Vec<f64> = []
+            for (from, to) in [(0u64, half), (half, codes.len())] {
+                errors.push(apart(words(codes[from..to]).map { v => f32.from_bits(v.to_u32() << 16u32) }, words(near[from..to]).map { v => f32.from_bits(v.to_u32() << 16u32) }))
+            }
+            for (from, to) in [(0u64, iq), (iq, head), (head, rows.len())] {
+                errors.push(apart(rows[from..to].map { v => f32.from_bits(v) }, sums[from..to].map { v => f32.from_bits(v) }))
+            }
+            std.sys.Stdio.eprintln("project tiles $name tokens=$n errors=$errors")
+            for e in errors { assert e < 0.02 }
+            if bench { std.sys.Stdio.eprintln("project tiles $name tokens=$n exact=$old tiles=${clock(mut s, w, weights, cells, x, n)?} ms") }
+            if n == 100 {
+                let (held, first) = projections(mut s, w, weights, cells, x, 64)?
+                let (from, to) = (2 * 3 * c.head_size, 2 * 67 * c.head_size)
+                for at in [0u64, cells.keys.len()] { assert held[at + from..at + to] == near[at + from..at + to] }
+                assert first[0..64 * c.index_size] == sums[0..64 * c.index_size]
+                let queries = 64 * c.index_heads * c.index_size
+                assert first[64 * c.index_size..64 * c.index_size + queries] == sums[iq..iq + queries]
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("projection tiles verified")
+}
+
+/// Root of the squared differences over that of the squared wanted values.
+priv fn apart(want: [f32], got: [f32]) -> f64 {
+    let (far, all) = (0.0f64, 0.0f64)
+    for i in 0..want.len() {
+        let d = (want[i] - got[i]).to_f64()
+        far += d * d
+        all += want[i].to_f64() * want[i].to_f64()
+    }
+    (far / all).sqrt()
+}
+
+test "GPU fast long calls keep keys, values and indexer rows near the exact ones" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("Set HEMO_GPU_TEST=1 after reserving the card"); return }
+        let local = if std.sys.Fs.exists("models") ?? false { "models" } else { "../models" }
+        let root = std.sys.Env.var("NANO_GEOM_REF") ?? "$local/ref-nano/geom"
+        if !(std.sys.Fs.exists("$root/tiny.gguf") ?? false) { std.test.skip("requires the real-width fixture"); return }
+        let s = eng_gpu.new_session(1024 * 1024 * 1024)?
+        let result = try { tiles_near(mut s, root, (std.sys.Env.var("HEMO_GPU_BENCH") ?? "") == "1")?; true } catch {
+            eng_gpu.Error { message } => { std.sys.Stdio.eprintln(message); false },
+            _ => { std.sys.Stdio.eprintln("cannot read the fixture"); false },
+        }
+        s.close()?
+        assert result
+    }
+}

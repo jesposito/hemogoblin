@@ -35,7 +35,6 @@ pub struct Moe {
 }
 
 /// The sizes the working buffers depend on.
-@derive(Copy)
 pub struct Shape {
     /// Width of one stream.
     pub d: u64,
@@ -50,6 +49,8 @@ pub struct Shape {
     pub shared_ff: u64,
     /// The most tokens one call may carry.
     pub tokens: u64,
+    /// Load the less common one-token expert kernels for this shape.
+    pub more: bool = false,
 }
 
 /// The kernels and the working buffers, made once per session and shape.
@@ -143,7 +144,7 @@ pub fn work_bytes(c: Shape) -> u64 {
 }
 
 pub fn Work.new(mut s: eng_gpu.Session, shape: Shape, fast: bool = false) -> Work needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let c = shape
+    let c = shape.clone()
     if c.d == 0 || c.streams == 0 || c.streams > 8 || c.rank == 0 || c.used == 0 || c.used > c.experts || c.ff == 0 || c.shared_ff == 0 || c.tokens == 0 {
         fail eng_gpu.Error { message: "empty q4moe shape" }
     }
@@ -161,7 +162,7 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape, fast: bool = false) -> Wor
         at += (n + 3) / 4 * 4
     }
     Work {
-        shape,
+        shape: c,
         fast,
         norm: s.lookup(module, c"hc_norm")?,
         low: s.lookup(module, c"hc_low")?,
@@ -176,7 +177,7 @@ pub fn Work.new(mut s: eng_gpu.Session, shape: Shape, fast: bool = false) -> Wor
         first: s.lookup(module, c"moe_first")?,
         hidden: s.lookup(module, c"moe_hidden")?,
         out: s.lookup(module, c"moe_out")?,
-        one: if fast { .Some(one_load(mut s)?) } else { .None },
+        one: if fast { .Some(one_load(mut s, c.more)?) } else { .None },
         one_parts: 3,
         tiles: if group_shape(c) {
             .Some(s.alloc_u32(eng_gpu.route_words(std.num.min(t, 512u64) * c.used, c.experts)?)?)

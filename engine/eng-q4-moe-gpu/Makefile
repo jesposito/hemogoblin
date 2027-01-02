@@ -2,8 +2,9 @@
 NVCC ?= nvcc
 PTXAS ?= ptxas
 WEIGHT ?= ../eng-gpu/kernels
+OUT ?= one
 
-.PHONY: ptx one router
+.PHONY: ptx one more router
 ptx:
 	@set -eu; tmp=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp"' EXIT; \
@@ -22,10 +23,14 @@ one:
 	@set -eu; tmp=$$(mktemp -d); \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	$(NVCC) --ptx -arch=compute_80 -std=c++17 -I$(LLAMA)/ggml/include -I$(LLAMA)/ggml/src -I$(LLAMA)/ggml/src/ggml-cuda \
-	  kernels/one.cu -o "$$tmp/one.ptx"; \
+	  $(DEFINE) kernels/one.cu -o "$$tmp/one.ptx"; \
 	$(PTXAS) -v -arch=sm_86 "$$tmp/one.ptx" -o "$$tmp/one.cubin"; \
-	{ sed -n 1,4p one_ptx.blood; sed -e 's/[$$]/$$$$/g' "$$tmp/one.ptx"; echo; echo '""") }'; } > one_ptx.wip; \
-	mv one_ptx.wip one_ptx.blood
+	{ sed -n 1,4p one_ptx.blood | sed 's/one_ptx/$(OUT)_ptx/'; sed -e 's/[$$]/$$$$/g' "$$tmp/one.ptx"; echo; echo '""") }'; } > $(OUT)_ptx.wip; \
+	mv $(OUT)_ptx.wip $(OUT)_ptx.blood
+
+# The same source's kernels for the less common expert formats.
+more:
+	$(MAKE) one DEFINE=-DMORE OUT=more
 
 router:
 	@set -eu; tmp=$$(mktemp -d); \

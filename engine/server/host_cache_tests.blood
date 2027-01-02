@@ -165,7 +165,7 @@ test "GPU fixed expert lists begin immediately, pause for another model and pres
         files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
         let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
             try {
-                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu) catch { Bad { message } => fail eng_gpu.Error { message } }
+                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu, "", [], 0, Defaults { exact: true }) catch { Bad { message } => fail eng_gpu.Error { message } }
                 defer ctx.close()
                 let ids: Vec<(u64, u64)> = []
                 for block in 0..16 { for expert in 0..16 { ids.push((block, expert)) } }
@@ -228,7 +228,7 @@ test "GPU a tier without lists still grows to its budget after the coder's file 
         files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
         let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
             try {
-                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu) catch { Bad { message } => fail eng_gpu.Error { message } }
+                let ctx = Context.new(models, ["voice", "coder"], 64, .Gpu, "", [], 0, Defaults { exact: true }) catch { Bad { message } => fail eng_gpu.Error { message } }
                 defer ctx.close()
                 let c = Card.open(models, [64, 64], Policy { idle_after_s: 0 }, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
                 let result: Result<(), eng_gpu.Error> = try growing_cache(mut c, ctx, models)

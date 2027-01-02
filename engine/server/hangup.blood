@@ -1,0 +1,85 @@
+/// A client that closes its connection while its prompt is read or still waits in the queue.
+/// pkg/http does not watch a connection while a worker holds its request, and the first failed
+/// write comes only with the first word. So the reactor's sockets are noted here by connection,
+/// and asked whether the other side has closed. Asking reads no bytes.
+namespace server
+
+pub struct Sockets {
+    /// Slot of the reactor to its connection and descriptor. A slot is used again, so this stays small.
+    priv seen: std.sync.Mutex<Map<u64, (u64, i32)>>,
+}
+
+pub fn Sockets.new() -> Sockets { Sockets { seen: std.sync.Mutex.new<Map<u64, (u64, i32)>>(Map.new()) } }
+
+pub fn Sockets.close(move s: Sockets) {
+    let Sockets { seen } = move s
+    let _ = std.sync.Mutex.into_inner(move seen)
+}
+
+priv fn Sockets.note(s: Sockets, conn: u64, fd: i32) {
+    s.seen.with { mut m => let _ = m.insert(conn & 0xffffffff, (conn, fd)) }
+}
+
+/// The descriptor of `conn`, unless its slot already serves a later connection.
+priv fn Sockets.fd(s: Sockets, conn: u64) -> Option<i32> {
+    s.seen.with { mut m =>
+        let (held, fd) = m.get(conn & 0xffffffff) ?? return .None
+        if held == conn { .Some(fd) } else { .None }
+    }
+}
+
+test "a slot used again no longer answers for its earlier connection" {
+    let s = Sockets.new()
+    s.note((1 << 32) | 7, 40)
+    assert s.fd((1 << 32) | 7) == .Some(40) && s.fd((1 << 32) | 8) == .None
+    s.note((2 << 32) | 7, 41)
+    assert s.fd((1 << 32) | 7) == .None && s.fd((2 << 32) | 7) == .Some(41)
+    s.close()
+}
+
+/// The requests of `held` whose client has closed or only stopped sending. Never waits.
+priv fn closed(held: [(u64, i32)]) -> Vec<u64> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let out: Vec<u64> = []
+    let ready: Vec<std.sys.PollEvent> = []
+    let p = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut p) ?? () }
+    for (id, fd) in held { std.sys.Poll.register(mut p, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable)) ?? () }
+    let _ = std.sys.Poll.wait(mut p, mut ready, .Some(0))?
+    for e in ready { if e.hangup || e.error { out.push(e.token.raw) } }
+    out
+}
+
+/// Ends every unfinished request whose client has closed, exactly as if its connection had ended.
+priv fn Context.hang_up(ctx: Context) needs { std.sys.Poll } {
+    let held: Vec<(u64, i32)> = []
+    ctx.board.with { mut b =>
+        b.flights.for_each { id, f =>
+            if !f.done && f.conn != 0 {
+                if ctx.sockets.fd(f.conn) is .Some(fd) { held.push((id, fd)) }
+            }
+        }
+    }
+    if held.is_empty() { return }
+    for id in closed(held) ?? [] { ctx.leave(id) }
+}
+
+/// The reactor's poller. It looks before every wait, which is at least once per tick, on the
+/// thread that also opens and closes the sockets. A descriptor can only be out of date for a
+/// request whose own connection is closed already, and that request ends either way.
+priv layer WatchedPoll(ctx: Context): std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut p: std.sys.Poller, fd: i32, token: std.sys.Token, interest: std.sys.Interest) fails { std.sys.IoError } {
+        std.sys.Poll.register(mut p, fd, token, interest)?
+        ctx.sockets.note(token.raw, fd)
+    }
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        ctx.hang_up()
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+/// pkg/http takes io_uring for sockets it may hand to the kernel, and those pass no poller.
+priv layer PolledNet: std.sys.Net needs { std.sys.Net } {
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { .None }
+    ..
+}

@@ -43,7 +43,9 @@ priv fn timed_one(mut s: eng_gpu.Session, w: Work, m: Moe, xs: eng_gpu.DevicePtr
 priv fn one_calls(mut s: eng_gpu.Session, kind: u64, down_kind: u64) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
     let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 8 }
     let w = Work.new(mut s, c)?
-    let f = Work.new(mut s, c, true)?
+    let f_shape = c.clone()
+    f_shape.more = needs_more(kind, down_kind, 8)
+    let f = Work.new(mut s, f_shape, true)?
     let seed: u64 = 77
     let xs = floats(mut s, random_floats(INPUTS * c.d, mut seed))?
     let out = s.alloc_f32(c.d)?
@@ -56,6 +58,18 @@ priv fn one_calls(mut s: eng_gpu.Session, kind: u64, down_kind: u64) needs { eng
     let up = bank(mut s, kind, c.experts * c.ff, c.d, mut seed)?
     let m = Moe { router, shared_router, shared_gate: shared, shared_up: shared, shared_down, gate, up, down }
     assert f.one.is_some() && one_takes(f, m, xs)
+    if needs_more(kind, down_kind, 8) {
+        // Without the request the block goes the same way as with no one-token experts at all.
+        let plain = Work.new(mut s, c, true)?
+        let none = Work.new(mut s, c, true)?
+        none.one_parts = 2
+        assert !one_takes(plain, m, xs)
+        moe(mut s, none, m, xs.slice(0, c.d)?, out, 1)?
+        let want = s.download(out.offset(), c.d)?
+        moe(mut s, plain, m, xs.slice(0, c.d)?, out, 1)?
+        let got = s.download(out.offset(), c.d)?
+        for j in 0..c.d { assert got[j].to_bits() == want[j].to_bits() }
+    }
     timed_one(mut s, w, m, xs, out, 0, "kind $kind down $down_kind exact, whole call")?
     let names = ["", "router and shared hidden", "top experts", "hidden", "sum"]
     for part in [1u64, 2u64, 3u64, 4u64] { timed_one(mut s, w, m, xs, out, part, "kind $kind down $down_kind exact, ${names[part]}")? }
@@ -206,20 +220,61 @@ priv fn short_calls(mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe, 
     }
 }
 
+/// The experts of a prompt: the tiles against exact, by difference and by time.
+priv fn reading_calls(mut s: eng_gpu.Session, kind: u64, down_kind: u64, most: f32) needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio } fails { eng_gpu.Error } {
+    let c = Shape { d: 2048, streams: 4, rank: 256, experts: 256, used: 8, ff: 512, shared_ff: 512, tokens: 512 }
+    let w = Work.new(mut s, c)?
+    let f_shape = c.clone()
+    f_shape.more = needs_more(kind, down_kind, 8)
+    let f = Work.new(mut s, f_shape, true)?
+    let seed: u64 = 79
+    let x = floats(mut s, random_floats(c.tokens * c.d, mut seed))?
+    let out = s.alloc_f32(c.tokens * c.d)?
+    let shared = bank(mut s, 8, c.shared_ff, c.d, mut seed)?
+    let m = Moe { router: dense(mut s, c.experts, c.d, 12)?, shared_router: dense(mut s, 1, c.d, 33)?, shared_gate: shared, shared_up: shared,
+        shared_down: bank(mut s, 8, c.d, c.shared_ff, mut seed)?, gate: bank(mut s, kind, c.experts * c.ff, c.d, mut seed)?,
+        up: bank(mut s, kind, c.experts * c.ff, c.d, mut seed)?, down: bank(mut s, down_kind, c.experts * c.d, c.ff, mut seed)? }
+    let unused = Mixer { norm: x, down: shared, up: shared }
+    for n in [9u64, 64, 512] {
+        assert s.supports_fast_experts(m.gate, m.up, m.down, c.experts, c.used, n * c.used)
+        moe(mut s, w, m, x, out, n)?
+        let want = s.download(out.offset(), n * c.d)?
+        moe(mut s, f, m, x, out, n)?
+        let gap = apart(s.download(out.offset(), n * c.d)?, want)
+        let exact = best_call(mut s, w, m, unused, false, x, out, out, n)?
+        let fast = best_call(mut s, f, m, unused, false, x, out, out, n)?
+        std.sys.Stdio.eprintln("reading, kind $kind down $down_kind, $n tokens: exact $exact us, fast $fast us, largest difference $gap of the largest value")
+        assert gap > 1.0e-6 && gap < most
+    }
+}
+
 test "one token's experts with int8 inputs, against exact" {
     provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
         if (std.sys.Env.var("Q4_ONE_PROFILE") ?? "") != "1" {
             std.r#test.skip("requires a reserved GPU slot")
             return
         }
-        for (kind, down_kind) in [(21u64, 12u64), (23, 12), (23, 13), (12, 13), (13, 14)] {
+        for (kind, down_kind) in [(21u64, 12u64), (23, 12), (23, 13), (12, 13), (13, 14), (14, 14), (8, 8), (18, 18), (21, 21)] {
             let s = eng_gpu.new_session(1024 * 1024 * 1024)?
             defer { assert (try s.close()) is .Ok(_) }
             one_calls(mut s, kind, down_kind)?
+        }
+        // Each limit is half as much again as the largest difference measured on the card.
+        for (kind, down_kind, most) in [(13u64, 14u64, 0.0111f32), (14, 14, 0.0178), (8, 8, 0.0157), (18, 18, 0.0163), (21, 21, 0.0162)] {
+            let s = eng_gpu.new_session(1536 * 1024 * 1024)?
+            defer { assert (try s.close()) is .Ok(_) }
+            reading_calls(mut s, kind, down_kind, most)?
         }
         let s = eng_gpu.new_session(1536 * 1024 * 1024)?
         defer { assert (try s.close()) is .Ok(_) }
         one_mixers(mut s)?
         short_calls(mut s)?
     }
+}
+
+test "only blocks with the less common expert formats ask for more kernels" {
+    for (gate, down) in [(21u64, 12u64), (23, 12), (21, 14), (12, 13), (13, 14)] { assert !needs_more(gate, down, 8) }
+    for (gate, down) in [(14u64, 14u64), (8, 8), (18, 18), (21, 21), (18, 12), (12, 8)] { assert needs_more(gate, down, 8) }
+    // No kernel reads these at all, so loading more would not help.
+    for (gate, down, shared) in [(11u64, 8u64, 8u64), (18, 11, 8), (14, 14, 14)] { assert !needs_more(gate, down, shared) }
 }

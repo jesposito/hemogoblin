@@ -1,0 +1,38 @@
+namespace server
+
+test "GPU a working card is asked every second and never called failed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("requires HEMO_GPU_TEST")
+            return
+        }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let ctx = Context.new(models, ["voice"], 64, .Gpu, "", [], 0, Defaults { exact: true }) catch { Bad { message } => fail eng_gpu.Error { message } }
+                defer ctx.close()
+                let c = Card.open(models, [64], Policy {}, [.F32], [false], [Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try {
+                    c.report(ctx, models, [64])
+                    let _ = enter_chat(mut c, models[0], 0, 64, [7, 8, 9])?
+                    let _ = c.read(0, models[0], [7, 8, 9], 0, 0, 0) { => false }?
+                    c.finish(0, true)?
+                    c.idle(ctx, models, [64])?
+                    assert ctx.trouble() == "" && c.session.fault() == ""
+                    for _ in 0..3 {
+                        c.checked_s = 0
+                        c.idle(ctx, models, [64])?
+                        assert ctx.trouble() == ""
+                    }
+                    std.sys.Stdio.eprintln("working card verified")
+                }
+                c.close()?
+                result?
+            }
+        }?
+        done?
+    }
+}

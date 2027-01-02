@@ -11,3 +11,11 @@ authors. The full licence text is in LICENSE-ggml.
   match_golden_tests.blood    from tests/test-grammar-integration.cpp
   schema_match_tests.blood    from tests/test-grammar-integration.cpp
   schema_golden_tests.blood   from tests/test-json-schema-to-grammar.cpp
+
+Two lists of tools for the tests, without their descriptions, both under the MIT licence, whose
+text is the one in LICENSE-ggml:
+
+  e2e/github_tools.json       from github.com/github/github-mcp-server, pkg/github/__toolsnaps__,
+                              Copyright (c) 2025 GitHub
+  e2e/opencode_tools.json     the tools that OpenCode (github.com/sst/opencode) sends,
+                              Copyright (c) 2025 opencode

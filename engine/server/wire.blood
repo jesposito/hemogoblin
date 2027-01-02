@@ -30,7 +30,8 @@ pub fn sampling(r: eng_api.Request, defaults: Params = Params {}) -> forward.Sam
         top_p: r.top_p ?? defaults.top_p,
         min_p: r.min_p ?? defaults.min_p,
         repeat_penalty: r.repeat_penalty ?? plain.repeat_penalty,
-        repeat_last_n: plain.repeat_last_n,
+        presence_penalty: r.presence_penalty ?? 0.0,
+        repeat_last_n: 64,
     }
 }
 
@@ -40,9 +41,13 @@ pub fn decode(body: [u8], chat: bool) -> eng_api.Request fails { Bad } {
         if chat { eng_api.chat_request(body)? } else { eng_api.completion_request(body)? }
     } catch { eng_api.Error { message } => fail Bad { message } }
     if chat { normalize_history(mut r)? }
+    if r.response_format is .Schema { choice, .. } && choice == "none" { r.tools = [] }
     let s = sampling(r)
     let params = Params { temp: s.temperature, top_p: s.top_p, top_k: s.top_k, min_p: s.min_p }
     params.validate()?
+    if r.presence_penalty is .Some(x) && !x.is_finite() {
+        fail Bad { message: "Use a finite number for presence_penalty." }
+    }
     if !s.repeat_penalty.is_finite() || s.repeat_penalty <= 0.0 {
         fail Bad { message: "a sampling value is out of range" }
     }
@@ -93,7 +98,14 @@ pub struct ModelEntry {
     pub id: str,
     pub object: str,
     pub owned_by: str,
+    /// Most tokens in a prompt and its reply, under the names other servers use for it.
+    pub context_length: u64,
+    pub max_model_len: u64,
+    pub meta: ModelMeta,
 }
+
+@derive(std.Json, Copy)
+pub struct ModelMeta { pub n_ctx: u64, pub n_ctx_train: u64 }
 
 @derive(std.Json)
 pub struct ModelList {
@@ -126,6 +138,9 @@ pub fn settled(text: str, stop: [str]) -> (u64, bool) {
 }
 
 priv fn constraints(r: eng_api.Request, style: ToolStyle = .Hermes) -> Vec<grammar.Session> fails { grammar.Bad } {
+    if r.response_format is .Schema { schema, choice } {
+        return [structured(schema, choice, r.tools, style)?]
+    }
     if !r.tools.is_empty() {
         return [tool_rules(r.tools, style)?]
     }

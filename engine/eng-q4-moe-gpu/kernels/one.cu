@@ -1,7 +1,8 @@
 // One token's experts with inputs rounded to int8, and its mixers in floats, for compute capability 8.0 and later.
 // The dot products are llama.cpp's own: vecdotq.cuh at 4066b9d406ec1dd4f82809cd735f515adca607ce
 // (MIT, see eng-gpu/kernels/LICENSE-ggml). The session launches blocks of 128 threads, so four warps a block.
-// Refresh the embedded PTX with `make one`.
+// Refresh the embedded PTX with `make one`. With MORE defined only the expert kernels of the less common
+// formats are built, a module of its own that loads when a file needs it.
 #include "vecdotq.cuh"
 
 using U = unsigned;
@@ -10,6 +11,7 @@ static __device__ __forceinline__ U warp() { return (blockIdx.x * blockDim.x + t
 
 static __device__ __forceinline__ float total(float v) { return warp_reduce_sum<32>(v); }
 
+#ifndef MORE
 // Groups of 32 floats to int8 with one scale a group, one warp each: `first` groups of `a`, then
 // `second` of `b`.
 extern "C" __global__ void one_pack(const float *a, const float *b, block_q8_1 *q, U first, U second) {
@@ -22,6 +24,7 @@ extern "C" __global__ void one_pack(const float *a, const float *b, block_q8_1 *
     const int sum = warp_reduce_sum<32>(r);
     if (lane == 0) q[i].ds = make_half2(__float2half(d), __float2half((float) sum * d));
 }
+#endif
 
 // This lane's share of the product of `k` values starting at weight block `at` with `q`.
 template <int QI, int VDR, float (*DOT)(const void *__restrict__, const block_q8_1 *__restrict__, const int &, const int &)>
@@ -33,12 +36,14 @@ static __device__ __forceinline__ float lane_dot(const void *w, U at, const bloc
 }
 
 #define IQ3(w, at, q, k) lane_dot<QI3_S, VDR_IQ3_S_Q8_1_MMVQ, vec_dot_iq3_s_q8_1>(w, at, q, k, 256)
+#define IQ3X(w, at, q, k) lane_dot<QI3_XXS, VDR_IQ3_XXS_Q8_1_MMVQ, vec_dot_iq3_xxs_q8_1>(w, at, q, k, 256)
 #define IQ4(w, at, q, k) lane_dot<QI4_XS, VDR_IQ4_XS_Q8_1_MMVQ, vec_dot_iq4_xs_q8_1>(w, at, q, k, 256)
 #define Q4K(w, at, q, k) lane_dot<QI4_K, VDR_Q4_K_Q8_1_MMVQ, vec_dot_q4_K_q8_1>(w, at, q, k, 256)
 #define Q5K(w, at, q, k) lane_dot<QI5_K, VDR_Q5_K_Q8_1_MMVQ, vec_dot_q5_K_q8_1>(w, at, q, k, 256)
 #define Q6K(w, at, q, k) lane_dot<QI6_K, VDR_Q6_K_Q8_1_MMVQ, vec_dot_q6_K_q8_1>(w, at, q, k, 256)
 #define Q80(w, at, q, k) lane_dot<QI8_0, VDR_Q8_0_Q8_1_MMVQ, vec_dot_q8_0_q8_1>(w, at, q, k, 32)
 
+#ifndef MORE
 // The `k` largest of `n` router logits, likeliest first and ties to the lower index, with their
 // shares of the chosen experts' softmax. One warp; `n` a multiple of 32 up to 512, `k` up to 32.
 extern "C" __global__ void one_pick(const float *logits, U *ids, float *weights, U n, U k, float floor) {
@@ -68,41 +73,55 @@ extern "C" __global__ void one_pick(const float *logits, U *ids, float *weights,
     }
     if (lane < k) { ids[lane] = id; weights[lane] = share / fmaxf(chosen, floor); }
 }
+#endif
 
 // hidden[g][r] = SiLU(gate row . x) * (up row . x) for the rows of expert ids[g], two rows a warp.
-// An id outside the bank leaves its rows as they are.
-#define HIDDEN(NAME, DOT) \
+// An id outside the bank leaves its rows as they are. WIDTH is how many weights a block holds.
+#define HIDDEN(NAME, DOT, WIDTH) \
 extern "C" __global__ void NAME(const void *gate, const void *up, const block_q8_1 *q, const U *ids, float *hidden, U d, U ff, U used, U banks) { \
     const U i = warp(), g = i / (ff / 2), r = i % (ff / 2) * 2; \
     if (g >= used || ids[g] >= banks) return; \
-    const U at = (ids[g] * ff + r) * (d / 256), next = at + d / 256; \
+    const U at = (ids[g] * ff + r) * (d / WIDTH), next = at + d / WIDTH; \
     const float a = total(DOT(gate, at, q, d)), b = total(DOT(up, at, q, d)); \
     const float s = total(DOT(gate, next, q, d)), t = total(DOT(up, next, q, d)); \
     const U lane = threadIdx.x % 32; \
     if (lane == 0) hidden[g * ff + r] = a / (1.0f + expf(-a)) * b; \
     if (lane == 1) hidden[g * ff + r + 1] = s / (1.0f + expf(-s)) * t; \
 }
-HIDDEN(one_hidden_12, Q4K)
-HIDDEN(one_hidden_13, Q5K)
-HIDDEN(one_hidden_21, IQ3)
-HIDDEN(one_hidden_23, IQ4)
+#ifndef MORE
+HIDDEN(one_hidden_12, Q4K, 256)
+HIDDEN(one_hidden_13, Q5K, 256)
+HIDDEN(one_hidden_21, IQ3, 256)
+HIDDEN(one_hidden_23, IQ4, 256)
+#else
+HIDDEN(one_hidden_14, Q6K, 256)
+HIDDEN(one_hidden_8, Q80, 32)
+HIDDEN(one_hidden_18, IQ3X, 256)
+#endif
 
 // out[j] = sum of weights * (down row . hidden) + sigmoid(gate) * (shared down row . shared).
 // `q` holds the experts' packed hidden values, then the shared expert's. One warp a row.
-#define OUT(NAME, DOT) \
+#define OUT(NAME, DOT, WIDTH) \
 extern "C" __global__ void NAME(const void *down, const void *sdown, const block_q8_1 *q, const float *gate, const U *ids, \
                                 const float *weights, float *out, U d, U ff, U sff, U used) { \
     const U j = warp(); \
     if (j >= d) return; \
     float acc = Q80(sdown, j * (sff / 32), q + used * (ff / 32), sff) / (1.0f + expf(-gate[0])); \
-    for (U e = 0; e < used; ++e) acc += weights[e] * DOT(down, (ids[e] * d + j) * (ff / 256), q + e * (ff / 32), ff); \
+    for (U e = 0; e < used; ++e) acc += weights[e] * DOT(down, (ids[e] * d + j) * (ff / WIDTH), q + e * (ff / 32), ff); \
     acc = total(acc); \
     if (threadIdx.x % 32 == 0) out[j] = acc; \
 }
-OUT(one_out_12, Q4K)
-OUT(one_out_13, Q5K)
-OUT(one_out_14, Q6K)
+#ifndef MORE
+OUT(one_out_12, Q4K, 256)
+OUT(one_out_13, Q5K, 256)
+OUT(one_out_14, Q6K, 256)
+#else
+OUT(one_out_8, Q80, 32)
+OUT(one_out_18, IQ3X, 256)
+OUT(one_out_21, IQ3, 256)
+#endif
 
+#ifndef MORE
 // Mixer, first launch: u = x / sqrt(mean(x^2) + eps) * w for each `d`-wide row, one block a row.
 // Row s uses weight row s % streams. Prompts use it too: `d` is a multiple of 128, at most 2,048.
 extern "C" __global__ void one_norm(const float *x, const float *w, float *u, U d, U streams, U rows, float eps) {
@@ -194,3 +213,4 @@ extern "C" __global__ void one_up(const block_q8_0 *up, const float *u, const fl
     }
     if (lane == 0) out[j] = sum * share;
 }
+#endif

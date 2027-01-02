@@ -209,10 +209,10 @@ priv fn timing_sample() -> Timings {
     Timings { device: .Gpu, resident_hit: true, load_us: 0, prompt_us: 1, first_sample_us: 2, first_decode_us: 3, prompt_tokens_per_second: 4.0, decode_tokens_per_second: 5.0 }
 }
 
-test "timing class is optional and accepts only exact, int8 or biased" {
+test "timing class is optional and accepts only exact, f16, int8 or biased" {
     let t = timing_sample()
     assert !std.json.encode(t).contains("\"class\"")
-    for p in [Precision.Exact, Precision.Int8, Precision.Biased] {
+    for p in [Precision.Exact, Precision.F16, Precision.Int8, Precision.Biased] {
         t.class = .Some(p)
         let encoded = std.json.encode(t)
         assert encoded.contains("\"class\":") && std.json.decode<Timings>(encoded)? == t

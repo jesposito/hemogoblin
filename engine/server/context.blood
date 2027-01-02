@@ -1,0 +1,131 @@
+/// How long a chat may get on the card when nobody chose a length.
+namespace server
+
+/// Every model that can be served fits this much; longer limits are whole multiples of `STEP`.
+priv const SHORTEST: u64 = 512
+priv const STEP: u64 = 1024
+
+/// One limit for each model, at most its `trained` one. `bytes(i, n)` is what model `i` needs on the
+/// card with a context of `n`. Chat history may take half of what the models leave free, at most a
+/// quarter of the card and at least an eighth, but never the room of a model that fits beside the others.
+/// `together(limits)` is the card's own plan for the cases where not everything fits whole.
+priv fn fitting(trained: [u64], capacity: u64, bytes: |u64, u64| -> u64, together: |[u64]| -> bool) -> Vec<u64> {
+    let least: Vec<u64> = trained.map { t => std.num.min(t, SHORTEST) }
+    let alone: Vec<u64> = []
+    for i in 0..trained.len() { alone.push(bytes(i, least[i])) }
+    let base: u64 = alone.fold(0u64) { sum, b => sum + b }
+    let left = capacity.saturating_sub(base)
+    let half = std.num.min(left / 2, capacity / 4)
+    let history = if base <= capacity { std.num.max(half, std.num.min(left, capacity / 8)) } else { capacity / 8 }
+    let shared = together(least)
+    let low: u64 = 0
+    let high: u64 = 0
+    for t in trained { high = std.num.max(high, (t + STEP - 1) / STEP) }
+    while low < high {
+        let mid = low + (high - low + 1) / 2
+        let limits: Vec<u64> = trained.map { t => std.num.min(t, mid * STEP) }
+        let total: u64 = 0
+        let whole = true
+        for i in 0..limits.len() {
+            let b = bytes(i, limits[i])
+            if b > capacity && alone[i] <= capacity { whole = false }
+            total += b.saturating_sub(alone[i])
+        }
+        if whole && total <= history && (!shared || together(limits)) { low = mid } else { high = mid - 1 }
+    }
+    if low == 0 { least } else { trained.map { t => std.num.min(t, low * STEP) } }
+}
+
+/// The larger of both modes, so that switching between them never needs more room. A model whose chats
+/// share steps needs room for all `chats` of them.
+priv fn size(m: eng_model.Model, n: u64, slots: u64, format: eng_model.Cache, chats: u64) -> u64 {
+    let shared = shared_bytes(m, n, chats)
+    let exact = m.device_bytes(n, false, slots, eng_model.Q4_BATCH, format) ?? shared
+    aligned(std.num.max(exact, m.device_bytes(n, true, slots, eng_model.Q4_BATCH, format) ?? shared))
+}
+
+/// The limit of each model for `capacity` bytes of card memory, by the sizes the card itself plans with.
+pub fn lengths(models: [eng_model.Model], longest: [u64], rows: [Stats], capacity: u64) -> Vec<u64> {
+    let formats = rows.map { row => row.format() }
+    let ram = rows.map { row => row.overflow == "ram" }
+    let floor: u64 = 0
+    for m in models { floor = std.num.max(floor, m.minimum_slots()) }
+    let slots: Vec<u64> = rows.map { row => std.num.max(floor, row.nano_slots_target) }
+    fitting(longest, capacity, |i, n| -> u64 { size(models[i], n, slots[i], formats[i], rows[i].chats_at_once) }) { limits =>
+        let sizes: Vec<u64> = []
+        for i in 0..limits.len() { sizes.push(size(models[i], limits[i], slots[i], formats[i], rows[i].chats_at_once)) }
+        let pools = plan_pools(models, limits, sizes, floor, formats, ram, capacity)
+        let (_, least, largest) = batch_size(models, limits, sizes, 1, floor, formats, pools)
+        (if (ram.any { on => on }) { least } else { largest }) <= capacity
+    }
+}
+
+priv const GIB: u64 = 1073741824
+
+priv fn two(i: u64, n: u64) -> u64 { (if i == 0 { 15 * GIB } else { 7 * GIB }) + n * 229376 }
+
+test "a small model gets its whole trained limit, a large one at most a quarter of the card" {
+    let small = fitting([8192], 23 * GIB, |_i, n| -> u64 { GIB / 2 + n * 229376 }) { _ => true }
+    assert small == [8192u64]
+    let large = fitting([131072], 23 * GIB, |_i, n| -> u64 { 2 * GIB + n * 786432 }) { _ => true }
+    assert large == [8192u64]
+}
+
+test "a model that never fits whole gives an eighth of the card to history" {
+    let got = fitting([262144], 24 * GIB, |_i, n| -> u64 { 40 * GIB + n * 46080 }) { _ => true }
+    assert got[0] >= 64 * 1024 && got[0] <= 72 * 1024
+}
+
+test "a second model that just fits beside the first keeps its place" {
+    let got = fitting([40960, 40960], 23 * GIB, |i, n| -> u64 { two(i, n) }) { _ => true }
+    assert two(0, got[0]) + two(1, got[1]) <= 23 * GIB && got[0] >= 1024
+    // The plan has the last word where not everything fits whole.
+    let planned = fitting([40960, 40960], 20 * GIB, |i, n| -> u64 { two(i, n) }) { limits => limits[0] <= 3072 }
+    assert planned == [3072u64, 3072]
+}
+
+test "a short trained limit stays, and a full card still gives the shortest one" {
+    assert fitting([256], 23 * GIB, |_i, n| -> u64 { GIB + n }) { _ => true } == [256u64]
+    assert fitting([8192], GIB, |_i, n| -> u64 { GIB - 1000 + n }) { _ => true } == [512u64]
+}
+
+priv fn small(models: [eng_model.Model], context: u64, room: u64) -> Context needs { std.sys.Fs } fails { Bad } {
+    Context.new(models, ["small"], context, .Gpu, "", [], 0, Defaults {}, [], .None, [], room)?
+}
+
+test "the server chooses a limit only when none was given, lowers it when memory shrank, and never a given one" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+    if no_models() { return }
+    let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+    let files = Vec.new_linear<eng_model.Files>()
+    defer { files.drain_with { move f => f.close() } }
+    files.push_linear(eng_model.open(["$root/SmolLM2-135M-Instruct-Q8_0.gguf"])?)
+    let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+        let .Ok(free) = (try small(models, 0, 23 * GIB)) else { return false }
+        defer free.close()
+        assert free.limits() == [8192u64] && !free.lower(models, 23 * GIB)
+        assert free.lower(models, GIB / 4) && free.limits()[0] < 8192 && free.limits()[0] >= 512
+        assert (free.room(0, free.limits()[0] - 1) ?? 0) == 1 && (try free.room(0, free.limits()[0])).is_err()
+        let .Ok(given) = (try small(models, 700, 0)) else { return false }
+        defer given.close()
+        assert given.limits() == [700u64] && !given.lower(models, GIB / 4) && given.limits() == [700u64]
+        true
+    }?
+    assert ok
+}
+}
+
+test "a model whose chats share steps is counted with all of them" {
+    provide { std.sys.SystemFs } {
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "" } else { "../" }
+        files.push_linear(eng_model.open(["${root}eng-dory/testdata/per_loop.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let one = size(models[0], 64, 0, .F32, 1)
+            let eight = size(models[0], 64, 0, .F32, 8)
+            0 < one && one < eight && eight < size(models[0], 256, 0, .F32, 8)
+        }?
+        assert ok
+    }
+}

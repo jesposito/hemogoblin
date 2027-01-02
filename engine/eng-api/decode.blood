@@ -13,21 +13,25 @@ priv fn stops(cursor: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Ba
     out
 }
 
-priv fn content(cursor: std.json.Cursor) -> (str, Option<std.json.Value>) fails { std.json.Bad } {
+priv fn content(cursor: std.json.Cursor) -> (str, Option<std.json.Value>) fails { std.json.Bad, Error } {
     let .Some(value) = cursor.opt_field("content")? else { return ("", .None) }
     if value.kind()? is .Str { return (value.as_str()?, .None) }
     if value.kind()? is .Null { return ("", .None) }
     if value.kind()? is .Array {
         let text = ""
         while value.next_elem()? is .Some(part) {
-            if part.opt_str("type")? == .Some("text") { text.push(part.str_or("text", "")?) }
+            let kind = part.opt_str("type")?
+            if kind == .Some("image") || kind == .Some("image_url") || kind == .Some("input_image") || part.opt_field("image_url")?.is_some() {
+                fail Error { message: "This server cannot read images. Send a text description instead." }
+            }
+            if kind == .Some("text") { text.push(part.str_or("text", "")?) }
         }
         return (text, .None)
     }
     ("", .Some(json_value(value)?))
 }
 
-priv fn messages(cursor: std.json.Cursor) -> Vec<eng_tokens.Message> fails { std.json.Bad } {
+priv fn messages(cursor: std.json.Cursor) -> Vec<eng_tokens.Message> fails { std.json.Bad, Error } {
     let list = cursor.field("messages")?
     let out: Vec<eng_tokens.Message> = []
     while list.next_elem()? is .Some(message) {
@@ -54,7 +58,16 @@ priv fn messages(cursor: std.json.Cursor) -> Vec<eng_tokens.Message> fails { std
 priv fn response_format(cursor: std.json.Cursor) -> ResponseFormat fails { std.json.Bad } {
     let .Some(value) = cursor.opt_field("response_format")? else { return .Text }
     match value.opt_str("type")? {
-        .Some("json_object") | .Some("json_schema") => .Json,
+        .Some("json_object") => .Json,
+        .Some("json_schema") => {
+            let choice = if cursor.opt_field("tool_choice")? is .Some(t) && t.kind()? is .Str { t.as_str()? } else { "auto" }
+            let schema: Option<str> = .None
+            if value.opt_field("json_schema")? is .Some(wrapper) && wrapper.kind()? is .Object &&
+                wrapper.opt_field("schema")? is .Some(body) && body.kind()? is .Object {
+                schema = .Some(std.text.from_utf8_lossy(body.raw()?))
+            }
+            .Schema { schema, choice }
+        },
         _ => .Text,
     }
 }
@@ -89,7 +102,7 @@ priv fn tools(cursor: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.B
     value.decode<Vec<std.json.Value>>()?
 }
 
-priv fn chat_fields(body: [u8]) -> Request fails { std.json.Bad } {
+priv fn chat_fields(body: [u8]) -> Request fails { std.json.Bad, Error } {
     let cursor = std.json.Cursor.new(body)
     let limit = cursor.opt_u64("max_completion_tokens")?
     Request {
@@ -101,11 +114,13 @@ priv fn chat_fields(body: [u8]) -> Request fails { std.json.Bad } {
         temperature: cursor.opt_f64("temperature")?.map { move value => value.to_f32() },
         top_p: cursor.opt_f64("top_p")?.map { move value => value.to_f32() },
         min_p: cursor.opt_f64("min_p")?.map { move value => value.to_f32() },
+        presence_penalty: cursor.opt_f64("presence_penalty")?.map { move value => value.to_f32() },
         repeat_penalty: cursor.opt_f64("repeat_penalty")?.map { move value => value.to_f32() },
         top_k: cursor.opt_u64("top_k")?,
         seed: cursor.opt_u64("seed")?,
         stop: stops(cursor, "stop")?,
         thinking_budget: thinking_budget(cursor)?,
+        num_loops: cursor.opt_u64("num_loops")?,
         reasoning_effort: reasoning_effort(cursor)?,
         response_format: response_format(cursor)?,
         tools: tools(cursor)?,
@@ -114,6 +129,7 @@ priv fn chat_fields(body: [u8]) -> Request fails { std.json.Bad } {
 
 pub fn chat_request(body: [u8]) -> Request fails { Error } {
     let request = chat_fields(body) catch {
+        Error { message } => fail Error { message },
         _ => fail Error { message: "the body must be JSON with messages, each a role and content" },
     }
     if request.messages.is_empty() { fail Error { message: "messages is empty" } }
@@ -131,11 +147,13 @@ pub fn completion_request(body: [u8]) -> Request fails { Error } {
         temperature: cursor.opt_f64("temperature")?.map { move value => value.to_f32() },
         top_p: cursor.opt_f64("top_p")?.map { move value => value.to_f32() },
         min_p: cursor.opt_f64("min_p")?.map { move value => value.to_f32() },
+        presence_penalty: cursor.opt_f64("presence_penalty")?.map { move value => value.to_f32() },
         repeat_penalty: cursor.opt_f64("repeat_penalty")?.map { move value => value.to_f32() },
         top_k: cursor.opt_u64("top_k")?,
         seed: cursor.opt_u64("seed")?,
         stop: stops(cursor, "stop")?,
         thinking_budget: thinking_budget(cursor)?,
+        num_loops: cursor.opt_u64("num_loops")?,
         reasoning_effort: reasoning_effort(cursor)?,
         response_format: response_format(cursor)?,
         tools: tools(cursor)?,
@@ -159,15 +177,18 @@ pub fn anthropic_request(body: [u8]) -> Request fails { Error } {
         temperature: cursor.opt_f64("temperature")?.map { move value => value.to_f32() },
         top_p: cursor.opt_f64("top_p")?.map { move value => value.to_f32() },
         min_p: .None,
+        presence_penalty: cursor.opt_f64("presence_penalty")?.map { move value => value.to_f32() },
         repeat_penalty: .None,
         top_k: cursor.opt_u64("top_k")?,
         seed: .None,
         stop: stops(cursor, "stop_sequences")?,
         thinking_budget: thinking_budget(cursor)?,
+        num_loops: cursor.opt_u64("num_loops")?,
         reasoning_effort: reasoning_effort(cursor)?,
         response_format: response_format(cursor)?,
         tools: tools(cursor)?,
     } catch {
+        Error { message } => fail Error { message },
         _ => fail Error { message: "the body must be JSON with messages and Anthropic fields" },
     }
     if request.messages.is_empty() { fail Error { message: "messages is empty" } }

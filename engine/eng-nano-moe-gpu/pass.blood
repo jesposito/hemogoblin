@@ -1,0 +1,185 @@
+/// One expert block over more tokens than a call's working room holds: every token is routed
+/// first, then each expert is used once for all of them, then the block is finished.
+namespace nanomoe_gpu
+
+/// What a block keeps of every token of a pass between those steps. `Work` stays the room for one
+/// piece of at most `shape.tokens` tokens.
+pub struct Pass {
+    pub tokens: u64,
+    priv z: eng_gpu.DevicePtr<f32>,
+    priv ids: eng_gpu.DevicePtr<u32>,
+    priv weights: eng_gpu.DevicePtr<f32>,
+    priv parts: eng_gpu.DevicePtr<f32>,
+    /// For the tiles: each route's row in `parts`, then one launch's routes, tiles and scratch.
+    priv places: eng_gpu.DevicePtr<u32>,
+    priv routes: eng_gpu.DevicePtr<u32>,
+    priv table: eng_gpu.DevicePtr<u32>,
+    priv scratch: eng_gpu.DevicePtr<f32>,
+}
+
+/// The most places a launch of tiles takes here: `Work` has room for the hidden rows of one piece.
+priv fn most(c: Shape) -> u64 { std.num.min(PLACES, grouped(c.tokens * c.used)) }
+
+/// Rows of `parts` for a pass: only an expert's last tile leaves a gap.
+priv fn part_rows(c: Shape, tokens: u64) -> u64 { tokens * c.used + c.experts * (GROUP - 1) }
+
+pub fn Pass.new(mut s: eng_gpu.Session, c: Shape, tokens: u64) -> Pass fails { eng_gpu.Error } {
+    Pass { tokens, z: s.alloc_f32(tokens * c.latent)?, ids: s.alloc_u32(tokens * c.used)?, weights: s.alloc_f32(tokens * c.used)?,
+        parts: s.alloc_f32(part_rows(c, tokens) * c.latent)?,
+        places: s.alloc_u32(tokens * c.used)?, routes: s.alloc_u32(most(c))?, table: s.alloc_u32(3 * most(c))?, scratch: s.alloc_f32(packed_len(c.latent, most(c)))? }
+}
+
+/// The most arena bytes `Pass.new` takes.
+pub fn pass_bytes(c: Shape, tokens: u64) -> u64 {
+    padded(4 * tokens * c.latent) + 3 * padded(4 * tokens * c.used) + padded(4 * part_rows(c, tokens) * c.latent) +
+        padded(4 * most(c)) + padded(12 * most(c)) + padded(4 * packed_len(c.latent, most(c)))
+}
+
+/// Queues zeroes over every buffer, as `Work.wipe` does.
+pub fn Pass.wipe(p: Pass, mut s: eng_gpu.Session) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    for b in [p.z, p.weights, p.parts, p.scratch] { s.wipe(b)? }
+    for b in [p.ids, p.places, p.routes, p.table] { s.wipe(b)? }
+}
+
+/// The pass's rows of tokens `at..at + n`.
+priv fn Pass.piece(p: Pass, c: Shape, at: u64, n: u64) -> Rows fails { eng_gpu.Error } {
+    Rows { z: p.z.slice(at * c.latent, n * c.latent)?, ids: p.ids.slice(at * c.used, n * c.used)?, weights: p.weights.slice(at * c.used, n * c.used)?,
+        parts: p.parts.slice(at * c.used * c.latent, n * c.used * c.latent)? }
+}
+
+/// Routes tokens `at..at + n` of the pass. `x_sc` holds these tokens only.
+pub fn Pass.route(p: Pass, mut s: eng_gpu.Session, w: Work, m: Moe, pool: eng_gpu.ExpertPool, c: Config, x_sc: eng_gpu.DevicePtr<f32>, x_sh: eng_gpu.DevicePtr<f32>,
+    out: eng_gpu.DevicePtr<f32>, at: u64, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    routed(mut s, w, m, pool, c, x_sc, x_sh, out, n, p.piece(w.shape, at, n)?)?
+}
+
+/// Runs the experts of the pass's `n` routed tokens, each once, in the order of `lined_up`, and leaves
+/// those the pool shall keep in it. Returns the experts chosen, as `moe` does.
+/// With `x` the products run in tiles of up to 64 tokens an expert, and round.
+/// Needs `reuses`. Copies may still be queued afterwards, as for `moe_tiered`.
+pub fn Pass.experts(p: Pass, mut s: eng_gpu.Session, w: Work, mut pool: eng_gpu.ExpertPool, mut host: tier.HostTier, from: Source, n: u64, mut seen: Profile, x: Option<Experts>) -> Vec<u32>
+    needs { eng_gpu.Driver, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    p.experts_checked(mut s, w, mut pool, mut host, from, n, mut seen, x, false) { => false }?
+}
+
+/// `experts` with a cancellation check between rounds.
+pub fn Pass.experts_checked(p: Pass, mut s: eng_gpu.Session, w: Work, mut pool: eng_gpu.ExpertPool, mut host: tier.HostTier, from: Source, n: u64, mut seen: Profile, x: Option<Experts>, stoppable: bool, cancelled: || -> bool) -> Vec<u32>
+    needs { eng_gpu.Driver, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    if n == 0 || n > p.tokens || !reuses(c, pool) { fail eng_gpu.Error { message: "nanomoe_gpu: a pass these experts cannot run" } }
+    let ids = s.download_u32(p.ids.offset(), n * c.used)?
+    let missing: Vec<u32> = []
+    let resident: Vec<bool> = Vec.with_capacity(c.experts)
+    for e in 0..c.experts { resident.push(pool.slot(e).is_some()) }
+    let plan = lined_up(ids, c.used, resident, pool.slots)
+    let ran: Vec<bool> = Vec.filled(c.experts, false)
+    s.settle()?
+    let queued = false
+    let r = sorted(ids, c.experts)
+    let places: Vec<u32> = Vec.filled(ids.len(), 0u32)
+    let (done, routed): (u64, u64) = (0, 0)
+    let round: u64 = 0
+    for need in plan.rounds {
+        if stoppable && round > 0 && cancelled() { fail eng_gpu.Error { message: "prompt cancelled" } }
+        round += 1
+        missing.clear()
+        for id in need { if pool.slot(id.to_u64()).is_none() { missing.push(id) } }
+        pool.touch(plan.keep)
+        pool.touch(need)
+        let (up_stride, down_stride) = pool.strides()
+        let at: u64 = 0
+        while at < missing.len() {
+            if stoppable && cancelled() { fail eng_gpu.Error { message: "prompt cancelled" } }
+            let room = host.room_for(tier.slot_bytes(up_stride, down_stride), missing.len() - at)
+            let count = read_batch(room, missing.len() - at, stoppable)
+            fetch(mut s, mut pool, mut host, from, missing[at..at + count], mut queued)?
+            at += count
+        }
+        seen.fetches += missing.len()
+        let held: Vec<u32> = Vec.filled(c.experts, eng_gpu.MISS)
+        for id in need {
+            let .Some(slot) = pool.slot(id.to_u64()) else { fail eng_gpu.Error { message: "nanomoe_gpu: expert $id left the pool before its round ran" } }
+            held[id.to_u64()] = slot.to_u32()
+            ran[id.to_u64()] = true
+        }
+        if x is .Some(e) {
+            let slots: Vec<u32> = []
+            for id in need { slots.push(held[id.to_u64()]) }
+            let work = launches(r, need, slots, std.num.min(TILE, most(c)), most(c))
+            let here: u64 = 0
+            for id in need { here += r.first[id.to_u64() + 1] - r.first[id.to_u64()] }
+            done = tiled(p, mut s, w, pool, e, work, mut places, done)?
+            routed += here
+            pool.routed += here
+            seen.launches += 2 * work.len()
+            continue
+        }
+        let at: u64 = 0
+        while at < n {
+            let count = std.num.min(c.tokens, n - at)
+            let slots: Vec<u32> = Vec.with_capacity(count * c.used)
+            let here: u64 = 0
+            for i in at * c.used..(at + count) * c.used {
+                let slot = held[ids[i].to_u64()]
+                if slot != eng_gpu.MISS { here += 1 }
+                slots.push(slot)
+            }
+            if here > 0 {
+                let v = p.piece(c, at, count)?
+                s.upload_u32(w.slots.offset(), slots)?
+                hidden(mut s, w, pool, 0, count, v)?
+                downs(mut s, w, pool, 0, count, v)?
+                pool.routed += here
+                seen.launches += 2
+            }
+            at += count
+        }
+    }
+    for id in plan.keep { pool.touch([id]) }
+    for id in ids { if !ran[id.to_u64()] { fail eng_gpu.Error { message: "nanomoe_gpu: expert $id had no round" } } }
+    if x is .Some(_) {
+        if routed != ids.len() { fail eng_gpu.Error { message: "nanomoe_gpu: a route ran twice or not at all" } }
+        s.upload_u32(p.places.offset(), places)?
+        return ids
+    }
+    // No route is missing in `finish`'s sums.
+    s.upload_u32(w.slots.offset(), Vec.filled(c.tokens * c.used, 0u32))?
+    ids
+}
+
+/// Runs `work` for the pass, whose next free row in `parts` is `done`. Returns the next one after it.
+priv fn tiled(p: Pass, mut s: eng_gpu.Session, w: Work, pool: eng_gpu.ExpertPool, e: Experts, work: [Launch], mut places: Vec<u32>, done: u64) -> u64
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    let at = done
+    for l in work {
+        let k = l.routes.len()
+        s.upload_u32(p.routes.offset(), l.routes)?
+        s.upload_u32(p.table.offset(), l.tiles)?
+        let (routes, table) = (p.routes.slice(0, k)?, p.table.slice(0, l.tiles.len())?)
+        e.up(mut s, pool, p.z, routes, table, w.h, p.scratch)?
+        e.down(mut s, pool, w.h, k, table, p.parts.slice(at * c.latent, k * c.latent)?)?
+        at = l.place(mut places, at)
+    }
+    at
+}
+
+/// The weighted sum for tokens `at..at + n`, from the rows `tiled` left.
+priv fn totals(p: Pass, mut s: eng_gpu.Session, w: Work, e: Experts, at: u64, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let c = w.shape
+    s.dispatch(e.sum, [p.parts.arg(), p.places.slice(at * c.used, n * c.used)?.arg(), p.weights.slice(at * c.used, n * c.used)?.arg(),
+        w.sum.arg(), value(c.latent), value(c.used), value(n)], n * c.latent)?
+}
+
+/// The block's output for tokens `at..at + n`, after `experts`: the sum in route order and the
+/// shared branch. `x` as for `experts`. `x_sh` and `out` hold these tokens only.
+pub fn Pass.finish(p: Pass, mut s: eng_gpu.Session, w: Work, m: Moe, c: Config, x_sh: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, at: u64, n: u64, x: Option<Experts>)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    s.reading_rows(m.shared_up, x_sh, w.shared, n, w.shape.fast)?
+    s.dispatch(w.act, [w.shared.arg(), value(n * w.shape.shared_ff)], n * w.shape.shared_ff)?
+    let u = w.shape
+    if x is .Some(e) {
+        totals(p, mut s, w, e, at, n)?
+    } else { mixed(mut s, w, 0, n, p.piece(u, at, n)?)? }
+    output(mut s, w, m, c, out, 0, n)?
+}

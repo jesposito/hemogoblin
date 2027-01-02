@@ -12,13 +12,15 @@ priv const ROUTE_FORGET: u32 = 8
 priv const ROUTE_SETTINGS: u32 = 6
 
 priv const MAX_BODY: u64 = 16_777_216
-priv const WORKERS: u64 = 2
+/// One for every request that may wait for its prompt to be read, and two that are always left for the
+/// chat list, for forgetting and for settings. A waiting one computes nothing.
+priv const WORKERS: u64 = MAX_QUEUE + 2
 /// Requests that may wait for the model. One more is refused with 503.
 pub const MAX_QUEUE: u64 = 64
+/// Connections at once. The workers must take every one of them, or the library refuses without a reason.
+priv const MAX_CONNS: u64 = 1024
 /// Tokens between the spaces that lead a reply sent whole.
 priv const BEAT: u64 = 4
-/// Default context when the GPU caller leaves the limit unspecified.
-pub const GPU_CONTEXT: u64 = 512
 
 priv struct Job {
     needs_row: bool = true,
@@ -47,6 +49,8 @@ priv enum Enqueue { Accepted(Option<u64>), Full, Gone, InvalidDraft }
 /// One request's reply bytes, between the generating task and the reactor.
 priv struct Flight {
     model: u64,
+    /// The connection it came in on, 0 when there is none.
+    conn: u64 = 0,
     waiter: Option<u64> = .None,
     out: Vec<u8> = [],
     done: bool = false,
@@ -79,10 +83,15 @@ test "only the last chunk waits for the chat record" {
 
 @derive(std.Json)
 pub struct Stats {
+    memory_why: str = "",
+    nano_slots_why: str = "",
+    host_tier_why: str = "",
     temp: f32 = 0.8,
     top_p: f32 = 0.95,
     top_k: u64 = 40,
     min_p: f32 = 0.05,
+    sampling_profiles: Vec<Profile> = [],
+    sampling_warnings: Vec<str> = [],
     checkpoint_bytes: u64 = 0,
     suspended_bytes: u64 = 0,
     expert_pool: u64 = 0,
@@ -108,6 +117,12 @@ pub struct Stats {
     idle_load: bool = false,
     idle_order: Option<u32> = .None,
     fast: bool = false,
+    /// Why this mode and this context, and how to change them.
+    mode_why: str = "",
+    /// A cache format that had no room now and comes at the next start, and why.
+    cache_next: str = "",
+    cache_next_why: str = "",
+    context_why: str = "",
     prefer_loaded: bool = false,
     draft: bool = false,
     cpu_requests: u64 = 0,
@@ -120,6 +135,15 @@ pub struct Stats {
     nano_slots: u64 = 0,
     nano_slots_target: u64 = 0,
     nano_slots_auto: bool = false,
+    /// How many chats a model answers in one step, 0 if it takes them one after the other.
+    chats_at_once: u64 = 0,
+    /// That number in a sentence, with the reason and the setting that changes it.
+    chats_why: str = "",
+    /// How often the model goes over each word when a request does not say, 0 if there is no such choice.
+    num_loops: u64 = 0,
+    loops_why: str = "",
+    /// Which chats stay ready for the next turn, why, and the setting that changes it.
+    chats_kept: str = "",
 }
 
 pub fn Stats.params(row: Stats) -> Params {
@@ -127,25 +151,59 @@ pub fn Stats.params(row: Stats) -> Params {
 }
 
 pub struct Board {
+    plans: Vec<MemoryPlan>,
     unavailable: str = "",
+    /// Set once, when the card fails while the server runs. Only a new start clears it.
+    card_failed: str = "",
+    /// A call to the card failed since it last answered a check, and whether the last check failed.
+    card_doubted: bool = false,
+    card_missed: bool = false,
     registry: Registry,
     books: Vec<Ranking>,
     stats: Vec<Stats>,
     epoch: u64 = 0,
     available: Vec<u64>,
+    /// Whether a model whose chats share steps is on the card.
+    places_up: Vec<bool>,
     prefilled: Vec<u64>,
     generated: Vec<u64>,
     /// Requests whose client is still there, by request id.
     flights: Map<u64, Flight> = Map.new(),
     /// Ids whose client left before a worker queued them, so the worker must not.
     gone: Set<u64> = Set.new(),
+    /// Warnings already logged for answer fields and tool arguments.
+    loosened: Set<str> = Set.new(),
+}
+
+/// The lines of `said` that are new since the start. They come from requests, so only so many are kept.
+priv fn Board.unsaid(mut b: Board, said: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in said {
+        if b.loosened.len() < 200 && b.loosened.insert(line.clone()) { out.push(line.clone()) }
+    }
+    out
+}
+
+test "a loosened field is said once per start, and a flood of them ends" {
+    let b = Board { plans: [], registry: Registry { lanes: [] }, books: [], stats: [], available: [], places_up: [], prefilled: [], generated: [] }
+    assert b.unsaid(["a", "b", "a"]) == ["a", "b"]
+    assert b.unsaid(["b", "c"]) == ["c"]
+    let many: Vec<str> = []
+    for i in 0..1000 { many.push("line $i") }
+    assert b.unsaid(many).len() == 197
 }
 
 /// What the workers, the reactor and the generating task share.
 @derive(Copy, Eq)
 pub enum Backend { Cpu, Gpu, PreferGpu }
 
+/// What a cancelled prompt on the processor says.
+priv const CANCELLED: str = "prompt cancelled"
+/// What a client reads whose prompt was given up because the server shuts down.
+priv const STOPPING: str = "server stopping"
+
 pub struct Context {
+    priv sockets: Sockets,
     priv key: Vec<u8>,
     priv gpu: bool,
     priv fallback: bool,
@@ -154,7 +212,9 @@ pub struct Context {
     priv modes: Vec<Modes>,
     priv store: std.sync.Mutex<Store>,
     priv text: Vec<eng_model.Text>,
-    priv limits: Vec<u64>,
+    /// What each model was trained for, and the longest limit when the server may choose one that fits the card.
+    priv trained: Vec<u64>,
+    priv longest: Vec<u64>,
     priv vocab: Vec<grammar.Vocab>,
     priv board: std.sync.Mutex<Board>,
     priv queues: Vec<std.sync.Channel<Work>>,
@@ -163,18 +223,22 @@ pub struct Context {
     priv changes: Changes,
 }
 
+/// Whether the card has fast products for `m`. One whose chats share steps has no plan for a single chat.
+priv fn can_fast(m: eng_model.Model, context: u64) -> bool {
+    m.loop_range().is_some() || (m.device_bytes(context, true) ?? 0) > 0
+}
+
 /// Bind a name and a prompt limit to each open model.
-pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backend: Backend = .Cpu, path: str = "", initial: [str] = [], nano_context: u64 = 0, defaults: Defaults = Defaults {}, seeds: [str] = [], key_file: Option<str> = .None, slot_seeds: [str] = []) -> Context needs { std.sys.Fs } fails { Bad } {
+pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backend: Backend = .Cpu, path: str = "", initial: [str] = [], nano_context: u64 = 0, defaults: Defaults = Defaults {}, seeds: [str] = [], key_file: Option<str> = .None, slot_seeds: [str] = [], room: u64 = 0) -> Context needs { std.sys.Fs } fails { Bad } {
     if models.len() != names.len() || names.is_empty() { fail Bad { message: "each model needs a name" } }
-    for name in initial { if !(names.any { n => n == name }) { fail Bad { message: "unknown idle model $name" } } }
+    for name in initial { if !(names.any { n => n == name }) { fail Bad { message: "Unknown idle model $name. Use the name before = in the model argument for --idle-load." } } }
     let half = backend != .Cpu && (models.any { m => m.half_cache() })
     let ram = backend != .Cpu && (models.any { m => let (low, high) = m.expert_range(); high > low })
     Settings { model: "", cache: defaults.cache.clone(), overflow: .Some(defaults.overflow.clone()) }.validate(Modes { half, ram })?
-    if defaults.fast && (backend == .Cpu || !(models.any { m => (m.device_bytes(64, true) ?? 0) > 0 })) {
-        fail Bad { message: "--fast requires a supported GPU model" }
+    if defaults.fast && (backend == .Cpu || !(models.any { m => can_fast(m, 64) })) {
+        fail Bad { message: if backend == .Cpu { "--fast works on the graphics card only. Add --gpu, or leave --fast out" } else { "none of these models has a fast mode. Leave --fast out" } }
     }
-    let store = Store.open(path)?
-    let routes = store.routes(names)?
+    let store = Store.open(path)
     let modes: Vec<Modes> = []
     defaults.params.validate()?
     let params = defaults.params
@@ -191,10 +255,20 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
         let pieces: Vec<Vec<u8>> = []
         for t in 0..models[i].vocab { pieces.push(text[i].words.decode_bytes([t.to_u32()])) }
         vocab.push(grammar.Vocab.new(pieces, text[i].stop))
-        let fast = backend != .Cpu && (models[i].device_bytes(limits[i], true) ?? 0) > 0
-        let row = store.settings(names[i], initial, fast && defaults.fast)
+        let fast = backend != .Cpu && can_fast(models[i], limits[i])
         let (low, high) = models[i].expert_range()
-        modes.push(Modes { rounds: models[i].rounds(), ram: backend != .Cpu && high > low, identity: models[i].identity(), host: backend != .Cpu && models[i].cache_slots(1) > 0, half: backend != .Cpu && models[i].half_cache(), half_fast: models[i].family() == .Qwen35, fast, draft: backend == .Cpu && models[i].can_draft(), greedy: backend != .Cpu && models[i].can_greedy() })
+        modes.push(Modes { card: backend != .Cpu, ram: backend != .Cpu && high > low, identity: models[i].identity(), host: backend != .Cpu && models[i].cache_slots(1) > 0, half: backend != .Cpu && models[i].half_cache(), half_fast: models[i].family() == .Qwen35, fast, draft: backend == .Cpu && models[i].can_draft(), greedy: models[i].loop_range().is_some() || (backend != .Cpu && models[i].can_greedy()), loops: models[i].loop_range() })
+    }
+    let routes = store.bind(names, modes)?
+    let plans: Vec<MemoryPlan> = []
+    for i in 0..models.len() {
+        let trained = models[i].context
+        let limit = limits[i]
+        let fast = modes[i].fast
+        let row = store.settings(names[i], initial)
+        let saved = row.fast.is_some()
+        let runs_fast = row.fast ?? (fast && !defaults.exact && (defaults.fast || models[i].fast_formats()))
+        plans.push(MemoryPlan { saved_slots: row.nano_slots.is_some() })
         if row.cache.is_none() && modes[i].half { row.cache = .Some(defaults.cache.clone() ?? modes[i].default_cache()) }
         if row.overflow.is_none() && modes[i].ram { row.overflow = .Some(defaults.overflow.clone()) }
         row.validate(modes[i])?
@@ -202,9 +276,31 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
             host_tier_auto: modes[i].host, host_tier_mib: if modes[i].host { 166 } else { 0 },
             nano_slots_auto: modes[i].host && defaults.nano_slots.is_none(),
             nano_slots_target: if modes[i].host { defaults.nano_slots ?? 16 } else { 0 },
-            model: names[i].clone(), context: limit, temp: params.temp, top_p: params.top_p, top_k: params.top_k, min_p: params.min_p }
+            chats_at_once: if modes[i].loops.is_some() { defaults.chats } else { 0 },
+            chats_why: if modes[i].loops.is_some() { chats_why(defaults.chats, defaults.chats, limit) } else { "" },
+            num_loops: if modes[i].loops is .Some((usual, _)) { usual } else { 0 },
+            loops_why: if modes[i].loops is .Some((usual, most)) { loops_why(usual, most) } else { "" },
+            chats_kept: "${chats_kept(models[i].family(), backend != .Cpu, defaults.suspend_mib)}${if backend != .Cpu && models[i].keeps_places() { places_kept(defaults.suspend_mib) } else { "" }}",
+            model: names[i].clone(), context: limit }
+        stat.init_sampling(models[i].sampling_hints(), params, text[i].sampling_mode(models[i].family()))
         stat.apply(row)
+        stat.fast = runs_fast
+        stat.mode_why = mode_line(modes[i], runs_fast, if saved { .Saved } else if defaults.fast || defaults.exact { .Flag } else { .Server })
+        let most = models[i].trained()
+        stat.context_why = if limit < trained { context_line(limit, "--nano-context was given", "To allow more, set a larger --nano-context.") }
+            else if limit < most { context_line(limit, "--context was given", "To allow more, set a larger --context; it takes more memory.") }
+            else { context_line(limit, "it was trained for no more", "To save memory, set a smaller --context.") }
         stats.push(move stat)
+    }
+    let longest: Vec<u64> = []
+    if room > 0 {
+        longest = move limits
+        let chosen = lengths(models, longest, stats, room)
+        for i in 0..chosen.len() {
+            if chosen[i] == stats[i].context { continue }
+            stats[i].context = chosen[i]
+            stats[i].context_why = context_line(chosen[i], "that fits the card beside everything else", "To choose yourself, set --context; a larger one takes more card memory.")
+        }
     }
     let books = rankings(path, names, modes, seeds, defaults.learned_fill, slot_seeds)?
     let key = read_key(key_file)?
@@ -212,13 +308,14 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
     for _ in 0..models.len() { queues.push_linear(std.sync.Channel.new<Work>(MAX_QUEUE)) }
     let answers = Vec.new_linear<std.sync.Channel<Decision>>()
     let available: Vec<u64> = []
-    for i in 0..WORKERS {
+    for i in 0..MAX_QUEUE {
         available.push(i)
         answers.push_linear(std.sync.Channel.new<Decision>(1))
     }
-    let board = Board { unavailable: if backend == .Gpu { "GPU initialization pending" } else { "" }, registry: Registry { lanes: Vec.filled(models.len(), Lane {}) }, books, stats, available, prefilled: Vec.filled(models.len(), 0), generated: Vec.filled(models.len(), 0) }
+    let board = Board { plans, unavailable: if backend == .Gpu { "GPU initialization pending" } else { "" }, registry: Registry { lanes: Vec.filled(models.len(), Lane {}) }, books, stats, available, places_up: Vec.filled(models.len(), false), prefilled: Vec.filled(models.len(), 0), generated: Vec.filled(models.len(), 0) }
     Context {
-        key: move key, gpu: backend != .Cpu, fallback: backend == .PreferGpu, names: names.to_vec(), routes: move routes, text, limits, vocab,
+        sockets: Sockets.new(),
+        key: move key, gpu: backend != .Cpu, fallback: backend == .PreferGpu, names: names.to_vec(), routes: move routes, text, trained: models.map { m => m.trained() }, longest, vocab,
         store: std.sync.Mutex.new<Store>(move store), modes,
         board: std.sync.Mutex.new<Board>(move board), queues: move queues, answers: move answers,
         stopping: std.sync.Atomic.new<bool>(false), changes: Changes.new(),
@@ -226,16 +323,17 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
 }
 
 pub fn Context.close(move ctx: Context) {
-    let Context { key, gpu: _, fallback: _, names: _, routes: _, modes: _, store, text: _, limits: _, vocab: _, board, queues, answers, stopping: _, changes } = move ctx
+    let Context { sockets, key, gpu: _, fallback: _, names: _, routes: _, modes: _, store, text: _, trained: _, longest: _, vocab: _, board, queues, answers, stopping: _, changes } = move ctx
     changes.close()
     key.zeroize()
     queues.drain_with { move q => q.release() }
     answers.drain_with { move a => a.release() }
+    sockets.close()
     let _ = std.sync.Mutex.into_inner(move store)
     let _ = std.sync.Mutex.into_inner(move board)
 }
 
-/// Tells the generating task to finish, after the reply it is on.
+/// Tells the generating task to finish, after the reply it is on. A prompt still being read on the card is given up.
 pub fn Context.stop(ctx: Context) {
     ctx.stopping.store(true, std.sync.Ordering.Release)
     ctx.changes.signal()
@@ -248,6 +346,92 @@ pub fn refuse(status: u16, message: str) -> http.Outcome {
     http.Outcome.Reply(http.Response.json(status, refusal(message, kind)))
 }
 
+/// Start and health use the same explanation of the current plan.
+pub fn Context.status_rows(ctx: Context) -> Vec<Stats> {
+    let (rows, plans) = ctx.board.with { mut b => (b.stats.clone(), b.plans.clone()) }
+    for i in 0..rows.len() {
+        rows[i].explain_memory(plans[i])
+        for j in 0..rows[i].sampling_profiles.len() {
+            let line = rows[i].sampling_profiles[j].explain()
+            rows[i].sampling_profiles[j].why = move line
+        }
+    }
+    rows
+}
+
+/// Most tokens in a prompt and its reply, for each model.
+pub fn Context.limits(ctx: Context) -> Vec<u64> { ctx.board.with { mut b => b.stats.map { row => row.context } } }
+
+priv fn context_line(limit: u64, why: str, change: str) -> str {
+    signpost("takes up to $limit tokens in a prompt and its reply", why, change)
+}
+
+/// When a loaded model leaves the card.
+priv fn quiet_line(ttl_s: u64) -> str {
+    if ttl_s == 0 { return "server: a loaded model stays on the card. With --ttl-s 600 it leaves after ten quiet minutes, which frees the card for games." }
+    "server: a model leaves the card after $ttl_s quiet seconds, which frees the card for games. --ttl-s 0 keeps it loaded."
+}
+
+test "the start log says how a quiet model leaves the card" {
+    assert quiet_line(0).contains("stays on the card") && quiet_line(0).contains("--ttl-s 600")
+    assert quiet_line(90).contains("after 90 quiet seconds") && quiet_line(90).contains("--ttl-s 0")
+}
+
+/// Tells in the log what was chosen for each model. Called when the card is open, which may have lowered a limit.
+priv fn Context.announce(ctx: Context) needs { std.sys.Stdio } {
+    for row in ctx.status_rows() {
+        std.sys.Stdio.eprintln("server: ${row.model} ${row.mode_why}")
+        for warning in row.sampling_warnings { std.sys.Stdio.eprintln("server: ${row.model} warning: $warning") }
+        for p in row.sampling_profiles { std.sys.Stdio.eprintln("server: ${row.model} ${p.why}") }
+        std.sys.Stdio.eprintln("server: ${row.model} ${row.context_why}")
+        std.sys.Stdio.eprintln("server: ${row.model} ${row.chats_kept}")
+        if !row.chats_why.is_empty() {
+            std.sys.Stdio.eprintln("server: ${row.model} ${row.chats_why}")
+            std.sys.Stdio.eprintln("server: ${row.model} ${row.loops_why}")
+        }
+        if !row.memory_why.is_empty() { std.sys.Stdio.eprintln("server: ${row.model} ${row.memory_why}") }
+        if !row.nano_slots_why.is_empty() {
+            std.sys.Stdio.eprintln("server: ${row.model} ${row.nano_slots_why}")
+            std.sys.Stdio.eprintln("server: ${row.model} ${row.host_tier_why}")
+        }
+    }
+}
+
+/// What a prompt of `n` tokens leaves for the reply.
+pub fn Context.room(ctx: Context, i: u64, n: u64) -> u64 fails { Bad } {
+    let limit = ctx.limits()[i]
+    if n >= limit {
+        let next = if limit < ctx.trained[i] { "Shorten it, or start the server with a larger --context" } else { "Shorten it, this model takes no more" }
+        fail Bad { message: "the prompt is $n tokens, and the context holds $limit with the reply. $next" }
+    }
+    limit - n
+}
+
+/// The limit may have been lowered after a request was accepted: shorten its reply, or refuse it.
+pub fn Context.still_fits(ctx: Context, i: u64, mut job: Job) -> bool {
+    let room = ctx.room(i, job.prompt.len()) catch { Bad { message } => { ctx.reject(job, message); return false } }
+    job.options.max_tokens = std.num.min(job.options.max_tokens, room)
+    true
+}
+
+/// Less card memory than when the limits were chosen: lower them, and say so.
+pub fn Context.lower(ctx: Context, models: [eng_model.Model], capacity: u64) -> bool {
+    if ctx.longest.is_empty() { return false }
+    let rows = ctx.board.with { mut b => b.stats.clone() }
+    let chosen = lengths(models, ctx.longest, rows, capacity)
+    let lowered = false
+    for i in 0..chosen.len() {
+        if chosen[i] >= rows[i].context { continue }
+        lowered = true
+        let why = context_line(chosen[i], "the card has less free memory than at the start", "To get more, free card memory and restart, or set --context.")
+        ctx.board.with { mut b =>
+            b.stats[i].context = chosen[i]
+            b.stats[i].context_why = why.clone()
+        }
+    }
+    lowered
+}
+
 /// The prompt's token ids, or why the request cannot be served.
 priv fn Context.prompt(ctx: Context, i: u64, r: eng_api.Request) -> Vec<u32> needs { std.sys.Clock } fails { Bad } {
     let ids = if r.messages.len() > 0 {
@@ -256,8 +440,8 @@ priv fn Context.prompt(ctx: Context, i: u64, r: eng_api.Request) -> Vec<u32> nee
     } else {
         ctx.text[i].words.encode(r.prompt, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
     }
-    if ids.len() == 0 { fail Bad { message: "the prompt is empty" } }
-    if ids.len() >= ctx.limits[i] { fail Bad { message: "the prompt is ${ids.len()} tokens, and the context holds ${ctx.limits[i]} with the reply" } }
+    if ids.len() == 0 { fail Bad { message: "The prompt is empty. Supply a message or a nonempty prompt." } }
+    ctx.room(i, ids.len())?
     ids
 }
 
@@ -270,72 +454,96 @@ priv fn needs_row(body: [u8]) -> bool {
         let .Ok(field) = next else { return true }
         let .Some(key) = field else { return false }
         if key.key_eq("logprobs") || key.key_eq("top_logprobs") || key.key_eq("logit_bias") ||
-            key.key_eq("presence_penalty") || key.key_eq("frequency_penalty") { return true }
+            key.key_eq("frequency_penalty") { return true }
     }
 }
 
 /// Zero selects greedy. For a draw only an explicit request can bound the
-/// candidate set, even when the configured default happens to fit.
+/// candidate set, even when the configured default happens to fit. Min-p alone
+/// needs no more than the best few: the card says so when 64 are not enough.
 priv fn pick_width(s: forward.Sampling, requested: Option<u64>, vocab: u64, constrained: bool, needs_logits: bool) -> Option<u64> {
-    if needs_logits || constrained || s.repeat_penalty != 1.0 { return .None }
+    if needs_logits || constrained || s.penalized() { return .None }
     if s.temperature == 0.0 { return .Some(0) }
+    if s.temperature > 0.0 && s.top_k == 0 && s.top_p >= 1.0 && s.min_p > 0.0 && vocab > 64 { return .Some(64) }
     let .Some(k) = requested else { return .None }
     if s.temperature > 0.0 && k == s.top_k && k > 0 && k <= 64 && k < vocab { .Some(k) } else { .None }
 }
 
 /// Decodes one request and queues it. Runs on a worker.
-priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u64) -> http.Outcome needs { std.sys.Clock } {
+priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u64, conn: u64 = 0) -> http.Outcome needs { std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let started = std.sys.Clock.now()
     let r = decode(body, chat) catch { Bad { message } => return refuse(400u16, message) }
     let i = if r.model.is_empty() { 0u64 } else {
-        let .Some(index) = ctx.routes.lookup(r.model) else { return refuse(404u16, "unknown model") }
+        let .Some(index) = ctx.routes.lookup(r.model) else { return refuse(404u16, "Unknown model. Choose a name from /v1/models.") }
         index
+    }
+    let shared = ctx.modes[i].loops.is_some()
+    if r.num_loops is .Some(n) {
+        let (_, most) = ctx.modes[i].loops ?? return refuse(400u16, "this model has no loops to choose, leave num_loops out")
+        if n == 0 || n > most { return refuse(400u16, "num_loops must be from 1 to $most, leave it out to use the model's own number") }
     }
     let requested = if r.model.is_empty() { ctx.names[i].clone() } else { r.model.clone() }
     let prompt = ctx.prompt(i, r) catch { Bad { message } => return refuse(400u16, message) }
     let style = if chat { tool_style(ctx.text[i].words.chat_template() ?? "") } else { ToolStyle.Hermes }
     let rules = constraints(r, style) catch { grammar.Bad { why } => return refuse(400u16, why) }
-    let room = ctx.limits[i] - prompt.len()
+    for rule in rules {
+        let lines = ctx.board.with { mut b => b.unsaid(rule.loosened) }
+        for line in lines { std.sys.Stdio.eprintln("server: $line.") }
+    }
+    let room = ctx.room(i, prompt.len()) catch { Bad { message } => return refuse(400u16, message) }
     let stop = ctx.text[i].stop.clone()
     let stream = r.stream
+    // Every generated seed survives a round trip through a JSON number in JavaScript.
+    let seed = if r.seed is .Some(n) { n } else {
+        let drawn = try std.rand.below(std.rand.Bound(9_007_199_254_740_992u64))
+        let .Ok(n) = drawn else { return refuse(503u16, "Could not choose a random seed. Retry or supply seed in the request.") }
+        n
+    }
     let job = Job {
         id, started, style,
         needs_row: !ctx.modes[i].greedy || needs_row(body),
         stream, rules,
         prompt,
-        options: engine.Options { sampling: sampling(r), max_tokens: std.num.min(r.max_tokens ?? room, room), stop, seed: r.seed ?? 0 },
+        options: engine.Options { sampling: sampling(r), max_tokens: std.num.min(r.max_tokens ?? room, room), stop, seed },
         stop: r.stop.clone(),
         reply: Reply { chat, id: if chat { "chatcmpl-$id" } else { "cmpl-$id" }, model: move requested, created, asked: move r },
     }
     let verdict: Enqueue = ctx.board.with { mut b =>
         if b.gone.remove(id) { return .Gone }
-        if b.registry.lanes[i].clearing || (ctx.gpu && b.available.is_empty()) { return .Full }
-        job.options.sampling = sampling(job.reply.asked, b.stats[i].params())
+        if b.registry.lanes[i].clearing || (ctx.gpu && !shared && b.available.is_empty()) { return .Full }
+        job.options.sampling = b.stats[i].options(job.reply.asked, chat)
         job.fast = b.stats[i].fast
         job.host_tier_mib = b.stats[i].host_tier_mib
         job.ram = b.stats[i].overflow == "ram"
         job.cache = b.stats[i].format()
-        job.draft = b.stats[i].draft
-        if job.draft && (job.stream || !job.rules.is_empty() || !job.stop.is_empty() || job.options.sampling.temperature != 0.0 || job.options.sampling.repeat_penalty != 1.0) {
+        job.draft = b.stats[i].draft && !job.options.sampling.penalized()
+        if job.draft && (job.stream || !job.rules.is_empty() || !job.stop.is_empty() || job.options.sampling.temperature != 0.0) {
             return .InvalidDraft
         }
         match ctx.queues.view_linear()[i].try_send(Work.Generate(move job)) {
             .Ok(_) => {
-                let waiter: Option<u64> = if ctx.gpu { try b.available.remove(0) } else { .None }
+                // A request may wait long for a place in a shared model, which must not hold up a worker.
+                // Only one that may have to load the model keeps its worker, to answer 503 if that
+                // fails, and only while another worker is free.
+                let waits = ctx.gpu && (!shared || (!b.places_up[i] && b.available.len() > 1))
+                let waiter: Option<u64> = if waits { try b.available.remove(0) } else { .None }
                 b.epoch += 1
                 b.registry.lanes[i].active += 1
-                b.flights.insert(id, Flight { model: i, waiter })
+                b.flights.insert(id, Flight { model: i, conn, waiter })
                 .Accepted(waiter)
             },
             .Err(.Full { .. }) => .Full,
             .Err(.Closed { .. }) => .Gone,
         }
     }
-    let device = false
+    let device = shared && ctx.gpu
     match verdict {
-        .InvalidDraft => return refuse(400u16, "draft needs temperature 0, a whole response and no grammar, stop strings or repeat penalty"),
+        .InvalidDraft => return refuse(400u16, "draft needs temperature 0, a whole response and no grammar or stop strings"),
         .Gone => return http.Outcome.Abort,
-        .Full => return refuse(503u16, "the queue is full"),
+        .Full => {
+            let busy = refusal("The server is busy, $MAX_QUEUE requests are already waiting for this model. Try again in a moment.", "server_error")
+            return http.Outcome.Reply(http.Response.json(503u16, busy).with_header("Retry-After", "5"))
+        },
         .Accepted(.None) => (),
         .Accepted(.Some(slot)) => {
             let reply = try ctx.answers.view_linear()[slot].recv()
@@ -362,18 +570,74 @@ priv fn Context.notify(ctx: Context, mut f: Flight, move decision: Decision) {
 }
 
 /// Mark a failed admission while the worker can still return a 503.
-priv fn Context.reject(ctx: Context, id: u64, message: str) {
+priv fn Context.reject(ctx: Context, job: Job, message: str) {
     ctx.board.with { mut b =>
-        let _ = b.flights.modify(id) { mut f =>
+        let _ = b.flights.modify(job.id) { mut f =>
+            // Once the head has gone out the reason goes into the body.
+            if ctx.modes[f.model].loops.is_some() && f.waiter.is_none() {
+                let body = eng_api.error_body(message, "server_error")
+                let out = if job.stream { "data: $body\n\n${eng_api.sse_done()}" } else { body }
+                f.out.push_bytes(std.bytes.of_str(out))
+            }
             ctx.notify(mut f, .Refused(message.clone()))
             f.done = true
         }
     }
 }
 
-priv fn Context.unavailable(ctx: Context, job: Job, message: str) -> bool {
+/// Why `/health` refuses, or nothing when all is well.
+pub fn Context.trouble(ctx: Context) -> str { ctx.board.with { mut b => b.unavailable.clone() } }
+
+/// What `/health` starts from at each status update. A failed card stays failed.
+pub fn Board.standing(b: Board, covered: bool) -> str { if covered { "" } else { b.card_failed.clone() } }
+
+/// Whether the processor can answer for every model. One whose chats share steps has no such way
+/// while the server uses the card.
+pub fn Context.covered(ctx: Context) -> bool { ctx.fallback && !(ctx.modes.any { row => row.loops.is_some() }) }
+
+/// A call to the card failed. The next check then doesn't wait for a quiet moment.
+pub fn Context.doubt(ctx: Context) { ctx.board.with { mut b => b.card_doubted = true } }
+
+/// Takes what the driver said when asked, nothing if the card works. One failed call proves little,
+/// so the second in a row counts. `true` once the card is known to have failed.
+pub fn Context.watch(ctx: Context, fault: str) -> bool needs { std.sys.Stdio } {
+    let again = ctx.board.with { mut b =>
+        let again = b.card_missed && !fault.is_empty()
+        b.card_missed = !fault.is_empty()
+        b.card_doubted = b.card_missed
+        again
+    }
+    if again { ctx.card_lost(fault) }
+    again
+}
+
+/// The card failed while the server runs. From here on `/health` and every request say so, or the
+/// processor takes over where that was allowed and is possible.
+priv fn Context.card_lost(ctx: Context, message: str) needs { std.sys.Stdio } {
+    let told = "The graphics card stopped working while the server was running ($message). Start the server again. If it still cannot open the card, restart the computer."
+    std.sys.Stdio.eprintln("server: $told")
+    let covered = ctx.covered()
+    ctx.board.with { mut b =>
+        b.card_failed = told.clone()
+        b.unavailable = b.standing(covered)
+        if ctx.fallback {
+            let line = signpost("runs on the processor", "the graphics card stopped working", "Start the server again to use the card.")
+            for i in 0..b.stats.len() { if ctx.modes[i].loops.is_none() { b.stats[i].mode_why = line.clone() } }
+        }
+    }
+}
+
+/// Refuses a request that only the failed card could answer.
+pub fn Context.card_gone(ctx: Context, job: Job) -> bool {
+    let failed = ctx.board.with { mut b => b.card_failed.clone() }
+    if failed.is_empty() { return false }
+    ctx.reject(job, failed)
+    true
+}
+
+pub fn Context.unavailable(ctx: Context, job: Job, message: str) -> bool {
     if ctx.fallback { return false }
-    ctx.reject(job.id, "GPU unavailable for ${job.reply.model}: $message")
+    ctx.reject(job, "GPU unavailable for ${job.reply.model}: $message")
     true
 }
 
@@ -403,6 +667,12 @@ test "token rates count evaluated tokens and handle an empty decode" {
 /// Tool declarations only decide whether a call can be parsed.
 priv fn Job.output(job: Job, words: eng_tokens.Tokenizer) -> Vec<ToolOutput> {
     if !job.reply.chat { return [] }
+    // The schema constrains the next character directly, even if the prompt
+    // normally opens a thought. Only Muse and Inkling wrap JSON in a message.
+    if job.reply.asked.response_format is .Schema { .. } && job.style != .Muse && job.style != .Inkling {
+        if job.reply.asked.tools.is_empty() { return [] }
+        return [ToolOutput.new(job.reply, job.style, "")]
+    }
     let n = job.prompt.len()
     let tail = words.decode(job.prompt.view_of()[n - std.num.min(n, 16)..n])
     if job.reply.asked.tools.is_empty() && job.style != .Xml && job.style != .Nano && job.style != .Muse && job.style != .Gemma && job.style != .Inkling {
@@ -438,20 +708,30 @@ priv fn Job.thinking_limit(job: Job, words: eng_tokens.Tokenizer) -> Option<Thin
     .Some(ThinkingLimit { open: tags[0].to_u64(), close: tags[1].to_u64(), remaining })
 }
 
-priv fn ThinkingLimit.constrain(mut cap: ThinkingLimit, previous: Option<u32>, left: u64, mut row: [f32]) {
-    if cap.open >= row.len() || cap.close >= row.len() { return }
+/// What a thinking limit says about the next token: it must be the closing tag, or none of `without`.
+pub struct Ban { pub close: bool = false, pub without: Vec<u32> = [] }
+
+priv fn ThinkingLimit.next(mut cap: ThinkingLimit, previous: Option<u32>, left: u64) -> Ban {
     if previous is .Some(id) {
         if id.to_u64() == cap.open { cap.inside = true }
         else if id.to_u64() == cap.close { cap.inside = false; cap.remaining = 0 }
         else if cap.inside { cap.remaining = cap.remaining.saturating_sub(1) }
     }
-    if cap.inside && (cap.remaining == 0 || left <= 2) {
+    if cap.inside && (cap.remaining == 0 || left <= 2) { return Ban { close: true } }
+    let without: Vec<u32> = []
+    if cap.inside || cap.remaining == 0 || left <= 3 { without.push(cap.open.to_u32()) }
+    if !cap.inside { without.push(cap.close.to_u32()) }
+    Ban { without: move without }
+}
+
+/// Puts `ban` into a whole row of scores.
+priv fn ThinkingLimit.mask(cap: ThinkingLimit, ban: Ban, mut row: [f32]) {
+    if cap.open >= row.len() || cap.close >= row.len() { return }
+    if ban.close {
         for i in 0..row.len() { row[i] = std.f32.NEG_INFINITY }
         row[cap.close] = 0.0
-    } else {
-        if cap.inside || cap.remaining == 0 || left <= 3 { row[cap.open] = std.f32.NEG_INFINITY }
-        if !cap.inside { row[cap.close] = std.f32.NEG_INFINITY }
     }
+    for t in ban.without { row[t.to_u64()] = std.f32.NEG_INFINITY }
 }
 
 priv struct FeedResult {
@@ -462,7 +742,7 @@ priv struct FeedResult {
 
 /// Consume only the tokens for which the client is still listening.
 priv fn Context.answer(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32]| -> Result<Vec<f32>, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    ctx.answer_predictions(i, job, a, |ids: [u32]| -> Result<FeedResult, Bad> {
+    ctx.answer_predictions(i, job, a, |ids: [u32], _ban: Ban| -> Result<FeedResult, Bad> {
         match feed(ids) {
             .Ok(row) => .Ok(FeedResult { prediction: .Row(move row) }),
             .Err(e) => .Err(move e),
@@ -470,7 +750,29 @@ priv fn Context.answer(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32
     }, wake)
 }
 
-priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32]| -> Result<FeedResult, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
+/// Use the queued cache choice and the device that actually answered.
+/// Qwen3.5 keeps full history outside fast mode even when f16 was requested.
+priv fn reply_class(a: Admission, cache: eng_model.Cache, mode: Modes) -> eng_api.Precision {
+    if !a.gpu { return .Exact }
+    if a.fast { return .Int8 }
+    if cache == .F16 && mode.half && !mode.half_fast { .F16 } else { .Exact }
+}
+
+test "reply class follows the admitted device, mode and effective cache" {
+    let coder = Modes { half: true }
+    let dense = Modes { half: true, half_fast: true }
+    for fast in [false, true] {
+        for cache in [eng_model.Cache.F32, eng_model.Cache.F16] {
+            let card = Admission { fed: 0, gpu: true, fast }
+            assert reply_class(card, cache, coder) == (if fast { .Int8 } else if cache == .F16 { .F16 } else { .Exact })
+            assert reply_class(card, cache, dense) == (if fast { .Int8 } else { .Exact })
+            assert reply_class(Admission { fed: 0 }, cache, coder) == .Exact
+        }
+    }
+}
+
+/// `feed` gets what a thinking limit forbids. It hands back a row with every score, or a choice that keeps to it.
+pub fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32], Ban| -> Result<FeedResult, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     let fed = a.fed
     let device = a.gpu
     let prompt_tier_reads: Option<u64> = .None
@@ -486,21 +788,35 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
     let failure: Option<Bad> = .None
     let prefill = true
     let seen: Vec<u32> = []
+    let grown = eng_tokens.Reply.new()
     let text = ""
     let sent: u64 = 0
     let hit = false
     let first = true
     let output = job.output(ctx.text[i].words)
     let live = true
+    let refused = false
     let made = engine.drive_predictions(job.prompt, fed, job.options, |ids: [u32]| -> Option<forward.Prediction> {
         if !ctx.live(job.id) { return .None }
+        let ban = Ban {}
+        if thinking is .Some(active) {
+            let cap = active
+            ban = if prefill { cap.next(.None, job.options.max_tokens) } else { cap.next(.Some(ids[0]), job.options.max_tokens - steps - ids.len()) }
+            thinking = .Some(cap)
+        }
         let start = std.sys.Clock.now()
-        let logits = match feed(ids) {
+        let logits = match feed(ids, ban) {
             .Ok(FeedResult { prediction, reads, hits }) => {
                 if prefill { prompt_tier_reads = reads; prompt_ram_hits = hits }
                 move prediction
             },
             .Err(e) => { failure = .Some(move e); return .None },
+        }
+        // Nobody waits any more, or the server stops: a prompt on the card may have ended early, and its row is not to be used.
+        if prefill && (!ctx.live(job.id) || device && ctx.ended(job.id)) {
+            ctx.reject(job, STOPPING)
+            refused = true
+            return .None
         }
         let end = std.sys.Clock.now()
         if prefill {
@@ -521,17 +837,13 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
                 }
             } else { b.generated[i] += ids.len() }
         }
-        if !rules.is_empty() || thinking.is_some() {
+        if !rules.is_empty() || (thinking.is_some() && logits is .Row(_)) {
             let .Row(row) = move logits else { failure = .Some(Bad { message: "output constraints require logits" }); return .None }
             if !rules.is_empty() {
                 if !prefill && (try rules[0].accept(ctx.vocab[i], ids[0])).is_err() { failure = .Some(Bad { message: "grammar rejected a generated token" }); return .None }
                 rules[0].constrain(ctx.vocab[i], mut row)
             }
-            if thinking is .Some(active) {
-                let cap = active
-                cap.constrain(if prefill { .None } else { .Some(ids[0]) }, job.options.max_tokens - steps, mut row)
-                thinking = .Some(cap)
-            }
+            if thinking is .Some(cap) { cap.mask(ban, mut row) }
             logits = .Row(move row)
         }
         prefill = false
@@ -544,17 +856,17 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
             ctx.board.with { mut b => b.stats[i].first_token_ms = ms }
         }
         seen.push(t)
-        // ponytail: decodes the whole reply again for each token; decode the tail if replies get long.
-        let raw = ctx.text[i].words.decode_bytes(seen)
-        let stable = std.bytes.utf8_safe_prefix_len(raw, raw.len())
-        text = std.text.from_utf8_lossy(raw.view_of()[0..stable])
+        ctx.text[i].words.push(mut grown, t)
+        text = "${grown.text}${grown.rest}"
         let (cut, stopped) = settled(text, job.stop)
         hit = stopped
+        // What the next token can still change is not sent, nor what could then become a stop text.
+        if !grown.rest.is_empty() { cut = std.num.min(cut, settled(grown.text, job.stop).0) }
         if cut > sent && job.stream {
             let chunk = if output.is_empty() { job.reply.chunk(first, text[sent..cut], .None, .None) } else {
                 output[0].push(job.reply, text[sent..cut]) catch {
                     problem => {
-                        let _ = ctx.send(job.id, std.bytes.of_str(tool_error(true, problem)), true)
+                        let _ = ctx.send(job.id, std.bytes.of_str(output[0].error(true, problem)), true)
                         live = false
                         wake()
                         return false
@@ -576,22 +888,24 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
         live && !hit
     }
     if failure is .Some(why) {
+        if why.message == CANCELLED { ctx.reject(job, STOPPING); return false }
         std.sys.Stdio.eprintln("server: evaluation failed model_index=$i")
-        if ctx.gpu && prefill {
-            ctx.reject(job.id, why.message)
+        if (ctx.gpu && prefill) || ctx.modes[i].loops.is_some() {
+            ctx.reject(job, why.message)
         } else {
             ctx.board.with { mut b => let _ = b.flights.remove(job.id) }
         }
         return false
     }
-    if !live || !ctx.live(job.id) { return true }
+    if refused || !live || !ctx.live(job.id) { return true }
     text = ctx.text[i].words.decode(seen)
     let count = made.len()
     let (cut, _) = settled(text, job.stop)
     let end = if hit { cut } else { text.len() }
     let reason: eng_api.FinishReason = if hit || count < job.options.max_tokens { .Stop } else { .Length }
     let timing = eng_api.Timings {
-        class: .Some(if a.fast && ctx.modes[i].rounds { .Int8 } else { .Exact }), substituted_experts: .Some(0),
+        seed: .Some(job.options.seed),
+        class: .Some(reply_class(a, job.cache, ctx.modes[i])), substituted_experts: .Some(0),
         device: if device { .Gpu } else { .Cpu }, resident_hit: a.resident_hit, load_us: a.load_us,
         prompt_tier_reads, prompt_ram_hits,
         prompt_us: elapsed_us(prompt_ns), first_sample_us: if sampled_at == 0 { 0 } else { elapsed_us(sampled_at - prefilled_at) }, first_decode_us,
@@ -602,7 +916,7 @@ priv fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission,
     let usage = eng_api.Usage { timings: .Some(timing), prompt_tokens: job.prompt.len(), completion_tokens: count, total_tokens: job.prompt.len() + count, prompt_tokens_details: eng_api.Cached { cached_tokens: fed } }
     let last = if !output.is_empty() {
         output[0].finish(job.reply, text[std.num.min(sent, end)..end], reason, usage) catch {
-            problem => tool_error(job.stream, problem),
+            problem => output[0].error(job.stream, problem),
         }
     } else if job.stream {
         "${job.reply.chunk(first, text[std.num.min(sent, end)..end], .Some(reason), .Some(move usage))}${eng_api.sse_done()}"
@@ -656,6 +970,7 @@ priv fn Context.drafted(ctx: Context, m: eng_model.Model, i: u64, job: Job, hand
     let count = if eos { n - 1 } else { n }
     let text = m.text.words.decode(result.tokens.view_of()[0..count])
     let timing = eng_api.Timings {
+        seed: .Some(job.options.seed),
         device: .Cpu, resident_hit: false, load_us: 0, class: .Some(.Exact), substituted_experts: .Some(0),
         prompt_us: elapsed_us(ready_at - start), first_sample_us: 0,
         first_decode_us: if n == 0 { 0 } else { elapsed_us((first ?? ended) - ready_at) },
@@ -670,7 +985,7 @@ priv fn Context.drafted(ctx: Context, m: eng_model.Model, i: u64, job: Job, hand
     let output = job.output(m.text.words)
     let reason = if eos { eng_api.FinishReason.Stop } else { eng_api.FinishReason.Length }
     let body = if output.is_empty() { job.reply.whole(text, reason, usage) } else {
-        output[0].finish(job.reply, text, reason, usage) catch { problem => tool_error(false, problem) }
+        output[0].finish(job.reply, text, reason, usage) catch { problem => output[0].error(false, problem) }
     }
     let _ = ctx.send(job.id, std.bytes.of_str(body), true)
     handle.wake()
@@ -681,13 +996,18 @@ priv fn Context.next(ctx: Context, i: u64) -> Option<Job> {
     if ctx.dispatch(i) is .Some(.Generate(job)) { .Some(move job) } else { .None }
 }
 
-priv fn Context.dispatch(ctx: Context, i: u64) -> Option<Work> {
+pub fn Context.dispatch(ctx: Context, i: u64) -> Option<Work> {
     if ctx.stopping.load(std.sync.Ordering.Acquire) { return .None }
     try ctx.queues.view_linear()[i].recv()
 }
 
-priv fn Context.live(ctx: Context, id: u64) -> bool {
+pub fn Context.live(ctx: Context, id: u64) -> bool {
     ctx.board.with { mut b => b.flights.contains(id) }
+}
+
+/// Nobody waits for request `id` any more.
+pub fn Context.ended(ctx: Context, id: u64) -> bool {
+    ctx.stopping.load(std.sync.Ordering.Acquire) || !ctx.live(id)
 }
 
 priv layer Exchange.Front(ctx: Context, port: u16): http.Exchange {
@@ -707,17 +1027,20 @@ priv layer Exchange.Front(ctx: Context, port: u16): http.Exchange {
         if denied(req, port, ctx.key) is .Some(response) { return response }
         if meta.route_id == ROUTE_HEALTH {
             if ctx.stopping.load(std.sync.Ordering.Acquire) { return refuse(503u16, "server stopping") }
-            let why = ctx.board.with { mut b => b.unavailable.clone() }
+            let why = ctx.trouble()
             if !why.is_empty() { return refuse(503u16, why) }
             return http.Outcome.Reply(http.Response.text(200u16, "ok"))
         }
         if meta.route_id == ROUTE_STATUS {
-            let stats = ctx.board.with { mut b => b.stats.clone() }
-            return http.Outcome.Reply(http.Response.json(200u16, stats))
+            return http.Outcome.Reply(http.Response.json(200u16, ctx.status_rows()))
         }
         if meta.route_id == ROUTE_MODELS {
             let data: Vec<ModelEntry> = []
-            for name in ctx.names { data.push(ModelEntry { id: name.clone(), object: "model", owned_by: "hemogoblin" }) }
+            let limits = ctx.limits()
+            for i in 0..ctx.names.len() {
+                let n = limits[i]
+                data.push(ModelEntry { id: ctx.names[i].clone(), object: "model", owned_by: "hemogoblin", context_length: n, max_model_len: n, meta: ModelMeta { n_ctx: n, n_ctx_train: ctx.trained[i] } })
+            }
             return http.Outcome.Reply(http.Response.json(200u16, ModelList { object: "list", data }))
         }
         http.Outcome.Reply(http.Response.status(meta.match_status))
@@ -733,26 +1056,31 @@ priv layer Exchange.Front(ctx: Context, port: u16): http.Exchange {
         step
     }
 
-    /// The request ended, however it ended. Dropping its flight is what cancels its generation.
+    /// The request ended, however it ended.
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
         if meta.route_id != ROUTE_CHAT && meta.route_id != ROUTE_TEXT { return }
-        ctx.board.with { mut b =>
-            if b.flights.remove(meta.request_id) is .Some(f) {
-                b.epoch += 1
-                std.mem.volatile_zero_slice(mut f.out)
-                ctx.notify(mut f, .Gone)
-                if !f.done { b.stats[f.model].cancelled += 1 }
-            } else {
-                // ponytail: ids of requests refused before queueing land here too; dropped in bulk.
-                if b.gone.len() >= 1024 { b.gone = Set.new() }
-                let _ = b.gone.insert(meta.request_id)
-            }
-        }
-        ctx.changes.signal()
+        ctx.leave(meta.request_id)
     }
 }
 
-priv layer WorkerHandler.Front(ctx: Context, port: u16): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs } {
+/// Request `id` has no client any more. Dropping its flight is what cancels its generation.
+pub fn Context.leave(ctx: Context, id: u64) {
+    ctx.board.with { mut b =>
+        if b.flights.remove(id) is .Some(f) {
+            b.epoch += 1
+            std.mem.volatile_zero_slice(mut f.out)
+            ctx.notify(mut f, .Gone)
+            if !f.done { b.stats[f.model].cancelled += 1 }
+        } else {
+            // ponytail: ids of requests refused before queueing land here too; dropped in bulk.
+            if b.gone.len() >= 1024 { b.gone = Set.new() }
+            let _ = b.gone.insert(id)
+        }
+    }
+    ctx.changes.signal()
+}
+
+priv layer WorkerHandler.Front(ctx: Context, port: u16): http.WorkerHandler needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if denied(req, port, ctx.key) is .Some(response) { return response }
         if meta.route_id == ROUTE_CHATS {
@@ -762,23 +1090,33 @@ priv layer WorkerHandler.Front(ctx: Context, port: u16): http.WorkerHandler need
         }
         if meta.route_id == ROUTE_SETTINGS || meta.route_id == ROUTE_FORGET {
             let media = std.text.ascii_lower_str(req.header("content-type") ?? "")
-            if media.split(";")[0].trim() != "application/json" { return refuse(400u16, "expected application/json") }
+            if media.split(";")[0].trim() != "application/json" { return refuse(400u16, "Set Content-Type to application/json.") }
             if meta.route_id == ROUTE_FORGET { return ctx.forget(req.body_bytes()) }
-            return ctx.configure(req.body_bytes())
+            let reply = ctx.configure(req.body_bytes())
+            let waiting = ctx.board.with { mut b => b.stats.clone() }
+            for row in waiting { if !row.cache_next_why.is_empty() { std.sys.Stdio.eprintln("server: ${row.model} ${row.cache_next_why}") } }
+            return reply
         }
-        ctx.accept(meta.request_id, req.body_bytes(), meta.route_id == ROUTE_CHAT, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64())
+        ctx.accept(meta.request_id, req.body_bytes(), meta.route_id == ROUTE_CHAT, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), meta.conn_id.raw())
     }
 }
 
 /// A listener on `127.0.0.1:port`; port 0 takes a free one, which `handle.port()` names.
 pub fn bind(port: u16) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { std.sys.IoError } {
-    http.BoundServer.bind(http.ServerConfig { addr: 0x7f000001, port, config: http.Config { max_body: MAX_BODY }, max_conns: MAX_QUEUE + 64, tick_ms: .Some(500) })?
+    http.BoundServer.bind(http.ServerConfig { addr: 0x7f000001, port, config: http.Config { max_body: MAX_BODY }, max_conns: MAX_CONNS, tick_ms: .Some(500) })?
 }
 
 /// Serves `ctx` on `srv` until `handle.shutdown()` or the caller's `http.Ticker` says stop.
 pub fn serve(ctx: Context, models: [eng_model.Model], policy: Policy, move srv: http.BoundServer, handle: http.ServerHandle)
-    needs { std.sys.Fs, http.Ticker, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { Bad } {
-    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_QUEUE + 8 }, workers: WORKERS }) catch {
+    needs { std.sys.Fs, http.Ticker, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { Bad } {
+    front(ctx, move srv, handle) { => ctx.generate(models, policy, handle) }?
+}
+
+/// The network side of `serve`, while `talk` computes the answers.
+@inline
+pub fn front(ctx: Context, move srv: http.BoundServer, handle: http.ServerHandle, talk: || -> ())
+    needs { std.sys.Fs, http.Ticker, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { Bad } {
+    let pool = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: MAX_CONNS }, workers: WORKERS }) catch {
         http.WorkerLimitExceeded { .. } => {
             srv.close()
             fail Bad { message: "this host cannot run $WORKERS request workers" }
@@ -787,10 +1125,10 @@ pub fn serve(ctx: Context, models: [eng_model.Model], policy: Policy, move srv: 
     defer pool.release()
     provide { http.SseHub.None, WorkerHandler.Front(ctx, handle.port()) } {
         scope {
-            let talker = fork { ctx.generate(models, policy, handle) }
+            let talker = fork { talk() }
             let workers = fork { pool.run() }
             let ended: Result<(), Bad> = provide { http.WorkerLane.FromPool(pool) } {
-                provide { tls.Disabled, Exchange.Front(ctx, handle.port()), http.PipeLane.None } {
+                provide { WatchedPoll(ctx), PolledNet, tls.Disabled, Exchange.Front(ctx, handle.port()), http.PipeLane.None } {
                     try {
                         srv.run()?
                         .Ok(())
@@ -815,49 +1153,132 @@ pub fn serve(ctx: Context, models: [eng_model.Model], policy: Policy, move srv: 
 
 priv fn cache(m: eng_model.Model) -> slots.Manager<eng_model.State> fails { eng_model.Error, slots.Error } {
     let checkpoints = if m.family() == .Llama { 0u64 } else { 3u64 }
-    slots.Manager.new([m.new_state()?], slots.Config { min_similarity: 0.0, checkpoint_interval: 0, max_checkpoints: checkpoints })?
+    slots.Manager.new([m.new_state()?], slots.Config { min_similarity: 0.0, max_checkpoints: checkpoints, fork: true })?
 }
 
-priv fn append(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, ids: [u32]) -> Vec<f32>
+/// Tokens the processor reads between two looks whether the client is still there.
+priv const PIECE: u64 = 128
+
+/// A long prompt goes in pieces, so that it can be `cancelled` between two of them.
+priv fn append(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, slot: u64, ids: [u32], cancelled: || -> bool) -> Vec<f32>
     needs { std.tasks.Tasks } fails { eng_model.Error, slots.Error } {
-    let got: Result<Vec<f32>, eng_model.Error> = manager.with_state(0, { s => try m.eval(mut s, ids) })?
-    let logits = got?
-    manager.advance(0, ids)?
+    let logits: Vec<f32> = []
+    let at: u64 = 0
+    while at < ids.len() {
+        if at > 0 && cancelled() { fail eng_model.Error { message: CANCELLED } }
+        let end = std.num.min(ids.len(), at + PIECE)
+        let got: Result<Vec<f32>, eng_model.Error> = manager.with_state(slot, { s => try m.eval(mut s, ids[at..end]) })?
+        logits = got?
+        manager.advance(slot, ids[at..end])?
+        at = end
+    }
     logits
 }
 
-/// Where the next turn of a chat may leave this prompt.
+/// Where the next turn of a chat may leave this prompt. At most one token before its end, so that
+/// the same prompt again has one token to read.
 priv fn Job.reply_at(job: Job, m: eng_model.Model) -> u64 {
-    if job.reply.chat { m.text.reply_start(job.prompt) } else { job.prompt.len() }
+    let last = job.prompt.len() - 1
+    if job.reply.chat { std.num.min(m.text.reply_start(job.prompt), last) } else { last }
 }
 
 /// Recurrent models cannot truncate in place. Save the prompt, its penultimate
 /// position and the place `reply` in `ids`, so a continuation, an exact retry or the
 /// next turn of a chat can resume.
-priv fn prefill(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, ids: [u32], reply: u64) -> Vec<f32>
+priv fn prefill(m: eng_model.Model, mut manager: slots.Manager<eng_model.State>, slot: u64, ids: [u32], reply: u64, cancelled: || -> bool) -> Vec<f32>
     needs { std.tasks.Tasks } fails { eng_model.Error, slots.Error } {
-    if m.family() == .Llama { return append(m, mut manager, ids)? }
+    if m.family() == .Llama { return append(m, mut manager, slot, ids, cancelled)? }
     let last = ids.len() - 1
     let done: u64 = 0
     for at in [reply, last] {
         if at <= done || at > last { continue }
-        let _ = append(m, mut manager, ids[done..at])?
-        manager.checkpoint(0)?
+        let _ = append(m, mut manager, slot, ids[done..at], cancelled)?
+        manager.checkpoint(slot)?
         done = at
     }
-    let logits = append(m, mut manager, ids[last..ids.len()])?
-    manager.checkpoint(0)?
+    let logits = append(m, mut manager, slot, ids[last..ids.len()], cancelled)?
+    manager.checkpoint(slot)?
     logits
+}
+
+/// The most chats one model keeps on the processor; the memory limit usually comes first.
+priv const CPU_CHATS: u64 = 8
+
+priv fn held_cpu(manager: slots.Manager<eng_model.State>) -> (Vec<(u64, u64)>, u64) fails { slots.Error } {
+    let rows: Vec<(u64, u64)> = []
+    let total: u64 = 0
+    for i in 0..manager.len() {
+        let bytes = manager.bytes(i, |state: eng_model.State| -> u64 { state.bytes() })?
+        if bytes == 0 { continue }
+        rows.push((manager.chat(i)?, bytes))
+        total += bytes
+    }
+    (rows, total)
+}
+
+/// Forget the chats unused for longest until the others fit in `room`. The one just used stays.
+priv fn trim_cpu(mut manager: slots.Manager<eng_model.State>, slot: u64, room: u64) needs { std.sys.Fs } fails { slots.Error } {
+    while true {
+        let (rows, total) = held_cpu(manager)?
+        if rows.len() < 2 || (total <= room && eng_model.host_room(0)) { return }
+        let oldest: Option<u64> = .None
+        for i in 0..manager.len() {
+            if i == slot || manager.tokens(i)?.is_empty() { continue }
+            if oldest.is_none() || manager.used_before(i, oldest ?? 0) { oldest = .Some(i) }
+        }
+        let .Some(at) = oldest else { return }
+        manager.clear(at, { state => state.wipe() })?
+    }
 }
 
 priv fn empty_cpu(mut caches: Vec<slots.Manager<eng_model.State>>) fails { slots.Error } {
     if !caches.is_empty() {
-        caches[0].clear(0, { state => state.wipe() })?
+        for i in 0..caches[0].len() { caches[0].clear(i, { state => state.wipe() })? }
         caches.clear()
     }
 }
 
-priv fn Context.run_queue(ctx: Context, models: [eng_model.Model], i: u64, handle: http.ServerHandle, pool: Option<view std.sync.Mutex<Card>>, why: str)
+/// Erases what the card and the counters keep for a model. `false` when the server has to stop.
+pub fn Context.clear(ctx: Context, i: u64, models: [eng_model.Model], command: Erase, handle: http.ServerHandle, pool: Option<view std.sync.Mutex<Card>>) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, tier.Disk } {
+    let ok = true
+    if pool is .Some(card) {
+        let result: Result<bool, eng_gpu.Error> = card.with { mut c =>
+            let cleared: Result<bool, eng_gpu.Error> = try c.erase(i, command)
+            c.report(ctx, models, ctx.limits())
+            move cleared
+        }
+        match result {
+            .Ok(removed) => ok = removed,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("server: device erase failed, closing the session")
+                ctx.stop()
+                handle.shutdown()
+                return false
+            },
+        }
+    } else if command.counts {
+        let book = ctx.board.with { mut b => std.mem.replace(mut b.books[i], Ranking {}) }
+        ok = book.erase()
+        ctx.board.with { mut b => b.books[i] = move book }
+    }
+    ctx.board.with { mut b => b.registry.ack(i, command, ok) }
+    ctx.changes.signal()
+    true
+}
+
+/// Wipes a finished job's prompt and lets its reply and the waiting chats go on.
+pub fn Context.retire(ctx: Context, i: u64, mut job: Job, handle: http.ServerHandle) {
+    std.mem.volatile_zero_slice(mut job.prompt)
+    ctx.board.with { mut b =>
+        b.registry.lanes[i].active -= 1
+        let _ = b.flights.modify(job.id) { mut f => f.published = true }
+    }
+    handle.wake()
+    ctx.changes.signal()
+}
+
+priv fn Context.run_queue(ctx: Context, models: [eng_model.Model], i: u64, handle: http.ServerHandle, pool: Option<view std.sync.Mutex<Card>>, why: str, room: u64)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { eng_model.Error, slots.Error } {
     let m = models[i]
     let caches: Vec<slots.Manager<eng_model.State>> = []
@@ -866,77 +1287,65 @@ priv fn Context.run_queue(ctx: Context, models: [eng_model.Model], i: u64, handl
         let job = match move item {
             .Generate(job) => move job,
             .Clear(command) => {
-                if command.cpu { empty_cpu(mut caches)? }
-                let ok = true
-                if pool is .Some(card) {
-                    let result: Result<bool, eng_gpu.Error> = card.with { mut c =>
-                        let cleared: Result<bool, eng_gpu.Error> = try c.erase(i, command)
-                        c.report(ctx, models, ctx.limits)
-                        move cleared
+                if command.cpu && command.chat == 0 { empty_cpu(mut caches)? }
+                else if command.cpu && !caches.is_empty() {
+                    for at in 0..caches[0].len() {
+                        if caches[0].chat(at)? == command.chat { caches[0].clear(at, { state => state.wipe() })? }
                     }
-                    match result {
-                        .Ok(removed) => ok = removed,
-                        .Err(_) => {
-                            std.sys.Stdio.eprintln("server: device erase failed, closing the session")
-                            ctx.stop()
-                            handle.shutdown()
-                            return
-                        },
-                    }
-                } else if command.counts {
-                    let book = ctx.board.with { mut b => std.mem.replace(mut b.books[i], Ranking {}) }
-                    ok = book.erase()
-                    ctx.board.with { mut b => b.books[i] = move book }
                 }
-                ctx.board.with { mut b => b.registry.ack(i, command, ok) }
-                ctx.changes.signal()
+                if !ctx.clear(i, models, command, handle, pool) { return }
                 continue
             },
         }
-        defer {
-            std.mem.volatile_zero_slice(mut job.prompt)
-            ctx.board.with { mut b =>
-                b.registry.lanes[i].active -= 1
-                let _ = b.flights.modify(job.id) { mut f => f.published = true }
-            }
-            handle.wake()
-            ctx.changes.signal()
-        }
+        defer ctx.retire(i, mut job, handle)
         if !ctx.live(job.id) { continue }
+        if !ctx.still_fits(i, mut job) { continue }
         if pool is .Some(card) {
             if ctx.on_card(card, models, i, job, handle) { continue }
         } else if ctx.gpu && ctx.unavailable(job, why) { continue }
         if job.draft { ctx.drafted(m, i, job, handle); continue }
         if caches.is_empty() { caches.push(cache(m)?) }
         let n = job.prompt.len()
-        let p = eng_model.prefix(caches[0].tokens(0)?, job.prompt, 0)
-        for at in caches[0].checkpoint_positions(0)? {
-            if at <= p.common && at < n { p.nearest = at }
+        if room > 0 && caches[0].len() < CPU_CHATS && caches[0].spare() is .Some(at) && !caches[0].tokens(at)?.is_empty() {
+            caches[0].push(m.new_state()?)?
         }
         let fed: u64 = 0
-        if n == 1 { empty_cpu(mut caches)?; caches.push(cache(m)?) } else {
-            fed = caches[0].prepare(job.prompt.view_of()[0..n - 1])?.keep
+        let slot: u64 = 0
+        if n == 1 {
+            slot = caches[0].spare() ?? 0
+            caches[0].clear(slot, { state => state.wipe() })?
+        } else {
+            let picked = caches[0].prepare(job.prompt.view_of()[0..n - 1])?
+            slot = picked.slot
+            fed = picked.keep
         }
+        let p = eng_model.prefix(caches[0].tokens(slot)?, job.prompt, fed)
         p.report(i, false, fed)
         let first = true
         let ok = ctx.answer(i, job, Admission { fed }, |ids: [u32]| -> Result<Vec<f32>, Bad> {
             try {
                 if first {
                     first = false
-                    .Ok(prefill(m, mut caches[0], ids, job.reply_at(m).saturating_sub(fed))?)
+                    .Ok(prefill(m, mut caches[0], slot, ids, job.reply_at(m).saturating_sub(fed)) { => ctx.ended(job.id) }?)
                 } else {
-                    .Ok(append(m, mut caches[0], ids)?)
+                    .Ok(append(m, mut caches[0], slot, ids) { => ctx.ended(job.id) }?)
                 }
             } catch {
                 eng_model.Error { message } => .Err(Bad { message }),
                 e => .Err(Bad { message: "cache error: $e" }),
             }
         }) { => handle.wake() }
-        if !ok { empty_cpu(mut caches)? }
-        let tokens = if ok { caches[0].tokens(0)?.len() } else { 0u64 }
-        let bytes = if ok { caches[0].bytes(0, |state: eng_model.State| -> u64 { state.bytes() })? } else { 0u64 }
+        if !ok { caches[0].clear(slot, { state => state.wipe() })? }
+        trim_cpu(mut caches[0], slot, room)?
+        let tokens = caches[0].tokens(slot)?.len()
+        let chat = caches[0].chat(slot)?
         let now = std.sys.Clock.now()
-        ctx.board.with { mut b => b.registry.note(i, false, tokens, bytes, fed, now) }
+        if tokens != 0 {
+            chat = ctx.board.with { mut b => b.registry.note(i, false, chat, tokens, 0, now) }
+            caches[0].settle(slot, job.reply_at(m), chat)?
+        }
+        let (rows, _) = held_cpu(caches[0])?
+        ctx.board.with { mut b => b.registry.retain(i, false, rows) }
     }
 }
 
@@ -948,59 +1357,59 @@ priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_m
         let ticket = ctx.changes.ticket()
         defer ticket.release()
         if ctx.stopping.load(std.sync.Ordering.Acquire) || !ctx.live(job.id) { break }
+        let failed = ctx.board.with { mut b => b.card_failed.clone() }
+        if !failed.is_empty() { return ctx.unavailable(job, failed) }
         let retry: u64 = 0
         let attempt: Result<Option<Admission>, eng_gpu.Error> = pool.with { mut c =>
-            c.select(ctx, models, ctx.limits, i, job.cache, job.ram)
+            c.select(ctx, models, ctx.limits(), i, job.cache, job.ram)
             let attempt_ns = std.sys.Clock.now()
-            let result: Result<Option<Admission>, eng_gpu.Error> = try c.acquire(i, m, ctx.limits[i], job.prompt, started, job.fast, job.host_tier_mib)
+            let result: Result<Option<Admission>, eng_gpu.Error> = try {
+                c.take_back(models, ctx.limits())?
+                c.acquire(i, m, ctx.limits()[i], job.prompt, started, job.fast, job.host_tier_mib)?
+            }
             if result is .Ok(.None) { retry = c.retry_at(started, attempt_ns) }
-            c.report(ctx, models, ctx.limits)
+            c.report(ctx, models, ctx.limits())
             move result
         }
         let ready = match move attempt {
             .Ok(out) => out,
             .Err(eng_gpu.Error { message }) => {
                 std.sys.Stdio.eprintln("server: ${ctx.names[i]} GPU unavailable ($message)")
+                ctx.doubt()
                 return ctx.unavailable(job, message)
             },
         }
         if ready is .Some(admission) {
             let first = true
-            let system = if job.reply.chat && (m.family() == .Qwen4 || m.family() == .Nano) { m.text.system_end(job.prompt) } else { 0u64 }
+            let system = if job.reply.chat && m.keeps_places() { m.text.system_end(job.prompt) } else { 0u64 }
             let reply = job.reply_at(m)
             let width = pick_width(job.options.sampling, job.reply.asked.top_k, m.vocab, !job.rules.is_empty(), job.needs_row)
-            let valid = ctx.answer_predictions(i, job, admission, |ids: [u32]| -> Result<FeedResult, Bad> {
+            let valid = ctx.answer_predictions(i, job, admission, |ids: [u32], ban: Ban| -> Result<FeedResult, Bad> {
                 pool.with { mut c =>
                     try {
                         if first {
                             first = false
-                            if m.family() == .Llama || m.family() == .Qwen35 {
-                                .Ok(FeedResult { prediction: .Row(c.eval_checked(i, m, ids, true) {
-                                    => ctx.stopping.load(std.sync.Ordering.Acquire) || !ctx.live(job.id)
-                                }?) })
-                            } else {
-                                let (bytes, hits, reads) = c.host_usage(i)
-                                let row = c.read(i, m, ids, admission.fed, system, reply)?
-                                let result = FeedResult { prediction: .Row(move row) }
-                                if bytes > 0 {
-                                    let (_, end_hits, end_reads) = c.host_usage(i)
-                                    result.reads = .Some(end_reads - reads)
-                                    result.hits = .Some(end_hits - hits)
-                                }
-                                .Ok(move result)
+                            let (bytes, hits, reads) = c.host_usage(i)
+                            let row = c.read(i, m, ids, admission.fed, system, reply) { => ctx.ended(job.id) }?
+                            let result = FeedResult { prediction: .Row(move row) }
+                            if bytes > 0 {
+                                let (_, end_hits, end_reads) = c.host_usage(i)
+                                result.reads = .Some(end_reads - reads)
+                                result.hits = .Some(end_hits - hits)
                             }
-                        } else if width is .Some(k) && c.predict(i, m, ids[0], k)? is .Some(choice) {
+                            .Ok(move result)
+                        } else if width is .Some(k) && !ban.close && c.predict(i, m, ids[0], k, if job.options.sampling.top_k == 0 { job.options.sampling.min_p } else { 0.0 }, ban.without)? is .Some(choice) {
                             .Ok(FeedResult { prediction: move choice })
                         } else { .Ok(FeedResult { prediction: .Row(c.eval(i, m, ids)?) }) }
                     } catch {
-                        eng_gpu.Error { message } => .Err(Bad { message }),
+                        eng_gpu.Error { message } => { ctx.doubt(); .Err(Bad { message }) },
                     }
                 }
             }) { => handle.wake() }
             pool.with { mut c =>
                 c.finish(i, valid) catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) }
-                c.record(ctx, i, if admission.fresh { 0 } else { admission.fed }, std.sys.Clock.now())
-                c.report(ctx, models, ctx.limits)
+                c.record(ctx, i, std.sys.Clock.now())
+                c.report(ctx, models, ctx.limits())
             }
             return true
         }
@@ -1014,10 +1423,10 @@ priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_m
 }
 
 /// Fork one owner per queue. Device services are scoped to these tasks.
-priv fn Context.owners(ctx: Context, models: [eng_model.Model], pool: Option<view std.sync.Mutex<Card>>, why: str, handle: http.ServerHandle, lo: u64, hi: u64)
+pub fn Context.owners(ctx: Context, models: [eng_model.Model], pool: Option<view std.sync.Mutex<Card>>, why: str, handle: http.ServerHandle, lo: u64, hi: u64, room: u64)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
     if hi - lo == 1 {
-        let ok: Option<()> = try ctx.run_queue(models, lo, handle, pool, why)
+        let ok: Option<()> = if ctx.modes[lo].loops.is_some() { try ctx.run_shared(models, lo, handle, pool, why) } else { try ctx.run_queue(models, lo, handle, pool, why, room) }
         if ok.is_none() {
             std.sys.Stdio.eprintln("server: cannot maintain state for ${ctx.names[lo]}")
             handle.shutdown()
@@ -1026,8 +1435,8 @@ priv fn Context.owners(ctx: Context, models: [eng_model.Model], pool: Option<vie
     }
     let mid = lo + (hi - lo) / 2
     scope {
-        let left = fork { ctx.owners(models, pool, why, handle, lo, mid) }
-        ctx.owners(models, pool, why, handle, mid, hi)
+        let left = fork { ctx.owners(models, pool, why, handle, lo, mid, room) }
+        ctx.owners(models, pool, why, handle, mid, hi, room)
         left.join_ok()
     }
 }
@@ -1036,21 +1445,32 @@ priv fn Context.generate(ctx: Context, models: [eng_model.Model], policy: Policy
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
     let gpu = ctx.gpu
     let why = ""
+    let room = policy.suspend_mib.to_u64() * 1048576
     if gpu {
-        let (formats, ram, targets) = ctx.board.with { mut b => (b.stats.map { row => row.format() }, b.stats.map { row => row.overflow == "ram" }, b.stats.map { row => row.nano_slots_target }) }
+        let (formats, ram, targets, auto) = ctx.board.with { mut b => (b.stats.map { row => row.format() }, b.stats.map { row => row.overflow == "ram" }, b.stats.map { row => row.nano_slots_target }, b.stats.map { row => row.nano_slots_auto }) }
         let books = ctx.board.with { mut b => std.mem.take(mut b.books) }
-        let opened: Result<Card, eng_gpu.Error> = try Card.open(models, ctx.limits, policy, formats, ram, books, targets)
+        let opened: Result<Card, eng_gpu.Error> = try {
+            let card = Card.open(models, ctx.limits(), policy, formats, ram, books, targets, auto)?
+            // A capacity below the wish is all that was free.
+            if card.short(models, ctx.limits()) && ctx.lower(models, card.session.capacity()) {
+                card.close()?
+                card = Card.open(models, ctx.limits(), policy, formats, ram, books, targets, auto)?
+            }
+            move card
+        }
         match move opened {
             .Ok(card) => {
                 for i in 0..books.len() { books[i].reset_counts() }
-                card.report(ctx, models, ctx.limits)
+                card.report(ctx, models, ctx.limits())
+                ctx.announce()
+                std.sys.Stdio.eprintln(quiet_line(policy.ttl_s))
                 let pool = std.sync.Mutex.new<Card>(move card)
                 scope {
-                    let work = fork { ctx.owners(models, .Some(pool), "", handle, 0, models.len()) }
+                    let work = fork { ctx.owners(models, .Some(pool), "", handle, 0, models.len(), room) }
                     while !ctx.stopping.load(std.sync.Ordering.Acquire) {
                         ctx.expire(policy.forget_after_minutes, std.sys.Clock.now())
                         let restoring = pool.with { mut c =>
-                            c.idle(ctx, models, ctx.limits) catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) }
+                            c.idle(ctx, models, ctx.limits()) catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) }
                             c.restocking
                         }
                         let slept: Option<()> = try std.tasks.sleep(std.time.millis(if restoring { 1 } else { 250 }))
@@ -1068,13 +1488,18 @@ priv fn Context.generate(ctx: Context, models: [eng_model.Model], policy: Policy
                     if !ctx.fallback { b.unavailable = "GPU unavailable: ${e.message}" }
                 }
                 why = e.message.clone()
-                std.sys.Stdio.eprintln("server: GPU unavailable ($why)")
+                std.sys.Stdio.eprintln("server: GPU unavailable ($why). Check the driver and free card memory, or restart without --gpu.")
+                if ctx.fallback {
+                    let line = signpost("runs on the processor", "the graphics card could not be opened", "Free card memory and start the server again.")
+                    ctx.board.with { mut b => for i in 0..b.stats.len() { b.stats[i].mode_why = line.clone() } }
+                }
             },
         }
     }
-    if policy.forget_after_minutes == 0 { ctx.owners(models, .None, why, handle, 0, models.len()); return }
+    if !gpu || ctx.fallback { ctx.announce() }
+    if policy.forget_after_minutes == 0 { ctx.owners(models, .None, why, handle, 0, models.len(), room); return }
     scope {
-        let work = fork { ctx.owners(models, .None, why, handle, 0, models.len()) }
+        let work = fork { ctx.owners(models, .None, why, handle, 0, models.len(), room) }
         while !ctx.stopping.load(std.sync.Ordering.Acquire) {
             ctx.expire(policy.forget_after_minutes, std.sys.Clock.now())
             let slept: Option<()> = try std.tasks.sleep(std.time.millis(250))
@@ -1104,7 +1529,7 @@ priv fn no_models() -> bool needs { std.sys.Fs, std.test.Asserts } {
 
 /// Simulate a failed reservation before any HTTP head is sent. Never open a driver.
 test "GPU refusal reaches the worker as 503 and only an explicit fallback admits CPU" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let files = Vec.new_linear<eng_model.Files>()
@@ -1137,8 +1562,68 @@ test "GPU refusal reaches the worker as 503 and only an explicit fallback admits
     }
 }
 
+test "a card that fails later turns health to 503 with what to do, unless the processor may take over" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            for backend in [Backend.Gpu, Backend.PreferGpu] {
+                let ctx = Context.new(models, ["test"], 64, backend) catch { Bad { .. } => return false }
+                ctx.board.with { mut b => b.unavailable = "" }
+                assert ctx.trouble() == ""
+                let bad = "cuCtxSynchronize returned 719"
+                assert !ctx.watch("") && ctx.trouble() == ""
+                // The old behaviour: nobody asks, and a status update says that all is well.
+                ctx.board.with { mut b => b.unavailable = b.standing(ctx.covered()) }
+                assert ctx.trouble() == ""
+                // One failed call is not enough, and an answer in between starts the count again.
+                assert !ctx.watch(bad) && ctx.trouble() == "" && ctx.board.with { mut b => b.card_doubted }
+                assert !ctx.watch("") && !(ctx.board.with { mut b => b.card_doubted })
+                assert !ctx.watch(bad) && ctx.watch(bad)
+                ctx.board.with { mut b => b.unavailable = b.standing(ctx.covered()) }
+                if backend == .Gpu { assert ctx.trouble().contains("returned 719). Start the server again.") }
+                else {
+                    assert ctx.trouble() == ""
+                    assert ctx.board.with { mut b => b.stats[0].mode_why.starts_with("runs on the processor") }
+                }
+                ctx.close()
+            }
+            true
+        }?
+        assert success
+    }
+}
+
+test "a failed card fails health and new requests for a model that cannot move to the processor" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "eng-dory" } else { "../eng-dory" }
+        files.push_linear(eng_model.open(["$root/testdata/per_loop.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["tray"], 64, .PreferGpu) catch { Bad { .. } => return false }
+            ctx.board.with { mut b => b.unavailable = "" }
+            let bad = "cuCtxSynchronize returned 719"
+            assert !ctx.covered() && !ctx.watch(bad) && ctx.watch(bad)
+            assert ctx.trouble().contains("returned 719")
+            assert !(ctx.board.with { mut b => b.stats[0].mode_why.contains("runs on the processor") })
+            scope {
+                let asking = fork { ctx.accept(1, std.bytes.of_str(r#"{"prompt":"ab","max_tokens":1,"temperature":0}"#), false, 1) }
+                if ctx.next(0) is .Some(job) { assert ctx.card_gone(job) } else { assert false }
+                assert asking.join_ok() is .Reply(r) && r.status == 503
+            }
+            ctx.close()
+            true
+        }?
+        assert ok
+    }
+}
+
 test "bounded model queues return 503, drain in order and wake on shutdown" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let files = Vec.new_linear<eng_model.Files>()
@@ -1151,7 +1636,7 @@ test "bounded model queues return 503, drain in order and wake on shutdown" {
                 assert ctx.accept(i, prompt, false, 1) is .Pull { .. }
             }
             let full = ctx.accept(MAX_QUEUE, prompt, false, 1)
-            assert full is .Reply(r) && r.status == 503
+            assert full is .Reply(r) && r.status == 503 && r.header("Retry-After") == .Some("5")
             assert ctx.next(0) is .Some(first) && first.id == 0
             assert ctx.accept(MAX_QUEUE + 1, prompt, false, 1) is .Pull { .. }
             for i in 1..MAX_QUEUE {
@@ -1171,8 +1656,152 @@ test "bounded model queues return 503, drain in order and wake on shutdown" {
     }
 }
 
+test "a request accepted before the limit was lowered gets a shorter reply or is refused" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "" } else { "../" }
+        files.push_linear(eng_model.open(["${root}eng-dory/testdata/per_loop.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["test"], 64) catch { Bad { .. } => return false }
+            defer ctx.close()
+            assert ctx.accept(0, std.bytes.of_str(r#"{"prompt":"ab","max_tokens":40}"#), false, 1) is .Pull { .. }
+            assert ctx.accept(1, std.bytes.of_str(r#"{"prompt":"abcdefghijklmnopqrstuvwxyz","max_tokens":4}"#), false, 1) is .Pull { .. }
+            ctx.board.with { mut b => b.stats[0].context = 16 }
+            let .Some(short) = ctx.next(0) else { return false }
+            assert ctx.still_fits(0, mut short) && short.options.max_tokens == 16 - short.prompt.len()
+            let .Some(long) = ctx.next(0) else { return false }
+            assert long.prompt.len() >= 16 && !ctx.still_fits(0, mut long)
+            let refused = false
+            ctx.board.with { mut b => let _ = b.flights.modify(1) { mut f => refused = f.done } }
+            assert refused
+            true
+        }?
+        assert success
+    }
+}
+
+test "fast mode runs when nothing is set, exact when asked, and a saved setting stays" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen35/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            provide { std.sys.MemFs } {
+                for (given, fast, cache, says) in [(Defaults {}, true, "f16", "quicker on this card"), (Defaults { fast: true }, true, "f16", "--fast was given"), (Defaults { exact: true }, false, "f32", "--exact was given")] {
+                    let ctx = Context.new(models, ["dense"], 32, .Gpu, "", [], 0, given) catch { Bad { .. } => return false }
+                    let row = ctx.board.with { mut b => b.stats[0].clone() }
+                    ctx.close()
+                    assert row.fast == fast && row.running_cache(Modes { half: true, half_fast: true }) == cache && row.mode_why.contains(says)
+                }
+                let old = std.bytes.of_str(r#"[{"model":"dense","fast":false}]"#)
+                std.sys.Fs.write("old.json", old) catch { std.sys.IoError { .. } => return false }
+                let ctx = Context.new(models, ["dense"], 32, .Gpu, "old.json") catch { Bad { .. } => return false }
+                defer ctx.close()
+                assert ctx.board.with { mut b => !b.stats[0].fast && b.stats[0].mode_why.contains("saved settings") }
+                let free = Context.new(models, ["dense"], 32, .Gpu, "free.json") catch { Bad { .. } => return false }
+                defer free.close()
+                // Saving another setting is not a choice of mode: a later --exact must still count.
+                assert free.configure(std.bytes.of_str(r#"{"model":"dense","temp":0.5}"#)) is .Reply(r) && r.status == 200
+                assert free.store.with { mut store => store.settings("dense", []).fast.is_none() }
+                assert free.board.with { mut b => b.stats[0].fast && b.stats[0].mode_why.contains("quicker on this card") }
+                let later = Context.new(models, ["dense"], 32, .Gpu, "free.json", [], 0, Defaults { exact: true }) catch { Bad { .. } => return false }
+                defer later.close()
+                assert later.board.with { mut b => !b.stats[0].fast && b.stats[0].temp == 0.5 && b.stats[0].mode_why.contains("--exact was given") }
+                // An explicit choice is kept and beats the flag.
+                assert later.configure(std.bytes.of_str(r#"{"model":"dense","fast":true}"#)) is .Reply(r) && r.status == 200
+                assert later.store.with { mut store => store.settings("dense", []).fast == .Some(true) }
+                assert later.board.with { mut b => b.stats[0].fast && b.stats[0].mode_why.contains("saved settings") }
+                // The processor has no fast mode: nothing set starts as before, --fast is refused.
+                let .Ok(cpu) = (try Context.new(models, ["dense"], 32)) else { return false }
+                cpu.close()
+                if (try Context.new(models, ["dense"], 32, .Cpu, "", [], 0, Defaults { fast: true })) is .Ok(wrong) { wrong.close(); return false }
+            }
+            true
+        }?
+        assert success
+    }
+}
+
+test "a stop while a prompt is read on the card ends its generation, and a reply on its way is generated to the end" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            for (stop_at, calls) in [(1u64, 1u64), (2, 3)] {
+                let ctx = Context.new(models, ["test"], 64, .Gpu) catch { Bad { .. } => return false }
+                scope {
+                    let asking = fork {
+                        let response = ctx.accept(42, std.bytes.of_str(r#"{"prompt":"go","max_tokens":3,"temperature":0}"#), false, 1)
+                        assert if stop_at == 1 { response is .Abort } else { response is .Pull { .. } }
+                    }
+                    if ctx.next(0) is .Some(job) {
+                        let fed: u64 = 0
+                        // `true`: what the card holds of the chat is whole and may be kept.
+                        assert ctx.answer(0, job, Admission { fed: 0, gpu: true }, |_ids: [u32]| -> Result<Vec<f32>, Bad> {
+                            fed += 1
+                            if fed == stop_at { ctx.stop() }
+                            .Ok(if stop_at == 1 { [] } else { Vec.filled(models[0].vocab, 0.0f32) })
+                        }) { => () }
+                        assert fed == calls
+                    }
+                    asking.join_ok()
+                }
+                assert ctx.board.with { mut b => b.available.len() == MAX_QUEUE }
+                ctx.close()
+            }
+            true
+        }?
+        assert success
+    }
+}
+
+test "a wish for f32 without room waits for the next start and can be taken back" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen35/tiny.gguf"])?)
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            provide { std.sys.MemFs } {
+                let names = ["dense", "coder"]
+                let ctx = Context.new(models, names, 32, .Gpu, "wish.json", [], 0, Defaults { cache: .Some("f16") }) catch { Bad { .. } => return false }
+                // With room the change counts at once.
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","cache":"f32"}"#)) is .Reply(r) && r.status == 200
+                assert ctx.board.with { mut b => b.stats[1].cache == "f32" && b.stats[1].cache_next.is_empty() }
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","cache":"f16"}"#)) is .Reply(r) && r.status == 200
+                ctx.board.with { mut b => for i in 0..2 { b.plans[i].f32_lacks = 5 * 1048576 - 1 } }
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","cache":"f32"}"#)) is .Reply(r) && r.status == 200
+                assert ctx.board.with { mut b => b.stats[1].cache == "f16" && b.stats[1].cache_next == "f32" && b.stats[1].cache_next_why.contains("5 MiB too little") }
+                // Another setting does not lose the wish, and taking it back ends it.
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","temp":0.5}"#)) is .Reply(r) && r.status == 200
+                assert ctx.board.with { mut b => b.stats[1].cache == "f16" && b.stats[1].cache_next == "f32" }
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","cache":"f16"}"#)) is .Reply(r) && r.status == 200
+                assert ctx.board.with { mut b => b.stats[1].cache == "f16" && b.stats[1].cache_next.is_empty() }
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","cache":"f32"}"#)) is .Reply(r) && r.status == 200
+                // Full precision of Qwen3.5 always has its room, so turning fast mode off never waits.
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"dense","fast":false}"#)) is .Reply(r) && r.status == 200
+                assert ctx.board.with { mut b => !b.stats[0].fast && b.stats[0].cache_next.is_empty() }
+                ctx.close()
+                let again = Context.new(models, names, 32, .Gpu, "wish.json", [], 0, Defaults { cache: .Some("f16") }) catch { Bad { .. } => return false }
+                defer again.close()
+                assert again.board.with { mut b => b.stats[1].format() == .F32 && b.stats[1].cache_next.is_empty() }
+            }
+            true
+        }?
+        assert success
+    }
+}
+
 test "a failed prefill wakes the waiting request before any success header" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let files = Vec.new_linear<eng_model.Files>()
@@ -1193,7 +1822,7 @@ test "a failed prefill wakes the waiting request before any success header" {
                 }
                 asking.join_ok()
             }
-            assert ctx.board.with { mut b => b.available.len() == WORKERS }
+            assert ctx.board.with { mut b => b.available.len() == MAX_QUEUE }
             ctx.close()
             true
         }?
@@ -1201,8 +1830,8 @@ test "a failed prefill wakes the waiting request before any success header" {
     }
 }
 
-test "a reply in fast mode reports int8, and exact for Nano, which does not round" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+test "a reply reports int8 for fast mode and f16 or exact otherwise" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let files = Vec.new_linear<eng_model.Files>()
@@ -1211,13 +1840,18 @@ test "a reply in fast mode reports int8, and exact for Nano, which does not roun
         files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
         let ok = eng_model.with_models(files.view_linear(), 1) { models =>
             let ctx = Context.new(models, ["voice", "coder"], 64) catch { Bad { .. } => return false }
+            // Use the CPU queue (no admission wait) and supply GPU admission and scores below.
+            ctx.modes[1].half = models[1].half_cache()
             defer { ctx.close() }
             let id: u64 = 0
             for (i, name) in [(0u64, "voice"), (1, "coder")] {
-                for (fast, class) in [(true, if i == 0 { "exact" } else { "int8" }), (false, "exact")] {
+                for (fast, class) in [(true, "int8"), (false, "exact"), (false, "f16")] {
+                    if class == "f16" && i == 0 { continue }
                     id += 1
+                    ctx.board.with { mut b => b.stats[i].cache = if class == "f16" { "f16" } else { "f32" } }
                     assert ctx.accept(id, std.bytes.of_str("{\"model\":\"$name\",\"prompt\":\"go\",\"max_tokens\":2}"), false, 1) is .Pull { .. }
                     let .Some(job) = ctx.next(i) else { return false }
+                    ctx.board.with { mut b => b.stats[i].cache = "f32" }
                     assert ctx.answer(i, job, Admission { fed: 0, gpu: true, fast }, |_ids: [u32]| -> Result<Vec<f32>, Bad> { .Ok(Vec.filled(models[i].vocab, 1.0f32)) }) { => () }
                     let data = ctx.board.with { mut b => let .Some(flight) = b.flights.remove(id) else { return "" }; std.text.from_utf8_lossy(flight.out) }
                     assert data.contains("\"class\":\"$class\"")
@@ -1282,8 +1916,8 @@ test "model settings patch one model, survive restart and reject unsupported swi
                 assert mixed.board.with { mut b => b.stats[0].cache == "f32" && b.stats[1].cache == "f16" && b.stats[1].overflow == "ram" && b.stats[0].overflow == "swap" }
                 assert mixed.board.with { mut b => !b.stats[0].nano_slots_auto && b.stats[0].nano_slots_target == 16 }
                 mixed.close()
-                let ctx = Context.new(models, names, 64, .Gpu, "prefs.json", [], 32) catch { Bad { .. } => return false }
-                assert ctx.limits == [32u64, 64]
+                let ctx = Context.new(models, names, 64, .Gpu, "prefs.json", [], 32, Defaults { exact: true }) catch { Bad { .. } => return false }
+                assert ctx.limits() == [32u64, 64]
                 assert ctx.board.with { mut b => b.stats[0].host_tier_auto && b.stats[0].nano_slots_auto && !b.stats[1].host_tier_auto }
                 assert ctx.configure(std.bytes.of_str(r#"{"model":"voice","idle_order":3}"#)) is .Reply(r) && r.status == 200
                 assert ctx.store.with { mut store =>
@@ -1353,7 +1987,7 @@ test "model settings patch one model, survive restart and reject unsupported swi
 }
 
 test "tool calls through admission, sampling, grammar and HTTP reply bytes" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let files = Vec.new_linear<eng_model.Files>()
@@ -1423,7 +2057,7 @@ priv fn verify_sections(body: str, streamed: bool, cut: bool) fails { std.json.B
 }
 
 test "chat separates thinking across templates even without tools or a closing tag" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let files = Vec.new_linear<eng_model.Files>()
@@ -1518,32 +2152,33 @@ test "greedy selection requires an unfiltered request" {
     assert pick_width(s, .None, 80, false, false) == .Some(0)
     assert pick_width(s, .None, 80, true, false).is_none()
     assert pick_width(s, .None, 80, false, true).is_none()
+    s.repeat_last_n = 64
     s.repeat_penalty = 1.1
     assert pick_width(s, .None, 80, false, false).is_none()
     assert !needs_row(std.bytes.of_str(r#"{"prompt":"logprobs","temperature":0}"#))
     assert needs_row(std.bytes.of_str(r#"{"logprobs":true}"#))
     assert needs_row(std.bytes.of_str(r#"{"logprobs":null}"#))
     assert needs_row(std.bytes.of_str(r#"{"top_logprobs":3}"#))
-    assert needs_row(std.bytes.of_str(r#"{"presence_penalty":0.1}"#))
+    assert needs_row(std.bytes.of_str(r#"{"frequency_penalty":0.1}"#))
 }
 
 test "a thinking cap leaves a closing token and space for an answer" {
     let cap = ThinkingLimit { open: 1, close: 2, remaining: 100 }
     let scores = [1.0f32, 30.0, 0.0]
-    cap.constrain(.None, 3, mut scores)
+    cap.mask(cap.next(.None, 3), mut scores)
     assert forward.greedy(scores) == 0
     scores = [1.0f32, 30.0, 0.0]
-    cap.constrain(.Some(1), 3, mut scores)
+    cap.mask(cap.next(.Some(1), 3), mut scores)
     assert forward.greedy(scores) == 0
-    cap.constrain(.Some(0), 2, mut scores)
+    cap.mask(cap.next(.Some(0), 2), mut scores)
     assert forward.greedy(scores) == 2
     scores = [1.0f32, 30.0, 0.0]
-    cap.constrain(.Some(2), 1, mut scores)
+    cap.mask(cap.next(.Some(2), 1), mut scores)
     assert forward.greedy(scores) == 0
 }
 
 test "Nano off blocks reasoning and a forced close permits a tool call in both reply formats" {
-    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
         if no_models() { return }
         let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
         let path = "$root/ref-build-eng-tokens-nano/vocab.gguf"
@@ -1568,9 +2203,10 @@ test "Nano off blocks reasoning and a forced close permits a tool call in both r
             ctx.vocab[0] = grammar.Vocab.new(pieces, [2])
             let id: u64 = 0
             for stream in [false, true] {
-                for off in [true, false] {
+                for (off, tools, card) in [(true, false, false), (false, true, false), (false, false, false), (true, false, true), (false, true, true), (false, false, true)] {
                     id += 1
                     let settings = if off { r#""reasoning_effort":"off","reasoning_budget_tokens":1"# }
+                        else if !tools { r#""reasoning_effort":"low","reasoning_budget_tokens":1"# }
                         else { r#""reasoning_effort":"low","reasoning_budget_tokens":1,"tools":[{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}]"# }
                     let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],$settings,\"max_tokens\":32,\"stream\":$stream,\"temperature\":0}"
                     assert ctx.accept(id, std.bytes.of_str(body), true, 7) is .Pull { .. }
@@ -1578,10 +2214,13 @@ test "Nano off blocks reasoning and a forced close permits a tool call in both r
                     assert job.style == .Nano
                     assert words.decode(job.prompt).ends_with("[THINK][/THINK]") == off
                     let tokens: Vec<u32> = if off { answer.clone() } else { [34, plan[0], 35] }
-                    if !off { for token in call { tokens.push(token) } }
+                    if tools { for token in call { tokens.push(token) } } else if !off { tokens.push(answer[0]) }
                     tokens.push(2)
+                    // Tools bring grammar rules, and those always take the whole row.
+                    let width = pick_width(job.options.sampling, job.reply.asked.top_k, 262144, !job.rules.is_empty(), needs_row(std.bytes.of_str(body)))
+                    assert width.is_some() == !tools
                     let at: u64 = 0
-                    let answered = ctx.answer(0, job, Admission { fed: 0 }, |ids: [u32]| -> Result<Vec<f32>, Bad> {
+                    let answered = ctx.answer_predictions(0, job, Admission { fed: 0 }, |ids: [u32], ban: Ban| -> Result<FeedResult, Bad> {
                         assert at < tokens.len()
                         if at != 0 { assert ids.len() == 1 && ids[0] == tokens[at - 1] }
                         let row = Vec.filled(262144, -100.0f32)
@@ -1591,7 +2230,12 @@ test "Nano off blocks reasoning and a forced close permits a tool call in both r
                         if off || at == 3 { row[34] = 50.0 }
                         if !off && at == 2 { row[plan[0].to_u64()] = 50.0 }
                         at += 1
-                        .Ok(move row)
+                        // As the card chooses: the prompt and a forced tag as a row, else the word alone.
+                        if card && width.is_some() && at > 1 && !ban.close {
+                            for t in ban.without { row[t.to_u64()] = std.f32.NEG_INFINITY }
+                            return .Ok(FeedResult { prediction: .Greedy(forward.greedy(row)) })
+                        }
+                        .Ok(FeedResult { prediction: .Row(move row) })
                     }) { => () }
                     assert answered && at == tokens.len()
                     let data = ctx.board.with { mut b =>
@@ -1606,8 +2250,67 @@ test "Nano off blocks reasoning and a forced close permits a tool call in both r
                         assert !data.contains("reasoning_content")
                     } else {
                         assert data.contains("\"reasoning_content\":\"plan\"")
-                        assert data.contains("\"name\":\"now\"") && data.contains("\"finish_reason\":\"tool_calls\"")
+                        if tools { assert data.contains("\"name\":\"now\"") && data.contains("\"finish_reason\":\"tool_calls\"") }
+                        else { assert data.contains("\"content\":\"answer\"") && data.contains("\"finish_reason\":\"stop\"") }
                     }
+                }
+            }
+            true
+        }?
+        assert ok
+    }
+}
+
+/// The content of a reply to a completion request, whole or joined from its chunks.
+priv fn completion_text(data: str) -> str {
+    let out = ""
+    let parts = data.split("\"text\":\"")
+    for i in 1..parts.len() { out.push(parts[i].split("\"")[0]) }
+    out
+}
+
+test "a space that decoding may still remove neither breaks a stop text nor gets lost at the limit" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let path = "$root/ref-gemma4/vocab.gguf"
+        if !std.sys.Fs.exists(path)? { std.test.skip("requires a vocabulary that cleans spaces"); return }
+        let bytes = std.sys.Fs.read(path)?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+        let tokens: Vec<u32> = []
+        for piece in ["a", " ", "."] {
+            let ids = words.encode(piece)
+            assert ids.len() == 1
+            tokens.push(ids[0])
+        }
+        assert words.decode(tokens.view_of()[0..2]) == "a " && words.decode(tokens) == "a."
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-nano/chat.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["tiny"], 512) catch { Bad { .. } => return false }
+            defer { ctx.close() }
+            ctx.text[0].words = words.clone()
+            let id: u64 = 0
+            for (stop, limit, want, reason) in [("a.", 3u64, "", "stop"), ("a.", 2, "a ", "length"), ("z", 3, "a.", "length")] {
+                for stream in [false, true] {
+                    id += 1
+                    let body = "{\"prompt\":\"hi\",\"stop\":[\"$stop\"],\"max_tokens\":$limit,\"stream\":$stream,\"temperature\":0}"
+                    assert ctx.accept(id, std.bytes.of_str(body), false, 7) is .Pull { .. }
+                    let .Some(job) = ctx.next(0) else { return false }
+                    let at: u64 = 0
+                    assert ctx.answer(0, job, Admission { fed: 0 }, |_ids: [u32]| -> Result<Vec<f32>, Bad> {
+                        let row = Vec.filled(262144, -100.0f32)
+                        row[tokens[at].to_u64()] = 10.0
+                        at += 1
+                        .Ok(move row)
+                    }) { => () }
+                    let data = ctx.board.with { mut b =>
+                        let .Some(f) = b.flights.remove(id) else { return "" }
+                        std.text.from_utf8_lossy(f.out)
+                    }
+                    if completion_text(data) != want { std.sys.Stdio.eprintln("stop=$stop limit=$limit stream=$stream said='${completion_text(data)}'") }
+                    assert completion_text(data) == want && data.contains("\"finish_reason\":\"$reason\"")
                 }
             }
             true
@@ -1627,7 +2330,15 @@ test "a temperature draw needs an explicit bounded top k for card selection" {
         let got = pick_width(s, .Some(k), 99, false, false)
         assert got.is_some() == (k > 0 && k <= 64)
     }
+    s.top_k = 0
+    s.min_p = 0.005
+    assert pick_width(s, .None, 99, false, false) == .Some(64)
+    assert pick_width(s, .None, 64, false, false).is_none()
+    assert pick_width(s, .None, 99, true, false).is_none()
+    s.top_p = 0.9
+    assert pick_width(s, .None, 99, false, false).is_none()
     s.top_k = 40
+    s.repeat_last_n = 64
     s.repeat_penalty = 1.1
     assert pick_width(s, .Some(40), 99, false, false).is_none()
 }
@@ -1675,26 +2386,26 @@ test "a Nano turn rereads only the text of the last answer, thinking on or off, 
                         let y = prompts[i]
                         let kept = held.prepare(y.view_of()[0..y.len() - 1])?.keep
                         assert kept == fed
-                        let row = prefill(m, mut held, y[kept..y.len()], starts[i] - kept)?
+                        let row = prefill(m, mut held, 0, y[kept..y.len()], starts[i] - kept) { => false }?
                         if i < 2 {
-                            let _ = append(m, mut held, written[i])?
+                            let _ = append(m, mut held, 0, written[i]) { => false }?
                             // The comparison never reads an answer, and stops at the same places.
-                            let _ = append(m, mut cold, y[fed..starts[i]])?
+                            let _ = append(m, mut cold, 0, y[fed..starts[i]]) { => false }?
                             fed = starts[i]
                             continue
                         }
-                        let plain = prefill(m, mut cold, y[fed..y.len()], starts[i] - fed)?
+                        let plain = prefill(m, mut cold, 0, y[fed..y.len()], starts[i] - fed) { => false }?
                         for _ in 0..8 {
                             let t = forward.greedy(row)
                             assert t == forward.greedy(plain)
-                            row = append(m, mut held, [t])?
-                            plain = append(m, mut cold, [t])?
+                            row = append(m, mut held, 0, [t]) { => false }?
+                            plain = append(m, mut cold, 0, [t]) { => false }?
                         }
                     }
                     if off {
                         // Without the saved place nothing of the first turn can be kept.
                         let old = cache(m)?
-                        let _ = prefill(m, mut old, prompts[0], prompts[0].len())?
+                        let _ = prefill(m, mut old, 0, prompts[0], prompts[0].len()) { => false }?
                         assert old.prepare(prompts[1].view_of()[0..prompts[1].len() - 1])?.keep == 0
                     }
                 }
@@ -1703,6 +2414,159 @@ test "a Nano turn rereads only the text of the last answer, thinking on or off, 
                 eng_model.Error { message } => { std.sys.Stdio.eprintln(message); false },
                 e => { std.sys.Stdio.eprintln("cache error: $e"); false },
             }
+        }?
+        assert ok
+    }
+}
+
+test "both penalties require the full row for greedy, top k and min p alone" {
+    for body in [r#"{"prompt":"hi","presence_penalty":1}"#, r#"{"prompt":"hi","repeat_penalty":2}"#] {
+        let s = sampling(decode(std.bytes.of_str(body), false)?)
+        assert s.repeat_last_n == 64
+        assert pick_width(s, .Some(40), 99, false, false).is_none()
+        s.top_k = 0
+        s.top_p = 1.0
+        assert pick_width(s, .None, 99, false, false).is_none()
+        s.temperature = 0.0
+        assert pick_width(s, .None, 99, false, false).is_none()
+    }
+}
+
+test "Qwen4 off closes the template, selects its own defaults and requires rows even for greedy on the card" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let path = "$root/ref-build-eng-q4-ple/vocab.gguf"
+        if !std.sys.Fs.exists(path)? || !std.sys.Fs.exists("$root/ref-qwen4/tiny.gguf")? {
+            std.test.skip("requires the Qwen4 vocabulary and the tiny model")
+            return
+        }
+        let bytes = std.sys.Fs.read(path)?
+        let words = eng_tokens.Tokenizer.from_gguf(bytes.view_of())?
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["tiny"], 512) catch { Bad { .. } => return false }
+            defer { ctx.close() }
+            ctx.text[0].words = words.clone()
+            ctx.text[0].stop = [248046]
+            ctx.modes[0].greedy = true
+            let mode = ctx.text[0].sampling_mode(models[0].family())
+            assert mode == .Qwen4WithOff
+            let hints = eng_model.SamplingHints { temp: .Some(1.0), top_p: .Some(0.95), top_k: .Some(20) }
+            ctx.board.with { mut b => b.stats[0].init_sampling(hints, SamplingFlags {}, mode) }
+            let id: u64 = 0
+            for (extra, off, amount, repeat) in [("", false, 0.0f32, 1.0f32), (",\"reasoning_effort\":\"off\"", true, 1.5, 1.0),
+                (",\"reasoning_effort\":\"off\",\"presence_penalty\":0", true, 0.0, 1.0),
+                (",\"presence_penalty\":1", false, 1.0, 1.0), (",\"repeat_penalty\":2", false, 0.0, 2.0)] {
+                id += 1
+                let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],\"max_tokens\":3$extra}"
+                assert ctx.accept(id, std.bytes.of_str(body), true, 1) is .Pull { .. }
+                let .Some(job) = ctx.next(0) else { return false }
+                let rendered = words.decode(job.prompt)
+                assert rendered.ends_with("<think></think>") == off && rendered.ends_with("<think>") == !off
+                let s = job.options.sampling
+                assert s.temperature == (if off { 0.7 } else { 1.0 }) && s.top_p == (if off { 0.8 } else { 0.95 })
+                assert s.min_p == 0.0 && s.top_k == 20 && s.presence_penalty == amount && s.repeat_penalty == repeat
+                assert pick_width(s, .Some(20), 248320, false, job.needs_row).is_none() == (amount != 0.0 || repeat != 1.0)
+                job.options.sampling.temperature = 0.0
+                let width = pick_width(job.options.sampling, .None, 248320, false, job.needs_row)
+                assert width.is_none() == (amount != 0.0 || repeat != 1.0)
+                let first = 10u32
+                while job.prompt.contains(first) || job.prompt.contains(first + 1) { first += 1 }
+                let at: u64 = 0
+                let answered = ctx.answer_predictions(0, job, Admission { fed: 1, gpu: true }, |ids: [u32], _ban: Ban| -> Result<FeedResult, Bad> {
+                    if at == 1 { assert ids[0] == first }
+                    if at == 2 { assert ids[0] == (if amount == 0.0 && repeat == 1.0 { first } else { first + 1 }) }
+                    at += 1
+                    if at > 1 && width.is_some() { return .Ok(FeedResult { prediction: .Greedy(first) }) }
+                    let row = Vec.filled(first.to_u64() + 2, -10.0f32)
+                    row[first.to_u64()] = 2.0
+                    row[first.to_u64() + 1] = 1.5
+                    .Ok(FeedResult { prediction: .Row(move row) })
+                }) { => () }
+                assert answered && at == 3
+            }
+            true
+        }?
+        assert ok
+    }
+}
+
+test "review 12 omitted seeds vary while explicit zero stays zero" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-nano/chat.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["tiny"], 64) catch { Bad { .. } => return false }
+            defer ctx.close()
+            let seeds: Vec<u64> = []
+            for i in 0..4 {
+                let body = if i < 2 { r#"{"prompt":"go"}"# } else { r#"{"prompt":"go","seed":0}"# }
+                assert ctx.accept(i, std.bytes.of_str(body), false, 1) is .Pull { .. }
+                let .Some(job) = ctx.next(0) else { return false }
+                seeds.push(job.options.seed)
+            }
+            assert seeds[0] != seeds[1] && seeds[2] == 0 && seeds[3] == 0
+            true
+        }?
+        assert ok
+    }
+}
+
+test "review 14 saving a temperature leaves overflow up to the next startup flag" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-qwen4/tiny.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            provide { std.sys.MemFs } {
+                let ctx = Context.new(models, ["coder"], 64, .Gpu, "prefs.json") catch { Bad { .. } => return false }
+                defer ctx.close()
+                assert ctx.configure(std.bytes.of_str(r#"{"model":"coder","temp":0.5}"#)) is .Reply(res) && res.status == 200
+                let later = Context.new(models, ["coder"], 64, .Gpu, "prefs.json", [], 0, Defaults { overflow: "ram" }) catch { Bad { .. } => return false }
+                defer later.close()
+                assert later.board.with { mut b => b.stats[0].overflow == "ram" && b.stats[0].temp == 0.5 }
+                assert later.configure(std.bytes.of_str(r#"{"model":"coder","overflow":"swap"}"#)) is .Reply(res) && res.status == 200
+                assert later.configure(std.bytes.of_str(r#"{"model":"coder","temp":0.2}"#)) is .Reply(res) && res.status == 200
+                assert later.board.with { mut b => b.stats[0].overflow == "swap" }
+                true
+            }
+        }?
+        assert ok
+    }
+}
+
+test "review 18 a refused shared chat gets a server error in a whole reply or a stream" {
+    provide { std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemStdio, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open(["$root/ref-nano/chat.gguf"])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["tiny"], 64) catch { Bad { .. } => return false }
+            defer ctx.close()
+            ctx.modes[0].loops = .Some((2, 4))
+            for id in 0..2 {
+                let stream = id == 1
+                let body = "{\"prompt\":\"a\",\"stream\":$stream}"
+                assert ctx.accept(id, std.bytes.of_str(body), false, 1) is .Pull { .. }
+                let .Some(job) = ctx.next(0) else { return false }
+                ctx.reject(job, "model unavailable")
+                let data = ctx.board.with { mut b =>
+                    let .Some(f) = b.flights.remove(id) else { return "" }
+                    std.text.from_utf8_lossy(f.out)
+                }
+                assert data.contains("server_error") && data.contains("model unavailable") && !data.contains("invalid_tool_call")
+                assert data.contains("[DONE]") == stream
+            }
+            true
         }?
         assert ok
     }

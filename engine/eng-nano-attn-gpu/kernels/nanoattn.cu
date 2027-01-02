@@ -4,6 +4,7 @@
 // launches blocks of 128 threads. Refresh the embedded PTX with `make ptx`.
 
 #include "weight.cuh"
+#include "bf16.cuh"
 
 #define BLOCK 128u
 
@@ -63,13 +64,6 @@ static __device__ __forceinline__ float ordered_dot(const void *w, unsigned at, 
         __syncthreads();
     }
     return sum;
-}
-
-// BF16, ties to even.
-static __device__ __forceinline__ unsigned short to_bf16(float x) {
-    const unsigned bits = __float_as_uint(x);
-    if (!isfinite(x)) return (unsigned short) ((bits >> 16) | ((bits & 0xffffu) ? 1u : 0u));
-    return (unsigned short) ((bits + 0x7fffu + ((bits >> 16) & 1u)) >> 16);
 }
 
 static __device__ __forceinline__ float from_bf16(unsigned short b) { return __uint_as_float((unsigned) b << 16); }

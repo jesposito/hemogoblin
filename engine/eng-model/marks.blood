@@ -18,15 +18,24 @@ pub fn next_boundary(pos: u64, end: u64, system: u64) -> (u64, Boundary) require
 
 /// A later tool result may replace the entire assistant header. Take the
 /// checkpoint before it, even if the first token of both headers is equal.
+/// Whatever a template writes after the header, such as an open or an empty thinking block, the next turn leaves out.
 /// Nano has no header, but the next turn leaves out the empty thinking block of effort off.
 pub fn Text.reply_start(text: Text, ids: [u32]) -> u64 {
-    let tails = if text.qwen { ["<|im_start|>assistant\n<think>", "<|im_start|>assistant\n<think></think>", "<|im_start|>assistant\n"].to_vec() }
-        else { ["[THINK][/THINK]"].to_vec() }
-    for tail in tails {
-        let tag = text.words.encode(tail, eng_tokens.EncodeOptions { parse_special: true })
-        if tag.is_empty() || tag.len() >= ids.len() { continue }
+    let tag = text.words.encode(if text.qwen { "<|im_start|>assistant" } else { "[THINK][/THINK]" }, eng_tokens.EncodeOptions { parse_special: true })
+    if tag.is_empty() || tag.len() >= ids.len() { return ids.len() }
+    // Nano's block only counts at the very end.
+    if !text.qwen {
         let start = ids.len() - tag.len()
-        if slots.common_prefix(ids[start..ids.len()], tag) == tag.len() { return start }
+        return if slots.common_prefix(ids[start..ids.len()], tag) == tag.len() { start } else { ids.len() }
+    }
+    let user = text.user_marker()
+    let start = ids.len()
+    while start > 0 {
+        start -= 1
+        let rest = ids[start..ids.len()]
+        if slots.common_prefix(rest, tag) == tag.len() { return start }
+        // A header before the last message belongs to an earlier answer.
+        if slots.common_prefix(rest, user) == user.len() { return ids.len() }
     }
     ids.len()
 }
@@ -81,6 +90,27 @@ pub fn Marks.cut<T: Image>(mut marks: Marks<T>, owner: u64, keep: u64) {
     while i != 0 {
         i -= 1
         if marks.points[i].owner == owner && marks.points[i].at > keep { marks.discard(i) }
+    }
+}
+
+/// Take out this model's checkpoints beyond `shared`, for a chat that leaves.
+pub fn Marks.leave<T: Image>(mut marks: Marks<T>, owner: u64, shared: u64) -> Vec<Point<T>> {
+    let out: Vec<Point<T>> = []
+    let i: u64 = 0
+    while i < marks.points.len() {
+        if marks.points[i].owner != owner || marks.points[i].at <= shared { i += 1; continue }
+        let p = marks.points.remove(i) catch { std.NotFound { .. } => return out }
+        marks.used -= p.data.bytes()
+        out.push(move p)
+    }
+    out
+}
+
+/// Put back the checkpoints of a chat that returns.
+pub fn Marks.join<T: Image>(mut marks: Marks<T>, move points: Vec<Point<T>>) {
+    for p in move points {
+        marks.used += p.data.bytes()
+        marks.points.push(move p)
     }
 }
 
@@ -143,6 +173,19 @@ pub fn Prefix.report(p: Prefix, owner: u64, gpu: bool, kept: u64) needs { std.sy
         else if p.common == 0 { 2 } else if p.common == p.prompt { 4 } else { 3 }
     let card: u64 = if gpu { 1 } else { 0 }
     std.sys.Stdio.eprintln("prefix model_index=$owner gpu=$card held=${p.held} prompt=${p.prompt} common=${p.common} first_diff=$diff checkpoint=${p.nearest} reused=$kept zero_reason=$reason")
+}
+
+test "a chat leaves with its own checkpoints and returns with them, counted once" {
+    let marks = Marks.new<Example>()
+    marks.push(0, 4, .System, Example { data: [1] })
+    marks.push(0, 9, .Reply, Example { data: [2, 2] })
+    marks.push(1, 7, .Reply, Example { data: [3] })
+    let gone = marks.leave(0, 4)
+    assert gone.len() == 1 && marks.used == 8 && marks.nearest(0, 99) == 4 && marks.nearest(1, 99) == 7
+    marks.cut(0, 0)
+    marks.join(move gone)
+    assert marks.used == 12 && marks.nearest(0, 99) == 9 && marks.nearest(0, 8) == 0
+    marks.trim(0)
 }
 
 test "system, grid and last four replies survive until a cut or budget eviction" {

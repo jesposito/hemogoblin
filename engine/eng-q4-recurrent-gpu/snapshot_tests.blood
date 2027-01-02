@@ -30,6 +30,16 @@ priv fn snapshot_round_trip(mut s: eng_gpu.Session)
     assert from.snapshot_bytes(2) == 0 && (try from.snapshot(mut s, 2)).is_err()
     assert saved.rows.data.view_of()[0..2 * width] == seed.view_of()[0..2 * width]
     assert saved.rows.data.view_of()[2 * width..] == seed.view_of()[3 * width..]
+    let layered = from.empty_snapshot(1)?
+    assert layered.bytes() == 4
+    for slot in [0u64, 1, 3] { from.copy_snapshot(mut s, 1, slot, mut layered)? }
+    assert saved.same(layered)
+    assert (try from.copy_snapshot(mut s, 1, 0, mut layered)).is_err() && layered.bytes() == 0
+    layered.wipe()
+    let wrong = from.empty_snapshot(1)?
+    wrong.config.family = .Qwen35
+    assert (try from.copy_snapshot(mut s, 1, 0, mut wrong)).is_err() && wrong.bytes() == 0
+    wrong.wipe()
     let blank = from.snapshot(mut s, 0)?
     assert blank.bytes() == 4 && !blank.same(saved)
     dest.reserve_verify(mut s, 1)?

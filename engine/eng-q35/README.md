@@ -123,4 +123,6 @@ The later server upload path was checked separately on the synthetic fixtures. I
 
 ## Clearing GPU state
 
+`g.mark(mut s)?` notes the present place and `g.rewind(mut s, mark)?` goes back to it. A mark copies the recurrent state to host memory, `g.mark_bytes()` bytes whatever the length of the sequence. Keys and values stay on the card and are only shortened. A reset, a wipe or a rewind to an earlier mark ends it, and `g.reaches(mark)` tells. A refused mark changes nothing.
+
 `Gpu.state_bytes()` counts live attention and recurrent payload bytes. `Gpu.wipe(mut s)?` resets the position, discards pending output, clears the entire cache and activation buffers, and synchronizes through the driver's transfer wipe. Stop readers first. If any operation fails, close the session. Weights stay resident after a successful wipe.

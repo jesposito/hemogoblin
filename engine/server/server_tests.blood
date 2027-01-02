@@ -94,6 +94,9 @@ priv fn exercise(base: str) needs { http.Client, std.tasks.Tasks, std.sys.Stdio 
     assert health.status == 200 && said_health == "ok"
     let models = http.Client.execute(http.ClientRequest.get("$base/v1/models"))?
     assert std.json.Cursor.new(models.bytes()).field("data")?.index(0)?.field("id")?.as_str()? == "SmolLM2-135M-Instruct-Q8_0"
+    let first = std.json.Cursor.new(models.bytes()).field("data")?.index(0)?
+    for key in ["context_length", "max_model_len"] { assert first.field(key)?.as_u64()? == 64 }
+    assert first.field("meta")?.field("n_ctx")?.as_u64()? == 64 && first.field("meta")?.field("n_ctx_train")?.as_u64()? == 8192
 
     let ask = "\"messages\":[{\"role\":\"user\",\"content\":\"What is the capital of France?\"}],\"temperature\":0,\"max_tokens\":8"
     let whole = post(base, "/v1/chat/completions", "{$ask}")?
@@ -139,10 +142,103 @@ priv fn round_trip(gpu: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, st
     assert ok
 }
 
-priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool, keyed: bool = false)
+/// Asks for the next answer of a chat and adds it. Returns the answer, prompt tokens and reused tokens.
+priv fn ask_chat(base: str, name: str, mut chat: str, words: str) -> (str, u64, u64) needs { http.Client, std.sys.Stdio } fails { http.ClientError, std.json.Bad } {
+    if !chat.is_empty() { chat = "$chat," }
+    chat = "$chat{\"role\":\"user\",\"content\":${std.json.encode(words)}}"
+    let reply = post(base, CHAT, "{\"model\":\"$name\",\"messages\":[$chat],\"temperature\":0,\"max_tokens\":4}")?
+    if reply.status != 200 { std.sys.Stdio.eprintln("turns $name status=${reply.status} ${reply.text()?} chat=$chat") }
+    assert reply.status == 200
+    let doc = std.json.Cursor.new(reply.bytes())
+    let usage = doc.field("usage")?
+    let said = doc.field("choices")?.index(0)?.field("message")?.field("content")?.as_str()?.clone()
+    chat = "$chat,{\"role\":\"assistant\",\"content\":${std.json.encode(said)}}"
+    (said, usage.field("prompt_tokens")?.as_u64()?, usage.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()?)
+}
+
+/// The numbers of this model's chats, the latest used last.
+priv fn chat_ids(base: str, name: str) -> Vec<u64> needs { http.Client } fails { http.ClientError, std.json.Bad } {
+    let reply = http.Client.execute(http.ClientRequest.get("$base/chats"))?
+    assert reply.status == 200
+    let doc = std.json.Cursor.new(reply.bytes())
+    let ids: Vec<u64> = []
+    for i in 0..64 {
+        // The list ends where there is no next row.
+        let next: Result<std.json.Cursor, std.json.Bad> = try doc.index(i)
+        let .Ok(row) = next else { break }
+        assert row.field("bytes")?.as_u64()? > 0 && row.field("tokens")?.as_u64()? > 0
+        if row.field("model")?.as_str()? == name { ids.push(row.field("chat")?.as_u64()?) }
+    }
+    ids
+}
+
+/// Chats that take turns on one model answer, and read again, exactly as each does when it is alone.
+/// `system` is a system prompt that all of them begin with.
+priv fn take_turns(base: str, names: [str], times: u64, system: str) needs { http.Client, std.sys.Stdio } fails { http.ClientError, std.json.Bad } {
+    let openings: Vec<str> = []
+    for words in ["alpha beta gamma delta", "one two three four five"] {
+        let text = words.clone()
+        for _ in 1..times { text = "$text $words" }
+        openings.push(move text)
+    }
+    let different = 0u64
+    let begin = if system.is_empty() { "" } else { "{\"role\":\"system\",\"content\":${std.json.encode(system)}}" }
+    for name in names {
+        // The same question again reads at most the assistant's header.
+        let (once, _, _) = ask_chat(base, name, mut "", "control words")?
+        let (twice, prompt, reused) = ask_chat(base, name, mut "", "control words")?
+        std.sys.Stdio.eprintln("turns $name again prompt=$prompt reused=$reused")
+        assert twice == once
+        // The small Qwen4 file spells the assistant's header, "<|im_start|>assistant" and a line end, in 22 tokens.
+        assert reused < prompt && prompt - reused <= (if name == "coder" { 22u64 } else { 1 })
+        assert http.Client.execute(http.ClientRequest.post("$base/forget").with_json_body("{\"model\":\"$name\",\"wait_ms\":1000}"))?.status == 200
+        // Each chat alone: three turns, then it is forgotten.
+        let alone: Vec<(str, u64, u64)> = []
+        for i in 0..2 {
+            let chat = begin.clone()
+            for turn in 0..3 {
+                let (said, prompt, reused) = ask_chat(base, name, mut chat, if turn == 0 { openings[i] } else { "more" })?
+                std.sys.Stdio.eprintln("turns $name alone chat=$i turn=$turn prompt=$prompt reused=$reused")
+                if turn > 0 { assert reused > prompt / 2 }
+                alone.push((said, prompt, reused))
+            }
+            assert http.Client.execute(http.ClientRequest.post("$base/forget").with_json_body("{\"model\":\"$name\",\"wait_ms\":1000}"))?.status == 200
+            assert chat_ids(base, name)?.is_empty()
+        }
+        let chats = [begin.clone(), begin.clone()].to_vec()
+        for turn in 0..2 {
+            for i in 0..2 {
+                let (said, prompt, reused) = ask_chat(base, name, mut chats[i], if turn == 0 { openings[i] } else { "more" })?
+                let (want, length, kept) = alone[i * 3 + turn]
+                std.sys.Stdio.eprintln("turns $name together chat=$i turn=$turn prompt=$prompt reused=$reused alone=$kept")
+                assert said == want && prompt == length
+                if turn > 0 && reused != kept { different += 1 }
+            }
+        }
+        // Forget the latest chat: it starts over, and the other one is still there.
+        let ids = chat_ids(base, name)?
+        std.sys.Stdio.eprintln("turns $name saved=${ids.len()}")
+        assert ids.len() >= 2
+        let id = ids[ids.len() - 1]
+        assert http.Client.execute(http.ClientRequest.post("$base/forget").with_json_body("{\"chat\":$id,\"wait_ms\":1000}"))?.status == 200
+        assert chat_ids(base, name)?.len() == ids.len() - 1
+        for i in 0..2 {
+            let (said, prompt, reused) = ask_chat(base, name, mut chats[i], "more")?
+            let (want, _, kept) = alone[i * 3 + 2]
+            std.sys.Stdio.eprintln("turns $name after forget chat=$i prompt=$prompt reused=$reused alone=$kept")
+            assert said == want
+            assert if i == 0 { reused == kept } else { reused < kept }
+        }
+        assert http.Client.execute(http.ClientRequest.post("$base/forget").with_json_body("{\"model\":\"$name\",\"wait_ms\":1000}"))?.status == 200
+        assert chat_ids(base, name)?.is_empty()
+    }
+    assert different == 0
+}
+
+priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool, keyed: bool = false, turns: u64 = 0, system: str = "", leave: bool = false, broken: bool = false)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk }
     fails { std.sys.IoError, Bad } {
-    let ctx = Context.new(models, names, limit, if gpu { .Gpu } else { .Cpu })?
+    let ctx = Context.new(models, names, limit, if gpu { .Gpu } else { .Cpu }, "", [], 0, Defaults { exact: true })?
     if keyed { ctx.key = std.bytes.of_str("test-local") }
     let (srv, handle) = bind(0) catch {
         e => {
@@ -157,10 +253,13 @@ priv fn run_http(models: [eng_model.Model], names: [str], limit: u64, gpu: bool,
             let asking = fork {
                 let found: str = provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
                     try {
-                        if keyed { exercise_forget(base)? }
+                        if leave {} else if broken { exercise_fault(base, ctx)? }
+                        else if turns > 0 { take_turns(base, names, turns, system)? }
+                        else if keyed { exercise_forget(base)? }
+                        else if models[0].loop_range().is_some() { shared(base, handle.port(), names[0], models[0], ctx)? }
                         else if models.len() == 1 { exercise(base)? }
                         else { swarm(base, handle.port(), models, names, ctx)? }
-                        ""
+                        if leave { leaving(handle.port(), ctx) catch { std.sys.IoError { kind, .. } => "$kind" } } else { "" }
                     } catch {
                         std.json.Bad { .. } => "unexpected JSON",
                         http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } |
@@ -342,6 +441,31 @@ priv fn authorized(move req: http.ClientRequest) -> http.ClientResponse
     http.Client.execute(req.with_bearer("test-local")?)?
 }
 
+/// A driver error, made up by the test, as a program that watches `/health` sees it.
+priv fn exercise_fault(base: str, ctx: Context) needs { http.Client, std.sys.Stdio } fails { http.ClientError } {
+    assert http.Client.execute(http.ClientRequest.get("$base/health"))?.status == 200
+    let bad = "cuCtxSynchronize returned 719"
+    assert !ctx.watch(bad) && ctx.watch(bad)
+    let answer = http.Client.execute(http.ClientRequest.get("$base/health"))?
+    assert answer.status == 503
+    let .Ok(text) = (try answer.text()) else { assert false; return }
+    assert text.contains("returned 719") && text.contains("Start the server again")
+}
+
+test "a card failure reaches whoever asks for health" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        let success = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, ["voice"], 64, false, false, 0, "", false, true)
+            done.is_some()
+        }?
+        assert success
+    }
+}
+
 priv fn exercise_forget(base: str) needs { http.Client } fails { http.ClientError, http.InvalidHeader, std.json.Bad } {
     for path in ["/health", "/health/models", "/chats", "/v1/models"] {
         assert http.Client.execute(http.ClientRequest.get("$base$path"))?.status == 401
@@ -411,4 +535,103 @@ test "model sampling inherits missing fields and requests can explicitly select 
     let explicit = decode(std.bytes.of_str(r#"{"prompt":"x","top_p":1,"min_p":0}"#), false)?
     let c = sampling(explicit, Params {})
     assert c.temperature == 0.8 && c.top_p == 1.0 && c.top_k == 40 && c.min_p == 0.0
+}
+
+test "two chats taking turns on one model each keep their place" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?, rooted("models/ref-qwen4/loop.gguf")?], 2)?)
+        files.push_linear(eng_model.open([rooted(MODEL)?])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, ["voice", "coder", "smol"], 512, false, false, 13)
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "two chats with the same system prompt each keep their place, whatever the model" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?, rooted("models/ref-qwen4/loop.gguf")?], 2)?)
+        files.push_linear(eng_model.open([rooted(MODEL)?])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            // Most of each prompt is the part they share.
+            let same = "You help with programs. Use the tools you are given, read before you write, and say what you did in a few words."
+            let done: Option<()> = try run_http(models, ["voice", "coder", "smol"], 512, false, false, 4, same)
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "GPU chats with the same system prompt each keep their place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?, rooted("models/ref-qwen4/loop.gguf")?], 2)?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            // Just over the 256 tokens of its own that make a chat worth setting aside.
+            let done: Option<()> = try run_http(models, ["voice", "coder"], 512, true, false, 11, "Be kind.")
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "GPU chats taking turns on one model each keep their place" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?, rooted("models/ref-qwen4/loop.gguf")?], 2)?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            // Long enough that a chat is worth setting aside.
+            let done: Option<()> = try run_http(models, ["voice", "coder"], 512, true, false, 13)
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "the processor forgets the chat unused for longest when memory runs out, never the one in use" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try {
+                let m = models[0]
+                let held = cache(m)?
+                for _ in 0..2 { held.push(m.new_state()?)? }
+                for i in 0..3 {
+                    let ids = [i.to_u32() + 5, 9, 11]
+                    assert held.prepare(ids)?.slot == i
+                    let _ = append(m, mut held, i, ids) { => false }?
+                }
+                let (rows, total) = held_cpu(held)?
+                assert rows.len() == 3
+                trim_cpu(mut held, 2, total)?
+                assert held_cpu(held)?.0.len() == 3
+                trim_cpu(mut held, 2, total - 1)?
+                assert held.tokens(0)?.is_empty() && held.tokens(1)?.len() == 3 && held.tokens(2)?.len() == 3
+                trim_cpu(mut held, 2, 1)?
+                assert held.tokens(1)?.is_empty() && held.tokens(2)?.len() == 3
+            }
+            done.is_some()
+        }?
+        assert ok
+    }
 }

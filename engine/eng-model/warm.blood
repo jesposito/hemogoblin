@@ -30,6 +30,21 @@ pub fn Model.warmer(m: Model) -> Warmer {
     warmer(m.source, parts)
 }
 
+/// Bytes a loaded model still reads from its first file while it answers: Nano's experts, and the
+/// tables that a Qwen4 or Nano load does not send to the card. 0 for other families.
+pub fn Model.left_in_file(m: Model) -> u64 {
+    let sum: u64 = 0
+    for t in m.tensors {
+        let left = match m.decoder {
+            .Nano(_) => !resident(t.name),
+            .Qwen4(host) => !coder_sends(t.name, host.layers) && !t.name.starts_with("blk."),
+            _ => false,
+        }
+        if left { sum += t.byte_len }
+    }
+    sum
+}
+
 priv fn resident(name: str) -> bool { !name.contains("_exps.") && name != "token_embd.weight" }
 
 priv fn coder_sends(name: str, layers: u64) -> bool {
@@ -144,7 +159,8 @@ test "a Nano or coder file gives what its load sends to the card" {
                 if t.name != "token_embd.weight" && t.name != "per_layer_token_embd.weight" && !t.name.starts_with("blk.${host.layers}.") { sent += t.byte_len }
             }
             h.embedding_bytes > 0 && h.bank_bytes > 0 && sent > 0 && total(models[1].warmer().pieces) == sent &&
-                total(models[0].warmer().pieces) == h.resident_bytes - h.embedding_bytes
+                total(models[0].warmer().pieces) == h.resident_bytes - h.embedding_bytes &&
+                models[0].left_in_file() == h.bank_bytes + h.embedding_bytes && models[1].left_in_file() > 0
         }?
         assert ok
     }

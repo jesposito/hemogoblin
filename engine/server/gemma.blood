@@ -162,7 +162,7 @@ priv fn gemma_events(mut o: ToolOutput, tools: [std.json.Value], delta: str, end
         let thinking = o.section is .Thinking
         let tags: Vec<str> = if thinking { ["\n<channel|>", END_THOUGHT, CALL] } else { [THOUGHT, END_THOUGHT, CALL] }
         let (safe, hit) = settled(o.pending, tags)
-        if end && !hit && !o.pending[safe..o.pending.len()].trim_start().starts_with("<") { safe = o.pending.len() }
+        if end && !hit { safe = o.pending.len() }
         if safe > 0 {
             let part = o.pending[0..safe].clone()
             events.push(if thinking { eng_api.StreamEvent.Reasoning(part) } else { eng_api.StreamEvent.Content(part) })

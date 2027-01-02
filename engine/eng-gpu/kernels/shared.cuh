@@ -61,3 +61,7 @@ ROWS(2)
 ROWS(3)
 ROWS(4)
 #undef ROWS
+// BF16 weights are the largest to read and need no unpacking, so eight tokens share them.
+extern "C" __global__ void vector_rows_8(const Byte *w, const float4 *x, float *y, U rows, U k, U batch, U kind) {
+    if (kind == 30) shared_rows<30,512,8>(w,x,y,rows,k,batch);
+}

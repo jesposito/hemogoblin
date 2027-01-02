@@ -45,6 +45,42 @@ pub fn supports_fast_rows(kind: u64, k: u64, tokens: u64) -> bool {
     (try routed_name(kind)) is .Ok(_) && (try row_bytes(kind, k)) is .Ok(_)
 }
 
+/// IQ2_XXS and IQ2_XS have no imported tile. From 64 columns fast.cu's own 64 x 64 tile takes them.
+priv fn own_tile(kind: u64, tokens: u64) -> bool { (kind == 16 || kind == 17) && tokens >= 64 }
+
+/// Tokens of the next launch of a prompt call that is cut, for a width up to MV_LIMIT / 128. A rest
+/// under 64 would leave the tiles, so the piece before gives some.
+priv fn reading_piece(k: u64, left: u64) -> u64 {
+    let most = std.num.min(512, MV_LIMIT / k) / 64 * 64
+    if left <= most { left } else { std.num.min(most, left - 64) }
+}
+
+/// Every row of `m` for `tokens` inputs: 8-bit tiles if `fast` and there is one for the shape, and
+/// `vector_rows` otherwise, counted in `Stats.exact_reads`. A call too long for the tiles runs in
+/// several launches. Either way a token's floats do not depend on the others in the call.
+pub fn Session.reading_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, tokens: u64, fast: bool)
+    needs { Driver, std.Unsafe } fails { Error } {
+    if !fast || tokens < 64 { return s.vector_rows(m, x, y, tokens)? }
+    if s.uses_mmq(m, x, tokens) { return s.fast_rows(m, x, y, tokens, .None, 1, 1, false)? }
+    // Other widths have tiles for some call sizes only, so those calls are never cut.
+    if m.k == 0 || m.k % 256 != 0 || m.k > MV_LIMIT / 128 || !s.uses_mmq(m, x, reading_piece(m.k, tokens)) {
+        s.vector_rows(m, x, y, tokens)?
+        s.counts.exact_reads += 1
+        return
+    }
+    check_dims(m.rows, m.k, tokens)?
+    let (input, output) = (tokens * m.k * 4, tokens * m.rows * 4)
+    // Checked for the whole call, so that a refusal comes before the first piece has written.
+    if !fits(s, x, input) || !fits(s, y, output) || overlaps(x.start, input, y.start, output) ||
+        overlaps(m.data.start, m.rows * row_bytes(m.kind, m.k)?, y.start, output) { fail Error { message: "invalid reading buffers" } }
+    let at: u64 = 0
+    while at < tokens {
+        let n = reading_piece(m.k, tokens - at)
+        s.fast_rows(m, x.slice(at * m.k, n * m.k)?, y.slice(at * m.rows, n * m.rows)?, n, .None, 1, 1, false)?
+        at += n
+    }
+}
+
 /// Report the kernel choice for a valid dense fast_rows call. Routing
 /// uses separate kernels. This query does not validate the output buffer.
 pub fn Session.uses_mmq(s: Session, m: Matrix, x: DevicePtr<f32>, tokens: u64) -> bool {
@@ -53,6 +89,10 @@ pub fn Session.uses_mmq(s: Session, m: Matrix, x: DevicePtr<f32>, tokens: u64) -
     let left = tokens
     while left > 0 {
         let n = fast_piece(m.k, left, m.kind)
+        if own_tile(m.kind, n) {
+            left -= n
+            continue
+        }
         if n <= 8 || !gg_space(s.base + x.start, m.k, n, MV_LIMIT / 32 * 40) ||
             !gg_shape(m.kind, m.rows, m.k, n, false, s.base + m.data.start) { return false }
         left -= n
@@ -123,6 +163,13 @@ priv fn enqueue_fast_rows(mut s: Session, m: Matrix, x: u64, y: u64, tokens: u64
         gg_rows(s.api, s.owner.gg, s.owner.b, s.base + m.data.start, x, y, m.kind, rows, m.k,
             tokens, false, ids, banks, fan, stride, parts, wide)?
         s.counts.launches += if parts > 0 { 3 } else { 2 }
+        return
+    }
+    if ids == 0 && own_tile(m.kind, tokens) {
+        let tile = function(s.api, s.fast_module, if m.kind == 16 { c"mmq16" } else { c"mmq17" })?
+        enqueue(s.api, function(s.api, s.fast_module, c"quantize")?, [x, s.owner.b, m.k, tokens, 0], tokens * m.k / 4)?
+        enqueue(s.api, tile, [s.base + m.data.start, s.owner.b, y, rows, m.k, tokens], ((rows + 63) / 64) * ((tokens + 63) / 64) * 128)?
+        s.counts.launches += 2
         return
     }
     if s.mv_quant == 0 {

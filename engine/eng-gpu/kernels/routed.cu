@@ -94,6 +94,7 @@ EXPERT(13,GGML_TYPE_Q5_K)
 EXPERT(14,GGML_TYPE_Q6_K)
 EXPERT(21,GGML_TYPE_IQ3_S)
 EXPERT(23,GGML_TYPE_IQ4_XS)
+EXPERT(18,GGML_TYPE_IQ3_XXS)
 
 extern "C" __global__ void routed_swiglu(float *a, const float *b, const U *ids, U banks, U ff, U n) {
     const U i = blockIdx.x*blockDim.x + threadIdx.x;

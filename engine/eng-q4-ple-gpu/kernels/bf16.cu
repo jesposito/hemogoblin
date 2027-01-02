@@ -32,10 +32,11 @@ static __device__ __forceinline__ void stage(Panel &p, const H *w, const float *
     }
 }
 
-// y[token][row] = W x for whole groups of 64 rows and 64 tokens.
-extern "C" __global__ void __launch_bounds__(128) ple_tile(const H *w, const float *x, float *y, U rows, U k) {
+// W x for 64 rows and 64 tokens, tile `block` of them: put(token * rows + row, value).
+template<class Put>
+static __device__ __forceinline__ void tile(U block, const H *w, const float *x, U rows, U k, Put put) {
     __shared__ Panel p[2];
-    const U bt = blockIdx.x / (rows / 64) * 64, br = blockIdx.x % (rows / 64) * 64;
+    const U bt = block / (rows / 64) * 64, br = block % (rows / 64) * 64;
     const U warp = threadIdx.x / 32, lane = threadIdx.x % 32, wr = warp % 2 * 32, wt = warp / 2 * 32;
     w += (unsigned long long) br * k;
     x += (unsigned long long) bt * k;
@@ -66,7 +67,12 @@ extern "C" __global__ void __launch_bounds__(128) ple_tile(const H *w, const flo
         for (U j = 0; j < 4; ++j) {
             #pragma unroll
             for (U h = 0; h < 4; ++h)
-                y[(unsigned long long) (bt + wt + 8 * j + 2 * (lane % 4) + h % 2) * rows + br + wr + 16 * i + lane / 4 + 8 * (h / 2)] = acc[i][j][h];
+                put((unsigned long long) (bt + wt + 8 * j + 2 * (lane % 4) + h % 2) * rows + br + wr + 16 * i + lane / 4 + 8 * (h / 2), acc[i][j][h]);
         }
     }
+}
+
+// y[token][row] = W x for whole groups of 64 rows and 64 tokens.
+extern "C" __global__ void __launch_bounds__(128) ple_tile(const H *w, const float *x, float *y, U rows, U k) {
+    tile(blockIdx.x, w, x, rows, k, [=](unsigned long long i, float v) { y[i] = v; });
 }

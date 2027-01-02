@@ -1,0 +1,48 @@
+/// Sampling values belong to the first GGUF, as do the tokenizer and template.
+namespace eng_model
+
+pub struct SamplingHints {
+    pub temp: Option<f32> = .None,
+    pub top_p: Option<f32> = .None,
+    pub top_k: Option<u64> = .None,
+    pub min_p: Option<f32> = .None,
+    pub warnings: Vec<str> = [],
+}
+
+priv fn number(entry: gguf.KvEntry, bytes: [u8]) -> Option<f32> {
+    if entry.as_f32(bytes) is .Some(x) { return .Some(x) }
+    entry.as_f64(bytes).map { move x => x.to_f32() }
+}
+
+priv fn SamplingHints.accept(mut hints: SamplingHints, key: str, entry: gguf.KvEntry, bytes: [u8]) {
+    if key == "general.sampling.top_k" {
+        if entry.as_u32(bytes) is .Some(n) { hints.top_k = .Some(n.to_u64()); return }
+        if entry.as_u64(bytes) is .Some(n) { hints.top_k = .Some(n); return }
+    } else if key == "general.sampling.temp" || key == "general.sampling.top_p" || key == "general.sampling.min_p" {
+        if number(entry, bytes) is .Some(x) && x.is_finite() {
+            if key == "general.sampling.temp" && x >= 0.0 { hints.temp = .Some(x); return }
+            if key == "general.sampling.top_p" && x > 0.0 && x <= 1.0 { hints.top_p = .Some(x); return }
+            if key == "general.sampling.min_p" && x >= 0.0 && x <= 1.0 { hints.min_p = .Some(x); return }
+        }
+    } else {
+        // Quote a bounded key, never a value or an unescaped control character.
+        let name = if key.len() <= 96 { std.json.encode(key) } else { "a general.sampling key" }
+        hints.warnings.push("This server does not use $name. Check the sampling values below.")
+        return
+    }
+    hints.warnings.push("Ignoring invalid $key in the model file. Check the sampling values below.")
+}
+
+pub fn SamplingHints.read(bytes: [u8]) -> SamplingHints {
+    let hints = SamplingHints {}
+    let entries = gguf.KvIter.new(gguf.inspect_strict(bytes, bytes.len()))
+    while entries.next(bytes) is .Some(entry) {
+        let .Some(key) = entry.key.to_str(bytes) else { continue }
+        if key.starts_with("general.sampling.") { hints.accept(key, entry, bytes) }
+    }
+    hints
+}
+
+pub fn Model.sampling_hints(m: Model) -> SamplingHints {
+    SamplingHints.read(m.bytes)
+}

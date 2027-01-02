@@ -15,6 +15,8 @@ pub struct Sampling {
     /// Divide a positive logit, or multiply a negative one, of each of the last `repeat_last_n`
     /// tokens. `1` changes nothing.
     pub repeat_penalty: f32,
+    /// Subtract once for each distinct token in the same window, after scaling.
+    pub presence_penalty: f32 = 0.0,
     pub repeat_last_n: u64,
 }
 
@@ -48,13 +50,14 @@ pub fn greedy(logits: [f32]) -> u32 requires logits.len() > 0 {
     best.to_u32()
 }
 
-pub fn penalize(mut logits: [f32], history: [u32], penalty: f32, last_n: u64) {
+pub fn penalize(mut logits: [f32], history: [u32], penalty: f32, last_n: u64, presence: f32 = 0.0) {
     let from = if history.len() > last_n { history.len() - last_n } else { 0 }
     let seen: Set<u32> = Set.new()
     for i in from..history.len() {
         let t = history[i].to_u64()
         if t < logits.len() && seen.insert(history[i]) {
-            logits[t] = if logits[t] > 0.0 { logits[t] / penalty } else { logits[t] * penalty }
+            if penalty != 1.0 { logits[t] = if logits[t] > 0.0 { logits[t] / penalty } else { logits[t] * penalty } }
+            if presence != 0.0 { logits[t] -= presence }
         }
     }
 }
@@ -227,21 +230,33 @@ priv fn finish_sample(move c: Vec<Candidate>, s: Sampling, u: f32) -> u32 requir
     draw(c, s, u)
 }
 
+/// Whether the sorted prefix `c` of a row holds everything min-p `p` keeps.
+pub fn reaches(c: [Candidate], p: f32) -> bool {
+    p > 0.0 && p <= 1.0 && c.len() > 0 && c[c.len() - 1].logit < c[0].logit + p.ln()
+}
+
 /// Sample a sorted prefix of the penalized row. Truncate before computing
 /// nucleus probabilities, which depend on the sum over precisely k entries.
+/// With a `top_k` of zero, `c` must reach below the min-p limit and `top_p` must be 1:
+/// the entries past the limit never count.
 pub fn sample_top(move c: Vec<Candidate>, s: Sampling, mut rng: std.rand.Rng) -> u32
-    requires s.temperature > 0.0 && s.top_k > 0 && c.len() >= s.top_k {
-    c.truncate(s.top_k)
+    requires s.temperature > 0.0 && c.len() > 0 && c.len() >= s.top_k {
+    top_k(mut c, s.top_k)
     finish_sample(move c, s, rng.unit_f32())
+}
+
+/// A device must return the whole row when the host needs token history.
+pub fn Sampling.penalized(s: Sampling) -> bool {
+    s.repeat_last_n > 0 && (s.repeat_penalty != 1.0 || s.presence_penalty != 0.0)
 }
 
 /// The next token for `logits`, given the tokens so far in `history`. The same `rng` state
 /// (`std.rand.seeded(seed)`) gives the same token.
 pub fn sample(logits: [f32], history: [u32], s: Sampling, mut rng: std.rand.Rng) -> u32 requires logits.len() > 0 {
     let l: Vec<f32> = []
-    if s.repeat_last_n > 0 && s.repeat_penalty != 1.0 && !history.is_empty() {
+    if s.penalized() && !history.is_empty() {
         l = logits.to_vec()
-        penalize(mut l, history, s.repeat_penalty, s.repeat_last_n)
+        penalize(mut l, history, s.repeat_penalty, s.repeat_last_n, s.presence_penalty)
     }
     let row = if l.is_empty() { logits } else { l.view_of() }
     if s.temperature <= 0.0 { return greedy(row) }
@@ -271,4 +286,24 @@ test "sorted top k has the full row's draws and rng state on a tie at the cut" {
             }
         }
     }
+}
+
+test "presence alone changes the winner once per distinct token, after repeat when both apply" {
+    let s = Sampling.plain()
+    s.temperature = 0.0
+    s.repeat_last_n = 64
+    let rng = std.rand.seeded(7)
+    let scores = [2.0f32, 1.5, -1.0]
+    let history = Vec.filled(65, 0u32)
+    history[0] = 1
+    assert sample(scores, history, s, mut rng) == 0
+    s.presence_penalty = 1.0
+    assert sample(scores, history, s, mut rng) == 1
+    s.temperature = 1.0
+    s.top_k = 1
+    assert sample(scores, history, s, mut rng) == 1
+    s.repeat_last_n = 0
+    assert sample(scores, history, s, mut rng) == 0
+    penalize(mut scores, [0, 2, 0], 2.0, 64, 1.0)
+    assert scores == [0.0f32, 1.5, -3.0]
 }

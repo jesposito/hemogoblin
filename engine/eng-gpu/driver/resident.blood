@@ -54,7 +54,7 @@ priv fn upload_active(mut s: Session, file: [u8], c: forward.Config, capacity: u
         advise_range(file, info.data_offset, payload.len())
         transfer_bytes(mut s, base, payload)?
     }
-    if arena.next != arena.end { fail Error { message: "incomplete region upload" } }
+    if arena.next > arena.end || arena.end - arena.next > 15 { fail Error { message: "incomplete region upload" } }
     if fast.bytes != 0 { fast.groups = arena.end }
     s.cursor = bytes + fast.bytes
     let model = Resident { config: c, capacity, weights, scratch, functions, fast, arena_bytes: bytes, pinned: s.owner.pinned }

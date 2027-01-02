@@ -60,8 +60,12 @@ pub struct Model {
     pub embed: u64,
     pub vocab: u64,
     pub layers: u64,
-    /// Most tokens one call takes.
+    /// Most tokens that run through a block together.
     pub capacity: u64,
+    /// Most tokens one call takes: above `capacity` they go block by block, in pieces.
+    pub span: u64,
+    /// Calls of 64 tokens and more take the driver's 8-bit tiles where there is one.
+    pub fast: bool,
     /// Most rows of logits `logits` gives at once.
     pub scored: u64,
     priv eps: f32,
@@ -71,10 +75,14 @@ pub struct Model {
     priv output: eng_gpu.Matrix,
     priv read_norm: eng_gpu.Kernel,
     priv write_streams: eng_gpu.Kernel,
-    priv argmax: eng_gpu.Kernel,
+    priv best: eng_gpu.Kernel,
+    priv top: eng_gpu.TopK,
     priv activate: eng_gpu.Kernel,
     priv attention: Option<nanoattn_gpu.Work>,
     priv experts: Option<nanomoe_gpu.Work>,
+    priv pass: Option<nanomoe_gpu.Pass>,
+    /// The expert tiles of each expert block, for passes in fast mode.
+    priv tiles: Vec<Option<nanomoe_gpu.Experts>>,
     /// One expert bank's kinds, for the pools; the model's expert blocks share them.
     priv bank: Vec<Bank>,
     priv history: u64,
@@ -94,16 +102,16 @@ pub struct Model {
 /// header alone (a header-only `m` will do): every resident tensor but the embedding, which
 /// stays on the host, and the working buffers for `capacity` tokens a call. The expert banks'
 /// hot set and each sequence's mixer state come on top, sized by their own packages. `scored` is
-/// how many rows of logits a call may ask for, at most one a token.
-pub fn required(m: nano.Model, capacity: u64, scored: u64 = std.u64.MAX) -> u64 {
+/// how many rows of logits a call may ask for, at most one a token, and `span` as for `upload`.
+pub fn required(m: nano.Model, capacity: u64, scored: u64 = std.u64.MAX, span: u64 = 0) -> u64 {
     let weights = m.header.resident_bytes - m.header.embedding_bytes + 256 * m.header.bound
-    weights + capacity * 4 * (7 * m.embed + std.num.max(m.layout.dense, 1) + 1) + std.num.min(scored, capacity) * 4 * m.vocab
+    weights + std.num.max(span, capacity) * 12 * m.embed + capacity * 4 * (4 * m.embed + std.num.max(m.layout.dense, 1) + 1) + std.num.min(scored, capacity) * 4 * m.vocab
 }
 
 /// An upper bound on what `upload` and one `State` add to `required`: the recurrent cache, the
 /// attention and expert work areas, `history` cells a sparse block, `slots` experts an expert
 /// block. Needs a bound `m`.
-pub fn state_bytes(m: nano.Model, capacity: u64, history: u64, slots: u64) -> u64 fails { eng_gpu.Error } {
+pub fn state_bytes(m: nano.Model, capacity: u64, history: u64, slots: u64, span: u64 = 0, fast: bool = false) -> u64 fails { eng_gpu.Error } {
     let l = m.layout
     let attn = nanoattn_gpu.Shape {
         embed: m.embed, heads: l.heads, head_size: l.head_size, index_heads: l.index_heads, index_size: l.index_size,
@@ -118,26 +126,28 @@ pub fn state_bytes(m: nano.Model, capacity: u64, history: u64, slots: u64) -> u6
                 d: m.embed, experts: count, used: m.route.used, latent: w.latent_down.outputs(), ff: w.up.outputs() / count,
                 shared_ff: w.shared_up.outputs(), tokens: capacity,
             }
-            work = nanomoe_gpu.work_bytes(shape)
+            work = nanomoe_gpu.work_bytes(shape) + if span > capacity { nanomoe_gpu.pass_bytes(shape, span) } else { 0 }
             let held = std.num.min(std.num.max(slots, shape.used), count)
             total += nanomoe_gpu.pool_bytes(shape, held, w.up.kind().to_u64(), w.down.kind().to_u64())?
         }
     }
-    total + work + nano_delta_gpu.cache_bytes(l.shape, std.num.max(l.gdp_slots, 1), 1, capacity)?
+    total + work + nano_delta_gpu.cache_bytes(l.shape, std.num.max(l.gdp_slots, 1), 1, capacity, fast)?
 }
 
 /// Copies every non-expert weight of the bound model into the arena, in its stored encoding,
 /// and makes working room for `capacity` tokens a call, `history` tokens a sequence and `scored`
-/// rows of logits, at most one a token.
-pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64, scored: u64 = std.u64.MAX) -> Model needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+/// rows of logits, at most one a token. With a `span` above `capacity` a call may be that long.
+pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64, scored: u64 = std.u64.MAX, fast: bool = false, span: u64 = 0) -> Model needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if capacity == 0 || scored == 0 || history < capacity || m.head.len() != 3 { fail fault("Nano upload needs a target model, a capacity and a history at least as long") }
     let d = m.embed
     let l = m.layout
     let blocks: Vec<Block> = []
     let bank: Vec<Bank> = []
+    let tiles: Vec<Option<nanomoe_gpu.Experts>> = []
     let widest: u64 = 1
     let attention: Option<nanoattn_gpu.Work> = .None
     let experts: Option<nanomoe_gpu.Work> = .None
+    let pass: Option<nanomoe_gpu.Pass> = .None
     let loan_start = s.used()
     for b in m.blocks {
         let ffn: Branch = match b.ffn {
@@ -150,7 +160,7 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
                 let count = w.router.outputs()
                 let shape = nanomoe_gpu.Shape {
                     d, experts: count, used: m.route.used, latent: w.latent_down.outputs(), ff: w.up.outputs() / count,
-                    shared_ff: w.shared_up.outputs(), tokens: capacity,
+                    shared_ff: w.shared_up.outputs(), tokens: capacity, fast,
                 }
                 if experts is .Some(have) {
                     let h = have.shape
@@ -159,9 +169,11 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
                     }
                 } else {
                     experts = .Some(nanomoe_gpu.Work.new(mut s, shape)?)
+                    if span > capacity { pass = .Some(nanomoe_gpu.Pass.new(mut s, shape, span)?) }
                     loan_start = s.used()
                 }
                 bank.push(Bank { up: w.up.kind().to_u64(), down: w.down.kind().to_u64() })
+                tiles.push(if fast && span > capacity { nanomoe_gpu.experts(mut s, shape, w.up.kind().to_u64(), w.down.kind().to_u64())? } else { .None })
                 .Experts {
                     conn: conn(mut s, c)?, read: w.read.clone(), norm: floats(mut s, w.norm)?, pool: bank.len() - 1,
                     moe: nanomoe_gpu.Moe {
@@ -180,7 +192,7 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
                 if attention.is_none() {
                     attention = .Some(nanoattn_gpu.Work.new(mut s, nanoattn_gpu.Shape {
                         embed: d, heads: l.heads, head_size: l.head_size, index_heads: l.index_heads, index_size: l.index_size,
-                        top_k: l.top_k, ln_eps: l.ln_eps, tokens: capacity, cells: history, ordered: true,
+                        top_k: l.top_k, ln_eps: l.ln_eps, tokens: capacity, cells: history, ordered: true, fast,
                     })?)
                     loan_start = s.used()
                 }
@@ -198,11 +210,11 @@ pub fn upload(mut s: eng_gpu.Session, m: nano.Model, capacity: u64, history: u64
     let loan_end = s.used()
     Model {
         loan_start, loan_end,
-        embed: d, vocab: m.vocab, layers: m.layers, capacity, scored: std.num.min(scored, capacity), eps: m.route.eps, blocks: move blocks,
+        embed: d, vocab: m.vocab, layers: m.layers, capacity, span: std.num.max(span, capacity), fast, scored: std.num.min(scored, capacity), eps: m.route.eps, blocks: move blocks,
         head: m.head.clone(), norm: floats(mut s, m.norm)?, output: resident(mut s, m.output)?,
-        read_norm: s.lookup(module, c"read_norm")?, write_streams: s.lookup(module, c"write_streams")?, argmax: s.core_kernel(c"argmax")?,
-        activate: s.lookup(module, c"activate")?, attention, experts, bank: move bank, history,
-        x: s.alloc_f32(capacity * 3 * d)?, mixed: s.alloc_f32(capacity * d)?, input: s.alloc_f32(capacity * d)?,
+        read_norm: s.lookup(module, c"read_norm")?, write_streams: s.lookup(module, c"write_streams")?, best: s.core_kernel(c"best_index")?, top: eng_gpu.TopK.new(mut s)?,
+        activate: s.lookup(module, c"activate")?, attention, experts, pass, tiles: move tiles, bank: move bank, history,
+        x: s.alloc_f32(std.num.max(span, capacity) * 3 * d)?, mixed: s.alloc_f32(capacity * d)?, input: s.alloc_f32(capacity * d)?,
         shortcut: s.alloc_f32(capacity * d)?, out: s.alloc_f32(capacity * d)?, hidden: s.alloc_f32(capacity * widest)?,
         scores: s.alloc_f32(std.num.min(scored, capacity) * m.vocab)?, ids: s.alloc_u32(capacity)?,
     }
@@ -238,6 +250,10 @@ pub struct State {
     pub aside: bool,
     /// Expert blocks that ran that way.
     pub asides: u64,
+    /// Calls that went block by block.
+    pub passes: u64,
+    /// A call was stopped or failed between blocks or at an interior stop check.
+    priv torn: bool,
     /// The open host tier, or none, with the memory it fills and each pool's bank offsets.
     priv tiers: Vec<tier.HostTier>,
     priv memory: Vec<eng_gpu.HostRegion>,
@@ -278,9 +294,9 @@ pub fn State.new(mut s: eng_gpu.Session, g: Model, m: nano.Model, slots: u64, ra
         for i in 0..g.bank.len() { pools.push(nanomoe_gpu.pool(mut s, work.shape, rooms[i], g.bank[i].up, g.bank[i].down)?) }
     }
     State {
-        pos: 0, live: [], delta: nano_delta_gpu.Cache.new(mut s, l.shape, m.route.eps, std.num.max(l.gdp_slots, 1), 1, g.capacity)?,
+        pos: 0, live: [], delta: nano_delta_gpu.Cache.new(mut s, l.shape, m.route.eps, std.num.max(l.gdp_slots, 1), 1, g.capacity, g.fast)?,
         // Two-byte keys and values, one-byte index keys.
-        cells: move cells, cell: 4 * l.head_size + l.index_size, pools: move pools, experts: [], routes: routing.Recorder.off(), score_top: 0, workers: 0, scores: [], aside: true, asides: 0,
+        cells: move cells, cell: 4 * l.head_size + l.index_size, pools: move pools, experts: [], routes: routing.Recorder.off(), score_top: 0, workers: 0, scores: [], aside: true, asides: 0, passes: 0, torn: false,
         tiers: [], memory: [], banks: [], slot: 0, held: 0, budget: 0, slot_fillers: [], fillers: [],
     }
 }
@@ -513,44 +529,45 @@ pub fn State.reset(mut st: State) fails { eng_gpu.Error } {
     st.delta.reset_sequence(0)?
     for i in 0..st.cells.len() { st.cells[i].reset() }
     st.pos = 0
+    st.torn = false
 }
 
-/// A product of this model. Two to 32 tokens share each decoded row and have a single token's bits.
+/// A product of this model. From two tokens on each decoded row is shared; unless `fast`, with a single token's bits.
 priv fn Model.rows(g: Model, mut s: eng_gpu.Session, m: eng_gpu.Matrix, x: eng_gpu.DevicePtr<f32>, y: eng_gpu.DevicePtr<f32>, tokens: u64)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    if tokens >= 2 && tokens <= 32 { return s.vector_rows(m, x, y, tokens)? }
+    if tokens >= 2 { return s.reading_rows(m, x, y, tokens, g.fast)? }
     s.project_matrix(m, x, y, tokens)?
 }
 
-/// Puts each token's embedding row in all three streams of `g.x`.
+/// Puts each token's embedding row in all three streams of `g.x`, the first at row `at`.
 /// ponytail: the embedding stays on the host, so its rows cross once a call.
-pub fn Model.start(g: Model, mut s: eng_gpu.Session, m: nano.Model, tokens: [u32]) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+pub fn Model.start(g: Model, mut s: eng_gpu.Session, m: nano.Model, tokens: [u32], at: u64 = 0) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let d = g.embed
     if tokens.len() == 0 || tokens.len() > g.capacity { fail fault("token count outside the model's capacity") }
     let rows: Vec<f32> = Vec.filled(tokens.len() * 3 * d, 0.0f32)
     for t in 0..tokens.len() {
-        let at = t * 3 * d
-        m.embedding.row(tokens[t].to_u64(), mut rows[at..at + d]) catch { _ => fail fault("token outside the vocabulary") }
+        let to = t * 3 * d
+        m.embedding.row(tokens[t].to_u64(), mut rows[to..to + d]) catch { _ => fail fault("token outside the vocabulary") }
         for i in 0..d {
-            rows[at + d + i] = rows[at + i]
-            rows[at + 2 * d + i] = rows[at + i]
+            rows[to + d + i] = rows[to + i]
+            rows[to + 2 * d + i] = rows[to + i]
         }
     }
-    s.upload(g.x.offset(), rows)?
+    s.upload(g.x.slice(at * 3 * d, rows.len())?.offset(), rows)?
 }
 
-/// `to` = the normed read of the streams with weights `read`, for `n` tokens; `g.mixed` keeps
+/// `to` = the normed read of the streams with weights `read`, for `n` tokens from row `at` on; `g.mixed` keeps
 /// the read before the norm.
-pub fn Model.read(g: Model, mut s: eng_gpu.Session, read: [f32], norm: eng_gpu.DevicePtr<f32>, to: eng_gpu.DevicePtr<f32>, n: u64)
+pub fn Model.read(g: Model, mut s: eng_gpu.Session, read: [f32], norm: eng_gpu.DevicePtr<f32>, to: eng_gpu.DevicePtr<f32>, n: u64, at: u64 = 0)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let args: Vec<eng_gpu.Arg> = [g.x.arg(), g.mixed.arg(), to.arg(), norm.arg(), real(read[0]), real(read[1]), real(read[2]),
+    let args: Vec<eng_gpu.Arg> = [g.x.slice(at * 3 * g.embed, n * 3 * g.embed)?.arg(), g.mixed.arg(), to.arg(), norm.arg(), real(read[0]), real(read[1]), real(read[2]),
         word(g.embed), word(n), real(g.eps)]
     s.dispatch(g.read_norm, args, n * 128)?
 }
 
 /// Adds `g.out` into the streams by `c`'s write weights and retention.
-pub fn Model.write(g: Model, mut s: eng_gpu.Session, c: Conn, n: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
-    let args: Vec<eng_gpu.Arg> = [g.x.arg(), g.out.arg(), real(c.keep[0]), real(c.keep[1]), real(c.keep[2]),
+pub fn Model.write(g: Model, mut s: eng_gpu.Session, c: Conn, n: u64, at: u64 = 0) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let args: Vec<eng_gpu.Arg> = [g.x.slice(at * 3 * g.embed, n * 3 * g.embed)?.arg(), g.out.arg(), real(c.keep[0]), real(c.keep[1]), real(c.keep[2]),
         real(c.write[0]), real(c.write[1]), real(c.write[2]), word(g.embed), word(n)]
     s.dispatch(g.write_streams, args, n * g.embed)?
 }
@@ -564,10 +581,10 @@ pub fn Model.mix(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State,
     g.mix_only(mut s, m, mut st, i, n)?
 }
 
-priv fn Model.mix_only(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64)
+priv fn Model.mix_only(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64, at: u64 = 0)
     needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     let b = g.blocks[i]
-    g.read(mut s, b.attn.read, b.attn.norm, g.input, n)?
+    g.read(mut s, b.attn.read, b.attn.norm, g.input, n, at)?
     match m.blocks[i].mixer {
         .Gdp { slot, .. } => {
             let .Some(layer) = b.gdp else { fail fault("device and host blocks disagree") }
@@ -579,21 +596,21 @@ priv fn Model.mix_only(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: 
             nanoattn_gpu.eval(mut s, work, w, mut st.cells[slot], g.input, g.out, n)?
         },
     }
-    g.write(mut s, b.attn, n)?
+    g.write(mut s, b.attn, n, at)?
 }
 
 /// Block `i`'s feed-forward for `n` tokens, if it has one. Experts a token is routed to and
 /// that no pool slot holds are copied from the host's banks first.
-pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64, aside: bool = false)
+pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64, aside: bool = false, at: u64 = 0)
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     match g.blocks[i].ffn {
         .None => (),
         .Dense { conn: c, up, down } => {
-            g.read(mut s, c.read, c.norm, g.input, n)?
+            g.read(mut s, c.read, c.norm, g.input, n, at)?
             g.rows(mut s, up, g.input, g.hidden, n)?
             s.dispatch(g.activate, [g.hidden.arg(), word(n * up.rows)], n * up.rows)?
             g.rows(mut s, down, g.hidden, g.out, n)?
-            g.write(mut s, c, n)?
+            g.write(mut s, c, n, at)?
         },
         .Experts { conn: c, moe, pool, .. } => {
             if !aside { g.read(mut s, c.read, c.norm, g.input, n)? }
@@ -608,9 +625,9 @@ pub fn Model.feed(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State
                 for t in 0..n {
                     let line = "$i"
                     for r in 0..st.score_top {
-                        let at = t * st.score_top + r
-                        if r < used && ids[at] != st.experts[t * used + r] { fail fault("the best router scores are not the chosen experts") }
-                        line = "$line ${ids[at]} ${scores[at]}"
+                        let k = t * st.score_top + r
+                        if r < used && ids[k] != st.experts[t * used + r] { fail fault("the best router scores are not the chosen experts") }
+                        line = "$line ${ids[k]} ${scores[k]}"
                     }
                     st.scores.push(line)
                 }
@@ -641,12 +658,142 @@ priv fn Model.apart(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: Sta
 }
 
 priv const ASIDE_TOKENS: u64 = 32
+/// From here on a call in fast mode is a pass: the driver's 8-bit tiles begin at 64 rows too.
+priv const PASS_TOKENS: u64 = 64
 
-/// Feeds `tokens` through every block, leaving the finished streams in `g.x`.
-priv fn Model.run(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32])
+priv fn pieces(n: u64, each: u64) -> u64 { (n + each - 1) / each }
+
+/// Whether calls longer than `capacity` can go block by block: with a tier, on the kernels a pass has.
+priv fn Model.passes(g: Model, st: State) -> bool {
+    let .Some(work) = g.experts else { return false }
+    if g.pass.is_none() || st.tiers.len() == 0 || st.score_top > 0 { return false }
+    for p in st.pools { if !nanomoe_gpu.reuses(work.shape, p) { return false } }
+    true
+}
+
+/// Copy the mixer state at the inside place, immediately after its last piece.
+priv fn Model.capture(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, end: u64, keep: u64, mut saved: nano_delta_gpu.Snapshot)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    if keep == 0 || end != keep { return }
+    if m.blocks[i].mixer is .Gdp { slot, .. } { st.delta.copy_snapshot(mut s, 0, slot, mut saved)? }
+}
+
+/// Block `i` for `n` tokens in pieces of `capacity`, its experts once for all of them.
+priv fn Model.sweep(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, i: u64, n: u64, keep: u64, frequent: bool, mut saved: nano_delta_gpu.Snapshot, cancelled: || -> bool)
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let half = (n + 1) / 2
+    let asked = false
+    let .Experts { conn: c, moe, pool, read, norm, .. } = g.blocks[i].ffn else {
+        for at in 0..pieces(n, g.capacity) {
+            let count = std.num.min(g.capacity, n - at * g.capacity)
+            let end = at * g.capacity + count
+            g.mix_only(mut s, m, mut st, i, count, at * g.capacity)?
+            g.capture(mut s, m, mut st, i, end, keep, mut saved)?
+            g.feed(mut s, m, mut st, i, count, false, at * g.capacity)?
+            if frequent && !asked && end >= half {
+                asked = true
+                if cancelled() { st.torn = true; s.sync()?; fail fault("prompt cancelled") }
+            }
+        }
+        return
+    }
+    let .Some(work) = g.experts else { fail fault("model uploaded without experts") }
+    let .Some(pass) = g.pass else { fail fault("model uploaded without room for a pass") }
+    let config = nanomoe_gpu.Config { scale: m.route.scale, eps: m.route.eps }
+    for k in 0..pieces(n, g.capacity) {
+        let at = k * g.capacity
+        let count = std.num.min(g.capacity, n - at)
+        let end = at + count
+        g.read(mut s, read, norm, g.shortcut, count, at)?
+        pass.route(mut s, work, moe, st.pools[pool], config, g.shortcut, g.input, g.out, at, count)?
+        g.mix_only(mut s, m, mut st, i, count, at)?
+        g.capture(mut s, m, mut st, i, end, keep, mut saved)?
+        if frequent && !asked && end >= half {
+            asked = true
+            if cancelled() { st.torn = true; s.sync()?; fail fault("prompt cancelled") }
+        }
+    }
+    let b = st.banks[pool]
+    let from = nanomoe_gpu.Source { up: b.up, down: b.down, key: i * work.shape.experts, memory: st.memory[0] }
+    let seen = nanomoe_gpu.Profile {}
+    st.experts = pass.experts_checked(mut s, work, mut st.pools[pool], mut st.tiers[0], from, n, mut seen, g.tiles[pool], frequent, cancelled)?
+    let used = work.shape.used
+    for t in 0..n { st.routes.note(i, st.experts[t * used..(t + 1) * used]) }
+    asked = false
+    for k in 0..pieces(n, g.capacity) {
+        let at = k * g.capacity
+        let count = std.num.min(g.capacity, n - at)
+        let end = at + count
+        g.read(mut s, c.read, c.norm, g.input, count, at)?
+        pass.finish(mut s, work, moe, config, g.input, g.out, at, count, g.tiles[pool])?
+        g.write(mut s, c, count, at)?
+        if frequent && !asked && end >= half {
+            asked = true
+            if cancelled() { st.torn = true; s.sync()?; fail fault("prompt cancelled") }
+        }
+    }
+}
+
+/// Ends a call between two blocks. Some blocks have read tokens that others have not, so only
+/// `rewind`, `restore` or `reset` makes the sequence usable again. Waits for the card.
+priv fn Model.stop(g: Model, mut s: eng_gpu.Session, mut st: State) -> (u64, u64, Option<Mark>) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    st.torn = true
+    s.sync()?
+    fail fault("prompt cancelled")
+}
+
+priv fn inside_place(n: u64, requested: u64, pass: bool, capacity: u64) -> u64 {
+    if requested == 0 || !pass || capacity == 0 { return 0 }
+    let keep = requested / capacity * capacity
+    if keep == 0 || keep >= n { 0 } else { keep }
+}
+
+test "an unusable inside place is omitted and a misaligned one is rounded down" {
+    assert inside_place(4423, 4095, true, 1024) == 3072
+    assert inside_place(4423, 1, true, 1024) == 0
+    assert inside_place(4423, 4095, false, 1024) == 0
+    assert inside_place(1024, 1024, true, 1024) == 0
+}
+
+/// Feeds `tokens` through every block, leaving finished streams in `g.x`. Returns the row there of
+/// the last piece of at most `capacity` tokens, its length, and a place inside the finished pass.
+priv fn Model.run_keep(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32], requested: u64, cancelled: || -> bool) -> (u64, u64, Option<Mark>)
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
     let n = tokens.len()
+    if n > g.span { fail fault("token count outside the model's span") }
+    if st.torn { fail fault("the sequence was stopped inside a call: rewind or reset it") }
     if st.pos > m.context || n > m.context - st.pos || n > g.history - st.pos { fail fault("past the model's context or the state's history") }
+    let pass = g.passes(st) && (n > g.capacity || g.fast && n >= PASS_TOKENS)
+    let keep = inside_place(n, requested, pass, g.capacity)
+    if n > g.capacity || pass {
+        let last = (n - 1) / g.capacity * g.capacity
+        if !pass {
+            for k in 0..last / g.capacity {
+                let _ = g.run(mut s, m, mut st, tokens[k * g.capacity..(k + 1) * g.capacity], cancelled)?
+                if cancelled() { return g.stop(mut s, mut st)? }
+            }
+            let (at, count) = g.run(mut s, m, mut st, tokens[last..n], cancelled)?
+            return (at, count, .None)
+        }
+        let saved = st.delta.empty_snapshot(0)?
+        errdefer { saved.wipe() }
+        for k in 0..pieces(n, g.capacity) { g.start(mut s, m, tokens[k * g.capacity..std.num.min(n, (k + 1) * g.capacity)], k * g.capacity)? }
+        for i in 0..g.layers {
+            if cancelled() { return g.stop(mut s, mut st)? }
+            g.sweep(mut s, m, mut st, i, n, keep, g.span > 4096 && n > 4096, mut saved, cancelled) catch { eng_gpu.Error { message } => {
+                st.torn = true
+                fail eng_gpu.Error { message }
+            } }
+        }
+        let inside: Option<Mark> = if keep > 0 {
+            let serial = std.perf.now_ns()
+            st.live.push(serial)
+            .Some(Mark { serial, pos: st.pos + keep, delta: move saved })
+        } else { saved.wipe(); .None }
+        st.pos += n
+        st.passes += 1
+        return (last, n - last, move inside)
+    }
     g.start(mut s, m, tokens)?
     for i in 0..g.layers {
         if st.aside && n <= ASIDE_TOKENS && g.blocks[i].ffn is .Experts { .. } {
@@ -657,27 +804,53 @@ priv fn Model.run(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State
         g.feed(mut s, m, mut st, i, n)?
     }
     st.pos += n
+    (0, n, .None)
 }
 
-/// The head over the `n` tokens in `g.x`: logits of the last `count` go to `g.scores`.
-pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+priv fn Model.run(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32], cancelled: || -> bool) -> (u64, u64)
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let (at, n, _) = g.run_keep(mut s, m, mut st, tokens, 0, cancelled)?
+    (at, n)
+}
+
+/// The head over the `n` tokens from row `at` of `g.x` on: logits of the last `count` go to `g.scores`.
+pub fn Model.logits(g: Model, mut s: eng_gpu.Session, n: u64, count: u64, at: u64 = 0) needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
     if count == 0 || count > n || n > g.capacity || count > g.scored { fail fault("logit rows outside the batch") }
-    g.read(mut s, g.head, g.norm, g.input, n)?
+    g.read(mut s, g.head, g.norm, g.input, n, at)?
     g.rows(mut s, g.output, g.input.slice((n - count) * g.embed, count * g.embed)?, g.scores, count)?
 }
 
 /// Appends `tokens` and returns the last one's logits.
 pub fn Model.eval(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> Vec<f32>
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
-    g.run(mut s, m, mut st, tokens)?
-    g.logits(mut s, tokens.len(), 1)?
+    g.eval_checked(mut s, m, mut st, tokens) { => false }?
+}
+
+/// `eval` that stops once `cancelled` says so at a block boundary or an interior check of a long call. The sequence is then
+/// torn: `rewind`, `restore` or `reset` it.
+pub fn Model.eval_checked(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32], cancelled: || -> bool) -> Vec<f32>
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let (at, n) = g.run(mut s, m, mut st, tokens, cancelled)?
+    g.logits(mut s, n, 1, at)?
     s.download(g.scores.offset(), g.vocab)?
+}
+
+/// `eval_checked` with a recurrent-state place at `keep` inside a finished pass.
+/// A stopped or failed pass returns no place and wipes its partial copy.
+pub fn Model.eval_keep(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32], keep: u64, cancelled: || -> bool) -> (Vec<f32>, Option<Mark>)
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    let (at, n, inside) = g.run_keep(mut s, m, mut st, tokens, keep, cancelled)?
+    errdefer { if move inside is .Some(mark) { mark.wipe() } }
+    g.logits(mut s, n, 1, at)?
+    let scores = s.download(g.scores.offset(), g.vocab)?
+    (move scores, move inside)
 }
 
 /// Appends `tokens` and returns a row of logits for each.
 pub fn Model.prefill(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> Vec<f32>
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
-    g.run(mut s, m, mut st, tokens)?
+    if tokens.len() > g.capacity { fail fault("a row of logits a token needs a call within the capacity") }
+    let _ = g.run(mut s, m, mut st, tokens) { => false }?
     g.logits(mut s, tokens.len(), tokens.len())?
     s.download(g.scores.offset(), tokens.len() * g.vocab)?
 }
@@ -685,8 +858,48 @@ pub fn Model.prefill(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: St
 /// `eval` with the likeliest next token chosen on the device: one `u32` comes back.
 pub fn Model.greedy(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32]) -> u32
     needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
-    g.run(mut s, m, mut st, tokens)?
-    g.logits(mut s, tokens.len(), 1)?
-    s.dispatch(g.argmax, [g.scores.arg(), word(g.vocab), g.ids.arg()], 128)?
+    let (at, n) = g.run(mut s, m, mut st, tokens) { => false }?
+    g.logits(mut s, n, 1, at)?
+    g.likeliest(mut s)?
+}
+
+/// The id of the largest score in the first row of `g.scores`, the lowest on a tie.
+pub fn Model.likeliest(g: Model, mut s: eng_gpu.Session) -> u32 needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    let blocks = std.num.min(128u64, g.hidden.len())
+    s.dispatch(g.best, [g.scores.arg(), word(g.vocab), g.hidden.arg(), word(0)], blocks * 128)?
+    s.dispatch(g.best, [g.scores.arg(), word(blocks), g.ids.arg(), g.hidden.arg()], 128)?
     s.download_u32(g.ids.offset(), 1)?[0]
+}
+
+/// How many of the best scores `predict` takes from the card. With min-p any number will do that reaches
+/// the limit; else as many as asked for must be left without the `banned` ones, and one for `k` zero.
+priv fn best_needed(k: u64, min_p: f32, banned: u64) -> u64 {
+    if k > 0 && min_p > 0.0 { k } else { std.num.max(k, 1) + banned }
+}
+
+test "the likeliest allowed token needs a few scores, whatever min-p says" {
+    assert best_needed(0, 0.005, 2) == 3 && best_needed(0, 0.0, 2) == 3
+    assert best_needed(64, 0.005, 2) == 64 && best_needed(40, 0.0, 2) == 42 && best_needed(40, 0.0, 0) == 40
+}
+
+/// `eval` for one draw: with `k` zero the likeliest id, else the `k` best scores in order. The whole
+/// row where those are not enough, which is also the case when `min_p` may keep more than `k`.
+/// `without` names tokens that may not be chosen; a row handed back still has their scores.
+pub fn Model.predict(g: Model, mut s: eng_gpu.Session, m: nano.Model, mut st: State, tokens: [u32], k: u64, min_p: f32 = 0.0, without: [u32] = []) -> forward.Prediction
+    needs { eng_gpu.Driver, load.Memory, tier.Disk, std.tasks.Tasks, std.Unsafe } fails { eng_gpu.Error } {
+    if k == 0 && without.is_empty() { return .Greedy(g.greedy(mut s, m, mut st, tokens)?) }
+    let (at, n) = g.run(mut s, m, mut st, tokens) { => false }?
+    g.logits(mut s, n, 1, at)?
+    let row = g.scores.slice(0, g.vocab)?
+    // The head has run, so the feed-forward's buffers are free.
+    let wide = best_needed(k, min_p, without.len())
+    if eng_gpu.supports_top_k(g.vocab, wide, g.hidden.len(), g.out.len())
+        && g.top.select(mut s, row, wide, g.hidden, g.out, if without.is_empty() { min_p } else { 0.0 })? is .Some(c) {
+        if without.is_empty() { return .Top(move c) }
+        let left: Vec<forward.Candidate> = []
+        for x in c { if !without.any({ t => t == x.token }) { left.push(x) } }
+        if k == 0 { return .Greedy(left[0].token) }
+        if min_p <= 0.0 || forward.reaches(left, min_p) { return .Top(move left) }
+    }
+    .Row(s.download(row.offset(), g.vocab)?)
 }

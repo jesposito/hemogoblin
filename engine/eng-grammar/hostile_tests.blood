@@ -1,0 +1,81 @@
+namespace grammar
+
+/// The grammar for `schema`, as a request gets it.
+priv fn made(schema: str) -> Grammar fails { Bad } { Grammar.parse(schema_to_gbnf(schema)?)? }
+
+priv fn refused(schema: str) -> bool { (try made(schema)).is_err() }
+
+priv fn repeated(text: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(text) }
+    out
+}
+
+test "integer bounds at the ends of the range are refused or kept, never overflow" {
+    let low = "-9223372036854775808"
+    let high = "9223372036854775807"
+    for bad in ["\"exclusiveMinimum\":$high", "\"exclusiveMaximum\":$low", "\"maximum\":$low", "\"exclusiveMaximum\":-9223372036854775807",
+        "\"minimum\":5,\"maximum\":-5", "\"minimum\":3,\"exclusiveMaximum\":3", "\"exclusiveMinimum\":true", "\"exclusiveMinimum\":1e300"] {
+        assert refused("{\"type\":\"integer\",$bad}")
+    }
+    for good in ["\"minimum\":$low,\"maximum\":5", "\"minimum\":$high", "\"exclusiveMinimum\":$low", "\"exclusiveMaximum\":$high",
+        "\"minimum\":-9223372036854775807,\"maximum\":9223372036854775806", "\"maximum\":-9223372036854775807", "\"minimum\":3,\"maximum\":3"] {
+        assert !refused("{\"type\":\"integer\",$good}")
+    }
+}
+
+test "refs in a circle are refused, and a schema that holds itself still works" {
+    assert refused(r##"{"allOf":[{"$ref":"#/$defs/a"}],"$defs":{"a":{"$ref":"#/$defs/a"}}}"##)
+    assert refused(r##"{"allOf":[{"$ref":"#/$defs/a"}],"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}}}"##)
+    assert refused(r##"{"anyOf":[{"$ref":"#/$defs/a"}],"$defs":{"a":{"$ref":"#/$defs/a"}}}"##)
+    assert !refused(r##"{"allOf":[{"$ref":"#/$defs/a"}],"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"properties":{"x":{"type":"integer"}}}}}"##)
+    assert refused(r##"{"$ref":"#/$defs/a","$defs":{}}"##)
+    assert !refused(r##"{"properties":{"next":{"$ref":"#/$defs/n"}},"$defs":{"n":{"properties":{"next":{"$ref":"#/$defs/n"}}}}}"##)
+}
+
+test "a pattern or schema that is nested too deeply is refused" {
+    let dollar = r#"$"#
+    for n in [90u64, 101, 100000] {
+        let schema = "{\"type\":\"string\",\"pattern\":\"^${repeated("(", n)}a${repeated(")", n)}$dollar\"}"
+        assert refused(schema) == (n > 100)
+    }
+    assert refused("${repeated("{\"items\":", 2000)}{}${repeated("}", 2000)}")
+    assert !refused("${repeated("{\"items\":", 50)}{\"type\":\"null\"}${repeated("}", 50)}")
+    // Flat text, but each ref leads to the next.
+    for n in [40u64, 300] {
+        let defs = "\"d$n\":{\"type\":\"null\"}"
+        for i in 0..n { defs.push(",\"d$i\":{\"items\":{\"${dollar}ref\":\"#/${dollar}defs/d${i + 1}\"}}") }
+        assert refused("{\"properties\":{\"x\":{\"${dollar}ref\":\"#/${dollar}defs/d0\"}},\"${dollar}defs\":{$defs}}") == (n == 300)
+    }
+    assert refused("{\"properties\":{\"${repeated("a", 100000)}\":{}},\"additionalProperties\":{}}")
+    assert (try Grammar.parse("root ::= ${repeated("(", 100000)}")).is_err()
+}
+
+test "a small schema that asks for a huge grammar is refused" {
+    let twice = "{\"type\":\"null\"}"
+    for _ in 0..40 { twice = "{\"type\":[\"object\",\"object\"],\"properties\":{\"a\":$twice}}" }
+    assert refused(twice)
+    assert (try Grammar.parse("root ::= \"${repeated("a", 100000)}\"{1900}")).is_err()
+    assert (try Grammar.parse("root ::= ${repeated("[a]{1900} ", 2000)}")).is_err()
+    assert !refused(r#"{"type":"string","minLength":1,"maxLength":1900}"#)
+}
+
+test "checking a grammar takes one step per rule" {
+    // Each rule names the next one twice, so walking every path would take 2^60 steps.
+    let text = "root ::= r0 \"x\"\n"
+    for i in 0..60 { text.push("r$i ::= r${i + 1} \"a\" | r${i + 1} \"b\"\n") }
+    assert (try Grammar.parse("${text}r60 ::= \"z\"\n")).is_ok()
+    assert (try Grammar.parse("${text}r60 ::= r0 \"z\"\n")).is_err()
+    // A long chain takes no stack.
+    let chain = "root ::= r0\n"
+    for i in 0..50000 { chain.push("r$i ::= r${i + 1}\n") }
+    assert (try Grammar.parse("${chain}r50000 ::= \"z\"\n")).is_ok()
+    // Past a rule that may be empty the next one is still first.
+    assert (try Grammar.parse("root ::= e root \"x\" | \"y\"\ne ::= \"a\" |\n")).is_err()
+}
+
+test "many optional properties need no stack" {
+    let props = "\"p0\":{\"type\":\"null\"}"
+    for i in 1..3000 { props.push(",\"p$i\":{\"type\":\"null\"}") }
+    assert !refused("{\"properties\":{$props}}")
+}

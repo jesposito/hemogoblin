@@ -1,0 +1,42 @@
+/// The text of a reply that grows token by token, without decoding the whole reply each time.
+namespace eng_tokens
+
+/// `text` followed by `rest` is what `decode` gives for the same tokens, less a character whose
+/// last bytes are still to come.
+pub struct Reply {
+    /// Never changes again, only grows.
+    pub text: str = "",
+    /// The next token can still change this: in "a ." the space goes, in "a b" it stays.
+    pub rest: str = "",
+    /// The bytes behind `rest`, before cleaning.
+    priv tail: Vec<u8> = [],
+    priv begun: bool = false,
+}
+
+pub fn Reply.new() -> Reply { Reply {} }
+
+pub fn Tokenizer.push(t: Tokenizer, mut r: Reply, id: u32) {
+    push_piece(t, id, DecodeOptions {}, mut r.tail)
+    if !r.begun && !r.tail.is_empty() {
+        r.begun = true
+        if t.add_space_prefix && r.tail[0] == ' ' { r.tail.drop_front(1) }
+    }
+    let n = std.bytes.utf8_safe_prefix_len(r.tail, r.tail.len())
+    if t.clean_spaces { while n > 0 && !is_seam(r.tail, n) { n -= 1 } }
+    r.text.push(std.text.from_utf8_lossy(tidy(t, r.tail.view_of()[0..n])))
+    r.tail.drop_front(n)
+    let rest = tidy(t, r.tail)
+    r.rest = std.text.from_utf8_lossy(rest.view_of()[0..std.bytes.utf8_safe_prefix_len(rest, rest.len())])
+}
+
+priv fn tidy(t: Tokenizer, raw: [u8]) -> Vec<u8> {
+    if t.clean_spaces { clean_decoded_spaces(raw) } else { raw.to_vec() }
+}
+
+/// Whether `clean_decoded_spaces` treats both sides of `n` alike, apart or together. It looks
+/// from a space or an apostrophe at what follows, and from "'r" and "'v" at one byte more.
+priv fn is_seam(raw: [u8], n: u64) -> bool {
+    let last = raw[n - 1]
+    if last == ' ' || last == '\'' { return false }
+    !((last == 'r' || last == 'v') && n > 1 && raw[n - 2] == '\'')
+}

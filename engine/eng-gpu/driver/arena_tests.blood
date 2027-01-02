@@ -1,0 +1,70 @@
+namespace eng_gpu
+
+priv fn doubled(mut s: Session, kernel: Kernel, v: DevicePtr<f32>) -> f32 needs { Driver, std.Unsafe } fails { Error } {
+    s.upload(v.offset(), [21.0f32])?
+    s.dispatch(kernel, [v.arg(), .Value { bits: 1 }, .Value { bits: 1073741824 }], 1)?
+    s.download(v.offset(), 1)?[0]
+}
+
+test "the block goes back to the card and comes again in another size, and nothing old is accepted" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let s = new_session(1048576)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let kernel = s.core_kernel(c"scale_values")?
+        let _ = s.reserve(7, 4096)?
+        let old = s.alloc_f32(4)?
+        assert doubled(mut s, kernel, old)? == 42.0f32
+        let step = s.capture_step(|mut dst: Session| {
+            try dst.dispatch(kernel, [old.arg(), .Value { bits: 1 }, .Value { bits: 1073741824 }], 1)
+        })? ?? fail Error { message: "capture refused" }
+        assert s.has_step(step)
+        // Not while a model is there, and not a second block beside the first.
+        assert (try s.release_arena()).is_err() && (try s.reserve_arena(1048576)).is_err() && s.owns(old)
+        s.drop_model(7)?
+        s.release_arena()?
+        s.release_arena()?
+        assert s.capacity() == 0 && s.reserved() == 0 && (try s.reserve(7, 4096)).is_err()
+        // A wish no card can meet leaves the session empty but usable.
+        assert (try s.reserve_arena(1u64 << 50)).is_err() && s.capacity() == 0
+        s.reserve_arena(2097152)?
+        assert s.capacity() == 2097152
+        let _ = s.reserve(7, 8192)?
+        assert !s.owns(old) && !s.has_step(step)
+        let fresh = s.alloc_f32(4)?
+        assert doubled(mut s, kernel, fresh)? == 42.0f32
+        // Closing while the block is away is the normal end of a server at rest.
+        s.drop_model(7)?
+        s.release_arena()?
+    }
+}
+
+test "a model's recorded run leaves with the block, and the same model loaded again gives the same bits" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if !enabled() { return }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? "."
+        let file = weights.open("$root/engine/testdata/llama_freqs.gguf")?
+        defer { file.close() ?? () }
+        let c = config(file)?
+        let bytes = plan_gguf(file.bytes(), c, 64)?
+        let s = new_session(bytes)?
+        defer { assert (try s.close()) is .Ok(_) }
+        let _ = s.reserve(3, bytes)?
+        let old = resident_gguf(mut s, file.bytes(), c, 64)?
+        assert old.replay_enabled(s)
+        let want = old.eval(mut s, [1])?
+        s.drop_model(3)?
+        // Dropping the model keeps its graph, which holds addresses inside the block.
+        assert s.owner.replay.exec != 0
+        s.release_arena()?
+        assert s.owner.replay.exec == 0 && s.cursor == 0
+        s.reserve_arena(bytes + 65536)?
+        let _ = s.reserve(3, bytes)?
+        assert (try old.eval(mut s, [1])) is .Err(_)
+        let m = resident_gguf(mut s, file.bytes(), c, 64)?
+        assert m.replay_enabled(s)
+        let got = m.eval(mut s, [1])?
+        assert got.len() == want.len()
+        for i in 0..got.len() { assert got[i].to_bits() == want[i].to_bits() }
+    }
+}

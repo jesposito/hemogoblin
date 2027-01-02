@@ -6,6 +6,9 @@ priv extern service Fixture {
     @c_symbol("test_init") fn init() -> std.ffi.CFn<fn(u32) -> i32>;
     @c_symbol("test_bad_init") fn bad_init() -> std.ffi.CFn<fn(u32) -> i32>;
     @c_symbol("test_count") fn count() -> std.ffi.CFn<fn(mut i32) -> i32>;
+    @c_symbol("test_pop") fn pop() -> std.ffi.CFn<fn(mut u64) -> i32>;
+    @c_symbol("test_sync") fn sync() -> std.ffi.CFn<fn() -> i32>;
+    @c_symbol("test_bad_sync") fn bad_sync() -> std.ffi.CFn<fn() -> i32>;
     @c_symbol("test_bad_count") fn bad_count() -> std.ffi.CFn<fn(mut i32) -> i32>;
 }
 
@@ -25,6 +28,29 @@ priv fn test_count(mut count: i32) -> i32 {
 priv fn test_bad_count(mut count: i32) -> i32 {
     count = 9
     999
+}
+
+@c_fn("test_pop")
+priv fn test_pop(mut context: u64) -> i32 {
+    context = 0
+    0
+}
+
+@c_fn("test_sync")
+priv fn test_sync() -> i32 { 0 }
+
+@c_fn("test_bad_sync")
+priv fn test_bad_sync() -> i32 { 719 }
+
+test "a failed card is named by the call that failed, a working one says nothing" {
+    provide { std.Unsafe, Driver, Fixture } {
+        // The stand-in for cuCtxPushCurrent returns its argument, so context 0 is the one that works.
+        let push = Fixture.release().raw()
+        let pop = Fixture.pop().raw()
+        assert ask_driver(0, push, Fixture.sync().raw(), pop) == ""
+        assert ask_driver(0, push, Fixture.bad_sync().raw(), pop) == "cuCtxSynchronize returned 719"
+        assert ask_driver(201, push, Fixture.sync().raw(), pop) == "cuCtxPushCurrent returned 201"
+    }
 }
 
 test "driver passes zero flags and reads the int out-parameter" {

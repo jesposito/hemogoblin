@@ -68,3 +68,16 @@ norm-pack:
 	  sed -e 's/[$$]/$$$$/g' "$$tmp/kernel.ptx"; \
 	  echo '""") }'; } > "$$tmp/kernel.blood"; \
 	mv "$$tmp/kernel.blood" driver/norm_pack_ptx.blood
+
+.PHONY: plain-rows
+plain-rows:
+	@set -eu; tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	$(NVCC) --ptx -arch=compute_50 --fmad=false kernels/plain_rows.cu -o "$$tmp/kernel.ptx"; \
+	$(PTXAS) -arch=sm_50 "$$tmp/kernel.ptx" -o "$$tmp/kernel.cubin"; \
+	{ echo "/// Embedded PTX from kernels/plain_rows.cu. Refresh with make plain-rows."; \
+	  echo 'namespace eng_gpu'; \
+	  echo 'priv fn plain_rows_ptx() -> std.ffi.CStr { std.ffi.cstr_static("""'; \
+	  sed -e 's/[$$]/$$$$/g' "$$tmp/kernel.ptx"; \
+	  echo '""") }'; } > "$$tmp/kernel.blood"; \
+	mv "$$tmp/kernel.blood" driver/plain_rows_ptx.blood

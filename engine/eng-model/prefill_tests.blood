@@ -29,7 +29,8 @@ test "GPU dense prompt polls between tiles and reads one vocabulary row" {
                     polls = 0
                     let scores = d.eval_checked(m, mut s, ids, true) { => polls += 1; false }?
                     let after = s.stats()
-                    assert polls == 2 && scores.len() == m.vocab
+                    // 512, 512 and 99; exact mode cuts the last piece into 64 and 35.
+                    assert polls == (if fast { 2u64 } else { 3u64 }) && scores.len() == m.vocab
                     assert after.heads == before.heads + 1 && after.downloads == before.downloads + 1
                     assert d.prepare(ids)? == ids.len() - 1
                 }

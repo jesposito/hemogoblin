@@ -211,10 +211,11 @@ priv fn assemble(move m: weights.Metadata, move names: Map<str, Location>) -> Ar
     if mtp >= m.block_count { fail .InvalidSchedule }
     let main_layers = m.block_count - mtp
     let embed = at(names, "token_embd.weight")?
-    if embed.n_dims != 2 || embed.dims[0] != m.embedding_length.to_u64() { fail .InvalidTensor }
+    // Some writers store every tensor with four dimensions, the last ones 1.
+    if embed.dims[2] != 1 || embed.dims[3] != 1 || embed.dims[0] != m.embedding_length.to_u64() { fail .InvalidTensor }
     let tied_head = !names.contains("output.weight")
     if names.lookup("output.weight") is .Some(head) {
-        if head.n_dims != 2 || head.dims[0] != embed.dims[0] || head.dims[1] != embed.dims[1] {
+        if head.dims != embed.dims {
             fail .InvalidTensor
         }
     }
@@ -246,12 +247,18 @@ pub fn describe(move metadata: weights.Metadata, tensors: [weights.Tensor]) -> A
     assemble(move metadata, move names)?
 }
 
+/// Two models can share one n-gram table, so its shard may carry the other one's count.
+priv fn pairs(a: weights.Split, b: weights.Split, first: [weights.Tensor], second: [weights.Tensor]) -> bool {
+    let table = second.len() == 1 && second[0].name == "per_layer_token_embd.weight"
+    a.no == 0 && b.no == 1 && a.count == 2 && b.count == 2 && (a.tensor_count == b.tensor_count || table) &&
+        first.len() + second.len() == a.tensor_count.to_u64()
+}
+
 /// Preserve each shard's absolute offsets. Only shard zero has model settings.
 pub fn split(first: weights.Model, second: weights.Model) -> Arch fails { weights.Error, Error } {
     let .Some(a) = first.split()? else { fail .InvalidSplit }
     let .Some(b) = second.split()? else { fail .InvalidSplit }
-    if a.no != 0 || b.no != 1 || a.count != 2 || b.count != 2 || a.tensor_count != b.tensor_count ||
-        first.tensors().len() + second.tensors().len() != a.tensor_count.to_u64() { fail .InvalidSplit }
+    if !pairs(a, b, first.tensors(), second.tensors()) { fail .InvalidSplit }
     let names = Map.new<str, Location>()
     add(mut names, first.tensors(), .First)?
     add(mut names, second.tensors(), .Second)?

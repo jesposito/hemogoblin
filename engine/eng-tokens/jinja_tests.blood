@@ -1,0 +1,144 @@
+/// Where the template renderer must do what Jinja does.
+namespace eng_tokens
+
+priv fn three() -> Vec<Message> {
+    [
+        Message { role: "system", content: "S" },
+        Message { role: "user", content: "U" },
+        Message { role: "assistant", content: "A" },
+    ]
+}
+
+test "a loop with a filter counts only the items it keeps" {
+    let t = "{% for m in messages if m.role != 'system' %}{{ loop.index }}{{ 'F' if loop.first }}{{ 'L' if loop.last }};{% endfor %}"
+    assert render_chat(t, three().view_of())? == "1F;2L;"
+}
+
+test "the names of a pair loop end with the loop" {
+    let t = "{% set k = 'outer' %}{% for k, v in {'a': 1}.items() %}{{ k }}{% endfor %}{{ k }}"
+    assert render_chat(t, three().view_of())? == "aouter"
+}
+
+test "only the chosen side of an inline if runs" {
+    let t = "{{ 'ok' if true else raise_exception('no') }}"
+    assert render_chat(t, three().view_of())? == "ok"
+}
+
+test "a macro that calls itself for ever is an error" {
+    let t = "{% macro f() %}{{ f() }}{% endmacro %}{{ f() }}"
+    assert (try render_chat(t, three().view_of())).is_err()
+}
+
+priv fn shown(t: str) -> str { render_chat(t, [Message { role: "user", content: "U" }]) ?? "ERROR" }
+
+test "default leaves none alone" { assert shown("{{ none | default('x') }}") == "None" }
+test "an or stops at the first true side" { assert shown("{{ 'a' or raise_exception('no') }}") == "a" }
+test "a loop over a choice" { assert shown("{% for x in (['a'] if true else ['b']) %}{{ x }}{% endfor %}") == "a" }
+test "equal lists are equal" { assert shown("{{ 'y' if [1, 2] == [1, 2] else 'n' }}") == "y" }
+test "a letter outside ASCII in an expression does not end the process" { assert shown("{{ é }}") == "ERROR" }
+test "what a loop sets ends with the loop" { assert shown("{% set a = 1 %}{% for m in messages %}{% set a = 2 %}{% endfor %}{{ a }}") == "1" }
+test "a default with a comma" { assert shown("{% macro f(a='x,y') %}{{ a }}{% endmacro %}{{ f() }}") == "x,y" }
+
+test "the side that is not taken runs nothing" {
+    let no = "raise_exception('no')"
+    assert shown("{{ 'a' if true else ('b' if $no else $no) }}") == "a"
+    assert shown("{{ $no if false else 'b' if true else $no }}") == "b"
+    assert shown("{{ false and $no }}") == "False"
+    assert shown("{{ 'x' if false }}") == ""
+    assert shown("{{ [1 if false else 2, 3][0] }}") == "2"
+    assert shown("{{ {'k': 'v' if true else $no}['k'] }}") == "v"
+    assert shown("{{ 'a' if true else (1 % 0) }}{{ 'b' if true else x.nothing() }}{{ 'c' if true else (x | nothing) }}") == "abc"
+    assert shown("{{ 'if' if 'else' == 'else' else ')' }}") == "if"
+    assert shown("{{ $no if true else 'b' }}") == "ERROR"
+    assert shown("{{ 'a)b'.split(')') | join('-') }}") == "a-b"
+}
+
+test "a loop keeps what it sets on a namespace and nothing else" {
+    let t = "{% set ns = namespace(n=0) %}{% set a = 1 %}{% for i in range(3) %}{% set ns.n = ns.n + 1 %}{% set a = a + 1 %}{{ a }}{% endfor %}{{ ns.n }}{{ a }}"
+    assert shown(t) == "22231"
+    let inner = "{% for i in [1, 2] %}{% for i in [7] %}{{ i }}{% endfor %}{{ i }}{{ loop.index }}{% endfor %}{{ 'gone' if i is undefined and loop is undefined }}"
+    assert shown(inner) == "711722gone"
+    assert shown("{% for x in [1, 2, 3, 4] if x % 2 == 0 %}{{ loop.length }}{{ loop.previtem | default('-') }}{% endfor %}") == "2-22"
+}
+
+/// A 1 behind many of `a` and before as many of `b`.
+priv fn deep(a: str, b: str) -> str { "{{ ${std.text.repeat(a, 10000)}1${std.text.repeat(b, 10000)} }}" }
+
+test "a template without end is an error" {
+    for t in [deep("(", ")"), deep("-", ""), deep("not ", ""), deep("[", "]"), "${std.text.repeat("{% if true %}", 10000)}${std.text.repeat("{% endif %}", 10000)}",
+        "{% macro a() %}{{ b() }}{% endmacro %}{% macro b() %}{% for i in [1] %}{{ a() }}{% endfor %}{% endmacro %}{{ a() }}"] {
+        assert shown(t) == "ERROR"
+    }
+    // A macro that ends may call itself.
+    assert shown("{% macro f(n) %}{{ n }}{% if n > 0 %}{{ f(n - 1) }}{% endif %}{% endmacro %}{{ f(20) }}") == "20191817161514131211109876543210"
+}
+
+test "numbers past 64 bits are an error, and a slice past the ends is not" {
+    let most = "9223372036854775807"
+    for t in ["{{ ${most} + 1 }}", "{{ -${most} - 2 }}", "{{ ${most} * 2 }}", "{{ range(${most} - 1, ${most}, 5) }}", "{{ [1] | tojson(indent=${most}) }}"] { assert shown(t) == "ERROR" }
+    assert shown("{{ -7 % 3 }}{{ 7 % -3 }}{{ 7 % -1 }}{{ 6 % 3 }}") == "2-200"
+    let far = "9000000000000000000"
+    assert shown("{{ [1, 2, 3][-${far}:] | join }}{{ [1, 2, 3][:${far}] | join }}{{ [1, 2, 3][::${far}] | join }}") == "1231231"
+    assert shown("{{ [1, 2, 3][${far}::-1] | join }}{{ 'abc'[::-1] }}{{ 'abc'[-2:] }}{{ 'abc'[1:-1] }}") == "321cbabcb"
+}
+
+test "letters outside ASCII stand anywhere in text and quotes" {
+    assert shown("é{{ 'ü\\é' }}{# ß #}{{ \"日本\"[1] }}") == "éü\\é本"
+}
+
+test "attribute filters select and reject messages as Jinja does" {
+    assert render_chat("{{ messages | selectattr('role', 'equalto', 'user') | map(attribute='role') | join }}", three().view_of())? == "user"
+    assert render_chat("{{ messages | rejectattr('role', 'equalto', 'system') | map(attribute='role') | join }}", three().view_of())? == "userassistant"
+    assert render_chat("{{ messages | selectattr('tool_calls', 'undefined') | list | length }}", three().view_of())? == "3"
+    assert render_chat("{{ messages | selectattr('role', 'eq', 'user') | list | length }}", three().view_of())? == "1"
+    assert (try render_chat("{{ messages | selectattr('role', 'eq', 'user') | tojson }}", three().view_of())).is_err()
+}
+
+test "string iteration formatting and the smallest item" {
+    assert shown("{% for c in 'abé' %}{{ c }};{% endfor %}") == "a;b;é;"
+    assert shown("{{ '<{}>'.format('x') }} {{ '%s!' | format('y') }}") == "<x> y!"
+    assert shown("{{ [3, 1, 2] | min }}") == "1"
+    assert shown("{{ 'hELLO' | capitalize }} {{ '12' | int }} {{ '' | int }}") == "Hello 12 0"
+    assert shown("{{ '\"' | safe + '\"' }} {{ '\"' + '\"' | safe }} {{ '<' | safe + '\"' | safe }}") == "\"&#34; &#34;\" <\""
+    assert shown("{{ [] | first }}") == ""
+    assert shown("{{ ([] | first)['content'] }}") == "ERROR"
+    assert shown("{{ ([] | first).content }}") == "ERROR"
+    assert shown("{{ ['a'].0 }}") == "a"
+    assert shown("{{ none | length }}") == "ERROR"
+    assert shown("{{ 'x' + {} }}") == "ERROR"
+    assert shown("{{ {'a': [1, true]} }}") == "{'a': [1, True]}"
+    assert shown("x\n") == "x"
+    assert shown("A{% for m in messages %}\n    {% if m.role == 'user' %}U{% endif %}\n{% endfor %}") == "AU"
+}
+
+test "raw text and a loop break keep their Jinja meaning" {
+    assert shown("{% for x in [1, 2, 3] %}{{ x }}{% if x == 2 %}{% break %}{% endif %}{% endfor %}") == "12"
+    assert shown("{% break %}") == "ERROR"
+    assert shown("{% raw %}{{ not_rendered }}{% endraw %}") == "{{ not_rendered }}"
+    assert shown("{% raw %}\n{% endraw %}") == "\n"
+}
+
+test "adjacent strings mapping construction and undefined iteration" {
+    assert shown("{{ 'a' 'b' }}") == "ab"
+    assert shown("{% for x in missing %}{{ x }}{% endfor %}ok") == "ok"
+    assert shown("{{ 'a::b::c'.split('::', 1) | join('|') }}") == "a|b::c"
+    let t = "{% set d = dict(messages[0], content_blocks=['x']) %}{% set e = dict(d, **{'n': 2}) %}{{ d.role }}|{{ d.content_blocks[0] }}|{{ e.n }}"
+    assert shown(t) == "user|x|2"
+}
+
+test "macros share mutations to a caller's values" {
+    let t = "{% set ns = namespace(n=0, ids=[]) %}{% macro add() %}{% set ns.n = ns.n + 1 %}{% set _ = ns.ids.append('x') %}{% endmacro %}{{ add() }}{{ ns.n }}|{{ ns.ids | join }}"
+    assert shown(t) == "1|x"
+    let shadow = "{% set ns = namespace(n=1) %}{% macro f() %}{% set ns = namespace(n=9) %}{% set ns.n = 10 %}{% endmacro %}{{ f() }}{{ ns.n }}"
+    assert shown(shadow) == "1"
+    let parameter = "{% set ns = namespace(text=false) %}{% macro f(state) %}{% set state.text = true %}{% endmacro %}{{ f(ns) }}{{ ns.text }}"
+    assert shown(parameter) == "True"
+    let rebound = "{% set ns = namespace(n=1) %}{% macro f(state) %}{% set state = namespace(n=9) %}{% set state.n = 10 %}{% endmacro %}{{ f(ns) }}{{ ns.n }}"
+    assert shown(rebound) == "1"
+    assert shown("{% macro outer() %}{% macro inner() %}bad{% endmacro %}{% endmacro %}{{ outer() }}{{ inner is undefined }}") == "True"
+}
+
+test "append changes a list held in a namespace" {
+    let t = "{% set ns = namespace(ids=[]) %}{% set _ = ns.ids.append('a') %}{% set _ = ns.ids.append('b') %}{% set first = ns.ids.pop(0) %}{{ first }}|{{ ns.ids | join('-') }}"
+    assert render_chat(t, [Message { role: "user", content: "U" }])? == "a|b"
+}

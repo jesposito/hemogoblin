@@ -1,0 +1,62 @@
+namespace server
+
+priv fn prefs(fast: bool) -> Settings {
+    Settings { model: "coder", fast: .Some(fast), aliases: ["write"], top_k: .Some(if fast { 20 } else { 40 }) }
+}
+
+priv fn persisted(fast: bool) -> Vec<u8> {
+    std.bytes.of_str(std.json.encode([prefs(fast)].to_vec()))
+}
+
+/// Compare the actual bytes, so startup recovery cannot hide a missing or torn file.
+priv layer SettingsCut: std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        std.sys.Fs.make_dir_all("/db")?
+        std.sys.Fs.write("/db/settings", persisted(false))?
+    }
+    fn run() fails { std.sys.IoError } {
+        let store = Store { path: "/db/settings", saved: [prefs(false)] }
+        store.save(prefs(true)) catch {
+            Bad { .. } => fail std.sys.IoError { path: "/db/settings", kind: .Other { code: 91 } },
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let bytes = std.sys.Fs.read("/db/settings")?
+        bytes == persisted(false) || bytes == persisted(true)
+    }
+}
+
+test "settings survive a power cut at every step of a save" {
+    let sweep = provide { std.sim.SimDisk, std.sys.SimFs, SettingsCut } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+    assert sweep.baseline()
+    assert sweep.edges() > 0 && sweep.checks() > sweep.edges() * 2
+    assert sweep.passed()
+}
+
+test "damaged settings leave startup defaults, usable names and the original file" {
+    provide { std.sys.MemFs } {
+        for bad in [
+            "{", "{}", r#"[{"model":""}]"#, r#"[{"model":"a"},{"model":"a"}]"#,
+            r#"[{"model":"a","aliases":["b"]}]"#, r#"[{"model":"a","aliases":[""]}]"#,
+            r#"[{"model":"a","temp":0.1},{"model":"b","cache":"broken"}]"#,
+            r#"[{"model":"a","top_p":1.5}]"#, r#"[{"model":"b","fast":true}]"#,
+        ] {
+            std.sys.Fs.write("prefs", std.bytes.of_str(bad))?
+            let store = Store.open("prefs")
+            let routes = store.bind(["a", "b"], [Modes { fast: true }, Modes {}])?
+            assert routes.lookup("a") == .Some(0) && routes.lookup("b") == .Some(1)
+            assert !store.warning.is_empty() && store.saved.is_empty()
+            let row = store.settings("a", ["a"])
+            assert row.temp.is_none() && row.fast.is_none() && row.idle_load
+            assert std.sys.Fs.read("prefs")? == std.bytes.of_str(bad)
+            store.save(prefs(true))?
+            let again = Store.open("prefs")
+            assert again.warning.is_empty() && again.saved.len() == 1
+        }
+        let empty = Store.open("missing")
+        assert empty.warning.is_empty()
+        assert (try empty.bind(["a", "a"], [Modes {}, Modes {}])).is_err()
+    }
+}

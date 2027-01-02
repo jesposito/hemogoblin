@@ -1,0 +1,413 @@
+/// Vulkan compute through libvulkan, loaded at run time. Linux x86-64 only: struct offsets
+/// below are the C layout for that target.
+namespace eng_vulkan
+
+/// Every Vulkan handle and pointer is 64 bits here, so calls are typed by argument count.
+/// Functions that return void are called through the same shapes and their result ignored.
+pub extern service Vk {
+    priv fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen";
+    priv fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym";
+    priv fn close(handle: u64) -> i32 = "dlclose";
+    priv fn zeroed(count: u64, size: u64) -> u64 = "calloc";
+    priv fn release(address: u64) = "free";
+    priv fn put_bytes(dst: u64, @ptr src: [u8], bytes: u64) -> u64 = "memcpy";
+    priv fn put_floats(dst: u64, @ptr src: [f32], bytes: u64) -> u64 = "memcpy";
+    priv fn get_floats(@ptr mut dst: [f32], src: u64, bytes: u64) -> u64 = "memcpy";
+    @indirect priv fn call1(fp: u64, a: u64) -> i32;
+    @indirect priv fn call2(fp: u64, a: u64, b: u64) -> i32;
+    @indirect priv fn call3(fp: u64, a: u64, b: u64, c: u64) -> i32;
+    @indirect priv fn call4(fp: u64, a: u64, b: u64, c: u64, d: u64) -> i32;
+    @indirect priv fn call5(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64) -> i32;
+    @indirect priv fn call6(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i32;
+    @indirect priv fn call8(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> i32;
+    @indirect priv fn call10(fp: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64, i: u64, j: u64) -> i32;
+}
+
+@derive(Show)
+pub enum Error {
+    NoLibrary
+    MissingSymbol { name: str }
+    Call { name: str, code: i32 }
+    NoDevice
+    NoMemoryType
+    BadShape
+    OutOfScratch
+}
+
+/// Which kind of Vulkan device to run on. `Software` is a CPU rasteriser such as llvmpipe.
+@derive(Copy, Eq, Show)
+pub enum Pick { Software, Discrete }
+
+/// The device a run used: PCI vendor (0x10de NVIDIA, 0x1002 AMD, 0x8086 Intel, 0x10005 Mesa).
+@derive(Copy, Show)
+/// `ns` is the wall time of the one submit that holds every dispatch, waited to idle.
+pub struct Ran { pub vendor: u32, pub device: u32, pub ns: u64 = 0 }
+
+priv const RTLD_NOW: i32 = 2
+priv const Q4_K_BLOCK: u64 = 144
+priv const Q4_K_VALUES: u64 = 256
+/// Threads per workgroup. The shader wants a power of two that is a multiple of 16.
+priv const GROUP: u32 = 32
+priv const STORAGE_BUFFER: u32 = 7
+priv const COMPUTE_STAGE: u32 = 0x20
+priv const PUSH_BYTES: u32 = 52
+
+/// Zeroed host memory for the C structs one run builds. Freed as one block.
+@derive(Copy)
+priv struct Scratch { base: u64, used: u64 = 0, size: u64 }
+
+priv fn Scratch.take(mut s: Scratch, bytes: u64) -> u64 fails { Error } {
+    let at = (s.used + 7) / 8 * 8
+    if at + bytes > s.size { fail .OutOfScratch }
+    s.used = at + bytes
+    s.base + at
+}
+
+priv fn w32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+priv fn w64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+priv fn r32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).read() }
+priv fn r64(at: u64) -> u64 needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).read() }
+
+priv fn ok(name: str, code: i32) fails { Error } {
+    if code != 0 { fail .Call { name: name.clone(), code } }
+}
+
+priv fn find(lib: u64, name: std.ffi.CStr, label: str) -> u64 needs { Vk } fails { Error } {
+    let fp = Vk.symbol(lib, name)
+    if fp == 0 { fail .MissingSymbol { name: label.clone() } }
+    fp
+}
+
+@derive(Copy)
+priv struct Buffer { handle: u64, memory: u64, mapped: u64 }
+
+/// A buffer in device memory when `local`, else host-visible and mapped for its whole life.
+priv fn buffer(lib: u64, mut s: Scratch, card: u64, device: u64, bytes: u64, local: bool) -> Buffer
+    needs { Vk, std.Unsafe } fails { Error } {
+    let info = s.take(56)?
+    w32(info, 12)
+    w64(info + 24, bytes)
+    // STORAGE_BUFFER | TRANSFER_SRC | TRANSFER_DST.
+    w32(info + 32, 0x23)
+    let out = s.take(8)?
+    ok("vkCreateBuffer", Vk.call4(find(lib, c"vkCreateBuffer", "vkCreateBuffer")?, device, info, 0, out))?
+    let handle = r64(out)
+    let need = s.take(24)?
+    let _ = Vk.call3(find(lib, c"vkGetBufferMemoryRequirements", "vkGetBufferMemoryRequirements")?, device, handle, need)
+    let types = s.take(520)?
+    let _ = Vk.call2(find(lib, c"vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceMemoryProperties")?, card, types)
+    let chosen: Option<u32> = .None
+    for i in 0..r32(types) {
+        // DEVICE_LOCAL, or HOST_VISIBLE | HOST_COHERENT, and allowed for this buffer.
+        let flags = r32(types + 4 + i.to_u64() * 8)
+        if chosen.is_none() && (r32(need + 16) >> i) & 1 == 1 && (if local { flags & 1 == 1 } else { flags & 6 == 6 }) {
+            chosen = .Some(i)
+        }
+    }
+    let .Some(kind) = chosen else { fail .NoMemoryType }
+    let alloc = s.take(32)?
+    w32(alloc, 5)
+    w64(alloc + 16, r64(need))
+    w32(alloc + 24, kind)
+    ok("vkAllocateMemory", Vk.call4(find(lib, c"vkAllocateMemory", "vkAllocateMemory")?, device, alloc, 0, out))?
+    let memory = r64(out)
+    ok("vkBindBufferMemory", Vk.call4(find(lib, c"vkBindBufferMemory", "vkBindBufferMemory")?, device, handle, memory, 0))?
+    if local { return Buffer { handle, memory, mapped: 0 } }
+    ok("vkMapMemory", Vk.call6(find(lib, c"vkMapMemory", "vkMapMemory")?, device, memory, 0, bytes, 0, out))?
+    Buffer { handle, memory, mapped: r64(out) }
+}
+
+/// `weights` is `rows` rows of GGML Q4_K blocks over `k` inputs, exactly as stored in a GGUF
+/// file. `spirv` is llama.cpp's `mul_mat_vec_q4_k_f32_f32` shader. Writes `weights * x` to `out`.
+/// With `chain`, each dispatch adds the output of the one before it (the shader's bias input is
+/// bound to the output, which starts at zero) behind a barrier, so `out` is `dispatches` times
+/// the product and no two dispatches can overlap.
+pub fn mul_mat_vec_q4_k(pick: Pick, spirv: [u8], weights: [u8], x: [f32], rows: u64, k: u64, mut out: [f32], dispatches: u64 = 1, chain: bool = false) -> Ran
+    needs { Vk, std.Unsafe, std.sys.Clock } fails { Error } {
+    if rows == 0 || k == 0 || k % Q4_K_VALUES != 0 || x.len() != k || out.len() != rows ||
+        weights.len() != rows * (k / Q4_K_VALUES) * Q4_K_BLOCK || spirv.len() % 4 != 0 || rows > std.u32.MAX.to_u64() {
+        fail .BadShape
+    }
+    let lib = Vk.open(c"libvulkan.so.1", RTLD_NOW)
+    if lib == 0 { fail .NoLibrary }
+    defer { let _ = Vk.close(lib) }
+    let size: u64 = 16384 + spirv.len()
+    let base = Vk.zeroed(1, size)
+    if base == 0 { fail .OutOfScratch }
+    defer { Vk.release(base) }
+    let s = Scratch { base, size }
+    let slot = s.take(8)?
+
+    // Instance, asking for Vulkan 1.2.
+    let app = s.take(48)?
+    w32(app + 44, (1 << 22) | (2 << 12))
+    let made = s.take(64)?
+    w32(made, 1)
+    w64(made + 24, app)
+    ok("vkCreateInstance", Vk.call3(find(lib, c"vkCreateInstance", "vkCreateInstance")?, made, 0, slot))?
+    let instance = r64(slot)
+    defer { let _ = Vk.call2(Vk.symbol(lib, c"vkDestroyInstance"), instance, 0) }
+
+    // The first device of the wanted kind: 4 is a CPU device, 2 a discrete card.
+    let count = s.take(8)?
+    w32(count, 16)
+    let cards = s.take(16 * 8)?
+    let listed = Vk.call3(find(lib, c"vkEnumeratePhysicalDevices", "vkEnumeratePhysicalDevices")?, instance, count, cards)
+    // VK_INCOMPLETE (5) only means more than 16 devices exist.
+    if listed != 5 { ok("vkEnumeratePhysicalDevices", listed)? }
+    let props = s.take(824)?
+    let wanted: u32 = if pick == .Software { 4 } else { 2 }
+    let found: Option<u64> = .None
+    let ran = Ran { vendor: 0, device: 0 }
+    for i in 0..r32(count).to_u64() {
+        let card = r64(cards + i * 8)
+        let _ = Vk.call2(find(lib, c"vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceProperties")?, card, props)
+        if found.is_none() && r32(props + 16) == wanted {
+            found = .Some(card)
+            ran = Ran { vendor: r32(props + 8), device: r32(props + 12) }
+        }
+    }
+    let .Some(card) = found else { fail .NoDevice }
+
+    // The first queue family that does compute.
+    w32(count, 16)
+    let families = s.take(16 * 24)?
+    let _ = Vk.call3(find(lib, c"vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceQueueFamilyProperties")?, card, count, families)
+    let family: Option<u32> = .None
+    for i in 0..r32(count) {
+        if family.is_none() && r32(families + i.to_u64() * 24) & 2 == 2 { family = .Some(i) }
+    }
+    let .Some(family) = family else { fail .NoDevice }
+
+    // Device with the three features the shader's SPIR-V declares: 16-bit and 8-bit storage
+    // buffer access and 8-bit integers.
+    let f12 = s.take(208)?
+    w32(f12, 51)
+    w32(f12 + 16 + 2 * 4, 1)
+    w32(f12 + 16 + 8 * 4, 1)
+    let f11 = s.take(64)?
+    w32(f11, 49)
+    w64(f11 + 8, f12)
+    w32(f11 + 16, 1)
+    let priority = s.take(8)?
+    w32(priority, 0x3f800000)
+    let queue_info = s.take(40)?
+    w32(queue_info, 2)
+    w32(queue_info + 20, family)
+    w32(queue_info + 24, 1)
+    w64(queue_info + 32, priority)
+    let device_info = s.take(72)?
+    w32(device_info, 3)
+    w64(device_info + 8, f11)
+    w32(device_info + 20, 1)
+    w64(device_info + 24, queue_info)
+    ok("vkCreateDevice", Vk.call4(find(lib, c"vkCreateDevice", "vkCreateDevice")?, card, device_info, 0, slot))?
+    let device = r64(slot)
+    defer { let _ = Vk.call2(Vk.symbol(lib, c"vkDestroyDevice"), device, 0) }
+    let _ = Vk.call4(find(lib, c"vkGetDeviceQueue", "vkGetDeviceQueue")?, device, family.to_u64(), 0, slot)
+    let queue = r64(slot)
+
+    // The matrix, input and output live in device memory. One host-visible staging buffer holds
+    // all three, in that order, for the copies up and down. The matrix goes up byte for byte.
+    let destroy_buffer = find(lib, c"vkDestroyBuffer", "vkDestroyBuffer")?
+    let free_memory = find(lib, c"vkFreeMemory", "vkFreeMemory")?
+    let at_x = weights.len()
+    let at_out = at_x + k * 4
+    let stage = buffer(lib, mut s, card, device, at_out + rows * 4, false)?
+    defer { let _ = Vk.call3(destroy_buffer, device, stage.handle, 0); let _ = Vk.call3(free_memory, device, stage.memory, 0) }
+    let a = buffer(lib, mut s, card, device, weights.len(), true)?
+    defer { let _ = Vk.call3(destroy_buffer, device, a.handle, 0); let _ = Vk.call3(free_memory, device, a.memory, 0) }
+    let b = buffer(lib, mut s, card, device, k * 4, true)?
+    defer { let _ = Vk.call3(destroy_buffer, device, b.handle, 0); let _ = Vk.call3(free_memory, device, b.memory, 0) }
+    let d = buffer(lib, mut s, card, device, rows * 4, true)?
+    defer { let _ = Vk.call3(destroy_buffer, device, d.handle, 0); let _ = Vk.call3(free_memory, device, d.memory, 0) }
+    let _ = Vk.put_bytes(stage.mapped, weights, weights.len())
+    let _ = Vk.put_floats(stage.mapped + at_x, x, k * 4)
+    let zeros: Vec<f32> = Vec.filled(rows, 0.0f32)
+    let _ = Vk.put_floats(stage.mapped + at_out, zeros, rows * 4)
+
+    // One descriptor set with the shader's five storage buffers. The two fusion inputs
+    // (bindings 3 and 4) are unused with fusion_flags 0 and are bound to the output buffer.
+    let bindings = s.take(5 * 24)?
+    for i in 0..5u64 {
+        w32(bindings + i * 24, i.to_u32())
+        w32(bindings + i * 24 + 4, STORAGE_BUFFER)
+        w32(bindings + i * 24 + 8, 1)
+        w32(bindings + i * 24 + 12, COMPUTE_STAGE)
+    }
+    let set_info = s.take(32)?
+    w32(set_info, 32)
+    w32(set_info + 20, 5)
+    w64(set_info + 24, bindings)
+    ok("vkCreateDescriptorSetLayout", Vk.call4(find(lib, c"vkCreateDescriptorSetLayout", "vkCreateDescriptorSetLayout")?, device, set_info, 0, slot))?
+    let set_layout = r64(slot)
+    defer { let _ = Vk.call3(Vk.symbol(lib, c"vkDestroyDescriptorSetLayout"), device, set_layout, 0) }
+    let held = s.take(8)?
+    w64(held, set_layout)
+
+    let range = s.take(12)?
+    w32(range, COMPUTE_STAGE)
+    w32(range + 8, PUSH_BYTES)
+    let layout_info = s.take(48)?
+    w32(layout_info, 30)
+    w32(layout_info + 20, 1)
+    w64(layout_info + 24, held)
+    w32(layout_info + 32, 1)
+    w64(layout_info + 40, range)
+    ok("vkCreatePipelineLayout", Vk.call4(find(lib, c"vkCreatePipelineLayout", "vkCreatePipelineLayout")?, device, layout_info, 0, slot))?
+    let layout = r64(slot)
+    defer { let _ = Vk.call3(Vk.symbol(lib, c"vkDestroyPipelineLayout"), device, layout, 0) }
+
+    // Shader module from the SPIR-V bytes.
+    let code = s.take(spirv.len())?
+    let _ = Vk.put_bytes(code, spirv, spirv.len())
+    let module_info = s.take(40)?
+    w32(module_info, 16)
+    w64(module_info + 24, spirv.len())
+    w64(module_info + 32, code)
+    ok("vkCreateShaderModule", Vk.call4(find(lib, c"vkCreateShaderModule", "vkCreateShaderModule")?, device, module_info, 0, slot))?
+    let module = r64(slot)
+    defer { let _ = Vk.call3(Vk.symbol(lib, c"vkDestroyShaderModule"), device, module, 0) }
+
+    // Specialisation constants 0, 1, 2: workgroup size, rows per group, columns.
+    let constants = s.take(12)?
+    w32(constants, GROUP)
+    w32(constants + 4, 1)
+    w32(constants + 8, 1)
+    let entries = s.take(3 * 16)?
+    for i in 0..3u64 {
+        w32(entries + i * 16, i.to_u32())
+        w32(entries + i * 16 + 4, i.to_u32() * 4)
+        w64(entries + i * 16 + 8, 4)
+    }
+    let special = s.take(32)?
+    w32(special, 3)
+    w64(special + 8, entries)
+    w64(special + 16, 12)
+    w64(special + 24, constants)
+    let entry = s.take(8)?
+    // "main", little-endian, with the zero that ends it already in place.
+    w32(entry, 0x6e69616d)
+    let pipeline_info = s.take(96)?
+    w32(pipeline_info, 29)
+    w32(pipeline_info + 24, 18)
+    w32(pipeline_info + 24 + 20, COMPUTE_STAGE)
+    w64(pipeline_info + 24 + 24, module)
+    w64(pipeline_info + 24 + 32, entry)
+    w64(pipeline_info + 24 + 40, special)
+    w64(pipeline_info + 72, layout)
+    ok("vkCreateComputePipelines", Vk.call6(find(lib, c"vkCreateComputePipelines", "vkCreateComputePipelines")?, device, 0, 1, pipeline_info, 0, slot))?
+    let pipeline = r64(slot)
+    defer { let _ = Vk.call3(Vk.symbol(lib, c"vkDestroyPipeline"), device, pipeline, 0) }
+
+    let pool_size = s.take(8)?
+    w32(pool_size, STORAGE_BUFFER)
+    w32(pool_size + 4, 5)
+    let pool_info = s.take(40)?
+    w32(pool_info, 33)
+    w32(pool_info + 20, 1)
+    w32(pool_info + 24, 1)
+    w64(pool_info + 32, pool_size)
+    ok("vkCreateDescriptorPool", Vk.call4(find(lib, c"vkCreateDescriptorPool", "vkCreateDescriptorPool")?, device, pool_info, 0, slot))?
+    let pool = r64(slot)
+    defer { let _ = Vk.call3(Vk.symbol(lib, c"vkDestroyDescriptorPool"), device, pool, 0) }
+    let set_alloc = s.take(40)?
+    w32(set_alloc, 34)
+    w64(set_alloc + 16, pool)
+    w32(set_alloc + 24, 1)
+    w64(set_alloc + 32, held)
+    ok("vkAllocateDescriptorSets", Vk.call3(find(lib, c"vkAllocateDescriptorSets", "vkAllocateDescriptorSets")?, device, set_alloc, slot))?
+    let set = r64(slot)
+    let bound: [u64; 5] = [a.handle, b.handle, d.handle, d.handle, d.handle]
+    let infos = s.take(5 * 24)?
+    let writes = s.take(5 * 64)?
+    for i in 0..5u64 {
+        w64(infos + i * 24, bound[i])
+        w64(infos + i * 24 + 16, std.u64.MAX)
+        w32(writes + i * 64, 35)
+        w64(writes + i * 64 + 16, set)
+        w32(writes + i * 64 + 24, i.to_u32())
+        w32(writes + i * 64 + 32, 1)
+        w32(writes + i * 64 + 36, STORAGE_BUFFER)
+        w64(writes + i * 64 + 48, infos + i * 24)
+    }
+    let _ = Vk.call5(find(lib, c"vkUpdateDescriptorSets", "vkUpdateDescriptorSets")?, device, 5, writes, 0, 0)
+
+    // Three command buffers: copy up, the dispatches (a workgroup per row), copy down.
+    let cmd_pool_info = s.take(24)?
+    w32(cmd_pool_info, 39)
+    w32(cmd_pool_info + 20, family)
+    ok("vkCreateCommandPool", Vk.call4(find(lib, c"vkCreateCommandPool", "vkCreateCommandPool")?, device, cmd_pool_info, 0, slot))?
+    let cmd_pool = r64(slot)
+    defer { let _ = Vk.call3(Vk.symbol(lib, c"vkDestroyCommandPool"), device, cmd_pool, 0) }
+    let cmd_alloc = s.take(32)?
+    w32(cmd_alloc, 40)
+    w64(cmd_alloc + 16, cmd_pool)
+    w32(cmd_alloc + 28, 3)
+    let cmds = s.take(24)?
+    ok("vkAllocateCommandBuffers", Vk.call3(find(lib, c"vkAllocateCommandBuffers", "vkAllocateCommandBuffers")?, device, cmd_alloc, cmds))?
+    let up = r64(cmds)
+    let cmd = r64(cmds + 8)
+    let down = r64(cmds + 16)
+    let begin = s.take(32)?
+    w32(begin, 42)
+    let copy = find(lib, c"vkCmdCopyBuffer", "vkCmdCopyBuffer")?
+    // VkBufferCopy: source offset, destination offset, size.
+    let regions = s.take(4 * 24)?
+    w64(regions + 16, weights.len())
+    w64(regions + 24, at_x)
+    w64(regions + 40, k * 4)
+    w64(regions + 56, at_out)
+    w64(regions + 64, rows * 4)
+    w64(regions + 72, at_out)
+    w64(regions + 88, rows * 4)
+    ok("vkBeginCommandBuffer", Vk.call2(find(lib, c"vkBeginCommandBuffer", "vkBeginCommandBuffer")?, up, begin))?
+    let _ = Vk.call5(copy, up, stage.handle, a.handle, 1, regions)
+    let _ = Vk.call5(copy, up, stage.handle, b.handle, 1, regions + 24)
+    let _ = Vk.call5(copy, up, stage.handle, d.handle, 1, regions + 72)
+    ok("vkEndCommandBuffer", Vk.call1(find(lib, c"vkEndCommandBuffer", "vkEndCommandBuffer")?, up))?
+    ok("vkBeginCommandBuffer", Vk.call2(find(lib, c"vkBeginCommandBuffer", "vkBeginCommandBuffer")?, down, begin))?
+    let _ = Vk.call5(copy, down, d.handle, stage.handle, 1, regions + 48)
+    ok("vkEndCommandBuffer", Vk.call1(find(lib, c"vkEndCommandBuffer", "vkEndCommandBuffer")?, down))?
+    ok("vkBeginCommandBuffer", Vk.call2(find(lib, c"vkBeginCommandBuffer", "vkBeginCommandBuffer")?, cmd, begin))?
+    let _ = Vk.call3(find(lib, c"vkCmdBindPipeline", "vkCmdBindPipeline")?, cmd, 1, pipeline)
+    let set_slot = s.take(8)?
+    w64(set_slot, set)
+    let _ = Vk.call8(find(lib, c"vkCmdBindDescriptorSets", "vkCmdBindDescriptorSets")?, cmd, 1, layout, 0, 1, set_slot, 0, 0)
+    // llama.cpp's vk_mat_vec_push_constants for one matrix and one vector.
+    let push: [u32; 13] = [k.to_u32(), k.to_u32(), k.to_u32(), rows.to_u32(), (k * rows).to_u32(), k.to_u32(), rows.to_u32(), if chain { 1 } else { 0 }, 0, 1, 1, 1, 1]
+    let pushed = s.take(52)?
+    for i in 0..13u64 { w32(pushed + i * 4, push[i]) }
+    let _ = Vk.call6(find(lib, c"vkCmdPushConstants", "vkCmdPushConstants")?, cmd, layout, COMPUTE_STAGE.to_u64(), 0, PUSH_BYTES.to_u64(), pushed)
+    let dispatch = find(lib, c"vkCmdDispatch", "vkCmdDispatch")?
+    // Chained: a memory barrier, shader write to shader read and write, compute to compute, so a
+    // dispatch cannot start before the one before it has written the output it adds to.
+    let barrier = s.take(24)?
+    w32(barrier, 46)
+    w32(barrier + 16, 0x40)
+    w32(barrier + 20, 0x60)
+    let pipeline_barrier = find(lib, c"vkCmdPipelineBarrier", "vkCmdPipelineBarrier")?
+    for _ in 0..dispatches {
+        let _ = Vk.call4(dispatch, cmd, rows, 1, 1)
+        if chain { let _ = Vk.call10(pipeline_barrier, cmd, 0x800, 0x800, 0, 1, barrier, 0, 0, 0, 0) }
+    }
+    ok("vkEndCommandBuffer", Vk.call1(find(lib, c"vkEndCommandBuffer", "vkEndCommandBuffer")?, cmd))?
+
+    // Launch each and wait: up, the timed dispatches, down.
+    let cmd_slot = s.take(8)?
+    let submit = s.take(72)?
+    w32(submit, 4)
+    w32(submit + 40, 1)
+    w64(submit + 48, cmd_slot)
+    let queue_submit = find(lib, c"vkQueueSubmit", "vkQueueSubmit")?
+    let wait_idle = find(lib, c"vkQueueWaitIdle", "vkQueueWaitIdle")?
+    for step in [up, cmd, down] {
+        w64(cmd_slot, step)
+        let before = std.sys.Clock.now()
+        ok("vkQueueSubmit", Vk.call4(queue_submit, queue, 1, submit, 0))?
+        ok("vkQueueWaitIdle", Vk.call1(wait_idle, queue))?
+        if step == cmd { ran = Ran { ns: (std.sys.Clock.now() - before), ..ran } }
+    }
+    let _ = Vk.get_floats(mut out, stage.mapped + at_out, rows * 4)
+    ran
+}

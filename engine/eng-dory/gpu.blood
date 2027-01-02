@@ -6,6 +6,11 @@ namespace dory
 
 /// The most tokens that attend at once. Their scores take a row as long as a chat for every head.
 priv const SLICE: u64 = 16
+/// Scores to have room for where heads share their reads, 64 MiB: more rows at once are faster.
+priv const SCORES: u64 = 16777216
+
+/// Whether the kernel that reads a key once for three heads takes this shape.
+priv fn shares_reads(c: Config) -> bool { c.heads == 3 * c.kv_heads && c.head == 128 }
 
 /// Kernels keep a key in registers, eight values a thread.
 priv const MAX_KEY: u64 = 256
@@ -57,6 +62,8 @@ priv struct Kernels {
     best: eng_gpu.Kernel,
     store: eng_gpu.Kernel,
     attend: eng_gpu.Kernel,
+    /// The same bits, faster from SLICE rows on.
+    attend_shared: Option<eng_gpu.Kernel>,
     convolve: eng_gpu.Kernel,
     keep: eng_gpu.Kernel,
     unit: eng_gpu.Kernel,
@@ -156,9 +163,11 @@ priv fn sizes(m: Model, chats: u64, context: u64, batch: u64) -> Vec<u64> fails 
     let kv = c.kv_heads * c.head
     let products = c.channels() + c.values() + (c.steps + 1) * c.value_heads
     let mid = std.num.max(width, std.num.max(products, wide + 2 * kv))
+    let whole = batch * c.heads * context
+    let scores = std.num.max(std.num.min(batch, SLICE) * c.heads * context, if shares_reads(c) { std.num.min(whole, SCORES) } else { 0 })
     [
         batch, 3 * batch, 3 * chats, (c.max_loops + 1) * batch, row, row, row, row, row, row, batch * rank, batch * mid,
-        batch * c.channels(), batch * std.num.max(wide, c.values()), std.num.min(batch, SLICE) * c.heads * context,
+        batch * c.channels(), batch * std.num.max(wide, c.values()), scores,
         std.num.min(chats, batch) * c.vocab, 2 * std.num.min(chats, batch),
     ]
 }
@@ -307,7 +316,9 @@ pub fn Model.upload(m: Model, mut s: eng_gpu.Session, chats: u64, context: u64, 
             rms: s.core_kernel(c"rms")?, scale: s.core_kernel(c"scale_values")?,
             shift: s.lookup(own, c"dory_shift")?, add: s.lookup(own, c"dory_add")?, square: s.lookup(own, c"dory_square")?,
             update: s.lookup(own, c"dory_update")?, pick: s.lookup(own, c"dory_pick")?, best: s.lookup(own, c"dory_best")?, store: s.lookup(own, if mode.half { c"dory_store_half" } else { c"dory_store" })?,
-            attend: s.lookup(own, if mode.half { c"dory_attend_half" } else { c"dory_attend" })?, convolve: s.lookup(own, c"dory_convolve")?, keep: s.lookup(own, c"dory_keep")?,
+            attend: s.lookup(own, if mode.half { c"dory_attend_half" } else { c"dory_attend" })?,
+            attend_shared: if shares_reads(c) { .Some(s.lookup(own, if mode.half { c"dory_attend_shared_half" } else { c"dory_attend_shared" })?) } else { .None },
+            convolve: s.lookup(own, c"dory_convolve")?, keep: s.lookup(own, c"dory_keep")?,
             unit: s.lookup(own, c"dory_unit")?, delta: s.lookup(own, c"dory_delta")?,
         },
         embedding, head, layers, entry_norm, entry, mix, update, update_bias, rate, output_norm, slots, w,
@@ -358,15 +369,17 @@ pub fn Gpu.len(g: Gpu, chat: u64) -> u64 fails { Error } {
 priv fn value(n: u64) -> eng_gpu.Arg { .Value { bits: n } }
 priv fn float_arg(x: f32) -> eng_gpu.Arg { .Value { bits: x.to_bits().to_u64() } }
 
-/// The first rows of a step: how many, how many chats they are, and their entries in the tables.
+/// The first rows of a step: how many, how many chats they are, the most cells one of them sees, and
+/// their entries in the tables.
 @derive(Copy)
-priv struct Span { rows: u64, parts: u64, told: eng_gpu.DevicePtr<u32> }
+priv struct Span { rows: u64, parts: u64, seen: u64, told: eng_gpu.DevicePtr<u32> }
 
 priv fn Gpu.times(g: Gpu, mut s: eng_gpu.Session, w: GpuWeight, x: eng_gpu.DevicePtr<f32>, out: eng_gpu.DevicePtr<f32>, n: u64)
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     if g.mode.fast && eng_gpu.supports_fast_rows(w.m.kind, w.m.k, n) { s.fast_rows(w.m, x, out, n)? }
-    // A few rows share the weights they read, in BF16 too.
-    else if w.m.kind == 30 && w.m.k % 256 == 0 && n > 1 && n < 64 { s.vector_rows(w.m, x, out, n)? }
+    // Shared rows are the faster BF16 product up to 256 tokens, on a tall matrix below 128. From 64 on
+    // they add in another order than project_matrix, so only `fast` takes them there.
+    else if w.m.kind == 30 && w.m.k % 256 == 0 && n > 1 && (n < 64 || g.mode.fast && (n < 128 || n <= 256 && w.m.rows <= 4096)) { s.vector_rows(w.m, x, out, n)? }
     else { s.project_matrix(w.m, x, out, n)? }
     if w.scale != 1.0 { s.dispatch(g.kernels.scale, [out.arg(), value(n * w.m.rows), float_arg(w.scale)], n * w.m.rows)? }
 }
@@ -417,7 +430,7 @@ priv fn Gpu.delta(g: Gpu, mut s: eng_gpu.Session, l: GpuDelta, slot: GpuSlot, sp
     let vectors = (c.steps + 1) * c.key_heads
     s.dispatch(g.kernels.unit, [w.conv.slice(all_v, 1)?.arg(), value(0), value(c.key), value(vectors), value(cd), float_arg(0.000001), value(n * vectors)], n * vectors * 32)?
     s.dispatch(g.kernels.delta, [w.conv.arg(), at[4].arg(), at[5].arg(), at[3].arg(), l.a.arg(), l.dt.arg(), matrix.arg(), w.parts.arg(), w.heads.arg(),
-        value(c.value_heads), value(c.key_heads), value(c.key), value(c.value), value(c.steps), value(span.parts)], span.parts * c.value_heads * 128)?
+        value(c.value_heads), value(c.key_heads), value(c.key), value(c.value), value(c.steps), value(span.parts)], span.parts * c.value_heads * ((c.value + 3) / 4) * 128)?
     // One norm for all the value heads that share a key.
     s.dispatch(g.kernels.unit, [w.heads.arg(), l.norm.arg(), value(vd / c.key_heads), value(c.key_heads), value(vd), float_arg(c.eps), value(n * c.key_heads)], n * c.key_heads * 32)?
     g.times(mut s, l.output, w.heads, w.branch, n)?
@@ -441,6 +454,13 @@ priv fn Gpu.attention(g: Gpu, mut s: eng_gpu.Session, q: GpuWeight, k: GpuWeight
     }
     let done: u64 = 0
     while done < n {
+        if n >= SLICE && g.kernels.attend_shared is .Some(kernel) {
+            let some = std.num.min(w.scores.len() / (c.heads * span.seen), n - done)
+            s.dispatch(kernel, [ask.slice(done * wide, some * wide)?.arg(), keys.arg(), values.arg(), w.rows.slice(3 * done, 3 * some)?.arg(), w.scores.arg(),
+                w.heads.slice(done * wide, some * wide)?.arg(), value(c.kv_heads), value(g.context), value(span.seen), value(some)], some * c.kv_heads * 128)?
+            done += some
+            continue
+        }
         let some = std.num.min(SLICE, n - done)
         s.dispatch(g.kernels.attend, [ask.slice(done * wide, some * wide)?.arg(), keys.arg(), values.arg(), w.rows.slice(3 * done, 3 * some)?.arg(), w.scores.arg(),
             w.heads.slice(done * wide, some * wide)?.arg(), value(c.heads), value(c.head), value(c.kv_heads), value(g.context), value(some)], some * c.heads * 128)?
@@ -489,6 +509,7 @@ priv fn Gpu.pass(g: Gpu, mut s: eng_gpu.Session, parts: [forward.Turn], order: [
     let rows: Vec<u32> = []
     let spots: Vec<u32> = []
     let loops: Vec<u64> = []
+    let seen: u64 = 0
     for i in order {
         let p = parts[i]
         let place = places[p.chat]
@@ -497,6 +518,7 @@ priv fn Gpu.pass(g: Gpu, mut s: eng_gpu.Session, parts: [forward.Turn], order: [
             for v in [p.chat, place.len + j, j] { rows.push(v.to_u32()) }
             loops.push(place.loops)
         }
+        seen = std.num.max(seen, place.len + p.ids.len())
         ids.append_copy(p.ids)
     }
     let n = ids.len()
@@ -510,7 +532,7 @@ priv fn Gpu.pass(g: Gpu, mut s: eng_gpu.Session, parts: [forward.Turn], order: [
         }
         let count: u64 = 0
         for i in order { if turn == most || places[parts[i].chat].loops > turn { count += 1 } }
-        spans.push(Span { rows: told.len() - start, parts: count, told: w.told.slice(start, told.len() - start)? })
+        spans.push(Span { rows: told.len() - start, parts: count, seen, told: w.told.slice(start, told.len() - start)? })
     }
     s.upload_u32(w.ids.offset(), ids)?
     s.upload_u32(w.rows.offset(), rows)?

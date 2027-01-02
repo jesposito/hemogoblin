@@ -76,6 +76,8 @@ pub struct Session {
     triggers: Triggers,
     /// `Grammar.pure` per class position, kept for the session.
     pure: Map<u64, Vec<bool>>,
+    /// One sentence for each field that `g` holds less tightly than its schema asks, for a log.
+    loosened: Vec<str> = [],
 }
 
 /// How many accepted tokens `rollback` can undo.

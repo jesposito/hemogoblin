@@ -22,7 +22,7 @@ On Qwen35, fast mode checks each packed group of input rows and the output matri
 
 ## Suspending a sequence
 
-`cache.snapshot_bytes(sequence)` counts the one-byte flags and all active history and matrix rows. `cache.snapshot(mut s, sequence)?` copies each contiguous run of live slots into an owned host snapshot. A reset slot contributes just its flag. No model weights, device pointers, scratch buffers or speculative checkpoints are saved.
+`cache.snapshot_bytes(sequence)` counts the one-byte flags and all active history and matrix rows. `cache.snapshot(mut s, sequence)?` copies each contiguous run of live slots into an owned host snapshot. `cache.empty_snapshot(sequence)?` starts an empty copy and `cache.copy_snapshot(mut s, sequence, slot, mut saved)?` adds one slot; a failed or duplicate copy wipes it. A reset slot contributes just its flag. No model weights, device pointers, scratch buffers or speculative checkpoints are saved.
 
 Call `cache.validate(sequence, saved)?` on each component before restoring a model. `cache.restore(mut s, sequence, saved)?` accepts a fresh session and a different batch capacity. The model owner checks the weights and execution order. The cache checks the family, dimensions, slot count, flags and payload length. Finish any pending verification before saving or restoring. If a transfer fails, the destination sequence remains reset.
 

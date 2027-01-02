@@ -21,6 +21,8 @@ pub struct Gpu {
     priv context: u64,
     priv pos: u64,
     priv pending: bool,
+    /// Serials of the marks this sequence still reaches back to.
+    priv live: Vec<u64> = [],
     priv warm_step: bool = false,
     priv capture_attempted: bool = false,
     priv step_key: Option<eng_gpu.StepKey> = .None,
@@ -173,6 +175,7 @@ pub fn Gpu.len(g: Gpu) -> u64 { g.pos }
 pub fn Gpu.reset(mut g: Gpu) fails { eng_gpu.Error } {
     g.state.reset_sequence(0)?
     g.kv.reset_sequence(0)?
+    g.live.clear()
     g.pos = 0
     g.pending = false
 }

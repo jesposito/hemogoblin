@@ -55,7 +55,7 @@ pub fn Session.lookup_rows<T>(mut s: Session, kind: u64, w: DevicePtr<T>, ids: D
     s.counts.launches += 1
 }
 
-/// Whether vector_rows_2, _3 and _4 give vector_dot's bits for `m`. They read Q4_K in words.
+/// Whether vector_rows_2, _3, _4 and, for BF16, _8 give vector_dot's bits for `m`. They read Q4_K in words.
 priv fn shares_rows(m: Matrix, base: u64) -> bool {
     m.k % 256 == 0 && match m.kind {
         12 => (base + m.data.start) % 4 == 0,
@@ -64,10 +64,19 @@ priv fn shares_rows(m: Matrix, base: u64) -> bool {
     }
 }
 
+/// The session owns the module, but it is none of the caller's, so `initial` does not see it.
+priv fn load_plain_rows(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {
+    let handle: u64 = 0
+    check_status("load plain rows", Driver.load(s.api.load, mut handle, plain_rows_ptx()))?
+    s.owner.modules.push(handle)
+    s.plain_rows = function(s.api, handle, c"plain_rows")?
+}
+
 /// Compute every row with the single-vector reduction, independent of
 /// batch size. Two or more inputs share the unpacked weights of a k-quant, i-quant, Q8_0 or BF16
-/// matrix whose width is a multiple of 256. A session allocation is aligned. Slice at four-float
-/// boundaries to preserve the same input alignment for a separate call.
+/// matrix whose width is a multiple of 256, and five or more those of an F32 matrix. A session
+/// allocation is aligned. Slice at four-float boundaries to preserve the same input alignment for a
+/// separate call.
 pub fn Session.vector_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: DevicePtr<f32>, batch: u64)
     needs { Driver, std.Unsafe } fails { Error } {
     check_dims(m.rows, m.k, batch)?
@@ -84,11 +93,19 @@ pub fn Session.vector_rows(mut s: Session, m: Matrix, x: DevicePtr<f32>, y: Devi
     let b = s.base
     let args: Vec<u64> = [b + m.data.start, b + x.start, b + y.start, m.rows, m.k, batch, m.kind]
     enter(s)?
-    if batch > 1 && shares_rows(m, b) {
+    // No module is loaded during step capture. vector_rows has the same bits.
+    let plain = m.kind == 0 && m.k % 32 == 0 && batch > 4
+    if plain && s.plain_rows == 0 && s.api.stream == 0 {
+        let loaded = try load_plain_rows(mut s)
+        if loaded.is_err() { return leave(s, move loaded)? }
+    }
+    if plain && s.plain_rows != 0 {
+        leave(s, try enqueue(s.api, s.plain_rows, args.slice(0, 6), (m.rows + 3) / 4 * ((batch + 7) / 8) * 32))?
+    } else if batch > 1 && shares_rows(m, b) {
         let (each, kernel) = match batch {
             2 => (2u64, s.projections.twos),
             3 => (3u64, s.projections.threes),
-            _ => (4u64, s.projections.fours),
+            _ => if batch > 4 && m.kind == 30 { (8u64, s.projections.eights) } else { (4u64, s.projections.fours) },
         }
         leave(s, try enqueue(s.api, kernel, args, m.rows * ((batch + each - 1) / each) * 32))?
     } else {

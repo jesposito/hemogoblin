@@ -40,7 +40,7 @@ priv fn tensor(bytes: [u8], info: gguf.Info, name: str, cols: u64, rows: u64, de
     let .Some(span) = gguf.tensor_data_span(info, t) else { fail eng_gpu.Error { message: "bad span for $name" } }
     let stride = eng_gpu.row_bytes(t.elem_type.to_u64(), cols)?
     if (dense && t.elem_type != 0) || t.dims[0] != cols ||
-        (if rows == 0 { t.n_dims != 1 } else { t.n_dims != 2 || t.dims[1] != rows }) ||
+        t.dims[1] != std.num.max(rows, 1) || t.dims[2] != 1 || t.dims[3] != 1 ||
         span.offset > bytes.len() || span.len > bytes.len() - span.offset ||
         span.len != stride * std.num.max(1u64, rows) {
         fail eng_gpu.Error { message: "invalid recurrent tensor $name" }

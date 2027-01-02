@@ -1,0 +1,82 @@
+/// Agnes 3.1 Flash is Qwen4Exp with 48 main blocks. `make_tiny.py` makes small files with its
+/// layout and llama.cpp 4066b9d their logits. Set AGNES_TINY to that folder.
+namespace q4
+
+priv fn agrees(m: Model, r: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, Error } {
+    assert m.layers == 48 && m.recurrent.len() == 36 && m.indexed.len() == 12
+    let tokens = ids("$r/one/")?
+    let st = State.new(m, m.layers)?
+    let all = floats_at("$r/one/plain/prefill/logits.f32")?
+    gap("prefill, last row", m.eval(mut st, tokens, 2)?, all[all.len() - m.vocab..all.len()])
+    let one = State.new(m, m.layers)?
+    let got: Vec<f32> = []
+    for t in 0..tokens.len() { for v in m.eval(mut one, tokens[t..t + 1], 1)? { got.push(v) } }
+    gap("steps", got, floats_at("$r/one/plain/step/logits.f32")?)
+}
+
+test "48 main blocks and a draft block in one file equal llama.cpp" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(r) = std.sys.Env.var("AGNES_TINY") else { std.test.skip("AGNES_TINY is not set"); return }
+        let file = weights.open("$r/one/tiny.gguf")?
+        defer { file.close() ?? () }
+        agrees(bind(arch.describe(file.metadata()?, file.tensors())?, Files { first: file.bytes() })?, r)?
+    }
+}
+
+test "48 blocks without a draft block take the n-gram shard of another model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(r) = std.sys.Env.var("AGNES_TINY") else { std.test.skip("AGNES_TINY is not set"); return }
+        let first = weights.open("$r/two/tiny-00001-of-00002.gguf")?
+        defer { first.close() ?? () }
+        let second = weights.open("$r/two/tiny-00002-of-00002.gguf")?
+        defer { second.close() ?? () }
+        let (a, b) = (first.split()?, second.split()?)
+        assert a != b
+        agrees(bind(arch.split(first, second)?, Files { first: first.bytes(), second: second.bytes() })?, r)?
+    }
+}
+
+test "a shard that is not this model's n-gram table is refused" {
+    provide { std.sys.Host } {
+        let .Some(r) = std.sys.Env.var("AGNES_TINY") else { std.test.skip("AGNES_TINY is not set"); return }
+        let first = weights.open("$r/two/tiny-00001-of-00002.gguf")?
+        defer { first.close() ?? () }
+        for bad in ["bad-width", "bad-rows", "bad-name", "bad-type"] {
+            let second = weights.open("$r/two/$bad.gguf")?
+            defer { second.close() ?? () }
+            let a: Option<arch.Arch> = try arch.split(first, second)
+            let why = if a is .Some(a) {
+                try { let _ = bind(a, Files { first: first.bytes(), second: second.bytes() })?; "taken" } catch { e => "bind: $e" }
+            } else { "split" }
+            std.sys.Stdio.eprintln("$bad: $why")
+            assert why != "taken"
+        }
+        let main = weights.open("$r/two/bad-main.gguf")?
+        defer { main.close() ?? () }
+        let table = weights.open("$r/two/tiny-00002-of-00002.gguf")?
+        defer { table.close() ?? () }
+        let a: Option<arch.Arch> = try arch.split(main, table)
+        assert a.is_none()
+    }
+}
+
+test "the real Agnes main file binds with the coder's n-gram shard, from the headers" {
+    provide { std.sys.Host } {
+        let (p, t) = (std.sys.Env.var("AGNES_FIRST"), std.sys.Env.var("Q4_SECOND"))
+        if p.is_none() || t.is_none() { std.test.skip("AGNES_FIRST and Q4_SECOND are not set"); return }
+        let first = weights.open(p ?? "")?
+        defer { first.close() ?? () }
+        let second = weights.open(t ?? "")?
+        defer { second.close() ?? () }
+        assert first.split()? == .Some(weights.Split { no: 0, count: 2, tensor_count: 1056 })
+        assert second.split()? == .Some(weights.Split { no: 1, count: 2, tensor_count: 912 })
+        let a = arch.split(first, second)?
+        assert a.names.len() == 1056
+        let m = bind(a, Files { first: first.bytes(), second: second.bytes(), decode: false })?
+        assert m.layers == 48 && m.recurrent.len() == 36 && m.indexed.len() == 12 && m.vocab == 248320
+        let .Some(ple) = m.ple else { assert false; return }
+        assert ple.at == 1 && ple.table.outputs() == 160003584 && ple.table.kind() == 20
+        assert m.blocks[11].gate.kind() == 21 && m.blocks[12].gate.kind() == 18 && m.blocks[36].down.kind() == 21
+    }
+}

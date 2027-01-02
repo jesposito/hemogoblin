@@ -9,6 +9,7 @@ priv fn finish_text(reason: FinishReason) -> str {
     }
 }
 
+// Planned: the server has no Anthropic route yet, so only tests use the `anthropic_` functions.
 priv fn anthropic_finish_text(reason: FinishReason) -> str {
     match reason {
         .Stop => "end_turn",

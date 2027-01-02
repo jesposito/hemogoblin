@@ -8,8 +8,8 @@ priv const TEXT_TAG: str = "<|content_text|>"
 priv const THINK_TAG: str = "<|content_thinking|>"
 priv const INVOKE_TAG: str = "<|content_invoke_tool_json|>"
 
-priv fn inkling_rules(tools: [std.json.Value]) -> grammar.Grammar fails { grammar.Bad } {
-    let schema = grammar.schema_to_gbnf(r#"{"type":"object"}"#)?
+priv fn inkling_rules(tools: [std.json.Value], answer: Option<str> = .None, required: bool = false) -> grammar.Grammar fails { grammar.Bad } {
+    let schema = answer ?? grammar.schema_to_gbnf(r#"{"type":"object"}"#)?
     let rules = r#"thought ::= "<|message_model|><|content_thinking|>" body "<|end_message|>"
 body ::= [^<]* ("<"+ [^<|] [^<]*)* "<"*
 "#
@@ -19,7 +19,8 @@ body ::= [^<]* ("<"+ [^<|] [^<]*)* "<"*
         rules.push(schema)
         return grammar.Grammar.parse_rooted(rules, "turn")?
     }
-    rules.push("turn ::= thought* (answer call* | call+)\nanswer ::= \"<|message_model|><|content_text|>\" body \"<|end_message|>\"\n")
+    if required { rules.push("turn ::= thought* call+\n") }
+    else { rules.push("turn ::= thought* (answer call* | call+)\nanswer ::= \"<|message_model|><|content_text|>\" body \"<|end_message|>\"\n") }
     let calls: Vec<str> = []
     for tool in tools {
         let .Some(name) = (function(tool).get("name") ?? std.json.Value.Null).as_str() else {

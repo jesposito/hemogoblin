@@ -52,13 +52,19 @@ pub fn Cli.options(c: Cli, stop: Vec<u32>) -> engine.Options {
     }
 }
 
-/// What to write for the newest of `seen`: its id, or with a tokenizer the text past the
-/// `written` bytes already out. A character can span tokens, so text that does not yet decode
-/// cleanly waits for the next token.
-priv fn fresh(words: Option<eng_tokens.Tokenizer>, seen: [u32], written: u64) -> str {
-    let .Some(w) = words else { return "${seen[seen.len() - 1]} " }
+/// What to write for token `id`: its number, or with a tokenizer the text that is now certain.
+priv fn fresh(words: Option<eng_tokens.Tokenizer>, mut grown: eng_tokens.Reply, id: u32) -> str {
+    let .Some(w) = words else { return "$id " }
+    let written = grown.text.len()
+    w.push(mut grown, id)
+    grown.text[written..grown.text.len()].clone()
+}
+
+/// What `fresh` held back when no token follows.
+priv fn held_back(words: Option<eng_tokens.Tokenizer>, grown: eng_tokens.Reply, seen: [u32]) -> str {
+    let .Some(w) = words else { return "" }
     let text = w.decode(seen)
-    if text.len() > written && text.is_char_boundary(written) { text[written..text.len()].clone() } else { "" }
+    text[grown.text.len()..text.len()].clone()
 }
 
 priv fn run(c: Cli) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
@@ -98,20 +104,19 @@ priv fn speak<W: forward.Rows + forward.Weighted>(m: W, c: Cli, words: Option<en
     needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, forward.BadToken } {
     let cache = forward.Cache.new(m.config().layers)
     let seen: Vec<u32> = []
-    let written: u64 = 0
+    let grown = eng_tokens.Reply.new()
     let start = std.perf.now_ns()
     let first = start
     let broken = false
     let out = engine.generate(m, mut cache, prompt, c.options(stop)) { t =>
         if seen.len() == 0 { first = std.perf.now_ns() }
         seen.push(t)
-        let piece = fresh(words, seen, written)
-        if words is .Some(_) { written += piece.len() }
+        let piece = fresh(words, mut grown, t)
         broken = !(try { std.sys.Stdio.write_out(piece)?; true } catch { std.sys.IoError { .. } => false })
         !broken
     }?
     if broken { fail std.sys.IoError { path: "stdout", kind: .Other { code: 0 } } }
-    std.sys.Stdio.write_out("\n")?
+    std.sys.Stdio.write_out("${held_back(words, grown, seen)}\n")?
     let end = std.perf.now_ns()
     let prompt_s = (first - start).to_f64() / 1.0e9
     let rest = if out.len() > 1 { (out.len() - 1).to_f64() / ((end - first).to_f64() / 1.0e9) } else { 0.0 }

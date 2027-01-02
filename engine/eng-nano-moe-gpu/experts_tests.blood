@@ -1,0 +1,180 @@
+namespace nanomoe_gpu
+
+priv fn stir(mut seed: u64) -> u64 {
+    seed = (seed ^ (seed << 13u64)) & 0xffffffffffffffffu64
+    seed = seed ^ (seed >> 7u64)
+    seed = seed ^ (seed << 17u64)
+    seed
+}
+
+priv fn static_noise(mut seed: u64, n: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push((stir(mut seed) % 20001).to_f32() / 10000.0f32 - 1.0f32) }
+    out
+}
+
+/// Every code and scale a format has, block scales from 0.0002 to 0.0005.
+priv fn made_up(mut seed: u64, bytes: u64, block: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(bytes)
+    for _ in 0..bytes { out.push((stir(mut seed) >> 24u64 & 255u64).to_u8()) }
+    for i in 0..bytes / block { out.put_u16_le(i * block, (0x0c00 + stir(mut seed) % 1024).to_u16()) }
+    out
+}
+
+/// Tiles of at most `most` routes, 64 routes a slot, as far as they fit PLACES: the tiles, the place
+/// of each route, and the places used.
+priv struct Cut { tiles: Vec<u32>, at: Vec<u64>, places: u64 }
+
+priv fn cut(routes: u64, most: u64) -> Cut {
+    let c = Cut { tiles: [], at: [], places: 0 }
+    while c.at.len() < routes {
+        let done = c.at.len()
+        let n = std.num.min(std.num.min(most, 64 - done % 64), routes - done)
+        let room = (n + GROUP - 1) / GROUP * GROUP
+        if c.places + room > PLACES { break }
+        c.tiles.push((done / 64).to_u32())
+        c.tiles.push(c.places.to_u32())
+        c.tiles.push(n.to_u32())
+        for i in 0..n { c.at.push(c.places + i) }
+        c.places += room
+    }
+    c
+}
+
+priv fn place_routes(c: Cut, order: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled(c.places, NO_ROUTE)
+    for q in 0..c.at.len() { out[c.at[q]] = order[q] }
+    out
+}
+
+/// Row `place` of packed inputs of `width`, as floats.
+priv fn unpacked(h: [f32], places: u64, width: u64, place: u64) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(width)
+    for i in 0..width {
+        let (line, e) = (place / 8 * (width / 32) + i / 32, i % 32 / 4)
+        let word = h[line * 64 + place % 8 * 8 + e % 4 * 2 + e / 4].to_bits().to_u64()
+        let code = word >> (i % 4 * 8) & 255u64
+        let whole = if code > 127 { code.to_f32() - 256.0f32 } else { code.to_f32() }
+        out.push(whole * h[places * width / 4 + line * 8 + place % 8])
+    }
+    out
+}
+
+/// The tiles at Nano's shape against `nmoe_cols`, and every cut's bits.
+priv fn experts_equal() needs { eng_gpu.Driver, std.Unsafe, std.sys.Stdio, std.test.Asserts } fails { eng_gpu.Error } {
+    let c = Shape { d: 3072, experts: 512, used: 10, latent: 768, ff: 4096, shared_ff: 1, tokens: 256 }
+    let (slots, count) = (10u64, 640u64)
+    let seed: u64 = 88172645463325252
+    let s = eng_gpu.new_session(200 * 1024 * 1024)?
+    let result: Result<(), eng_gpu.Error> = try {
+        let module = s.load_module(nanomoe_ptx())?
+        let old = s.lookup(module, c"nmoe_cols")?
+        let z = s.alloc_f32(c.tokens * c.latent)?
+        let want_h = s.alloc_f32(count * c.ff)?
+        let want = s.alloc_f32(count * c.latent)?
+        let h = s.alloc_f32(packed_len(c.ff, PLACES))?
+        let out = s.alloc_f32(PLACES * c.latent + 2)?
+        let scratch = s.alloc_f32(packed_len(c.latent, PLACES))?
+        let routes = s.alloc_u32(PLACES)?
+        let table = s.alloc_u32(3 * PLACES)?
+        let slot_of = s.alloc_u32(count)?
+        let most_bytes = slots * c.ff * eng_gpu.row_bytes(21, c.latent)?
+        let ups = s.alloc_bytes(most_bytes)?
+        let downs = s.alloc_bytes(most_bytes)?
+        s.upload(z.offset(), static_noise(mut seed, z.len()))?
+        // The old kernel writes route g of token g / used at g, the tiles write it at a place.
+        let order: Vec<u32> = []
+        let by_route: Vec<u32> = Vec.filled(count, 0u32)
+        for q in 0..count {
+            let g = q * 7 % count
+            order.push(g.to_u32())
+            by_route[g] = (q / 64).to_u32()
+        }
+        s.upload_u32(slot_of.offset(), by_route)?
+        for kind in [18u64, 21, 22, 17, 16] {
+            let .Some(x) = experts(mut s, c, kind, kind)? else { fail eng_gpu.Error { message: "no kernels" } }
+            let up_stride = c.ff * eng_gpu.row_bytes(kind, c.latent)?
+            let down_stride = c.latent * eng_gpu.row_bytes(kind, c.ff)?
+            s.upload_bytes(ups.offset(), made_up(mut seed, slots * up_stride, eng_gpu.row_bytes(kind, 256)?))?
+            s.upload_bytes(downs.offset(), made_up(mut seed, slots * down_stride, eng_gpu.row_bytes(kind, 256)?))?
+            let up = eng_gpu.Matrix { data: ups.slice(0, slots * up_stride)?, kind, rows: slots * c.ff, k: c.latent }
+            let down = eng_gpu.Matrix { data: downs.slice(0, slots * down_stride)?, kind, rows: slots * c.latent, k: c.ff }
+            for first in [true, false] {
+                let (k, rows, stride) = if first { (c.latent, c.ff, up_stride) } else { (c.ff, c.latent, down_stride) }
+                // As in `nmoe_cols`: a block takes eight rows for each whole set of units.
+                let size = 128 / (k / 32) * 8
+                s.dispatch(old, [if first { up.data.arg() } else { down.data.arg() }, if first { z.arg() } else { want_h.arg() }, slot_of.arg(),
+                    if first { want_h.arg() } else { want.arg() }, value(k), value(rows), value(count), value(if first { c.used } else { 1 }),
+                    value(kind), value(stride), flag(first)], count * ((rows + size - 1) / size) * 128)?
+            }
+            let exact_h = s.download(want_h.offset(), want_h.len())?
+            let exact = s.download(want.offset(), want.len())?
+            let first_h: Vec<f32> = []
+            let first_out: Vec<f32> = []
+            for most in [64u64, 37, 32, 16, 9, 8, 1] {
+                let t = cut(count, most)
+                s.upload_u32(table.offset(), t.tiles)?
+                s.upload_u32(routes.offset(), place_routes(t, order))?
+                s.upload(h.offset(), Vec.filled(h.len(), -125.5f32))?
+                s.upload(out.offset(), Vec.filled(out.len(), -125.5f32))?
+                let tiles = table.slice(0, t.tiles.len())?
+                up_tiles(x, mut s, up, up_stride, z, routes.slice(0, t.places)?, tiles, h.slice(0, packed_len(c.ff, t.places))?, scratch)?
+                down_tiles(x, mut s, down, down_stride, h, t.places, tiles, out.slice(1, t.places * c.latent)?)?
+                let packed = s.download(h.offset(), packed_len(c.ff, t.places))?
+                let got = s.download(out.offset(), out.len())?
+                let (worst_h, peak_h, worst, peak, other) = (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0u64)
+                for q in 0..t.at.len() {
+                    let g = order[q].to_u64()
+                    let row = unpacked(packed, t.places, c.ff, t.at[q])
+                    for i in 0..c.ff {
+                        peak_h = std.f32.max(peak_h, exact_h[g * c.ff + i].abs())
+                        worst_h = std.f32.max(worst_h, (row[i] - exact_h[g * c.ff + i]).abs())
+                        if most == 64 { first_h.push(row[i]) } else if first_h[q * c.ff + i].to_bits() != row[i].to_bits() { other += 1 }
+                    }
+                    for i in 0..c.latent {
+                        let v = got[1 + t.at[q] * c.latent + i]
+                        peak = std.f32.max(peak, exact[g * c.latent + i].abs())
+                        worst = std.f32.max(worst, (v - exact[g * c.latent + i]).abs())
+                        if !v.is_finite() { other += 1 }
+                        if most == 64 { first_out.push(v) } else if first_out[q * c.latent + i].to_bits() != v.to_bits() { other += 1 }
+                    }
+                }
+                // Nothing beside the routes' places is written.
+                let used: Vec<bool> = Vec.filled(PLACES, false)
+                for p in t.at { used[p] = true }
+                let stray: u64 = if got[0] == -125.5 && got[out.len() - 1] == -125.5 { 0 } else { 1 }
+                for p in 0..PLACES { if !used[p] { for i in 0..c.latent { if got[1 + p * c.latent + i] != -125.5 { stray += 1 } } } }
+                std.sys.Stdio.eprintln("experts: kind $kind tiles of $most, ${t.at.len()} routes: up worst $worst_h of $peak_h, down worst $worst of $peak, other bits $other, stray $stray")
+                assert other == 0 && stray == 0
+                assert peak_h > 0.0 && peak > 0.0 && worst_h < 0.02 * peak_h && worst < 0.02 * peak
+            }
+        }
+        let .Some(x) = experts(mut s, c, 18, 18)? else { fail eng_gpu.Error { message: "no kernels" } }
+        let bank = eng_gpu.Matrix { data: ups.slice(0, c.ff * eng_gpu.row_bytes(18, c.latent)?)?, kind: 18, rows: c.ff, k: c.latent }
+        assert (try up_tiles(x, mut s, bank, 16, z, routes.slice(0, 7)?, table.slice(0, 3)?, h, scratch)) is .Err(_)
+        assert experts(mut s, c, 12, 18)? is .None
+    }
+    s.close()?
+    if result is .Err(e) { std.sys.Stdio.eprintln("experts failed: ${e.message}") }
+    result?
+}
+
+test "GPU expert tiles: near the exact products, the same bits in every cut" {
+    provide { std.sys.Host, std.Unsafe, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST is not 1")
+            return
+        }
+        experts_equal()?
+    }
+}
+
+test "a cut covers every route once and starts each tile at a whole group" {
+    let c = cut(67, 37)
+    assert c.tiles == [0u32, 0, 37, 0, 40, 27, 1, 72, 3]
+    assert c.places == 80 && c.at.len() == 67 && c.at[37] == 40 && c.at[66] == 74
+    let r = place_routes(c, Vec.filled(67, 5u32))
+    assert r[36] == 5 && r[37] == NO_ROUTE && r[40] == 5 && r[75] == NO_ROUTE
+    assert cut(640, 1).at.len() == 320
+    assert packed_len(768, 2560) == 552960
+}

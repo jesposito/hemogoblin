@@ -161,6 +161,31 @@ Two streams were faster in every neighbouring pair of passes at all four sizes, 
 compared had the same bits: 78,643,200 at one and two tokens, 335,544,320 at 16 and 32. Calls of
 more than 32 tokens run on one stream and have not been compared.
 
+### Long prompts in passes
+
+With `fast` and a host tier, `upload` takes a `span`: a call may then hold that many tokens, 8,192 in the
+server where the card plan fits and 4,096 otherwise, and goes block by block. Inside a block it runs in pieces of `capacity`, and each expert is
+copied to the card at most once for all pieces. `cancelled` is asked before every block. Passes longer than 4,096 also ask halfway through routing and the finish and between expert rounds. `eval_keep` copies each recurrent layer at the given piece boundary and returns that place only after the whole pass succeeds. Attention history stays on the card and is truncated when the place is used. A call that was
+stopped or failed leaves the sequence torn and wipes its partial copy; only `rewind`, `restore`, `reset` or `forget` makes it usable again.
+
+Real file, RTX 3090, 288 slots a pool, a host tier of 16 GiB, one chat after the other. Seconds to the
+first word, the time at the client, means of two runs each, in separate sessions. Both in fast mode. Before: calls of
+256 tokens. Now: passes of 4,096 in pieces of 512, with the expert tiles and the two-pass recurrence.
+
+| prompt tokens | before | now |
+|---|---|---|
+| 4,424, made-up diary | 13.3 | 3.7 |
+| 16,855, made-up diary | 46.3 | 8.5 |
+| 3,619, licence text | 12.7 | 2.8 |
+| 14,433, licence text | 45.8 | 8.7 |
+
+Measured on 1 January 2027, while the card's driver still held back its tensor cores. Runs on
+2 January without that limit, in another test, took longer: 12.7 and 13.5 s for the 14,433 tokens, 9.6 and 9.7 s
+for the 16,855.
+
+Fast mode rounds, so a few answers use other words than exact mode. On 14 questions and 18 details to
+be found in texts of 16,000 and 32,000 tokens it did as well as exact mode: 11 and 18 right, against 11 and 18.
+
 ### On real text, with experts missing
 
 The figures above have every expert on the card, which a conversation does not. This is 128 words

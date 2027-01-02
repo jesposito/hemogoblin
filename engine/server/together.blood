@@ -1,0 +1,192 @@
+/// A model whose chats share steps: a task for each place answers queued requests one after the other,
+/// and one more runs the steps. A chat keeps nothing for the next request.
+namespace server
+
+priv fn chats(n: u64) -> str { if n == 1 { "1 chat" } else { "$n chats" } }
+
+/// How many chats a model answers at once, why, and the setting that changes it.
+pub fn chats_why(n: u64, most: u64, context: u64) -> str {
+    let what = "answers up to ${chats(n)} at once"
+    if n < most { signpost(what, "more of up to $context tokens each do not fit on the card", "To make room for more, set a smaller --context.") }
+    else { signpost(what, if most == 8 { "that is the default" } else { "--chats allows no more" }, "To change it, set --chats.") }
+}
+
+pub fn loops_why(usual: u64, most: u64) -> str {
+    signpost("goes over each word ${if usual == 1 { "once" } else { "$usual times" }}", "the model's file says so", "To change it, send num_loops from 1 to $most with a request.")
+}
+
+test "the log says how many chats and loops, why, and what changes it" {
+    assert chats_why(8, 8, 8192) == "answers up to 8 chats at once, because that is the default. To change it, set --chats."
+    assert chats_why(16, 16, 8192) == "answers up to 16 chats at once, because --chats allows no more. To change it, set --chats."
+    assert chats_why(1, 8, 32768) == "answers up to 1 chat at once, because more of up to 32768 tokens each do not fit on the card. To make room for more, set a smaller --context."
+    assert loops_why(4, 4) == "goes over each word 4 times, because the model's file says so. To change it, send num_loops from 1 to 4 with a request."
+}
+
+/// Opens, steps and closes chats on the card.
+priv fn Context.card_deed(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_model.Model], i: u64, deed: Deed) -> Result<Vec<Option<forward.Prediction>>, Bad>
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.Unsafe, eng_gpu.Driver, load.Disk, tier.Disk } {
+    let done: Result<Vec<Option<forward.Prediction>>, eng_gpu.Error> = match deed {
+        .Step(parts) => pool.with { mut c => try c.step(i, parts) },
+        .Close(place) => {
+            let closed: Result<(), eng_gpu.Error> = pool.with { mut c =>
+                let result: Result<(), eng_gpu.Error> = try c.part(i, place)
+                c.report(ctx, models, ctx.limits())
+                move result
+            }
+            // Another model may be waiting for this one to be idle.
+            ctx.changes.signal()
+            match move closed {
+                .Ok(_) => .Ok([]),
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("server: lost every open chat of ${ctx.names[i]}, the next request loads it again (${e.message})")
+                    .Err(eng_gpu.Error { message: e.message.clone() })
+                },
+            }
+        },
+        .Open { place, job, loops } => {
+            let started = std.sys.Clock.now() / 1000000000
+            loop {
+                let ticket = ctx.changes.ticket()
+                defer ticket.release()
+                if ctx.ended(job) { return .Err(Bad { message: "the request has ended" }) }
+                let (fast, cache) = ctx.board.with { mut b => (b.stats[i].fast, b.stats[i].format()) }
+                let retry: u64 = 0
+                let joined: Result<Option<()>, eng_gpu.Error> = pool.with { mut c =>
+                    c.select(ctx, models, ctx.limits(), i, cache, false)
+                    let result: Result<Option<()>, eng_gpu.Error> = try {
+                        c.take_back(models, ctx.limits())?
+                        c.join(i, models[i], ctx.limits()[i], place, loops, started, fast)?
+                    }
+                    if result is .Ok(.None) { retry = c.retry_at(started, std.sys.Clock.now()) }
+                    c.report(ctx, models, ctx.limits())
+                    move result
+                }
+                match move joined {
+                    .Ok(.Some(_)) => break .Ok([]),
+                    .Err(eng_gpu.Error { message }) => break .Err(eng_gpu.Error { message: message.clone() }),
+                    .Ok(.None) => (),
+                }
+                let now = std.sys.Clock.now()
+                if retry > now { let _ = ticket.with { flag => flag.wait_cancel(.Some(retry - now)) } }
+            }
+        },
+    }
+    match move done {
+        .Ok(out) => .Ok(move out),
+        .Err(eng_gpu.Error { message }) => { ctx.doubt(); .Err(Bad { message }) },
+    }
+}
+
+/// The same on the processor.
+priv fn host_deed(mut places: eng_model.Swarm, m: eng_model.Model, deed: Deed) -> Result<Vec<Option<forward.Prediction>>, Bad> needs { std.tasks.Tasks } {
+    let done: Result<Vec<Option<forward.Prediction>>, eng_model.Error> = try {
+        match deed {
+            .Open { place, loops, .. } => { places.open(m, place, loops)?; [] },
+            .Step(parts) => places.step(m, parts)?,
+            .Close(place) => { places.close(place)?; [] },
+        }
+    }
+    match move done {
+        .Ok(out) => .Ok(move out),
+        .Err(eng_model.Error { message }) => .Err(Bad { message }),
+    }
+}
+
+/// `pick_width` for chats that share steps. Their model can not say when the best few are too few
+/// for min-p alone, so that takes the whole row.
+priv fn shared_width(s: forward.Sampling, requested: Option<u64>, vocab: u64, constrained: bool, needs_logits: bool) -> Option<u64> {
+    if s.temperature > 0.0 && s.top_k == 0 { return .None }
+    pick_width(s, requested, vocab, constrained, needs_logits)
+}
+
+test "chats that share steps draw from the whole row when only min-p limits it" {
+    let s = forward.Sampling.plain()
+    s.min_p = 0.05
+    // Min-p keeps all 100 equal scores, and a token past the best 64 can come.
+    let row = Vec.filled(100, 1.0f32)
+    assert !forward.reaches(forward.top(row, 64), s.min_p)
+    let past = false
+    for seed in 0..50u64 {
+        let rng = std.rand.seeded(seed)
+        if forward.sample(row, [], s, mut rng) >= 64 { past = true }
+    }
+    assert past
+    assert shared_width(s, .None, row.len(), false, false).is_none()
+    assert shared_width(s, .Some(0), row.len(), false, false).is_none()
+    s.top_k = 40
+    assert shared_width(s, .Some(40), row.len(), false, false) == .Some(40)
+    s.temperature = 0.0
+    assert shared_width(s, .None, row.len(), false, false) == .Some(0)
+    s.top_k = 0
+    assert shared_width(s, .None, row.len(), false, false) == .Some(0)
+}
+
+priv fn Context.shared_answer(ctx: Context, tray: Tray, m: eng_model.Model, i: u64, place: u64, job: Job, gpu: bool, handle: http.ServerHandle)
+    needs { std.sys.Clock, std.sys.Stdio } {
+    let loops: Option<u64> = .Some(job.reply.asked.num_loops ?? 0)
+    let width = shared_width(job.options.sampling, job.reply.asked.top_k, m.vocab, !job.rules.is_empty(), job.needs_row)
+    let _ = ctx.answer_predictions(i, job, Admission { fed: 0, gpu, fast: gpu && job.fast }, |ids: [u32], ban: Ban| -> Result<FeedResult, Bad> {
+        // A thinking limit is put into a whole row.
+        let want: forward.Want = if loops.is_some() || ban.close || !ban.without.is_empty() { .Row } else if width is .Some(k) { .Best(std.num.max(k, 1)) } else { .Row }
+        let got = tray.ask(place, job.id, ids, want, loops)
+        loops = .None
+        match move got {
+            // A list is for drawing. Temperature 0 takes the word itself.
+            .Ok(.Top(c)) => .Ok(FeedResult { prediction: if width == .Some(0) { .Greedy(c[0].token) } else { .Top(move c) } }),
+            .Ok(prediction) => .Ok(FeedResult { prediction: move prediction }),
+            .Err(e) => .Err(move e),
+        }
+    }) { => handle.wake() }
+    tray.leave(place)
+}
+
+priv fn Context.place(ctx: Context, tray: Tray, models: [eng_model.Model], i: u64, place: u64, handle: http.ServerHandle, pool: Option<view std.sync.Mutex<Card>>, why: str)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, tier.Disk } {
+    while ctx.dispatch(i) is .Some(item) {
+        match move item {
+            .Clear(command) => if !ctx.clear(i, models, command, handle, pool) { return },
+            .Generate(job) => {
+                defer ctx.retire(i, mut job, handle)
+                if !ctx.live(job.id) || !ctx.still_fits(i, mut job) { continue }
+                if pool.is_none() && ctx.gpu && ctx.unavailable(job, why) { continue }
+                if pool.is_some() && ctx.card_gone(job) { continue }
+                ctx.shared_answer(tray, models[i], i, place, job, pool.is_some(), handle)
+            },
+        }
+    }
+}
+
+priv fn Context.places(ctx: Context, tray: Tray, models: [eng_model.Model], i: u64, handle: http.ServerHandle, pool: Option<view std.sync.Mutex<Card>>, why: str, lo: u64, hi: u64)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, tier.Disk } {
+    if hi - lo == 1 { ctx.place(tray, models, i, lo, handle, pool, why); return }
+    let mid = lo + (hi - lo) / 2
+    scope {
+        let left = fork { ctx.places(tray, models, i, handle, pool, why, lo, mid) }
+        ctx.places(tray, models, i, handle, pool, why, mid, hi)
+        left.join_ok()
+    }
+}
+
+pub fn Context.run_shared(ctx: Context, models: [eng_model.Model], i: u64, handle: http.ServerHandle, pool: Option<view std.sync.Mutex<Card>>, why: str)
+    needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } fails { eng_model.Error } {
+    // Without a card that was asked for, every request is refused before it gets here.
+    let places: Vec<eng_model.Swarm> = []
+    let chats = ctx.board.with { mut b => b.stats[i].chats_at_once }
+    if !ctx.gpu { places.push(eng_model.Swarm.new(models[i], chats, ctx.limits()[i], SHARED_BATCH)?) }
+    let tray = Tray.new(chats)
+    defer tray.release()
+    scope {
+        let asking = fork {
+            ctx.places(tray, models, i, handle, pool, why, 0, chats)
+            tray.stop()
+        }
+        if pool is .Some(card) {
+            tray.serve(SHARED_BATCH, |job: u64| -> bool { !ctx.ended(job) }) { deed => ctx.card_deed(card, models, i, deed) }
+        } else {
+            tray.serve(SHARED_BATCH, |job: u64| -> bool { !ctx.ended(job) }) { deed =>
+                if places.is_empty() { .Err(Bad { message: "GPU unavailable" }) } else { host_deed(mut places[0], models[i], deed) }
+            }
+        }
+        asking.join_ok()
+    }
+}

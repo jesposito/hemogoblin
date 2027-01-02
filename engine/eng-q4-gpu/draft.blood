@@ -1,5 +1,6 @@
 /// The NextN draft block on the device: the block after the target's, which proposes tokens
 /// from a token's embedding and the residual before it. It follows the CPU package `nextn`.
+/// Planned: only `q4_draft_gpu` and tests use this file yet.
 namespace q4_gpu
 
 pub struct Draft {

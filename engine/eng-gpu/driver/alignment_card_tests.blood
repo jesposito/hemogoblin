@@ -1,0 +1,46 @@
+namespace eng_gpu
+
+priv fn dense_config(file: weights.Model) -> forward.Config fails { weights.Error } {
+    let metadata = file.metadata()?
+    forward.Config {
+        attn_bias: metadata.architecture == "qwen2",
+        qk_norm: metadata.architecture == "qwen3" || metadata.architecture == "gemma3",
+        rope_split: metadata.architecture != "llama",
+        head_size: if metadata.key_length is .Some(width) && width.to_u64() * metadata.head_count.to_u64() != metadata.embedding_length.to_u64() { width } else { 0 },
+        layers: metadata.block_count.to_u64(), heads: metadata.head_count.to_u64(), kv_heads: metadata.head_count_kv.to_u64(),
+        embed: metadata.embedding_length.to_u64(), ff: (metadata.feed_forward_length ?? 0).to_u64(),
+        vocab: file.tensor("token_embd.weight")?.dims[1],
+        rope_base: metadata.rope_freq_base ?? 10000.0, norm_eps: metadata.layer_norm_rms_epsilon ?? 1.0e-5,
+    }
+}
+
+priv fn fast_at(path: str, capacity: u64) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, Driver } fails { std.sys.IoError, weights.Error, Error } {
+    let file = weights.open(path)?
+    defer { file.close() ?? () }
+    let c = dense_config(file)?
+    let opened = try upload_gguf(file.bytes(), c, capacity, .Index { index: 0 }, .Fast)
+    if opened is .Err(e) { std.sys.Stdio.eprintln("$path capacity $capacity: ${e.message}") }
+    let card = opened?
+    defer { assert (try card.close()) is .Ok(_) }
+    assert card.mode() == .Fast
+    let prompt: Vec<u32> = [504, 3575, 282, 4649, 314]
+    let logits = card.eval(prompt)?
+    for _ in 0..31 {
+        let next = forward.greedy(logits)
+        logits = card.eval([next])?
+    }
+    std.sys.Stdio.eprintln("$path capacity $capacity passed")
+}
+
+test "fast dense models stay aligned at the reported capacities" {
+    provide { std.sys.Host, std.Unsafe, Driver } {
+        if (std.sys.Env.var("HEMO_WINDOW") ?? "") != "open" {
+            std.test.skip("HEMO_WINDOW is not open")
+            return
+        }
+        let root = std.os.env("HEMO_GPU_ROOT") ?? if std.sys.Fs.exists("models")? { "." } else { "../.." }
+        for name in ["SmolLM2-135M-Instruct-Q8_0.gguf", "SmolLM2-1.7B-Instruct-Q4_K_M.gguf"] {
+            for capacity in [37u64, 38, 39, 40, 61] { fast_at("$root/models/$name", capacity)? }
+        }
+    }
+}

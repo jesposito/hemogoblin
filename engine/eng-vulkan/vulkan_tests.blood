@@ -1,0 +1,135 @@
+namespace eng_vulkan
+
+/// Three rows of Q4_K over 512 inputs with fixed pseudo-random scales and quants, and an input.
+priv fn sample(rows: u64, k: u64) -> (Vec<u8>, Vec<f32>) {
+    let seed: u64 = 12345
+    let data: Vec<u8> = []
+    // Finite half-floats for the block scale and minimum: 0.125, 0.09375, -0.125, 0.0625.
+    let halves: [u16; 4] = [0x3000, 0x2e00, 0xb000, 0x2c00]
+    for block in 0..rows * (k / 256) {
+        for j in 0..2u64 {
+            let h = halves[(block + j) % 4]
+            data.push((h & 0xff).to_u8())
+            data.push((h >> 8).to_u8())
+        }
+        for _ in 0..140u64 {
+            seed = (seed * 1664525 + 1013904223) % 4294967296
+            data.push((seed >> 24).to_u8())
+        }
+    }
+    let x: Vec<f32> = []
+    for _ in 0..k {
+        seed = (seed * 1664525 + 1013904223) % 4294967296
+        x.push((seed >> 8).to_f32() / 8388608.0 - 1.0)
+    }
+    (data, x)
+}
+
+priv fn compare(pick: Pick) needs { std.sys.Fs, std.sys.Clock, Vk, std.Unsafe, std.test.Asserts } fails { Error, quant.Error, std.sys.IoError } {
+    let rows: u64 = 3
+    let k: u64 = 512
+    let (data, x) = sample(rows, k)
+    let want: Vec<f32> = Vec.filled(rows, 0.0f32)
+    quant.Matrix.from_bytes(data, 12, k, rows)?.matvec(x, mut want)?
+    let name = "shaders/mul_mat_vec_q4_k_f32_f32.spv"
+    let spirv = std.sys.Fs.read(if std.sys.Fs.exists(name)? { name } else { "eng-vulkan/$name" })?
+    let got: Vec<f32> = Vec.filled(rows, 0.0f32)
+    let ran = mul_mat_vec_q4_k(pick, spirv, data, x, rows, k, mut got)?
+    assert ran.vendor != 0
+    for i in 0..rows {
+        assert want[i] != 0.0
+        assert (got[i] - want[i]).abs() <= 1.0e-4 * want[i].abs().max(1.0)
+    }
+    let _ = mul_mat_vec_q4_k(pick, spirv, data, x, rows, k, mut got, 3, true)?
+    for i in 0..rows { assert (got[i] - 3.0 * want[i]).abs() <= 1.0e-4 * (3.0 * want[i]).abs().max(1.0) }
+}
+
+/// Loading libvulkan also loads every vendor driver it lists, so this stays behind a gate.
+/// Set VK_DRIVER_FILES to your Mesa llvmpipe JSON file to load llvmpipe alone.
+test "llama.cpp's Q4_K shader on a software Vulkan device equals the CPU product" {
+    provide { std.sys.Host, std.Unsafe, Vk } {
+        if (std.sys.Env.var("HEMO_VULKAN_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_VULKAN_TEST is not 1")
+            return
+        }
+        compare(.Software)?
+    }
+}
+
+test "llama.cpp's Q4_K shader on the graphics card equals the CPU product" {
+    provide { std.sys.Host, std.Unsafe, Vk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || (std.sys.Env.var("HEMO_VULKAN_TEST") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST and HEMO_VULKAN_TEST are not both 1")
+            return
+        }
+        compare(.Discrete)?
+    }
+}
+
+test "a shape that does not match the Q4_K bytes is refused before Vulkan loads" {
+    provide { std.sys.Host, std.Unsafe, Vk } {
+        let out: Vec<f32> = [0.0]
+        assert (try mul_mat_vec_q4_k(.Software, [], [], [1.0], 1, 1, mut out)) is .Err(.BadShape)
+    }
+}
+
+priv fn close_to(got: [f32], want: [f32], limit: f32) -> bool {
+    for i in 0..want.len() {
+        if (got[i] - want[i]).abs() > limit * want[i].abs().max(1.0) { return false }
+    }
+    got.len() == want.len()
+}
+
+/// One 4096 by 4096 Q4_K product on the card, through Vulkan and through the CUDA kernel, each
+/// checked against the CPU. Times are printed: a submit of 1, 10 and 100 dispatches for Vulkan,
+/// free-running and then chained behind barriers (checked as that many times the product);
+/// one launch with its sync and 100 launches with one sync for CUDA.
+priv fn bench() needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Vk, eng_gpu.Driver, std.Unsafe, std.test.Asserts }
+    fails { Error, quant.Error, eng_gpu.Error, std.sys.IoError } {
+    let rows: u64 = 4096
+    let k: u64 = 4096
+    let (data, x) = sample(rows, k)
+    let want: Vec<f32> = Vec.filled(rows, 0.0f32)
+    quant.Matrix.from_bytes(data, 12, k, rows)?.matvec(x, mut want)?
+    let name = "shaders/mul_mat_vec_q4_k_f32_f32.spv"
+    let spirv = std.sys.Fs.read(if std.sys.Fs.exists(name)? { name } else { "eng-vulkan/$name" })?
+    for dispatches in [1u64, 10, 100, 100] {
+        let got: Vec<f32> = Vec.filled(rows, 0.0f32)
+        let ran = mul_mat_vec_q4_k(.Discrete, spirv, data, x, rows, k, mut got, dispatches)?
+        assert close_to(got, want, 1.0e-3)
+        std.sys.Stdio.eprintln("vulkan vendor ${ran.vendor} dispatches $dispatches: ${ran.ns / 1000} us in one submit")
+    }
+    for dispatches in [10u64, 100, 100] {
+        let got: Vec<f32> = Vec.filled(rows, 0.0f32)
+        let ran = mul_mat_vec_q4_k(.Discrete, spirv, data, x, rows, k, mut got, dispatches, true)?
+        let scaled: Vec<f32> = []
+        for w in want { scaled.push(w * dispatches.to_f32()) }
+        assert close_to(got, scaled, 1.0e-3)
+        std.sys.Stdio.eprintln("vulkan chained dispatches $dispatches: ${ran.ns / 1000} us in one submit")
+    }
+    let s = eng_gpu.new_session(64 * 1048576)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let m = eng_gpu.matrix(mut s, data, 12, rows, k)?
+    let xd = s.alloc_f32(k)?
+    s.upload(xd.offset(), x)?
+    let yd = s.alloc_f32(rows)?
+    s.project_matrix(m, xd, yd, 1)?
+    s.sync()?
+    for launches in [1u64, 10, 100, 100] {
+        let before = std.sys.Clock.now()
+        for _ in 0..launches { s.project_matrix(m, xd, yd, 1)? }
+        s.sync()?
+        std.sys.Stdio.eprintln("cuda launches $launches: ${(std.sys.Clock.now() - before) / 1000} us with one sync")
+    }
+    assert close_to(s.download(yd.offset(), rows)?, want, 1.0e-3)
+}
+
+test "one 4096 by 4096 Q4_K product on the card: Vulkan against the CUDA kernel" {
+    provide { std.sys.Host, std.Unsafe, Vk, eng_gpu.Driver } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" || (std.sys.Env.var("HEMO_VULKAN_BENCH") ?? "") != "1" {
+            std.test.skip("HEMO_GPU_TEST and HEMO_VULKAN_BENCH are not both 1")
+            return
+        }
+        bench()?
+    }
+}

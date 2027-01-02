@@ -9,3 +9,30 @@ test "the command line maps onto generation options" {
     // Greedy by default.
     assert cli.parse<Cli>(["m.gguf", "--prompt", "hi"])?.options([]).sampling.temperature == 0.0
 }
+
+/// One model whose decode cleans spaces and one whose decode does not. The ids are drawn from the
+/// whole vocabulary, so characters are split and replies end in the middle of one.
+test "the pieces written add up to the full decode" (seed: u64, mut tape: std.Tape) {
+    provide { std.sys.SystemFs } {
+        for name in ["SmolLM2-135M-Instruct-Q4_0.gguf", "Llama-3.2-1B-Instruct-IQ3_M.gguf"] {
+            let path = if std.sys.Fs.exists("models/$name") ?? false { "models/$name" } else { "../models/$name" }
+            if !(std.sys.Fs.exists(path) ?? false) { std.test.skip("models/$name is absent"); return }
+            let file = std.sys.Fs.read(path)?
+            let words = Option.Some(eng_tokens.Tokenizer.from_gguf(file.view_of())?)
+            let .Some(w) = words else { return }
+            for _ in 0..50 {
+                let grown = eng_tokens.Reply.new()
+                let seen: Vec<u32> = []
+                let out = ""
+                for _ in 0..tape.pick(40) {
+                    // The low ids hold the single bytes, where characters split.
+                    let id = tape.pick(if tape.bool() { 300 } else { 49152 }).to_u32()
+                    seen.push(id)
+                    out.push(fresh(words, mut grown, id))
+                }
+                out.push(held_back(words, grown, seen))
+                assert out == w.decode(seen)
+            }
+        }
+    }
+}

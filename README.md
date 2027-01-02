@@ -25,7 +25,8 @@ agents can use it.
 - **Fast reading and writing.** In fast mode, every model we raced on the card writes level with
   llama.cpp or faster. Most read faster too, up to 61% on Gemma 4 26B. Two are about 1% behind on
   long prompts. The [benchmarks](docs/benchmarks.md) show the wins and the losses.
-- **Exact by default.** A faster mode is one switch away. It rounds more, and can change a word.
+- **Fast by default, exact when you want it.** Fast mode rounds a little, as llama.cpp does, and can
+  change a word. `--exact` gives full precision, more slowly.
 - **Several models on one card.** Small ones stay loaded together. Big ones take turns, and an idle
   model can lend part of its space.
 - **Long chats pick up where they were.** Your next message reads only what is new.
@@ -71,7 +72,8 @@ Short is 1,124 tokens, long is 4,096.
 | Muse Glimmer 1.5 30B | ⚪ level | 🔴 -1.2% | 🟢 +2.0% | 🟢 +1.2% |
 | Qwen4 35B A3B, 3 loops \* | 🟢 +34% | 🟢 +26% | 🟢 +21% | 🟢 +18% |
 
-One RTX 3090, 1 January 2027, middle of three runs.
+One RTX 3090, 1 January 2027, middle of three runs. The card's driver still held back its tensor cores
+that day, for both programs. We have not repeated these races since that limit was lifted.
 \* Against a llama.cpp build patched for looped layers.
 [All the numbers](docs/benchmarks.md), including every single run.
 
@@ -168,8 +170,9 @@ Stop the CPU server with Ctrl-C in the first terminal. Then run it again with `-
 ```
 
 Run `ask_small 49385` again in the second terminal. Check for `X-Engine-Device: gpu`.
-Add `--fast` for the faster mode used in the benchmarks. Raise `--context` for longer chats: it covers
-the prompt and the answer together, and the server uses 512 on the card if you leave it out.
+Fast mode, the one in the benchmarks, is on. Add `--exact` for full precision. `--context` covers the
+prompt and the answer together. Leave it out and the server picks a length that fits your card.
+To see what fits before you start, put `fit` in front: `./engine/hemogoblin-server fit "small=$MODEL"`.
 If you get HTTP 503, check the reply and the first terminal for the reason. To go back to the
 CPU, stop the server and leave out `--gpu`.
 
@@ -210,7 +213,7 @@ with something the engine does not know is refused with a message that says what
 | Qwen4 35B, plain or with looped layers | yes | yes | yes |
 | Qwen3 4B | yes | yes | yes |
 | Inkling 2 Mini | yes | yes | no |
-| Dory 2 | yes | in the engine, not in the server yet | in the engine |
+| Dory 2 | yes | yes, several chats at once | yes |
 | Nano hybrid mixture-of-experts | yes | yes, still being tuned | yes |
 | LLaMA-style (SmolLM2, TinyLlama, Mistral) | yes | yes | yes |
 | Qwen 2.5, Gemma 3, Phi-3 | yes | short tests | short tests |

@@ -64,9 +64,155 @@ test "short of room the wide batch goes before any expert" {
             let wide = row_bytes(models, eng_model.Q4_WIDE)
             let narrow = row_bytes(models, eng_model.Q4_BATCH)
             let (_, kept) = planned(models, narrow - 1)
-            let (_, _, room) = asked(models, [2048u64], [0u64])
+            let (_, _, room) = asked(models, [2048u64], [0u64], 8, [.F32])
             wide > narrow && narrow > 0 && planned(models, wide) == (1024, true) && planned(models, room) == (1024, true) &&
                 planned(models, wide - 1) == (512, true) && planned(models, narrow) == (512, true) && !kept
+        }?
+        assert valid
+    }
+}
+
+test "the card reservation follows the chosen cache format" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let valid = eng_model.with_models(files.view_linear(), 1) { models =>
+            let (_, _, full) = asked(models, [512u64], [0u64], 8, [.F32])
+            let (_, _, half) = asked(models, [512u64], [0u64], 8, [.F16])
+            // Exactly what the model takes with that format, no more and no less.
+            half < full && half == aligned(models[0].device_bytes(512, false, 0, eng_model.Q4_WIDE, .F16) ?? 0)
+                && full == aligned(models[0].device_bytes(512, false, 0, eng_model.Q4_WIDE, .F32) ?? 0)
+        }?
+        assert valid
+    }
+}
+
+/// The chat length on a card of 23 GiB beside `base` GiB of weights.
+priv fn fits_with(base: u64) -> u64 { fitting([131072], 23 * GIB, |_i, n| -> u64 { base * GIB + n * 229376 }) { _ => true }[0] }
+
+test "without a setting Nano gets every expert that fits, and the chats keep their length" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        let valid = eng_model.with_models(files.view_linear(), 1) { models =>
+            let m = models[0]
+            let floor = m.minimum_slots()
+            let all = m.cache_slots(std.u64.MAX)
+            let whole = aligned(m.device_bytes(64, true, all) ?? 0)
+            let least = aligned(m.device_bytes(64, true, floor) ?? 0)
+            assert all > floor + 1
+            assert most_slots(m, 64, true, whole) == all && most_slots(m, 64, true, whole - 16) == all - 1 && most_slots(m, 64, true, least) == floor
+            assert missing_bytes(m, all) == 0 && missing_bytes(m, all - 1) > 4096
+            // In auto the chats are planned with the target, not with the experts that fill the rest.
+            let given = [Stats { model: "voice", nano_slots_target: floor + 1 }]
+            let auto = [Stats { model: "voice", nano_slots_target: floor + 1, nano_slots_auto: true }]
+            let room = aligned(m.device_bytes(4096, true, floor + 1) ?? 0) * 2
+            assert lengths(models, [65536], auto, room) == lengths(models, [65536], given, room)
+            // Planned with the experts that fill a card of 23 GiB, the same chats would be shorter.
+            fits_with(22) < fits_with(5)
+        }?
+        assert valid
+    }
+}
+
+test "GPU Nano without a setting fills a free card, keeps its slots and leaves the plan of the other model alone" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let floor = models[0].minimum_slots()
+                let all = models[0].cache_slots(std.u64.MAX)
+                let sizes: Vec<Vec<u64>> = []
+                for auto in [false, true] {
+                    let c = Card.open(models, [64, 64], Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}], [floor, floor], [auto, false])?
+                    sizes.push([c.sizes[0], c.sizes[1], c.fast_sizes[0], c.fast_sizes[1], c.q4_rows, c.pools[1].slots])
+                    let result: Result<(), eng_gpu.Error> = try {
+                        for turn in 0..2 {
+                            let got = c.acquire(0, models[0], 64, [1, 2, 3], 0, true, 0)?
+                            assert got is .Some(a) && a.nano_slots == (if auto { all } else { floor }) && a.resident_hit == (turn == 1)
+                            let _ = c.eval(0, models[0], [1, 2, 3])?
+                            c.finish(0, true)?
+                        }
+                    }
+                    c.close()?
+                    result?
+                }
+                assert sizes[0] == sizes[1]
+            }
+        }?
+        if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }
+        done?
+    }
+}
+
+
+priv const VOICE_ROOM: u64 = 23811588096
+priv const VOICE_FIXED: u64 = 3211889024
+priv const VOICE_TOKEN: u64 = 11839
+priv const VOICE_SLOT: u64 = 63946752
+priv const VOICE_WIDE_EXTRA: u64 = 289898496
+
+priv fn voice_long(context: u64, slots: u64) -> u64 { VOICE_FIXED + context * VOICE_TOKEN + slots * VOICE_SLOT }
+priv fn voice_beside(slots: u64) -> u64 { 3379109248 + slots * VOICE_SLOT }
+
+test "taking the arena back preserves automatic voice slots and context" {
+    // Full-voice header sizes: 512 experts, ten needed by each token, and 23,479 MiB free before headroom.
+    let context = fitting([524288], VOICE_ROOM, |_i, n| -> u64 { VOICE_FIXED + 16 * VOICE_SLOT + n * VOICE_TOKEN }) { _ => true }[0]
+    assert context == 502784 && voice_long(context, 16) == 10187496832 && voice_long(context, 512) == 41905085824
+    let requested = reservation_slots([16], [true], [512])
+    let capacity = std.num.min(VOICE_ROOM, voice_long(context, requested[0]))
+    let health = fit_slots(capacity, 10, 512) { n => let bytes = voice_long(context, n); (bytes, bytes) }
+    let fit = fit_slots(capacity, 10, 512) { n => let bytes = voice_long(context, n); (bytes, bytes) }
+    assert health == 229 && fit == health
+    let wide = most_slots_by(10, 512, VOICE_ROOM, .Wide) { n, span =>
+        let bytes = voice_long(context, n) + (if span == .Wide { VOICE_WIDE_EXTRA } else { 0 })
+        (bytes, bytes)
+    }
+    assert wide == 224
+}
+
+test "taking the arena back preserves automatic voice slots beside the coder" {
+    let coder = 19258113136u64
+    let requested = reservation_slots([0, 16], [false, true], [0, 512])
+    let sizes = [coder, voice_beside(16)]
+    let capacity = std.num.min(VOICE_ROOM, coder + voice_beside(requested[1]))
+    let left = capacity - std.num.min(kept_free(sizes, 1, sizes[1], capacity), capacity)
+    let slots = fit_slots(left, 10, 512) { n => let bytes = voice_beside(n); (bytes, bytes) }
+    assert slots == 18
+}
+
+test "an explicit slot count does not grow when the arena comes back" {
+    let requested = reservation_slots([64], [false], [512])
+    assert requested == [64u64] && voice_long(502784, requested[0]) == 13256940928
+}
+
+test "fit counts automatic Nano slots the same way as health" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("models/ref-nano/chat.gguf")?])?)
+        let valid = eng_model.with_models(files.view_linear(), 1) { models =>
+            let m = models[0]
+            let target = m.minimum_slots() + 1
+            let room = aligned(m.device_bytes(64, true, target) ?? 0) * 2
+            let expected = most_slots(m, 64, false, room)
+            let rows = [Stats { model: "voice", nano_slots_auto: true, nano_slots_target: target }]
+            let fits = fit_all(models, [64u64], rows, room)
+            rows[0].fast = true
+            let wide = most_slots(m, 64, true, room, .Wide)
+            let wide_fits = fit_all(models, [64u64], rows, room)
+            expected > m.minimum_slots() && fits[0].least == aligned(m.device_bytes(64, false, expected) ?? 0) &&
+                wide_fits[0].least == aligned(m.device_bytes(64, true, wide, eng_model.Q4_BATCH, .F32, 0, .Standard, .Wide) ?? 0)
         }?
         assert valid
     }

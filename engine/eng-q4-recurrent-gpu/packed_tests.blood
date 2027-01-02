@@ -2,7 +2,12 @@ namespace recurrent_gpu
 
 // A second fixture exercises real-width recurrent heads, split Qwen35
 // projections, different weight encodings and quantized ssm_out.
-priv struct Fixture { header: Vec<u8>, payload: Vec<u8> }
+priv struct Fixture { header: Vec<u8>, payload: Vec<u8>, shape: Shape }
+
+/// How the header writes the same tensors: as few dimensions as they need, always four, or four
+/// with an even number of rows cut in two.
+@derive(Copy, Eq)
+priv enum Shape { Short, Four, Halved }
 
 priv fn align(mut bytes: Vec<u8>) {
     while bytes.len() % 32 != 0 { bytes.push(0) }
@@ -12,9 +17,15 @@ priv fn add(mut f: Fixture, name: str, width: u64, rows: u64, kind: u32, data: [
     align(mut f.payload)
     f.header.push_u64_le(name.len())
     f.header.push_bytes(name)
-    f.header.push_u32_le(if rows == 0 { 1 } else { 2 })
-    f.header.push_u64_le(width)
-    if rows > 0 { f.header.push_u64_le(rows) }
+    if f.shape == .Short {
+        f.header.push_u32_le(if rows == 0 { 1 } else { 2 })
+        f.header.push_u64_le(width)
+        if rows > 0 { f.header.push_u64_le(rows) }
+    } else {
+        let planes: u64 = if f.shape == .Halved && rows > 0 && rows % 2 == 0 { 2 } else { 1 }
+        f.header.push_u32_le(4)
+        for n in [width, std.num.max(rows, 1) / planes, planes, 1] { f.header.push_u64_le(n) }
+    }
     f.header.push_u32_le(kind)
     f.header.push_u64_le(f.payload.len())
     for i in 0..data.len() {
@@ -33,8 +44,8 @@ priv fn samples(n: u64, seed: u64) -> Vec<f32> {
     out
 }
 
-priv fn packed_fixture() -> Vec<u8> {
-    let f = Fixture { header: [], payload: [] }
+priv fn packed_fixture(shape: Shape = .Short) -> Vec<u8> {
+    let f = Fixture { header: [], payload: [], shape }
     f.header.push_u32_le(gguf.MAGIC_LE)
     f.header.push_u32_le(3)
     f.header.push_u64_le(9)
@@ -69,6 +80,21 @@ test "mixed packed projections keep their original tensor spans" {
     wrong.embed = 64
     assert (try plan(file, wrong, 0)).is_err()
     assert (try plan(file.view_of()[0..file.len() - 1], split_config(), 0)).is_err()
+}
+
+test "four stored dimensions give the same plan, and split rows are refused" {
+    let short = plan(packed_fixture(), split_config(), 0)?
+    let four = plan(packed_fixture(.Four), split_config(), 0)?
+    assert shapes(four) == shapes(short)
+    assert (try plan(packed_fixture(.Halved), split_config(), 0)).is_err()
+}
+
+priv fn shapes(p: Plan) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for t in p.inputs { out.push((t.rows, t.size, t.kind)) }
+    for t in p.params { out.push((t.rows, t.size, t.kind)) }
+    out.push((p.output.rows, p.output.size, p.output.kind))
+    out
 }
 
 priv fn check_packed(mut s: eng_gpu.Session)

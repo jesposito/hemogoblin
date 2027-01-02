@@ -1,15 +1,17 @@
 namespace server
 
 /// Save an independent reference to the active sequence for bit comparisons.
-priv fn reference_image(mut c: Card, m: eng_model.Model, prompt: [u32]) -> eng_model.Saved<eng_model.DeviceImage>
+priv fn reference_image(mut c: Card, m: eng_model.Model, prompt: [u32]) -> eng_model.Saved<eng_model.DeviceChat>
     needs { std.Unsafe, eng_gpu.Driver, std.sys.Fs } fails { eng_gpu.Error } {
     let .Busy(device) = c.holders[0] else { fail eng_gpu.Error { message: "missing reference device" } }
-    let shelf = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
-    let size = device.suspend(mut c.session, mut shelf, 0)?
+    let shelf = eng_model.Shelf.new<eng_model.DeviceChat>(67108864)
+    let marks = eng_model.Marks.new<eng_model.DeviceMark>()
+    let size = device.suspend(mut c.session, mut shelf, mut marks, 0)?
     assert size > 0 && shelf.used == size
     let extended = prompt.to_vec()
     extended.push(1)
-    shelf.take(0, m.sequence_key(c.formats[0], false), extended, 64) ?? fail eng_gpu.Error { message: "missing reference image" }
+    let found = shelf.find(0, m.sequence_key(c.formats[0], false), extended, 64) ?? fail eng_gpu.Error { message: "missing reference image" }
+    shelf.remove(found.at) ?? fail eng_gpu.Error { message: "missing reference image" }
 }
 
 priv fn enter_chat(mut c: Card, m: eng_model.Model, index: u64, limit: u64, prompt: [u32]) -> Admission
@@ -39,7 +41,7 @@ priv fn switch_chat(mut c: Card, models: [eng_model.Model])
     }
     let after = reference_image(mut c, m, ids)?
     defer { after.wipe() }
-    assert !before.image.same(after.image)
+    assert !before.image.image.same(after.image.image)
     c.finish(0, true)?
 
     let repeat = enter_chat(mut c, m, 0, 64, prefix)?
@@ -59,7 +61,7 @@ priv fn switch_chat(mut c: Card, models: [eng_model.Model])
     assert !resumed.resident_hit && resumed.fed == prefix.len() && c.suspended.bytes_for(0) == 0
     let restored = reference_image(mut c, m, prefix)?
     defer { restored.wipe() }
-    assert restored.ids == before.ids && restored.image.same(before.image)
+    assert restored.ids == before.ids && restored.image.image.same(before.image.image)
     let got: Vec<u32> = []
     for i in resumed.fed..ids.len() {
         for x in c.eval(0, m, ids[i..i + 1])? { got.push(x.to_bits()) }
@@ -67,12 +69,12 @@ priv fn switch_chat(mut c: Card, models: [eng_model.Model])
     assert got.len() == 4 * m.vocab && got == want
     let last = reference_image(mut c, m, ids)?
     defer { last.wipe() }
-    assert last.ids == after.ids && last.image.same(after.image)
+    assert last.ids == after.ids && last.image.image.same(after.image.image)
     c.finish(0, true)?
 
     // An insufficient budget must let a new model in and leave a cold start.
     c.suspended.clear()
-    c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(bytes - 1)
+    c.suspended = eng_model.Shelf.new<eng_model.DeviceChat>(bytes - 1)
     let _ = enter_chat(mut c, models[1], 1, 64, [3, 4])?
     assert c.suspended.used == 0
     c.finish(1, false)?
@@ -87,6 +89,42 @@ priv fn switch_chat(mut c: Card, models: [eng_model.Model])
     std.sys.Stdio.eprintln("switch verified cache=${c.formats[0]} bytes=$bytes restored=${resumed.fed} new=4 logits=${got.len()} batch=6->3 context=64->16")
 }
 
+/// A prompt longer than one call, stopped after the first: the chat is back at its checkpoint, the
+/// model still loaded, and the same prompt gives the scores of one that was never stopped. Needs a
+/// chat of more than one call: whether the client has left is asked between calls.
+priv fn stopped_read(mut c: Card, m: eng_model.Model, limit: u64, count: u32 = 300)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let ids: Vec<u32> = []
+    for i in 0u32..count { ids.push((i * 7 + 3) % 60) }
+    assert ids.len() < limit && ids.len() - 4 > m.batch_rows(limit, c.q4_rows)
+    let _ = enter_chat(mut c, m, 0, limit, ids)?
+    let _ = c.read(0, m, ids[0..4], 0, 0, 0) { => false }?
+    let want = c.read(0, m, ids[4..ids.len()], 4, 0, 0) { => false }?
+    c.finish(0, false)?
+    let _ = enter_chat(mut c, m, 0, limit, ids)?
+    let polls: u64 = 0
+    let none = c.read(0, m, ids, 0, 4, 0) { =>
+        polls += 1
+        true
+    }?
+    assert polls == 1 && none.is_empty() && c.marks.nearest(0, limit) == 4
+    c.finish(0, true)?
+    let again = enter_chat(mut c, m, 0, limit, ids)?
+    assert again.resident_hit && again.fed == 4
+    let got = c.read(0, m, ids[4..ids.len()], 4, 0, 0) { => false }?
+    assert got.len() == m.vocab && got.len() == want.len()
+    for j in 0..got.len() { assert got[j].to_bits() == want[j].to_bits() }
+    c.finish(0, false)?
+    // The control: a prompt of one call is over before anybody asks.
+    let _ = enter_chat(mut c, m, 0, limit, ids[0..8])?
+    let whole = c.read(0, m, ids[0..8], 0, 0, 0) { =>
+        polls += 1
+        true
+    }?
+    assert polls == 1 && whole.len() == m.vocab
+    c.finish(0, false)?
+}
+
 /// Keep two prompt boundaries, then replace one of the reply tokens.
 /// In both runs evaluate the prefix, suffix and continuation in the
 /// same call sizes. A different split can change the reduction order.
@@ -97,34 +135,34 @@ priv fn edited_turn(mut c: Card, models: [eng_model.Model], switch: bool)
     let next = ids
     next[15] = 55
     let _ = enter_chat(mut c, m, 0, 64, ids[0..12])?
-    let _ = c.read(0, m, ids[0..12], 0, 4)?
-    let expected = c.read(0, m, next[12..16], 12, 4)?
+    let _ = c.read(0, m, ids[0..12], 0, 4, 0) { => false }?
+    let expected = c.read(0, m, next[12..16], 12, 4, 0) { => false }?
     let full = reference_image(mut c, m, next)?
     defer { full.wipe() }
     c.finish(0, false)?
     assert c.marks.used == 0
 
     let _ = enter_chat(mut c, m, 0, 64, ids[0..12])?
-    let _ = c.read(0, m, ids[0..12], 0, 4)?
+    let _ = c.read(0, m, ids[0..12], 0, 4, 0) { => false }?
     let _ = c.eval(0, m, ids[12..16])?
     c.finish(0, true)?
     let bytes = c.marks.used
     assert bytes > 0 && c.marks.nearest(0, 15) == 12 && c.marks.nearest(0, 11) == 4
     if switch {
         let _ = enter_chat(mut c, models[1], 1, 64, [2, 4])?
-        let _ = c.read(1, models[1], [2, 4], 0, 0)?
+        let _ = c.read(1, models[1], [2, 4], 0, 0, 0) { => false }?
         assert c.marks.bytes_for(1) > 0
         c.finish(1, true)?
         assert c.suspended.bytes_for(0) > 0
     }
     let changed = enter_chat(mut c, m, 0, 64, next)?
     assert changed.resident_hit != switch && changed.fed == 12
-    let got = c.read(0, m, next[changed.fed..16], changed.fed, 4)?
+    let got = c.read(0, m, next[changed.fed..16], changed.fed, 4, 0) { => false }?
     assert got.len() == m.vocab
     for j in 0..got.len() { assert got[j].to_bits() == expected[j].to_bits() }
     let resumed = reference_image(mut c, m, next)?
     defer { resumed.wipe() }
-    assert resumed.ids == full.ids && resumed.image.same(full.image)
+    assert resumed.ids == full.ids && resumed.image.image.same(full.image.image)
     c.finish(0, false)?
     std.sys.Stdio.eprintln("branch verified cache=${c.formats[0]} switched=$switch marks=2 bytes=$bytes first_diff=16 reused=12 new=4")
 }
@@ -135,16 +173,16 @@ priv fn growing_chat(mut c: Card, m: eng_model.Model)
     let first = [12u32, 34, 11, 9, 22, 43, 67, 12, 3, 42]
     let second = [12u32, 34, 11, 9, 22, 43, 67, 12, 21, 23, 24, 25, 3, 42]
     let _ = enter_chat(mut c, m, 0, 64, second)?
-    let _ = c.read(0, m, second[0..8], 0, 0)?
-    let expected = c.read(0, m, second[8..14], 8, 0, 12)?
+    let _ = c.read(0, m, second[0..8], 0, 0, 0) { => false }?
+    let expected = c.read(0, m, second[8..14], 8, 0, 12) { => false }?
     c.finish(0, false)?
     let _ = enter_chat(mut c, m, 0, 64, first)?
-    let _ = c.read(0, m, first, 0, 0, 8)?
+    let _ = c.read(0, m, first, 0, 0, 8) { => false }?
     let _ = c.eval(0, m, [21, 23])?
     c.finish(0, true)?
     let next = enter_chat(mut c, m, 0, 64, second)?
     assert next.fed == 8
-    let got = c.read(0, m, second[8..14], 8, 0, 12)?
+    let got = c.read(0, m, second[8..14], 8, 0, 12) { => false }?
     assert got.len() == m.vocab && expected.len() == m.vocab
     for j in 0..got.len() { assert got[j].to_bits() == expected[j].to_bits() }
     assert c.marks.nearest(0, 14) == 12
@@ -156,7 +194,7 @@ priv fn growing_chat(mut c: Card, m: eng_model.Model)
 priv fn said(mut c: Card, m: eng_model.Model, prompt: [u32], system: u64) -> (Admission, Vec<f32>)
     needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
     let turn = enter_chat(mut c, m, 0, 64, prompt)?
-    let scores = c.read(0, m, prompt[turn.fed..prompt.len()], turn.fed, system)?
+    let scores = c.read(0, m, prompt[turn.fed..prompt.len()], turn.fed, system, 0) { => false }?
     c.finish(0, true)?
     (turn, move scores)
 }
@@ -213,7 +251,7 @@ priv fn saved_start(mut c: Card, models: [eng_model.Model])
     // The answer without a start, read in the same pieces.
     let _ = enter_chat(mut c, m, 0, 64, third)?
     let _ = c.eval(0, m, third[0..10])?
-    let want = c.read(0, m, third[10..third.len()], 10, 12)?
+    let want = c.read(0, m, third[10..third.len()], 10, 12, 0) { => false }?
     c.finish(0, true)?
     assert c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
 
@@ -265,13 +303,113 @@ priv fn saved_start(mut c: Card, models: [eng_model.Model])
     std.sys.Stdio.eprintln("Nano start verified bytes=$bytes tokens=10 logits=${got.len()}")
 }
 
+/// Two long chats on one model, then a third that only shares the beginning of the second.
+priv fn several_chats(models: [eng_model.Model], format: eng_model.Cache)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let m = models[0]
+    let c = Card.open(models, [512, 64], Policy {}, [format, .F32], [false, false], [Ranking {}, Ranking {}])?
+    let result: Result<(), eng_gpu.Error> = try {
+        let a: Vec<u32> = []
+        let b: Vec<u32> = []
+        for i in 0..300u32 { a.push(i * 7 % 61 + 1); b.push(i * 11 % 59 + 2) }
+        let longer = a.clone()
+        longer.push(5)
+        let _ = enter_chat(mut c, m, 0, 512, longer)?
+        let _ = c.read(0, m, a, 0, 4, 299) { => false }?
+        let want = c.eval(0, m, [5])?
+        c.finish(0, false)?
+
+        let _ = enter_chat(mut c, m, 0, 512, a)?
+        let once = c.read(0, m, a, 0, 4, 299) { => false }?
+        c.finish(0, true)?
+        // The same prompt again reads its last token only.
+        let again = enter_chat(mut c, m, 0, 512, a)?
+        assert again.fed == 299
+        let twice = c.read(0, m, a.view_of()[299..300], 299, 4, 299) { => false }?
+        assert twice.len() == once.len()
+        for i in 0..twice.len() { assert twice[i].to_bits() == once[i].to_bits() }
+        c.finish(0, true)?
+        let marks = c.marks.bytes_for(0)
+        let second = enter_chat(mut c, m, 0, 512, b)?
+        assert second.fed == 0 && c.suspended.list(0).len() == 1 && c.marks.bytes_for(0) == 0
+        assert marks > 0 && c.suspended.bytes_for(0) > marks
+        let _ = c.read(0, m, b, 0, 4, 0) { => false }?
+        c.finish(0, true)?
+
+        // The first chat returns whole, with its checkpoints, and the second takes its place.
+        let back = enter_chat(mut c, m, 0, 512, longer)?
+        assert back.fed == 300 && c.suspended.list(0).len() == 1 && c.marks.bytes_for(0) == marks
+        let got = c.eval(0, m, [5])?
+        assert got.len() == want.len()
+        for i in 0..got.len() { assert got[i].to_bits() == want[i].to_bits() }
+        c.finish(0, true)?
+
+        // A copy of the beginning, found through the saved chat's own checkpoint. Both chats stay.
+        let other = b.clone()
+        other[100] = 60
+        let copied = enter_chat(mut c, m, 0, 512, other)?
+        assert copied.fed == 4 && c.suspended.list(0).len() == 2
+        let _ = c.read(0, m, other.view_of()[4..300], 4, 4, 0) { => false }?
+        c.finish(0, true)?
+        assert c.suspended.used == c.suspended.bytes_for(0)
+
+        assert c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
+        assert c.suspended.list(0).is_empty() && c.suspended.used == 0 && c.marks.used == 0
+        let fresh = enter_chat(mut c, m, 0, 512, longer)?
+        assert fresh.fed == 0
+        c.finish(0, false)?
+        std.sys.Stdio.eprintln("several chats verified cache=$format restored=300 copied=4 logits=${got.len()}")
+    }
+    c.close()?
+    result?
+}
+
+/// Two chats begin with the same 100 tokens. The first has lost the checkpoint of its latest turn,
+/// so its last one is the end of that beginning. It must still be set aside, and come back whole.
+priv fn same_beginning(models: [eng_model.Model], format: eng_model.Cache)
+    needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    let m = models[0]
+    let c = Card.open(models, [512, 64], Policy {}, [format, .F32], [false, false], [Ranking {}, Ranking {}])?
+    let result: Result<(), eng_gpu.Error> = try {
+        let a: Vec<u32> = []
+        for i in 0..400u32 { a.push(i * 7 % 61 + 1) }
+        let b = a.clone()
+        for i in 100..400 { b[i] = a[i] % 61 + 1 }
+        let _ = enter_chat(mut c, m, 0, 512, a)?
+        let _ = c.read(0, m, a, 0, 100, 399) { => false }?
+        c.finish(0, true)?
+        c.marks.cut(0, 100)
+        let second = enter_chat(mut c, m, 0, 512, b)?
+        assert second.fed == 100 && c.suspended.list(0).len() == 1
+        let _ = c.read(0, m, b.view_of()[100..400], 100, 100, 399) { => false }?
+        c.finish(0, true)?
+        c.marks.cut(0, 100)
+        // Both wait or live without their latest checkpoint. A third chat copies the beginning.
+        let third = b.clone()
+        for i in 100..400 { third[i] = b[i] % 61 + 1 }
+        let began = enter_chat(mut c, m, 0, 512, third)?
+        assert began.fed == 100 && c.suspended.list(0).len() == 2
+        c.finish(0, false)?
+        let longer = a.clone()
+        longer.push(5)
+        let back = enter_chat(mut c, m, 0, 512, longer)?
+        assert back.fed == 400
+        c.finish(0, false)?
+        std.sys.Stdio.eprintln("same beginning verified cache=$format shared=100 kept=400")
+    }
+    c.close()?
+    result?
+}
+
 priv fn switch_cases(models: [eng_model.Model])
     needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, load.Disk, load.Memory, tier.Disk } fails { eng_gpu.Error } {
     for format in [eng_model.Cache.F32, eng_model.Cache.F16] {
+        several_chats(models, format)?
+        same_beginning(models, format)?
         let c = Card.open(models, [64, 64], Policy {}, [format, .F32], [false, false], [Ranking {}, Ranking {}])?
         let result: Result<(), eng_gpu.Error> = try {
             switch_chat(mut c, models)?
-            c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
+            c.suspended = eng_model.Shelf.new<eng_model.DeviceChat>(67108864)
             edited_turn(mut c, models, false)?
             edited_turn(mut c, models, true)?
         }
@@ -318,19 +456,21 @@ test "GPU Nano saves a chat across a coder turn and forgets it on request" {
         files.push_linear(eng_model.open([rooted("models/ref-qwen4/tiny.gguf")?])?)
         let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
             try {
+                several_chats(models, .F32)?
+                same_beginning(models, .F32)?
                 let c = Card.open(models, [64, 64], Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
                 let result: Result<(), eng_gpu.Error> = try {
                     switch_chat(mut c, models)?
                     c.suspended.clear()
-                    c.suspended = eng_model.Shelf.new<eng_model.DeviceImage>(67108864)
+                    c.suspended = eng_model.Shelf.new<eng_model.DeviceChat>(67108864)
                     edited_turn(mut c, models, true)?
                     growing_chat(mut c, models[0])?
                     let _ = enter_chat(mut c, models[0], 0, 64, [7,8])?
-                    let _ = c.read(0, models[0], [7,8], 0, 0)?
+                    let _ = c.read(0, models[0], [7,8], 0, 0, 0) { => false }?
                     c.finish(0, true)?
                     let _ = enter_chat(mut c, models[1], 1, 64, [3,4])?
                     c.finish(1, true)?
-                    assert c.suspended.bytes_for(0) > 0 && c.marks.bytes_for(0) > 0
+                    assert c.suspended.bytes_for(0) > 0 && c.marks.bytes_for(0) == 0
                     assert c.erase(0, Erase { cpu: false, gpu: true, counts: false })?
                     assert c.suspended.bytes_for(0) == 0 && c.marks.bytes_for(0) == 0
                     let fresh = enter_chat(mut c, models[0], 0, 64, [7,8,9])?
@@ -342,6 +482,11 @@ test "GPU Nano saves a chat across a coder turn and forgets it on request" {
                 }
                 c.close()?
                 result?
+                let long = Card.open(models, [320, 64], Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let stopped: Result<(), eng_gpu.Error> = try stopped_read(mut long, models[0], 320)
+                long.close()?
+                stopped?
+                std.sys.Stdio.eprintln("Nano stopped prompt verified")
             }
         }?
         if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("GPU test failed: $message") }

@@ -317,29 +317,30 @@ pub fn Tokenizer.decode(t: Tokenizer, ids: [u32], options: DecodeOptions = Decod
 
 pub fn Tokenizer.decode_bytes(t: Tokenizer, ids: [u32], options: DecodeOptions = DecodeOptions {}) -> Vec<u8> {
     let bytes = Vec.new<u8>()
-    for id in ids {
-        if id.to_u64() >= t.tokens.len() { continue }
-        let ty = t.token_types[id]
-        if (ty == 2 || ty == 3) && !options.special { continue }
-        let token = t.tokens[id]
-        if ty == 6 {
-            if token.len() == 6 && token.starts_with("<0x") && token.ends_with(">") {
-                let hi = hex_value(token.byte(3))
-                let lo = hex_value(token.byte(4))
-                if hi is .Some(h) && lo is .Some(l) { bytes.push(h * 16 + l) }
-            }
-        } else if ty == 1 {
-            if t.kind == .Spm || t.escape_whitespaces {
-                bytes.push_bytes(token.replace("▁", " "))
-            } else {
-                push_decoded_gpt2(token, mut bytes)
-            }
-        } else {
-            bytes.push_bytes(token)
+    for id in ids { push_piece(t, id, options, mut bytes) }
+    let start: u64 = if t.add_space_prefix && bytes.len() > 0 && bytes[0] == ' ' { 1 } else { 0 }
+    tidy(t, bytes.view_of()[start..bytes.len()])
+}
+
+/// The bytes token `id` stands for, before any cleaning.
+priv fn push_piece(t: Tokenizer, id: u32, options: DecodeOptions, mut bytes: Vec<u8>) {
+    if id.to_u64() >= t.tokens.len() { return }
+    let ty = t.token_types[id]
+    if (ty == 2 || ty == 3) && !options.special { return }
+    let token = t.tokens[id]
+    if ty == 6 {
+        if token.len() == 6 && token.starts_with("<0x") && token.ends_with(">") {
+            let hi = hex_value(token.byte(3))
+            let lo = hex_value(token.byte(4))
+            if hi is .Some(h) && lo is .Some(l) { bytes.push(h * 16 + l) }
         }
+    } else if ty == 1 {
+        if t.kind == .Spm || t.escape_whitespaces {
+            bytes.push_bytes(token.replace("▁", " "))
+        } else {
+            push_decoded_gpt2(token, mut bytes)
+        }
+    } else {
+        bytes.push_bytes(token)
     }
-    let start: u64 = 0
-    if t.add_space_prefix && bytes.len() > 0 && bytes[0] == ' ' { start = 1 }
-    let cleaned = if t.clean_spaces { clean_decoded_spaces(bytes.view_of()[start..bytes.len()]) } else { bytes.view_of()[start..bytes.len()].to_vec() }
-    cleaned
 }

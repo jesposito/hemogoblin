@@ -24,6 +24,7 @@ pub linear struct Session {
     priv rows2816: Rows2816 = Rows2816 {},
     priv norm_pack: u64 = 0,
     priv post_rms: u64 = 0,
+    priv plain_rows: u64 = 0,
     priv single: Option<Single> = .None,
     priv group_q4: u64 = 0,
     priv group_q8: u64 = 0,
@@ -45,7 +46,10 @@ priv struct Custom { text: str, index: u64 }
 
 priv struct Setup { dev: i32, id: u64, bytes: u64, projections: Projections }
 
-priv fn open_session(api: Api, get_id: u64, mut r: Resources, request: u64, adapter: Adapter, fit: bool, headroom: u64) -> Setup
+priv linear struct PreparedSession { lib: u64, api: Api, info: u64, owner: Resources, setup: Setup }
+
+// With no request, measure the largest fitted arena and skip the allocation.
+priv fn open_session(api: Api, get_id: u64, mut r: Resources, request: Option<u64>, adapter: Adapter, fit: bool, headroom: u64) -> Setup
     needs { Driver, std.Unsafe } fails { Error } {
     let dev = select_device(api, adapter)?
     let ctx: u64 = 0
@@ -57,16 +61,15 @@ priv fn open_session(api: Api, get_id: u64, mut r: Resources, request: u64, adap
     check_status("cuModuleLoadData", Driver.load(api.load, mut core, block_ptx()))?
     r.module = core
     let projections = load_projections(api, core)?
-    let bytes = size_arena(api, request, fit, headroom)?
-    r.a = allocate(api, (bytes + 3) / 4)?
+    let bytes = size_arena(api, request ?? std.u64.MAX, fit, headroom)?
+    if request.is_some() { r.a = allocate(api, (bytes + 3) / 4)? }
     let popped: u64 = 0
     check_status("cuCtxPopCurrent", Driver.pop_context(api.pop, mut popped))?
     Setup { dev, id, bytes, projections }
 }
 
-/// Create an arena with the standard projections and no custom modules.
-pub fn new_session(bytes: u64, adapter: Adapter = .Index { index: 0 }, fit: bool = false, headroom: u64 = DEFAULT_HEADROOM) -> Session needs { Driver, std.Unsafe } fails { Error } {
-    if bytes == 0 { fail Error { message: "invalid session arena size" } }
+priv fn prepare_session(request: Option<u64>, adapter: Adapter, fit: bool, headroom: u64) -> PreparedSession
+    needs { Driver, std.Unsafe } fails { Error } {
     let lib = Driver.open(c"libcuda.so.1", RTLD_NOW)
     if lib == 0 { fail Error { message: "could not open libcuda.so.1" } }
     errdefer { let _ = Driver.close(lib) }
@@ -74,12 +77,29 @@ pub fn new_session(bytes: u64, adapter: Adapter = .Index { index: 0 }, fit: bool
     let get_id = required(lib, c"cuCtxGetId")?
     let info = required(lib, c"cuFuncGetParamInfo")?
     let owner = Resources {}
-    let setup = open_session(api, get_id, mut owner, bytes, adapter, fit, headroom) catch {
+    let setup = open_session(api, get_id, mut owner, request, adapter, fit, headroom) catch {
         Error { message } => {
             let faults = cleanup(move owner, api.free, api.unload, api.destroy)
             fail Error { message: "$message$faults" }
         },
     }
+    PreparedSession { lib, api, info, owner: move owner, setup }
+}
+
+/// Snapshot the fitted arena budget in bytes after loading the core module.
+/// The temporary context closes before return. Check capacity again on open.
+pub fn usable_memory(adapter: Adapter = .Index { index: 0 }, headroom: u64 = DEFAULT_HEADROOM) -> u64
+    needs { Driver, std.Unsafe } fails { Error } {
+    let PreparedSession { lib, api, owner, setup, .. } = prepare_session(.None, adapter, true, headroom)?
+    defer { let _ = Driver.close(lib) }
+    release_owner(api, move owner)?
+    setup.bytes
+}
+
+/// Create an arena with the standard projections and no custom modules.
+pub fn new_session(bytes: u64, adapter: Adapter = .Index { index: 0 }, fit: bool = false, headroom: u64 = DEFAULT_HEADROOM) -> Session needs { Driver, std.Unsafe } fails { Error } {
+    if bytes == 0 { fail Error { message: "invalid session arena size" } }
+    let PreparedSession { lib, api, info, owner, setup } = prepare_session(.Some(bytes), adapter, fit, headroom)?
     let base = owner.a
     Session { lib, api, owner: move owner, id: setup.id, info, adapter: setup.dev, total: setup.bytes,
               base, projections: setup.projections, bytes: setup.bytes, cursor: 0 }
@@ -138,6 +158,22 @@ priv fn leave<T>(s: Session, move result: Result<T, Error>) -> T needs { Driver,
         .Ok(value) => value,
         .Err(e) => fail e,
     }
+}
+
+/// What the driver says when the card has failed, nothing while it answers. After a fault every call
+/// returns an error until the program ends. May be asked during an upload. A capture is left alone.
+pub fn Session.fault(s: Session) -> str needs { Driver, std.Unsafe } {
+    if s.api.stream != 0 { return "" }
+    ask_driver(s.owner.context, s.api.push, s.api.sync, s.api.pop)
+}
+
+priv fn ask_driver(context: u64, push: u64, sync: u64, pop: u64) -> str needs { Driver, std.Unsafe } {
+    let code = Driver.push_context(push, context)
+    if code != 0 { return "cuCtxPushCurrent returned $code" }
+    let waited = Driver.sync(sync)
+    let popped: u64 = 0
+    let _ = Driver.pop_context(pop, mut popped)
+    if waited != 0 { "cuCtxSynchronize returned $waited" } else { "" }
 }
 
 pub fn Session.sync(mut s: Session) needs { Driver, std.Unsafe } fails { Error } {

@@ -18,6 +18,26 @@ pub fn History.snapshot_bytes(cache: History, sequence: u64) -> u64 {
     size
 }
 
+pub fn History.empty_snapshot(cache: History, sequence: u64) -> HistorySnapshot fails { eng_gpu.Error } {
+    let _ = index(cache, 0, sequence)?
+    HistorySnapshot { width: cache.width, active: Vec.filled(cache.slots, 0), data: [] }
+}
+
+/// Copy one active slot into an empty or partly filled snapshot. Any failed
+/// copy wipes the whole snapshot so it cannot be mistaken for a complete place.
+pub fn History.copy_snapshot(cache: History, mut s: eng_gpu.Session, sequence: u64, slot: u64, mut saved: HistorySnapshot)
+    needs { eng_gpu.Driver, std.Unsafe } fails { eng_gpu.Error } {
+    errdefer { saved.wipe() }
+    let _ = index(cache, slot, sequence)?
+    if cache.verify_rows != 0 || !s.owns(cache.state) || !cache.active[sequence * cache.slots + slot] || saved.width != cache.width || saved.active.len() != cache.slots || saved.active[slot] != 0 {
+        fail eng_gpu.Error { message: "invalid recurrent layer snapshot" }
+    }
+    let at = saved.data.len()
+    saved.data.append_copy(Vec.filled(cache.width * 4, 0))
+    s.download_bytes_into(cache.state.offset() + (sequence * cache.slots + slot) * cache.width * 4, mut saved.data[at..at + cache.width * 4])?
+    saved.active[slot] = 1
+}
+
 pub fn HistorySnapshot.bytes(saved: HistorySnapshot) -> u64 { saved.active.len() + saved.data.len() }
 
 pub fn HistorySnapshot.same(saved: HistorySnapshot, other: HistorySnapshot) -> bool {

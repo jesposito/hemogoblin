@@ -3,15 +3,15 @@ namespace server
 
 @derive(cli.Command)
 pub struct Control {
-    @cli.Command(positional: true, value_name: "MODEL", help: "erase this model's chats (omit for all)")
+    @cli.Command(positional: true, value_name: "MODEL", help: "Erase this model's chats, or omit the name to erase all chats.")
     model: Option<str>,
-    @cli.Command(help: "erase only this chat identifier")
+    @cli.Command(help: "Erase only the chat with this number from server chats.")
     chat: Option<u64>,
-    @cli.Command(default: "0", help: "milliseconds to wait while a model is busy")
+    @cli.Command(default: "0", help: "Wait this many milliseconds for a busy chat to finish.")
     wait_ms: u64,
-    @cli.Command(default: "8095", value_name: "PORT", help: "local server port")
+    @cli.Command(default: "8095", value_name: "PORT", help: "Connect to the server on this local port.")
     port: u16,
-    @cli.Command(help: "private file containing the server bearer token")
+    @cli.Command(help: "Read the bearer token for all requests from this private file.")
     key_file: Option<str>,
 }
 
@@ -34,16 +34,16 @@ priv fn control(c: Control, list: bool)
         request = request.with_bearer(token) catch { _ => fail Bad { message: "invalid key" } }
     }
     let timeout = http.ClientTimeout { total_ms: 360000, headers_ms: 350000, idle_ms: 350000 }
-    let response = http.Client.execute(request.with_timeout(timeout)) catch { _ => fail Bad { message: "local server request failed" } }
+    let response = http.Client.execute(request.with_timeout(timeout)) catch { _ => fail Bad { message: "no answer from 127.0.0.1:${c.port}, check that the server runs and that --port matches" } }
     if response.status != 200 {
         let reason = match response.status {
             401 => "missing or incorrect --key-file",
-            404 => "unknown model or chat",
-            409 => "model busy, retry with --wait-ms",
+            404 => "no such model or chat, run the chats command to see them",
+            409 => "the model is busy and nothing was forgotten, try again with --wait-ms 10000 to wait for it",
             _ => "local request failed",
         }
         fail Bad { message: "$reason (HTTP ${response.status})" }
     }
-    let out = response.text() catch { _ => fail Bad { message: "invalid server response" } }
+    let out = response.text() catch { _ => fail Bad { message: "Cannot read the reply. Check that --port points to the model server." } }
     std.sys.Stdio.write_out("$out\n") catch { _ => fail Bad { message: "cannot write reply" } }
 }

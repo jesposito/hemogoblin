@@ -16,7 +16,8 @@ pub struct Settings {
     lend: bool = true,
     idle_load: bool = false,
     idle_order: Option<u32> = .None,
-    fast: bool = false,
+    /// Set only when somebody chose the mode. Without it the flags and the default decide.
+    fast: Option<bool> = .None,
     prefer_loaded: bool = false,
     draft: bool = false,
 }
@@ -41,17 +42,23 @@ priv struct Change {
 }
 
 pub struct Store {
+    warning: str = "",
     path: str,
     saved: Vec<Settings>,
 }
 
-pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Bad } {
+/// Leave the file as found. Only an explicit settings change writes it again.
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } {
+    Store.read(path) catch { Bad { message } => Store { path: path.clone(), saved: [], warning: message } }
+}
+
+priv fn Store.read(path: str) -> Store needs { std.sys.Fs } fails { Bad } {
     let saved: Vec<Settings> = []
     if !path.is_empty() {
         try {
             if std.sys.Fs.exists(path)? {
                 let stat = std.sys.Fs.stat(path)?
-                if stat.kind != .File || stat.len > 1048576 { fail Bad { message: "invalid settings file" } }
+                if stat.kind != .File || stat.len > 1048576 { fail Bad { message: "expected a regular settings file of at most 1 MiB" } }
                 saved = std.json.decode_bytes<Vec<Settings>>(std.sys.Fs.read(path)?)?
                 for i in 0..saved.len() {
                     if saved[i].model.is_empty() || (saved.view_of()[0..i].any { row => row.model == saved[i].model }) {
@@ -68,16 +75,16 @@ pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { Bad } {
     Store { path: path.clone(), saved }
 }
 
-pub fn Store.settings(store: Store, model: str, initial: [str], fast: bool = false) -> Settings {
+pub fn Store.settings(store: Store, model: str, initial: [str]) -> Settings {
     for row in store.saved { if row.model == model { return row.clone() } }
-    Settings { model: model.clone(), fast, idle_load: initial.any { name => name == model } }
+    Settings { model: model.clone(), idle_load: initial.any { name => name == model } }
 }
 
 /// Alternative names route requests to the same queue and conversation.
 pub fn Store.routes(store: Store, names: [str]) -> Map<str, u64> fails { Bad } {
     let routes: Map<str, u64> = Map.new()
     for i in 0..names.len() {
-        if names[i].is_empty() || routes.contains(names[i]) { fail Bad { message: "empty or duplicate model name" } }
+        if names[i].is_empty() || routes.contains(names[i]) { fail Bad { message: "Use a different nonempty name for each model, for example name=file.gguf." } }
         routes.insert(names[i].clone(), i)
         let saved = store.settings(names[i], [])
         for alias in saved.aliases {
@@ -88,45 +95,107 @@ pub fn Store.routes(store: Store, names: [str]) -> Map<str, u64> fails { Bad } {
     routes
 }
 
+/// Check the whole file before applying any of it. A bad alias must not
+/// shadow a model name. Errors in names supplied on the command line still fail.
+pub fn Store.bind(mut store: Store, names: [str], modes: [Modes]) -> Map<str, u64> fails { Bad } {
+    try {
+        for i in 0..names.len() {
+            store.settings(names[i], []).validate(modes[i])?
+        }
+        store.routes(names)?
+    } catch {
+        Bad { message } => {
+            store.warning = message
+            store.saved = []
+            store.routes(names)?
+        },
+    }
+}
+
+pub fn Context.settings_warning(ctx: Context) -> str {
+    ctx.store.with { mut store =>
+        if store.warning.is_empty() { return "" }
+        "server: warning: ignoring settings in ${store.path} (${store.warning}). Using startup defaults. Fix the file before restarting or save new settings to replace it."
+    }
+}
+
 /// Serialize writes, but never hold the reactor's lock while waiting on disk.
-priv fn Store.save(mut store: Store, row: Settings) needs { std.sys.Fs } fails { Bad } {
-    if store.path.is_empty() { fail Bad { message: "no settings file configured" } }
+pub fn Store.save(mut store: Store, row: Settings) needs { std.sys.Fs } fails { Bad } {
+    if store.path.is_empty() { fail Bad { message: "No settings file configured. Start with --idle-load-file FILE." } }
     let updated = store.saved.clone()
     let i: u64 = 0
     while i < updated.len() && updated[i].model != row.model { i += 1 }
     if i == updated.len() { updated.push(row.clone()) } else { updated[i] = row.clone() }
     let json = std.bytes.of_str(std.json.encode(updated))
-    if json.len() > 1048576 { fail Bad { message: "settings exceed one MiB" } }
-    std.sys.Fs.write_atomic(store.path, json) catch {
-        std.sys.IoError { kind, .. } => fail Bad { message: "cannot persist settings ($kind)" },
+    if json.len() > 1048576 { fail Bad { message: "Settings exceed 1 MiB. Remove unused entries before saving." } }
+    std.sys.Fs.write_durable(store.path, json, .Stable) catch {
+        std.sys.IoError { kind, .. } => fail Bad { message: "Cannot save settings ($kind). Check the folder permissions and free disk space." },
     }
     store.saved = move updated
 }
 
-/// `rounds`: fast mode changes the arithmetic. Where it does not, the setting is still taken.
 @derive(Copy)
-pub struct Modes { pub rounds: bool = false, pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub half_fast: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false }
+pub struct Modes { pub card: bool = false, pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub half_fast: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false, pub loops: Option<(u64, u64)> = .None }
 
-pub struct Defaults { pub nano_slots: Option<u64> = .None, pub params: Params = Params {}, pub fast: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap" }
+/// `fast` and `exact` are the flags as typed. Without either, fast mode runs where it helps.
+pub struct Defaults { pub nano_slots: Option<u64> = .None, pub params: SamplingFlags = SamplingFlags {}, pub fast: bool = false, pub exact: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap", pub chats: u64 = 8, pub suspend_mib: u32 = 4096 }
 
 pub fn Settings.validate(row: Settings, modes: Modes) fails { Bad } {
     let params = Params { temp: row.temp ?? 0.0, top_p: row.top_p ?? 1.0, min_p: row.min_p ?? 0.0 }
     params.validate()?
-    if row.nano_slots is .Some(n) && (!modes.host || n == 0 || n > 512) { fail Bad { message: "nano_slots requires a Nano GPU model and a target of 1 through 512" } }
+    if row.nano_slots is .Some(n) && (!modes.host || n == 0 || n > 512) { fail Bad { message: "nano_slots works only for Nano on the card. Use 1 to 512 or remove it for this model." } }
     let mib = row.host_tier_mib ?? 0
-    if mib > std.u64.MAX / 1048576 { fail Bad { message: "host_tier_mib exceeds the byte limit" } }
-    if mib != 0 && !modes.host { fail Bad { message: "model has no supported GPU expert cache" } }
+    if mib > std.u64.MAX / 1048576 { fail Bad { message: "host_tier_mib is too large. Give the RAM for experts in MiB, for example 8192." } }
+    if mib != 0 && !modes.host { fail Bad { message: "host_tier_mib works only for Nano on the card. Remove it for this model or set it to 0." } }
     if row.cache is .Some(value) {
         if value != "f32" && value != "f16" { fail Bad { message: "cache expects f32 or f16" } }
         if value == "f16" && !modes.half { fail Bad { message: "this model does not support f16 GPU cache" } }
     }
     if row.overflow is .Some(value) {
-        if value != "ram" && value != "swap" { fail Bad { message: "overflow expects swap or ram" } }
-        if value == "ram" && !modes.ram { fail Bad { message: "this model does not support RAM expert overflow" } }
+        if value != "ram" && value != "swap" { fail Bad { message: "Use swap or ram for overflow." } }
+        if value == "ram" && !modes.ram { fail Bad { message: "This model cannot keep experts in RAM. Set overflow to swap." } }
     }
-    if row.fast && !modes.fast { fail Bad { message: "fast requires a supported Nano, Qwen3.5, Qwen4 or LLaMA GPU model" } }
-    if row.prefer_loaded { fail Bad { message: "prefer_loaded is unavailable in this decoder" } }
-    if row.draft && !modes.draft { fail Bad { message: "draft requires plain Qwen4 with NextN on CPU" } }
+    if (row.fast ?? false) && !modes.fast { fail Bad { message: "${row.model} has no fast mode here. Set its fast setting to false" } }
+    if row.prefer_loaded { fail Bad { message: "This model cannot prefer loaded experts. Set prefer_loaded to false." } }
+    if row.draft && !modes.draft { fail Bad { message: "Drafting needs plain Qwen4 with NextN on the processor. Set draft to false for this model." } }
+}
+
+/// Who chose between fast mode and full precision.
+@derive(Copy, Eq)
+pub enum Chosen { Server, Flag, Saved }
+
+pub fn mode_line(modes: Modes, fast: bool, by: Chosen) -> str {
+    let full = "computes at full precision"
+    if !modes.card { return signpost("runs on the processor", "--gpu was not given", "To use the graphics card, set --gpu.") }
+    if !modes.fast { return signpost(full, "this model has no fast mode", "") }
+    if fast {
+        let why = match by { .Server => "that is quicker on this card", .Flag => "--fast was given", .Saved => "its saved settings say so" }
+        let change = if by == .Saved { "For full precision, send {\"model\":NAME,\"fast\":false} to /admin/models/settings." } else { "For full precision, set --exact." }
+        return signpost("runs in fast mode, which rounds a little, as llama.cpp does, so some answers are worded differently", why, change)
+    }
+    match by {
+        .Server => signpost(full, "fast mode has not been timed yet with the number formats in this file", "To use it anyway, set --fast."),
+        .Flag => signpost(full, "--exact was given", "For quicker replies, leave --exact out."),
+        .Saved => signpost(full, "its saved settings say so", "For quicker replies, send {\"model\":NAME,\"fast\":true} to /admin/models/settings."),
+    }
+}
+
+test "the mode line names the mode, who chose it and the way to change it" {
+    let card = Modes { card: true, fast: true }
+    assert mode_line(card, true, .Server) == "runs in fast mode, which rounds a little, as llama.cpp does, so some answers are worded differently, because that is quicker on this card. For full precision, set --exact."
+    assert mode_line(card, false, .Flag).contains("leave --exact out") && mode_line(card, false, .Saved).contains("saved settings")
+    assert mode_line(Modes { card: true }, false, .Server) == "computes at full precision, because this model has no fast mode."
+    assert mode_line(Modes {}, false, .Server).contains("set --gpu")
+}
+
+/// The reply when a cache format is saved but has to wait for the next start.
+@derive(std.Json)
+priv struct Later { model: str, fast: bool, cache: str, cache_next: str, cache_next_why: str }
+
+/// What a person reads when f32 has to wait because the reserved memory can not grow.
+priv fn later_line(lacks: u64) -> str {
+    signpost("will keep long chats at full precision (f32) from the next start", "this server reserved ${(lacks + 1048575) / 1048576} MiB too little on the card to do it now",
+        "Until then they stay in half the memory (f16), and no chat is lost. To stay with f16, send \"cache\":\"f16\" to /admin/models/settings.")
 }
 
 pub fn Stats.format(row: Stats) -> eng_model.Cache {
@@ -137,8 +206,19 @@ pub fn Stats.format(row: Stats) -> eng_model.Cache {
 pub fn Modes.default_cache(modes: Modes) -> str { if modes.half_fast { "f16" } else { "f32" } }
 
 // The setting alone can mislead: exact Qwen3.5 keeps F32 whatever it says.
-priv fn Stats.running_cache(row: Stats, modes: Modes) -> str {
+pub fn Stats.running_cache(row: Stats, modes: Modes) -> str {
     if modes.half_fast && !row.fast { "f32" } else { row.cache.clone() }
+}
+
+/// One sentence pattern for the start log and /health/models: what was chosen, why, and how to
+/// change it. `change` is a whole sentence, empty only where nothing can be changed.
+pub fn signpost(what: str, why: str, change: str) -> str {
+    if change.is_empty() { "$what, because $why." } else { "$what, because $why. $change" }
+}
+
+test "a signpost names the choice, the reason and the setting" {
+    assert signpost("waits", "it is early", "To change it, set --now.") == "waits, because it is early. To change it, set --now."
+    assert signpost("waits", "it is early", "") == "waits, because it is early."
 }
 
 /// One line a GPU model with a choice of cache: the format in use and who chose it.
@@ -162,24 +242,25 @@ pub fn Stats.apply(mut stat: Stats, row: Settings) {
     stat.top_p = row.top_p ?? stat.top_p
     stat.top_k = row.top_k ?? stat.top_k
     stat.min_p = row.min_p ?? stat.min_p
+    for j in 0..stat.sampling_profiles.len() { stat.sampling_profiles[j].apply(row) }
     if row.host_tier_mib is .Some(mib) { stat.host_tier_mib = mib; stat.host_tier_auto = false }
     stat.lend = row.lend
     stat.idle_load = row.idle_load
     stat.idle_order = row.idle_order
-    stat.fast = row.fast
+    stat.fast = row.fast ?? stat.fast
     stat.prefer_loaded = row.prefer_loaded
     stat.draft = row.draft
 }
 
 pub fn Context.configure(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.Fs } {
-    let change = std.json.decode_bytes<Change>(body) catch { std.json.Bad { .. } => return refuse(400u16, "invalid model settings") }
+    let change = std.json.decode_bytes<Change>(body) catch { std.json.Bad { .. } => return refuse(400u16, "Invalid settings. Send a JSON object with model and the settings to change.") }
     if change.temp.is_none() && change.top_p.is_none() && change.top_k.is_none() && change.min_p.is_none() &&
         change.nano_slots.is_none() && change.lend.is_none() && change.host_tier_mib.is_none() && change.cache.is_none() && change.overflow.is_none() && change.idle_load.is_none() && change.idle_order.is_none() && change.fast.is_none() && change.prefer_loaded.is_none() && change.draft.is_none() {
-        return refuse(400u16, "no model settings supplied")
+        return refuse(400u16, "Specify a setting to change, for example idle_load.")
     }
     let i: u64 = 0
     while i < ctx.names.len() && ctx.names[i] != change.model { i += 1 }
-    if i == ctx.names.len() { return refuse(404u16, "unknown model") }
+    if i == ctx.names.len() { return refuse(404u16, "Unknown model. Use the primary name from /v1/models.") }
     ctx.store.with { mut store =>
         let current = ctx.board.with { mut b => b.stats[i].clone() }
         // Persist only explicit overrides so new startup flags still apply.
@@ -193,19 +274,35 @@ pub fn Context.configure(ctx: Context, body: [u8]) -> http.Outcome needs { std.s
             min_p: if change.min_p.is_some() { change.min_p } else { prior.min_p },
             host_tier_mib: if change.host_tier_mib.is_some() { change.host_tier_mib } else { prior.host_tier_mib },
             // A default must not turn into a choice when another setting is saved.
-            cache: if change.cache.is_some() { change.cache.clone() } else if ctx.modes[i].half_fast { prior.cache.clone() } else { .Some(current.cache.clone()) }, overflow: .Some(change.overflow ?? current.overflow.clone()),
+            cache: if change.cache.is_some() { change.cache.clone() } else if ctx.modes[i].half_fast || !current.cache_next.is_empty() { prior.cache.clone() } else { .Some(current.cache.clone()) },
+            overflow: if change.overflow.is_some() { change.overflow.clone() } else { prior.overflow.clone() },
             lend: change.lend ?? current.lend,
             model: change.model.clone(), idle_load: change.idle_load ?? current.idle_load,
             idle_order: if change.idle_order.is_none() { current.idle_order } else { change.idle_order },
-            fast: change.fast ?? current.fast, prefer_loaded: change.prefer_loaded ?? current.prefer_loaded,
+            fast: if change.fast.is_some() { change.fast } else { prior.fast }, prefer_loaded: change.prefer_loaded ?? current.prefer_loaded,
             draft: change.draft ?? current.draft,
         }
         row.validate(ctx.modes[i]) catch { Bad { message } => return refuse(400u16, message) }
         store.save(row) catch { Bad { message } => return refuse(500u16, message) }
         ctx.board.with { mut b =>
+            let lacks = b.plans[i].f32_lacks
+            // Qwen3.5 at full precision runs f32 whatever the cache says, and its room is always there.
+            let waits = current.cache == "f16" && row.cache == .Some("f32") && lacks > 0 && (!ctx.modes[i].half_fast || (row.fast ?? current.fast))
             b.stats[i].apply(row)
+            if waits { b.stats[i].cache = current.cache.clone() }
+            b.stats[i].cache_next = if waits { "f32" } else { "" }
+            b.stats[i].cache_next_why = if waits { later_line(lacks) } else { "" }
+            if row.fast is .Some(fast) && !b.stats[i].mode_why.starts_with("runs on the processor") { b.stats[i].mode_why = mode_line(ctx.modes[i], fast, .Saved) }
+            if row.nano_slots.is_some() { b.plans[i].saved_slots = true }
             b.epoch += 1
         }
+        let after = ctx.board.with { mut b => b.stats[i].clone() }
+        if !after.cache_next.is_empty() {
+            return http.Outcome.Reply(http.Response.json(200u16, Later { model: after.model.clone(), fast: after.fast, cache: after.cache.clone(), cache_next: after.cache_next.clone(), cache_next_why: after.cache_next_why.clone() }))
+        }
+        // The reply names the mode in use, also when nobody chose it.
+        row.fast = .Some(row.fast ?? current.fast)
+        if row.overflow.is_none() { row.overflow = .Some(current.overflow.clone()) }
         http.Outcome.Reply(http.Response.json(200u16, row))
     }
 }
@@ -270,17 +367,19 @@ test "only fast Qwen35 defaults to f16 and exact runs f32" {
 
 test "a persisted off overrides an initial idle selection after restart" {
     provide { std.sys.MemFs } {
-        let store = Store.open("settings.json")?
+        let store = Store.open("settings.json")
         assert store.settings("voice", ["voice"]).idle_load
-        store.save(Settings { model: "voice", idle_load: false, idle_order: .Some(3), fast: true })?
-        let row = Store.open("settings.json")?.settings("voice", ["voice"])
-        assert !row.idle_load && row.fast && row.idle_order == .Some(3)
+        store.save(Settings { model: "voice", idle_load: false, idle_order: .Some(3), fast: .Some(true) })?
+        let row = Store.open("settings.json").settings("voice", ["voice"])
+        assert !row.idle_load && row.fast == .Some(true) && row.idle_order == .Some(3)
         assert !store.settings("coder", []).idle_load
         let missing = Store { path: "unavailable/settings.json", saved: [] }
         assert (try missing.save(row)).is_err() && missing.saved.is_empty()
         assert (try row.validate(Modes {})).is_err()
         row.validate(Modes { fast: true })?
         std.sys.Fs.write("bad.json", b"{")?
-        assert (try Store.open("bad.json")).is_err()
+        let damaged = Store.open("bad.json")
+        assert !damaged.warning.is_empty() && damaged.saved.is_empty()
+        assert std.sys.Fs.read("bad.json")? == b"{"
     }
 }

@@ -3,11 +3,11 @@ namespace eng_gpu
 // Function handles belong to the session and survive arena reuse.
 priv struct Routed {
     sort: u64, pack: u64, q4: u64, q5: u64, q6: u64, iq3: u64, iq4: u64, glu: u64,
-    q51: u64, q8: u64, geglu: u64,
+    q51: u64, q8: u64, geglu: u64, iq3x: u64,
 }
 
 priv fn routed_tile(r: Routed, kind: u64) -> u64 {
-    match kind { 7 => r.q51, 8 => r.q8, 12 => r.q4, 13 => r.q5, 14 => r.q6, 21 => r.iq3, _ => r.iq4 }
+    match kind { 7 => r.q51, 8 => r.q8, 12 => r.q4, 13 => r.q5, 14 => r.q6, 18 => r.iq3x, 21 => r.iq3, _ => r.iq4 }
 }
 
 priv fn routed_kernels(mut s: Session) -> Option<Routed> needs { Driver, std.Unsafe } fails { Error } {
@@ -18,7 +18,7 @@ priv fn routed_kernels(mut s: Session) -> Option<Routed> needs { Driver, std.Uns
     let module = s.load_module(routed_ptx())?
     let kernels = Routed {
         sort: s.lookup(module, c"sort_routes")?.handle, pack: s.lookup(module, c"pack_routes")?.handle,
-        iq3: s.lookup(module, c"tile_21")?.handle, iq4: s.lookup(module, c"tile_23")?.handle,
+        iq3: s.lookup(module, c"tile_21")?.handle, iq3x: s.lookup(module, c"tile_18")?.handle, iq4: s.lookup(module, c"tile_23")?.handle,
         q4: s.lookup(module, c"tile_12")?.handle, q5: s.lookup(module, c"tile_13")?.handle, q6: s.lookup(module, c"tile_14")?.handle,
         glu: s.lookup(module, c"routed_swiglu")?.handle,
         q51: s.lookup(module, c"tile_7")?.handle, q8: s.lookup(module, c"tile_8")?.handle,
@@ -55,8 +55,12 @@ pub fn fast_expert_scratch(d: u64, ff: u64, banks: u64, used: u64, slots: u64) -
 priv fn routed_weight(s: Session, m: Matrix, banks: u64, rows: u64, k: u64) -> bool {
     if m.rows != banks * rows || m.k != k || !s.owns(m.data) { return false }
     let .Ok(stride) = try row_bytes(m.kind, k) else { return false }
-    m.data.start % (if m.kind == 8 || m.kind == 14 || m.kind == 21 { 2u64 } else { 4u64 }) == 0 && m.data.len() >= m.rows * stride
+    m.data.start % (match m.kind { 8 | 14 | 18 | 21 => 2u64, _ => 4u64 }) == 0 && m.data.len() >= m.rows * stride
 }
+
+// Formats with a tile in routed.cu: gate and up rows, and the down rows.
+priv fn routed_kind(kind: u64) -> bool { match kind { 8 | 12 | 13 | 14 | 18 | 21 | 23 => true, _ => false } }
+priv fn routed_down(kind: u64) -> bool { match kind { 8 | 12 | 13 | 14 | 18 | 21 => true, _ => false } }
 
 /// Matrix and batch eligibility, assuming a fast-capable device. A bank
 /// indexes a physical slot in a pooled model, or an expert in a resident one.
@@ -64,8 +68,7 @@ pub fn Session.supports_fast_experts(s: Session, gate: Matrix, up: Matrix, down:
         banks: u64, used: u64, slots: u64) -> bool {
     let d = gate.k
     let ff = down.k
-    routed_shape(d, ff, banks, used, slots) && (affine_group(gate.kind) || gate.kind == 21 || gate.kind == 23) &&
-        gate.kind == up.kind && (affine_group(down.kind) || down.kind == 14) &&
+    routed_shape(d, ff, banks, used, slots) && routed_kind(gate.kind) && gate.kind == up.kind && routed_down(down.kind) &&
         routed_weight(s, gate, banks, ff, d) && routed_weight(s, up, banks, ff, d) &&
         routed_weight(s, down, banks, d, ff)
 }

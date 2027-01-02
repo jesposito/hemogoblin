@@ -1,0 +1,15 @@
+/// Spike: one quantised matrix product on any Vulkan device, with llama.cpp's shader unmodified.
+Package {
+    name: "eng_vulkan"
+    version: "0.1.0"
+    caps: [.Clock]
+    test_caps: [.Fs, .Env, .Stdio]
+    test_deps: [
+        Dep { name: "quant", caps: [.Fs] },
+        Dep { name: "eng_gpu", source: .Path { path: "../eng-gpu/driver" }, caps: [], allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "dlclose", "calloc", "free", "memcpy", "@indirect"]
+        linux: Link { libs: ["dl"] }
+    }
+}

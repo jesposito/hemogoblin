@@ -1,5 +1,22 @@
 namespace eng_gpu
 
+test "exact prompt pieces keep full tiles and a bounded tail" {
+    let limit = chunk_size(22528, false, 16)
+    assert limit == 372
+    assert prompt_piece(4096, limit, true) == 320
+    assert prompt_piece(372, limit, true) == 320
+    assert prompt_piece(152, limit, true) == 128
+    assert prompt_piece(24, limit, true) == 24
+    assert prompt_piece(63, limit, true) == 63
+    assert prompt_piece(64, limit, true) == 64
+    assert prompt_piece(65, limit, true) == 64
+    assert prompt_piece(513, 512, true) == 512
+    assert prompt_piece(1024, 63, true) == 63
+    assert prompt_piece(1024, 1, true) == 1
+    assert prompt_piece(4096, limit, false) == limit
+    assert prompt_piece(152, 512, false) == 152
+}
+
 test "bounded exact scores use the whole context as stride" {
     let c = forward.Config { layers: 36, heads: 32, kv_heads: 8, embed: 2560, ff: 9728, vocab: 151936,
         head_size: 128, qk_norm: true, rope_split: true, rope_base: 1000000.0, norm_eps: 1.0e-6 }

@@ -48,10 +48,10 @@ priv fn check_decoder(m: Model, family: Family) needs { std.tasks.Tasks, std.sys
         let small = m.device_bytes(128, false, minimum) ?? 0
         let large = m.device_bytes(128, false, 512) ?? 0
         assert small > 0 && large >= small
-        // The setting is taken and changes nothing.
+        assert m.batch_rows(2048, 512) == 256 && m.batch_rows(2048, 512, true) == 512 && m.batch_rows(85, 512, true) == 85
+        // Both modes read in the same calls.
         assert (m.device_bytes(128, true, minimum) ?? 0) == small
     }
-    assert m.rounds() == (family != .Nano)
     let prompt = m.text.chat([eng_tokens.Message { role: "user", content: "A" }])?
     assert prompt.len() > 1 && prompt.len() < m.context
     let s = m.new_state()?

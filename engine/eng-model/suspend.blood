@@ -19,6 +19,8 @@ pub fn SequenceKey.current(key: SequenceKey) -> bool needs { std.sys.Fs } {
 
 pub trait Image {
     fn bytes(image: Self) -> u64
+    /// The latest place at or before `limit` that a changed chat can go back to, or 0.
+    fn nearest(image: Self, limit: u64) -> u64
     fn wipe(mut image: Self)
 }
 
@@ -27,6 +29,9 @@ pub struct Saved<T> {
     priv key: SequenceKey,
     pub ids: Vec<u32>,
     pub image: T,
+    pub chat: u64 = 0,
+    /// Where the latest turn began, or 0 if unknown.
+    pub turn: u64 = 0,
 }
 
 pub fn Saved.wipe<T: Image>(mut saved: Saved<T>) {
@@ -44,25 +49,44 @@ pub fn Shelf.limit<T>(shelf: Shelf<T>) -> u64 { shelf.budget }
 
 pub fn Shelf.new<T>(budget: u64) -> Shelf<T> { Shelf { budget } }
 
+pub fn Saved.bytes<T: Image>(saved: Saved<T>) -> u64 { saved.image.bytes() + 4 * saved.ids.len() }
+
 pub fn Shelf.bytes_for<T: Image>(shelf: Shelf<T>, owner: u64) -> u64 {
-    for chat in shelf.chats {
-        if chat.owner == owner { return chat.image.bytes() + 4 * chat.ids.len() }
-    }
-    0
+    let size: u64 = 0
+    for chat in shelf.chats { if chat.owner == owner { size += chat.bytes() } }
+    size
 }
 
-priv fn Shelf.remove<T: Image>(mut shelf: Shelf<T>, at: u64) -> Option<Saved<T>> {
+/// The number and size of every saved chat of this model.
+pub fn Shelf.list<T: Image>(shelf: Shelf<T>, owner: u64) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = []
+    for chat in shelf.chats { if chat.owner == owner { rows.push((chat.chat, chat.bytes())) } }
+    rows
+}
+
+pub fn Shelf.remove<T: Image>(mut shelf: Shelf<T>, at: u64) -> Option<Saved<T>> {
     let chat = shelf.chats.remove(at) catch { std.NotFound { .. } => return .None }
-    shelf.used -= chat.image.bytes() + 4 * chat.ids.len()
+    shelf.used -= chat.bytes()
     .Some(move chat)
 }
 
-pub fn Shelf.forget<T: Image>(mut shelf: Shelf<T>, owner: u64) {
-    for i in 0..shelf.chats.len() {
-        if shelf.chats[i].owner == owner {
-            if shelf.remove(i) is .Some(old) { old.wipe() }
-            return
-        }
+/// Wipe one chat of this model, or all of them when `chat` is 0.
+pub fn Shelf.forget<T: Image>(mut shelf: Shelf<T>, owner: u64, chat: u64 = 0) {
+    let i = shelf.chats.len()
+    while i != 0 {
+        i -= 1
+        if shelf.chats[i].owner != owner || (chat != 0 && shelf.chats[i].chat != chat) { continue }
+        if shelf.remove(i) is .Some(old) { old.wipe() }
+    }
+}
+
+/// Wipe the saved chats that `ids` continues: the longer one replaces them.
+pub fn Shelf.replace<T: Image>(mut shelf: Shelf<T>, owner: u64, key: SequenceKey, ids: [u32]) {
+    let i = shelf.chats.len()
+    while i != 0 {
+        i -= 1
+        let whole = shelf.chats[i].owner == owner && shelf.chats[i].key == key && slots.common_prefix(shelf.chats[i].ids, ids) == shelf.chats[i].ids.len()
+        if whole && shelf.remove(i) is .Some(old) { old.wipe() }
     }
 }
 
@@ -73,9 +97,8 @@ pub fn Shelf.clear<T: Image>(mut shelf: Shelf<T>) {
 }
 
 /// Run before allocating host memory. Only complete chats are evicted.
-pub fn Shelf.reserve<T: Image>(mut shelf: Shelf<T>, owner: u64, bytes: u64) -> bool {
+pub fn Shelf.reserve<T: Image>(mut shelf: Shelf<T>, bytes: u64) -> bool {
     if bytes == 0 || bytes > shelf.budget { return false }
-    shelf.forget(owner)
     while shelf.used > shelf.budget - bytes {
         let .Some(old) = shelf.remove(0) else { return false }
         old.wipe()
@@ -83,33 +106,40 @@ pub fn Shelf.reserve<T: Image>(mut shelf: Shelf<T>, owner: u64, bytes: u64) -> b
     true
 }
 
-pub fn Shelf.put<T: Image>(mut shelf: Shelf<T>, owner: u64, key: SequenceKey, ids: [u32], move image: T) -> bool {
+pub fn Shelf.put<T: Image>(mut shelf: Shelf<T>, owner: u64, key: SequenceKey, ids: [u32], move image: T, chat: u64 = 0, turn: u64 = 0) -> bool {
     let bytes = image.bytes() + 4 * ids.len()
-    if ids.is_empty() || bytes > shelf.budget - shelf.used || shelf.bytes_for(owner) != 0 {
+    if ids.is_empty() || bytes > shelf.budget - shelf.used {
         image.wipe()
         return false
     }
-    shelf.chats.push(Saved { owner, key: key.clone(), ids: ids.to_vec(), image: move image })
+    shelf.chats.push(Saved { owner, key: key.clone(), ids: ids.to_vec(), image: move image, chat, turn })
     shelf.used += bytes
     true
 }
 
-/// We need one new token for fresh logits. A recurrent state cannot
-/// rewind to a different branch, including a shorter prompt.
-pub fn Shelf.take<T: Image>(mut shelf: Shelf<T>, owner: u64, key: SequenceKey, prompt: [u32], context: u64, rewind: u64 = 0) -> Option<Saved<T>> {
-    for i in 0..shelf.chats.len() {
-        if shelf.chats[i].owner != owner { continue }
-        let .Some(chat) = shelf.remove(i) else { return .None }
-        let common = slots.common_prefix(chat.ids, prompt)
-        let extend = chat.ids.len() < prompt.len() && common == chat.ids.len()
-        let branch = rewind != 0 && rewind < prompt.len() && rewind <= common
-        if chat.key == key && chat.ids.len() <= context && prompt.len() <= context && (extend || branch) {
-            return .Some(move chat)
-        }
-        chat.wipe()
-        break
+/// `whole` means the prompt goes on with this chat. Otherwise it only shares its beginning.
+@derive(Copy)
+pub struct Found { pub at: u64, pub keep: u64, pub whole: bool }
+
+/// Whether a prompt that shares `common` tokens with a chat goes on with it. Two chats can share
+/// a long system prompt and nothing else.
+pub fn goes_on(turn: u64, common: u64) -> bool { turn != 0 && common >= turn }
+
+/// The saved chat that spares the most reading. We need one new token for fresh logits, and a
+/// recurrent state can only go back to one of its checkpoints.
+pub fn Shelf.find<T: Image>(shelf: Shelf<T>, owner: u64, key: SequenceKey, prompt: [u32], context: u64) -> Option<Found> {
+    let best: Option<Found> = .None
+    if prompt.is_empty() || prompt.len() > context { return .None }
+    for at in 0..shelf.chats.len() {
+        let chat: view Saved<T> = shelf.chats[at]
+        if chat.owner != owner || chat.key != key || chat.ids.len() > context { continue }
+        let limit = std.num.min(slots.common_prefix(chat.ids, prompt), prompt.len() - 1)
+        let extend = chat.ids.len() <= limit
+        let keep = if extend { chat.ids.len() } else { chat.image.nearest(limit) }
+        if keep == 0 || (best is .Some(b) && b.keep > keep) { continue }
+        best = .Some(Found { at, keep, whole: extend || goes_on(chat.turn, limit) })
     }
-    .None
+    best
 }
 
 priv fn enough(kib: u64, bytes: u64) -> bool {
@@ -143,48 +173,59 @@ test "host guard leaves six GB even for non-page-aligned snapshots" {
 priv struct Example { data: Vec<u32> }
 
 impl Image for Example {
+    fn nearest(image: Example, limit: u64) -> u64 { if limit >= 1 && image.data.len() > 1 { 1 } else { 0 } }
     fn bytes(image: Example) -> u64 { 4 * image.data.len() }
     fn wipe(mut image: Example) { std.mem.volatile_zero_slice(mut image.data) }
 }
 
-test "oldest chat goes first, key and every prefix token must match, copies are wiped" {
+test "oldest chat goes first, and a chat that does not match stays" {
     let shelf = Shelf.new<Example>(24)
     let key = SequenceKey { passes: 3 }
     for owner in 0..3 {
-        assert shelf.reserve(owner, 12)
+        assert shelf.reserve(12)
         assert shelf.put(owner, key, [1, 2], Example { data: [99] })
     }
     assert shelf.used == 24 && shelf.bytes_for(0) == 0 && shelf.bytes_for(1) == 12
-    assert !shelf.reserve(3, 25) && shelf.used == 24
-    assert shelf.take(1, key, [1, 3, 4], 4).is_none()
-    let .Some(chat) = shelf.take(2, key, [1, 2, 4], 3) else { assert false; return }
-    assert chat.image.data[0] == 99 && chat.ids.len() == 2 && shelf.used == 0
+    assert !shelf.reserve(25) && shelf.used == 24
+    assert shelf.find(1, key, [1, 3, 4], 4).is_none()
+    for other in [SequenceKey { passes: 1 }, SequenceKey { passes: 3, cache: .F16 }, SequenceKey { passes: 3, fast: true }, SequenceKey { passes: 3, ggml: true }] {
+        assert shelf.find(1, other, [1, 2, 3], 4).is_none()
+    }
+    assert shelf.find(1, key, [1, 2, 3], 2).is_none() && shelf.find(1, key, [1, 2], 3).is_none()
+    assert shelf.used == 24
+    let .Some(f) = shelf.find(2, key, [1, 2, 4], 3) else { assert false; return }
+    assert f.whole && f.keep == 2
+    let .Some(chat) = shelf.remove(f.at) else { assert false; return }
+    assert chat.image.data[0] == 99 && shelf.used == 12
     chat.wipe()
     assert chat.image.data[0] == 0 && chat.ids[0] == 0 && chat.ids[1] == 0
-    for other in [SequenceKey { passes: 1 }, SequenceKey { passes: 3, cache: .F16 }, SequenceKey { passes: 3, fast: true }, SequenceKey { passes: 3, ggml: true }] {
-        assert shelf.put(0, key, [1, 2], Example { data: [99] })
-        assert shelf.take(0, other, [1, 2, 3], 4).is_none()
-    }
-    assert shelf.put(0, key, [1, 2], Example { data: [99] })
-    assert shelf.take(0, key, [1, 2, 3], 2).is_none()
-    assert shelf.put(0, key, [1, 2], Example { data: [99] })
-    assert shelf.take(0, key, [1, 2], 3).is_none()
     let disabled = Shelf.new<Example>(0)
-    assert !disabled.reserve(0, 4)
+    assert !disabled.reserve(4)
     shelf.clear()
     assert shelf.used == 0
 }
 
-test "forget targets one owner and releases its entire saved budget" {
-    let shelf = Shelf.new<Example>(24)
-    for i in 0..2 {
-        assert shelf.put(i, SequenceKey {}, [1, 2], Example { data: [27] })
-    }
+test "two chats of one model stay apart, share a beginning and are forgotten one by one or together" {
+    let shelf = Shelf.new<Example>(1000)
+    let key = SequenceKey {}
+    // A checkpoint after the first token.
+    assert shelf.put(0, key, [1, 2, 3], Example { data: [7, 7] }, 11, 2)
+    assert shelf.put(0, key, [1, 5, 6], Example { data: [8, 8] }, 12, 2)
+    assert shelf.put(1, key, [1, 2, 3], Example { data: [9, 9] }, 13)
+    let .Some(a) = shelf.find(0, key, [1, 2, 3, 4], 9) else { assert false; return }
+    let .Some(b) = shelf.find(0, key, [1, 5, 6, 4], 9) else { assert false; return }
+    assert a.at == 0 && a.keep == 3 && a.whole && b.at == 1 && b.keep == 3 && b.whole
+    let .Some(c) = shelf.find(0, key, [1, 9, 9], 9) else { assert false; return }
+    // It shares only the beginning, so the saved chat must stay where it is.
+    assert c.keep == 1 && !c.whole
+    let .Some(d) = shelf.find(0, key, [1, 5, 9], 9) else { assert false; return }
+    assert d.at == 1 && d.keep == 1 && d.whole
+    shelf.forget(0, 11)
+    assert shelf.list(0).len() == 1 && shelf.list(0)[0].0 == 12
+    assert shelf.put(0, key, [1, 2], Example { data: [7] }, 14)
+    shelf.replace(0, key, [1, 2, 3])
+    assert shelf.list(0).len() == 1 && shelf.list(0)[0].0 == 12
+    assert shelf.put(0, key, [4, 4], Example { data: [7] }, 15)
     shelf.forget(0)
-    shelf.forget(0)
-    assert shelf.used == 12 && shelf.bytes_for(0) == 0 && shelf.bytes_for(1) == 12
-    assert shelf.take(0, SequenceKey {}, [1, 2, 3], 4).is_none()
-    let .Some(chat) = shelf.take(1, SequenceKey {}, [1, 2, 3], 4) else { assert false; return }
-    assert chat.image.data[0] == 27 && shelf.used == 0
-    chat.wipe()
+    assert shelf.list(0).is_empty() && shelf.bytes_for(0) == 0 && shelf.used == shelf.bytes_for(1)
 }

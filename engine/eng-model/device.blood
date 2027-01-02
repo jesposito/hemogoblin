@@ -18,6 +18,9 @@ pub enum Cache { F32, F16 }
 @derive(Copy, Eq, Show)
 pub enum PoolLayout { Standard, Last }
 
+@derive(Copy, Eq, Show)
+pub enum NanoSpan { Standard, Wide }
+
 priv fn Cache.format(cache: Cache) -> q4_gpu.CacheFormat {
     if cache == .F16 { .F16 } else { .F32 }
 }
@@ -36,11 +39,15 @@ pub struct Device {
     pub cache: Cache = .F32,
     priv key: SequenceKey = SequenceKey {},
     priv held: Vec<u32> = [],
+    /// The server's number for the chat on the card, 0 for one not yet numbered.
+    pub chat: u64 = 0,
+    /// Where the latest turn began, or 0 if unknown. A prompt that leaves before it is another chat.
+    pub turn: u64 = 0,
     priv rows: u64 = BATCH,
     priv decoder: Resident,
 }
 
-/// The mode this device was loaded for. `Model.rounds` says whether it changes the arithmetic.
+/// The mode this device was loaded for. Fast mode rounds.
 pub fn Device.fast(d: Device) -> bool {
     match d.decoder {
         .Qwen35(model) => model.fast,
@@ -52,8 +59,24 @@ pub fn Device.fast(d: Device) -> bool {
     }
 }
 
-/// Bound prefill workspace independently of the sequence length.
-priv const BATCH: u64 = 32
+pub fn Device.wide_pass(d: Device) -> bool {
+    if d.decoder is .Nano { model, .. } { return model.fast && model.span >= 8192 }
+    false
+}
+
+pub fn Device.piece(d: Device) -> u64 {
+    if d.decoder is .Nano { model, .. } { return model.capacity }
+    0
+}
+
+/// Bound prefill workspace independently of the sequence length. Nano's bits are those of shorter calls.
+priv const BATCH: u64 = 256
+/// Nano in fast mode, where larger pieces cost fewer launches.
+priv const NANO_FAST_BATCH: u64 = 512
+/// The pass used when the card plan has room for it.
+priv const NANO_WIDE_SPAN: u64 = 8192
+/// The original pass and the fallback when the wide one does not fit.
+priv const NANO_FAST_SPAN: u64 = 4096
 pub const Q4_BATCH: u64 = q4_gpu.PREFILL_ROWS
 /// The most rows a Qwen4 without a loop gains from, when the card has room for them.
 pub const Q4_WIDE: u64 = q4_gpu.EXPERT_ROWS
@@ -74,15 +97,28 @@ pub fn Model.cache_slots(m: Model, target: u64) -> u64 {
     0
 }
 
-pub fn Model.batch_rows(m: Model, context: u64, q4_rows: u64) -> u64 {
+pub fn Model.batch_rows(m: Model, context: u64, q4_rows: u64, fast: bool = false) -> u64 {
     // The resident driver tiles a full suffix internally and computes
     // only the last vocabulary row. Hybrid caches own a bounded batch.
     std.num.min(context, match m.family() {
         .Llama => context,
         .Qwen35 | .Gemma4 | .Inkling => 512,
         .Qwen4 => std.num.clamp(q4_rows, 1, if m.loops.is_empty() { Q4_WIDE } else { Q4_BATCH }),
+        .Nano => if fast { NANO_FAST_BATCH } else { BATCH },
         _ => BATCH,
     })
+}
+
+priv fn nano_span(context: u64, fast: bool, wide: bool) -> u64 {
+    if !fast { return 0 }
+    std.num.min(context, if wide { NANO_WIDE_SPAN } else { NANO_FAST_SPAN })
+}
+
+test "Nano span is 8192 only for a wide fast pass and 4096 otherwise" {
+    assert nano_span(16384, true, true) == 8192
+    assert nano_span(6000, true, true) == 6000
+    assert nano_span(16384, true, false) == 4096
+    assert nano_span(16384, false, true) == 0
 }
 
 /// Fully resident experts use zero. Pools must fit at least one token's
@@ -114,7 +150,7 @@ priv fn Model.placement(m: Model, count: u64, pool_layout: PoolLayout) -> q4_gpu
 /// Its exact mode keeps F32 history whatever the setting.
 pub fn Model.half_cache(m: Model) -> bool { m.family() == .Qwen4 || m.family() == .Qwen35 }
 
-pub fn Model.device_bytes(m: Model, context: u64, fast: bool = false, expert_slots: u64 = EXPERT_SLOTS, q4_rows: u64 = Q4_BATCH, cache: Cache = .F32, pool: u64 = 0, pool_layout: PoolLayout = .Standard) -> u64 fails { eng_gpu.Error } {
+pub fn Model.device_bytes(m: Model, context: u64, fast: bool = false, expert_slots: u64 = EXPERT_SLOTS, q4_rows: u64 = Q4_BATCH, cache: Cache = .F32, pool: u64 = 0, pool_layout: PoolLayout = .Standard, span: NanoSpan = .Standard) -> u64 fails { eng_gpu.Error } {
     let placement = m.placement(pool, pool_layout)?
     if cache == .F16 && !m.half_cache() { fail eng_gpu.Error { message: "f16 cache unavailable for this model" } }
     match m.decoder {
@@ -137,8 +173,9 @@ pub fn Model.device_bytes(m: Model, context: u64, fast: bool = false, expert_slo
             }
         },
         .Nano(host) => {
-            let batch = std.num.min(context, BATCH)
-            nano_gpu.required(host, batch, 1) + nano_gpu.state_bytes(host, batch, context, expert_slots)?
+            let batch = m.batch_rows(context, q4_rows, fast)
+            let pass_span = nano_span(context, fast, span == .Wide)
+            nano_gpu.required(host, batch, 1, pass_span) + nano_gpu.state_bytes(host, batch, context, expert_slots, pass_span, fast)?
         },
         .Inkling(host) => {
             if fast { fail eng_gpu.Error { message: "Inkling 2 has no fast mode" } }
@@ -157,6 +194,8 @@ pub struct UploadOptions {
     pub trace: bool = false,
     pub q4_rows: u64 = Q4_BATCH,
     pub cache: Cache = .F32,
+    /// Take Nano passes of 8192 when the card planner has chosen them.
+    pub wide: bool = false,
 }
 
 /// `experts`: a Nano model's most used ones as (block, expert). Its blocks share the card by them.
@@ -164,7 +203,7 @@ pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool =
     needs { std.sys.Fs, load.Disk, std.Unsafe, eng_gpu.Driver, std.tasks.Tasks, std.sys.Stdio } fails { eng_gpu.Error } {
     let placement = m.placement(options.expert_pool, options.pool_layout)?
     if options.cache == .F16 && !m.half_cache() { fail eng_gpu.Error { message: "f16 cache unavailable for this model" } }
-    let batch = m.batch_rows(context, options.q4_rows)
+    let batch = m.batch_rows(context, options.q4_rows, fast)
     match m.decoder {
         .Llama(host) => {
             let g = eng_gpu.resident_gguf(mut s, m.bytes, host.config, context, if fast { .Fast } else { .Exact }, false)?
@@ -229,11 +268,11 @@ pub fn Model.upload(m: Model, mut s: eng_gpu.Session, context: u64, fast: bool =
         },
         .Nano(host) => {
             s.begin_upload(m.bytes)?
-            let g = nano_gpu.upload(mut s, host, batch, context, 1)?
+            let g = nano_gpu.upload(mut s, host, batch, context, 1, fast, nano_span(context, fast, options.wide))?
             let parts = s.upload_plan(m.bytes)?
             let _ = fill_weights(mut s, m.source, m.bytes, parts, "voice", options.trace)?
             let st = nano_gpu.State.new(mut s, g, host, options.expert_slots, experts)?
-            Device { key: m.sequence_key(options.cache, fast), slots: m.cache_slots(options.expert_slots), spans: weight_spans(parts, g.loan_start, g.loan_end), decoder: .Nano { model: move g, state: move st } }
+            Device { rows: std.num.max(batch, nano_span(context, fast, options.wide)), key: m.sequence_key(options.cache, fast), slots: m.cache_slots(options.expert_slots), spans: weight_spans(parts, g.loan_start, g.loan_end), decoder: .Nano { model: move g, state: move st } }
         },
         .Inkling(host) => {
             if fast { fail eng_gpu.Error { message: "Inkling 2 has no fast mode" } }
@@ -323,7 +362,7 @@ pub fn Device.prepare(mut d: Device, prompt: [u32]) -> u64 fails { eng_gpu.Error
     d.decoder = match move old {
         .Llama(model) => { model.truncate(keep)?; Resident.Llama(move model) },
         .Qwen35(model) => { model.reset()?; keep = 0; Resident.Qwen35(move model) },
-        .Gemma4(model) => { model.reset(); keep = 0; Resident.Gemma4(move model) },
+        .Gemma4(model) => { if !model.truncate(keep) { model.reset(); keep = 0 }; Resident.Gemma4(move model) },
         .Inkling(model) => { model.reset(); keep = 0; Resident.Inkling(move model) },
         .Nano { model, state } => {
             state.reset() catch { eng_gpu.Error { message } => {
@@ -365,28 +404,46 @@ priv fn Device.batch(mut d: Device, m: Model, mut s: eng_gpu.Session, ids: [u32]
         },
         .Qwen35(model) => {
             let scores = model.eval(mut s, ids) catch {
-                eng_gpu.Error { message } => fail eng_gpu.Error { message },
-                e => fail eng_gpu.Error { message: "$e" },
+                eng_gpu.Error { message } => {
+                    d.decoder = Resident.Qwen35(move model)
+                    fail eng_gpu.Error { message }
+                },
+                e => {
+                    d.decoder = Resident.Qwen35(move model)
+                    fail eng_gpu.Error { message: "$e" }
+                },
             }
             (Resident.Qwen35(move model), move scores)
         },
         .Gemma4(model) => {
             let scores = model.eval(mut s, ids) catch {
-                eng_gpu.Error { message } => fail eng_gpu.Error { message },
-                e => fail eng_gpu.Error { message: "$e" },
+                eng_gpu.Error { message } => {
+                    d.decoder = Resident.Gemma4(move model)
+                    fail eng_gpu.Error { message }
+                },
+                e => {
+                    d.decoder = Resident.Gemma4(move model)
+                    fail eng_gpu.Error { message: "$e" }
+                },
             }
             (Resident.Gemma4(move model), move scores)
         },
         .Inkling(model) => {
             let scores = model.eval(mut s, ids) catch {
-                eng_gpu.Error { message } => fail eng_gpu.Error { message },
-                e => fail eng_gpu.Error { message: "$e" },
+                eng_gpu.Error { message } => {
+                    d.decoder = Resident.Inkling(move model)
+                    fail eng_gpu.Error { message }
+                },
+                e => {
+                    d.decoder = Resident.Inkling(move model)
+                    fail eng_gpu.Error { message: "$e" }
+                },
             }
             (Resident.Inkling(move model), move scores)
         },
         .Nano { model, state } => {
             let .Nano(host) = m.decoder else { fail eng_gpu.Error { message: "wrong decoder" } }
-            let scores = model.eval(mut s, host, mut state, ids) catch { eng_gpu.Error { message } => {
+            let scores = model.eval_checked(mut s, host, mut state, ids) { => interruptible && cancelled() } catch { eng_gpu.Error { message } => {
                 d.decoder = Resident.Nano { model: move model, state: move state }
                 fail eng_gpu.Error { message }
             } }
@@ -437,29 +494,59 @@ pub fn Device.eval_checked(mut d: Device, m: Model, mut s: eng_gpu.Session, ids:
     logits
 }
 
-/// Whether this family can return one greedy id from a resident decoder.
-pub fn Model.can_greedy(m: Model) -> bool { m.family() == .Gemma4 }
+/// Evaluate one wide Nano pass and retain its finished inside place in the owner's list.
+pub fn Device.eval_keep(mut d: Device, m: Model, mut s: eng_gpu.Session, mut marks: Marks<DeviceMark>, owner: u64, ids: [u32], keep: u64, interruptible: bool, cancelled: || -> bool) -> Vec<f32>
+    needs { std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    if ids.is_empty() { fail eng_gpu.Error { message: "empty input" } }
+    if keep <= d.held.len() || keep >= d.held.len() + ids.len() {
+        return d.eval_checked(m, mut s, ids, interruptible, cancelled)?
+    }
+    let old = std.mem.replace(mut d.decoder, Resident.Empty)
+    let .Nano { model, state } = move old else { fail eng_gpu.Error { message: "inside checkpoints are Nano only" } }
+    let .Nano(host) = m.decoder else { fail eng_gpu.Error { message: "wrong decoder" } }
+    let evaluated: Result<(Vec<f32>, Option<nano_gpu.Mark>), eng_gpu.Error> = try model.eval_keep(mut s, host, mut state, ids, keep - d.held.len()) { => interruptible && cancelled() }
+    d.decoder = .Nano { model: move model, state: move state }
+    let (logits, inside) = evaluated?
+    if move inside is .Some(mark) { marks.push(owner, mark.position(), .Interval, DeviceMark.Nano(move mark)) }
+    for id in ids { d.held.push(id) }
+    move logits
+}
+
+/// Whether this family can choose on the card: one greedy id or the best few scores.
+pub fn Model.can_greedy(m: Model) -> bool { m.family() == .Gemma4 || m.family() == .Nano }
 
 /// Try a single unfiltered greedy step. None leaves the prompt unchanged so
 /// the caller can evaluate the same token normally. Errors never mean retry.
 pub fn Device.greedy(mut d: Device, m: Model, mut s: eng_gpu.Session, token: u32) -> Option<u32>
-    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    needs { std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } fails { eng_gpu.Error } {
     let .Some(choice) = d.predict(m, mut s, token, 0)? else { return .None }
     let .Greedy(id) = choice else { fail eng_gpu.Error { message: "expected a greedy id" } }
     .Some(id)
 }
 
 /// A zero count asks for one greedy id. A positive count asks for exactly
-/// that many sorted candidates, with the complete row as a fallback.
-pub fn Device.predict(mut d: Device, m: Model, mut s: eng_gpu.Session, token: u32, k: u64) -> Option<forward.Prediction>
-    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
-    if !m.can_greedy() { return .None }
+/// that many sorted candidates, with the complete row as a fallback, also where
+/// a given `min_p` may keep more of them. None too if the family can not leave out the tokens in `without`.
+pub fn Device.predict(mut d: Device, m: Model, mut s: eng_gpu.Session, token: u32, k: u64, min_p: f32 = 0.0, without: [u32] = []) -> Option<forward.Prediction>
+    needs { std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Memory, tier.Disk } fails { eng_gpu.Error } {
+    if !m.can_greedy() || (!without.is_empty() && m.family() != .Nano) { return .None }
+    if d.decoder is .Nano { .. } {
+        let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else { fail eng_gpu.Error { message: "wrong decoder" } }
+        let choice: Result<forward.Prediction, eng_gpu.Error> = try {
+            let .Nano(host) = m.decoder else { fail eng_gpu.Error { message: "wrong decoder" } }
+            model.predict(mut s, host, mut state, [token], k, min_p, without)?
+        }
+        d.decoder = .Nano { model: move model, state: move state }
+        let made = choice?
+        d.held.push(token)
+        return .Some(move made)
+    }
     if !(d.decoder is .Gemma4(_)) { fail eng_gpu.Error { message: "wrong decoder" } }
     let old = std.mem.replace(mut d.decoder, Resident.Empty)
     let .Gemma4(model) = move old else { fail eng_gpu.Error { message: "wrong decoder" } }
     let choice = try {
         if k == 0 { forward.Prediction.Greedy(model.greedy(mut s, token)?) }
-        else { model.ranked(mut s, token, k)? }
+        else { model.ranked(mut s, token, k, min_p)? }
     } catch {
         eng_gpu.Error { message } => {
             d.decoder = .Gemma4(move model)

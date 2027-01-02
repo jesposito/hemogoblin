@@ -18,8 +18,9 @@ pub fn supports_top_k(n: u64, k: u64, scratch: u64, out: u64) -> bool {
 }
 
 /// Return exactly k candidates in descending logit order, lowest id first
-/// on ties. None means the caller must read the same row in full.
-pub fn TopK.select(t: TopK, mut s: Session, row: DevicePtr<f32>, k: u64, scratch: DevicePtr<f32>, out: DevicePtr<f32>)
+/// on ties. None means the caller must read the same row in full: a score is
+/// not a number, or a given `min_p` may keep more than these k.
+pub fn TopK.select(t: TopK, mut s: Session, row: DevicePtr<f32>, k: u64, scratch: DevicePtr<f32>, out: DevicePtr<f32>, min_p: f32 = 0.0)
     -> Option<Vec<forward.Candidate>> needs { Driver, std.Unsafe } fails { Error } {
     let n = row.len()
     if !supports_top_k(n, k, scratch.len(), out.len()) { return .None }
@@ -41,5 +42,6 @@ pub fn TopK.select(t: TopK, mut s: Session, row: DevicePtr<f32>, k: u64, scratch
         if token.to_u64() >= n { fail Error { message: "invalid top-k token" } }
         ranked.push(forward.Candidate { token, logit: std.f32.from_bits(words[2 * i + 1]) })
     }
+    if min_p > 0.0 && !forward.reaches(ranked, min_p) { return .None }
     .Some(move ranked)
 }

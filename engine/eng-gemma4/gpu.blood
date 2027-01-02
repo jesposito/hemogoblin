@@ -387,6 +387,17 @@ pub fn Gpu.reset(mut g: Gpu) {
     g.pending = false
 }
 
+/// Forgets every token after the first `len`. False, and nothing changed, if a windowed layer has
+/// dropped rows the next token must see: then only `reset` and reading again help.
+pub fn Gpu.truncate(mut g: Gpu, len: u64) -> bool {
+    if g.pending || len > g.pos { return false }
+    let gone = g.pos - g.tail
+    if gone > 0 && len < gone + g.config.window - 1 { return false }
+    g.pos = len
+    g.tail = len - gone
+    true
+}
+
 /// `reset`, and zeroes everything the sequence left on the card.
 pub fn Gpu.wipe(mut g: Gpu, mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     g.reset()
@@ -770,7 +781,7 @@ pub fn Gpu.greedy(mut g: Gpu, mut s: eng_gpu.Session, token: u32) -> u32
 
 /// Project once, using the same replay and soft cap as a full step. The
 /// final norm buffer and attention scratch are free once the head has run.
-pub fn Gpu.ranked(mut g: Gpu, mut s: eng_gpu.Session, token: u32, k: u64) -> forward.Prediction
+pub fn Gpu.ranked(mut g: Gpu, mut s: eng_gpu.Session, token: u32, k: u64, min_p: f32 = 0.0) -> forward.Prediction
     needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error, Error } {
     if !eng_gpu.supports_top_k(g.logits.len(), k, g.scores.len(), g.read.len()) {
         return .Row(g.eval(mut s, [token])?)
@@ -779,7 +790,7 @@ pub fn Gpu.ranked(mut g: Gpu, mut s: eng_gpu.Session, token: u32, k: u64) -> for
     gpu_project(mut g, mut s, [token])?
     errdefer { g.pending = true }
     let .Some(ranking) = g.ranking else { fail .Config }
-    if ranking.select(mut s, g.logits, k, g.scores, g.read)? is .Some(c) { return .Top(move c) }
+    if ranking.select(mut s, g.logits, k, g.scores, g.read, min_p)? is .Some(c) { return .Top(move c) }
     .Row(s.download(g.logits.offset(), g.config.vocab)?)
 }
 

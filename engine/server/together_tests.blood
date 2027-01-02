@@ -1,0 +1,84 @@
+namespace server
+
+priv fn alone_at(m: eng_model.Model, prompt: str, loops: u64, steps: u64) -> str needs { std.tasks.Tasks } fails { eng_model.Error } {
+    let ids = m.text.words.encode(prompt, eng_tokens.EncodeOptions { add_special: true, parse_special: true })
+    let s = m.new_state(loops)?
+    let logits = m.eval(mut s, ids)?
+    let tokens: Vec<u32> = []
+    for k in 0..steps {
+        let token = forward.greedy(logits)
+        if m.text.stop.contains(token) { break }
+        tokens.push(token)
+        if k + 1 < steps { logits = m.eval(mut s, [token])? }
+    }
+    m.text.words.decode(tokens)
+}
+
+priv fn text_of(r: http.ClientResponse) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(r.bytes()).field("choices")?.index(0)?.field("text")?.as_str()?
+}
+
+/// More chats than places, with different loops, one of which hangs up. Called by `run_http`.
+priv fn shared(base: str, port: u16, name: str, m: eng_model.Model, ctx: Context)
+    needs { http.Client, std.tasks.Tasks, std.sys.Net, std.sys.Stdio } fails { http.ClientError, std.json.Bad } {
+    for bad in ["0", "5"] {
+        let r = post(base, TEXT, "{\"prompt\":\"ab\",\"num_loops\":$bad}")?
+        assert r.status == 400 && r.text()?.contains("num_loops must be from 1 to 4, leave it out")
+    }
+    std.tasks.parallel_for(11) { i =>
+        if i == 5 {
+            let gone: Option<()> = try disconnect(port, name)
+            assert gone.is_some()
+            return
+        }
+        let loops = i % 5
+        let field = if loops == 0 { "" } else { ",\"num_loops\":$loops" }
+        let prompt = std.text.repeat("ab$i ", 1 + i * 3)
+        let done: Option<()> = try {
+            let r = post(base, TEXT, "{\"prompt\":\"$prompt\",\"temperature\":0,\"max_tokens\":12$field}")?
+            assert r.status == 200
+            assert r.header("X-Engine-Device") == .Some("cpu")
+            let (got, want) = (text_of(r)?, alone_at(m, prompt, loops, 12)?)
+            if got != want { std.sys.Stdio.eprintln("chat $i loops=$loops got=${std.bytes.of_str(got)} want=${std.bytes.of_str(want)}") }
+            assert got == want
+            assert std.json.Cursor.new(r.bytes()).field("usage")?.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? == 0
+        }
+        assert done.is_some()
+    }
+    // Few candidates and the full row draw the same words from the same seed.
+    let draw = "{\"prompt\":\"abc\",\"temperature\":0.8,\"top_k\":4,\"seed\":3,\"max_tokens\":12"
+    assert text_of(post(base, TEXT, "$draw}")?)? == text_of(post(base, TEXT, "$draw,\"logprobs\":null}")?)?
+    let row = ctx.board.with { mut b => b.stats[0].clone() }
+    assert row.chats_at_once == 8 && row.chats_why.contains("8 chats at once") && row.num_loops > 0 && !row.loops_why.is_empty()
+}
+
+test "chats of one model share its steps over HTTP and read as they do alone" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, std.sys.Dns.Live, http.DnsLookup, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        // With one cache for all loops the answer depends on how a prompt is cut, so this file has one for each.
+        files.push_linear(eng_model.open([rooted("eng-dory/testdata/per_loop.gguf")?])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let done: Option<()> = try run_http(models, ["tray"], 256, false)
+            done.is_some()
+        }?
+        assert ok
+    }
+}
+
+test "fast mode starts for a model whose chats share steps, on the card only" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks } {
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted("eng-dory/testdata/per_loop.gguf")?])?)
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let ctx = Context.new(models, ["tray"], 64, .Gpu, "", [], 0, Defaults { fast: true }) catch { Bad { .. } => return false }
+            let fast = ctx.modes[0].fast && ctx.board.with { mut b => b.stats[0].fast }
+            ctx.close()
+            let wrong = Context.new(models, ["tray"], 64, .Cpu, "", [], 0, Defaults { fast: true }) catch { Bad { .. } => return fast }
+            wrong.close()
+            false
+        }?
+        assert ok
+    }
+}

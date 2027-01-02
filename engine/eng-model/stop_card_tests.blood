@@ -1,0 +1,67 @@
+namespace eng_model
+
+/// A second turn stopped after its first call. `fall_back` must leave a chat that gives the same bits
+/// as one that was never stopped. Without it the half-read tokens stay in the model unseen.
+priv fn stopped_turn(m: Model) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory, tier.Disk }
+    fails { eng_gpu.Error } {
+    let ids: Vec<u32> = []
+    for i in 0u32..24 { ids.push((i * 7 + 3) % 58) }
+    let bytes = m.device_bytes(64)?
+    let s = eng_gpu.new_session(bytes)?
+    defer { assert (try s.close()) is .Ok(_) }
+    let _ = s.reserve(0, bytes)?
+    let d = m.upload(mut s, 64)?
+    d.rows = 6
+    let marks = Marks.new<DeviceMark>()
+    defer { marks.cut(0, 0) }
+    let _ = d.eval(m, mut s, ids[0..8])?
+    let want = d.eval(m, mut s, ids[8..24])?
+    for place in [true, false] {
+        d.erase(mut s)?
+        marks.cut(0, 0)
+        let _ = d.eval(m, mut s, ids[0..8])?
+        if place && d.mark_bytes() > 0 { d.mark(mut s, mut marks, 0, .Reply)? }
+        let stopped: Result<Vec<f32>, eng_gpu.Error> = try d.eval_checked(m, mut s, ids[8..24], true) { => true }
+        assert stopped.is_err()
+        let kept = d.fall_back(mut s, mut marks, 0)?
+        let whole = m.family() == .Llama || (place && m.keeps_places())
+        std.sys.Stdio.eprintln("  ${m.family()} place=$place kept=$kept")
+        assert kept == (if whole { 8u64 } else { 0u64 }) && d.retained().0 == kept
+        if kept == 0 { let _ = d.eval(m, mut s, ids[0..8])? }
+        assert d.prepare(ids)? == 8
+        let got = d.eval(m, mut s, ids[8..24])?
+        assert got.len() == want.len()
+        for j in 0..got.len() { assert got[j].to_bits() == want[j].to_bits() }
+    }
+    // A step that fails, here on a token no model has, keeps the model: the chat can be erased and read
+    // again. Qwen4 is left out, it does not check its tokens before the card runs.
+    if m.family() != .Qwen4 {
+        let _ = d.prepare(ids)?
+        assert (try d.eval(m, mut s, [std.u32.MAX])) is .Err(_)
+        d.erase(mut s)?
+        let _ = d.eval(m, mut s, ids[0..8])?
+        let after = d.eval(m, mut s, ids[8..24])?
+        for j in 0..after.len() { assert after[j].to_bits() == want[j].to_bits() }
+    }
+    d.erase(mut s)?
+    let _ = d.eval(m, mut s, ids[0..8])?
+    let stopped: Result<Vec<f32>, eng_gpu.Error> = try d.eval_checked(m, mut s, ids[8..24], true) { => true }
+    assert stopped.is_err() && d.prepare(ids)? == 8
+    let spoiled: Result<Vec<f32>, eng_gpu.Error> = try d.eval(m, mut s, ids[8..24])
+    if spoiled is .Ok(row) { assert row != want }
+}
+
+test "a prompt stopped half-read leaves every model on the card with a whole chat" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.Unsafe, eng_gpu.Driver, load.Disk, load.Memory, tier.Disk } {
+        if (std.sys.Env.var("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("HEMO_GPU_TEST is not 1"); return }
+        let root = if std.sys.Fs.exists("workspace.blood")? { "models" } else { "../models" }
+        for name in ["SmolLM2-135M-Instruct-Q8_0", "ref-qwen35/tiny", "ref-muse/chat", "ref-inkling/plain", "ref-inkling/loop", "ref-qwen4/tiny", "ref-nano/chat"] {
+            let files = Vec.new_linear<Files>()
+            defer { files.drain_with { move f => f.close() } }
+            files.push_linear(open(["$root/$name.gguf"])?)
+            let done: Result<(), eng_gpu.Error> = with_models(files.view_linear(), 2) { models => try { stopped_turn(models[0])? } }?
+            if done is .Err(eng_gpu.Error { message }) { std.sys.Stdio.eprintln("$name: $message") }
+            done?
+        }
+    }
+}

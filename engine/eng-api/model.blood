@@ -5,10 +5,11 @@ pub struct Error {
     pub message: str,
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub enum ResponseFormat {
     Text,
     Json,
+    Schema { schema: Option<str>, choice: str },
 }
 
 pub struct Request {
@@ -21,10 +22,13 @@ pub struct Request {
     pub top_p: Option<f32>,
     pub min_p: Option<f32>,
     pub repeat_penalty: Option<f32>,
+    pub presence_penalty: Option<f32> = .None,
     pub top_k: Option<u64>,
     pub seed: Option<u64>,
     pub stop: Vec<str>,
     pub thinking_budget: Option<u64>,
+    /// How often a looped model runs its shared layers. The file decides if it is absent.
+    pub num_loops: Option<u64> = .None,
     pub reasoning_effort: Option<str>,
     pub response_format: ResponseFormat,
     pub tools: Vec<std.json.Value>,
@@ -59,13 +63,13 @@ impl std.Json for Device {
     }
 }
 
-/// Weakest arithmetic or routing mode used by a reply.
+/// Arithmetic, cache or routing mode selected for a reply.
 @derive(Copy, Eq)
-pub enum Precision { Exact, Int8, Biased }
+pub enum Precision { Exact, F16, Int8, Biased }
 
 impl std.Json for Precision {
     fn to_json(p: Self, mut out: [u8], mut at: u64) {
-        let name = match p { .Exact => "exact", .Int8 => "int8", .Biased => "biased" }
+        let name = match p { .Exact => "exact", .F16 => "f16", .Int8 => "int8", .Biased => "biased" }
         std.json.put_str(mut out, mut at, name)
     }
     fn from_json(bytes: [u8], mut at: u64) -> Precision fails { std.json.Bad } {
@@ -75,10 +79,11 @@ impl std.Json for Precision {
         let start = at
         let value = std.json.get_str(bytes, mut at)?
         if value == "exact" { return .Exact }
+        if value == "f16" { return .F16 }
         if value == "int8" { return .Int8 }
         if value == "biased" { return .Biased }
         let offset = start
-        fail std.json.Bad { at: start, field: .None, expected: "exact, int8 or biased", found: std.json.lex(bytes, mut offset) }
+        fail std.json.Bad { at: start, field: .None, expected: "exact, f16, int8 or biased", found: std.json.lex(bytes, mut offset) }
     }
     fn absent() -> Precision fails { std.json.Bad } {
         fail std.json.Bad { at: 0, field: .None, expected: "execution class", found: .Missing }
@@ -106,6 +111,8 @@ pub struct Timings {
     pub prompt_tier_reads: Option<u64> = .None,
     @std.Json(omit_empty)
     pub prompt_ram_hits: Option<u64> = .None,
+    @std.Json(omit_empty)
+    pub seed: Option<u64> = .None,
 }
 
 @derive(std.Json, Eq)

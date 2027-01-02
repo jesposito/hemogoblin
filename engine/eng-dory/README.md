@@ -37,9 +37,9 @@ let answers = g.step(mut s, parts)?
 
 `Model.gpu_bytes` says how much of the session 16 chats of 8192 tokens take, in steps of up to 512 tokens. The chats of a step share every matrix product. Products are exact, so answers follow the processor's without `.Ggml`, which rounds the inputs of NVFP4 products to eight bits. They are not the same bits: the card adds in another order, and a chat in a larger step may differ in the last bits from the same chat alone.
 
-`upload` takes a `Mode` last. With `half`, attention keeps its keys and values in 16 bits, in half the room; `gpu_bytes` needs to know. With `fast`, packed products round their inputs to eight bits, as llama.cpp does. BF16 products stay exact, and two or more rows share the weights they read.
+`upload` takes a `Mode` last. With `half`, attention keeps its keys and values in 16 bits, in half the room; `gpu_bytes` needs to know. With `fast`, packed products round their inputs to eight bits, as llama.cpp does. BF16 products stay exact, and two or more rows share the weights they read; from 64 rows on only with `fast`, because the last bits differ there.
 
-Every place has room for the most loops, whatever its chat asks for. If a step fails on the card, its chats take nothing until they are opened again. `make ptx` rebuilds the kernels.
+Every place has room for the most loops, whatever its chat asks for. If a step fails on the card, its chats take nothing until they are opened again. From 16 rows a step on, three heads that share keys and values also share the reading of them, with the same bits; for that the room for scores grows to as much as 64 MiB where it was smaller, and `gpu_bytes` counts it. `make ptx` rebuilds the kernels.
 
 ## Checks
 

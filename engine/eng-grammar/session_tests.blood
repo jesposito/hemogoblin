@@ -254,7 +254,8 @@ test "schemas the converter refuses" {
     assert (try schema_to_gbnf("not json")).is_err()
     assert (try schema_to_gbnf(r#"{"$ref":"https://example.com/schema.json"}"#)).is_err()
     assert (try schema_to_gbnf(r##"{"$ref":"#/$defs/missing"}"##)).is_err()
-    assert (try schema_to_gbnf(r#"{"type":"string","pattern":"abc"}"#)).is_err()
+    assert (try schema_to_gbnf(r#"{"type":"string","pattern":"^a[b$"}"#)).is_err()
+    assert (try schema_to_gbnf(r#"{"type":"string","pattern":7}"#)).is_err()
 }
 
 /// A vocabulary of `n` short pieces over JSON-ish characters plus two-byte and split characters.

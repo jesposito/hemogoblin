@@ -47,6 +47,10 @@ pub struct Grammar {
 
 /// llama.cpp's cap on the rules one repetition may expand to.
 priv const MAX_REPETITION: u64 = 2000
+/// Rules and elements that all repetitions of a grammar may make together.
+priv const MOST_REPEATED: u64 = 1000000
+/// Parentheses inside one another. Each takes stack.
+priv const DEEPEST_NEST: u64 = 500
 
 priv struct Parser {
     src: Vec<u8>,
@@ -55,6 +59,8 @@ priv struct Parser {
     rules: Vec<Vec<Element>>,
     /// Ids of the tokens a grammar may name by their text, such as `<think>`.
     tokens: Map<str, u32>,
+    repeated: u64,
+    depth: u64,
 }
 
 priv fn el(kind: Kind, value: u32) -> Element { Element { kind: kind, value: value } }
@@ -217,6 +223,8 @@ priv fn Parser.repeat(mut p: Parser, mut rule: Vec<Element>, start: u64, name: s
     if prev_rules * total >= MAX_REPETITION {
         fail Bad { why: "number of rules that are going to be repeated multiplied by the new repetition exceeds sane defaults, please reduce the number of repetitions or rule complexity" }
     }
+    p.repeated += (prev.len() + 1) * std.num.max(total, min)
+    if p.repeated > MOST_REPEATED { fail Bad { why: "the repetitions of this grammar make it too large, please reduce their number or size" } }
     if min == 0 {
         rule.truncate(start)
     } else {
@@ -297,7 +305,10 @@ priv fn Parser.sequence(mut p: Parser, from: u64, name: str, mut rule: Vec<Eleme
             pos = p.space(pos + 1, true)
             let before = p.names.len()
             let sub = p.generate(name)
+            if p.depth >= DEEPEST_NEST { fail p.bad("more than $DEEPEST_NEST parentheses inside one another", pos) }
+            p.depth += 1
             pos = p.alternates(pos, name, sub, true)?
+            p.depth -= 1
             prev_rules = std.num.max(1, p.names.len() - before)
             last = rule.len()
             rule.push(el(.RuleRef, sub))
@@ -369,37 +380,52 @@ priv fn Parser.rule(mut p: Parser, from: u64) -> u64 fails { Bad } {
 
 priv fn is_end(e: Element) -> bool { e.kind == .End || e.kind == .Alt }
 
-/// True when rule `i` can reach itself without consuming input, which the matcher cannot run.
-priv fn left_recursive(rules: [Vec<Element>], i: u64, mut visited: Vec<bool>, mut in_progress: Vec<bool>, mut may_be_empty: Vec<bool>) -> bool {
-    if in_progress[i] { return true }
-    in_progress[i] = true
+/// Whether one of the rule's alternatives has nothing in it.
+priv fn has_empty(rule: [Element]) -> bool {
     let at_start = true
-    for e in rules[i] {
-        if is_end(e) {
-            if at_start {
-                may_be_empty[i] = true
-                break
-            }
-            at_start = true
-        } else {
-            at_start = false
-        }
+    for e in rule {
+        if is_end(e) && at_start { return true }
+        at_start = is_end(e)
     }
-    let leftmost = true
-    for e in rules[i] {
-        if e.kind == .RuleRef && leftmost {
-            let r = e.value.to_u64()
-            if left_recursive(rules, r, mut visited, mut in_progress, mut may_be_empty) { return true }
-            if !may_be_empty[r] { leftmost = false }
-        } else if is_end(e) {
-            leftmost = true
-        } else {
-            leftmost = false
-        }
-    }
-    in_progress[i] = false
-    visited[i] = true
     false
+}
+
+/// True when a rule reached from `from` can reach itself without consuming input, which the matcher
+/// cannot run. Each rule is looked at once, on a stack of its own: a chain of rules can be long.
+priv fn left_recursive(rules: [Vec<Element>], from: u64, mut visited: Vec<bool>, mut in_progress: Vec<bool>, mut may_be_empty: Vec<bool>) -> bool {
+    // A rule, the element to go on at, and whether nothing before it consumes input.
+    let path: Vec<(u64, u64, bool)> = [(from, 0, true)]
+    loop {
+        let .Some((i, k, leftmost)) = (try path.pop()).ok() else { return false }
+        if k == 0 {
+            in_progress[i] = true
+            may_be_empty[i] = has_empty(rules[i])
+        }
+        let waits = false
+        while k < rules[i].len() && !waits {
+            let e = rules[i][k]
+            if e.kind == .RuleRef && leftmost {
+                let r = e.value.to_u64()
+                if in_progress[r] { return true }
+                if visited[r] {
+                    leftmost = may_be_empty[r]
+                    k += 1
+                } else {
+                    // Comes back to this element once `r` is done.
+                    path.push((i, k, true))
+                    path.push((r, 0, true))
+                    waits = true
+                }
+            } else {
+                leftmost = is_end(e)
+                k += 1
+            }
+        }
+        if !waits {
+            in_progress[i] = false
+            visited[i] = true
+        }
+    }
 }
 
 /// The grammar in `gbnf`, starting from its `root` rule.
@@ -411,7 +437,7 @@ pub fn Grammar.parse_rooted(gbnf: str, root: str) -> Grammar fails { Bad } { Gra
 /// The grammar in `gbnf`, where a token written by its text (`<think>`) takes its id from
 /// `tokens`: the tokenizer's special tokens by their exact text, angle brackets included.
 pub fn Grammar.parse_with(gbnf: str, root: str, tokens: Map<str, u32>) -> Grammar fails { Bad } {
-    let p = Parser { src: std.bytes.of_str(gbnf), ids: Map.new(), names: [], rules: [], tokens: tokens.clone() }
+    let p = Parser { src: std.bytes.of_str(gbnf), ids: Map.new(), names: [], rules: [], tokens: tokens.clone(), repeated: 0, depth: 0 }
     let pos = p.space(0, true)
     while p.at(pos) != 0 { pos = p.rule(pos)? }
     while p.rules.len() < p.names.len() { p.rules.push([]) }

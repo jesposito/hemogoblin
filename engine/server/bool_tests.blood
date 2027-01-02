@@ -1,0 +1,92 @@
+namespace server
+
+priv fn value_reply(stream: bool, schema: str) -> Reply fails { Bad } {
+    let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"lamp\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"set_lamp\",\"parameters\":$schema}}]}"
+    let request = decode(std.bytes.of_str(body), true)?
+    request.stream = stream
+    Reply { id: "chatcmpl-7", model: "coder", created: 7, chat: true, asked: move request }
+}
+
+priv fn assert_xml_value(r: Reply, raw: str, expected: std.json.Value) fails { Bad, std.NotFound } {
+    let text = "<tool_call><function=set_lamp><parameter=on>\n$raw\n</parameter></function></tool_call>"
+    for split in 0..text.len() + 1 {
+        let o = ToolOutput.new(r, .Xml, "")
+        let _ = o.push(r, text[0..split])?
+        let _ = o.finish(r, text[split..text.len()], .Stop, eng_api.Usage {})?
+        assert o.response.tool_calls.len() == 1
+        assert o.response.tool_calls[0].arguments.get("on")? == expected
+    }
+}
+
+priv fn object_schema(spec: str) -> str { "{\"type\":\"object\",\"properties\":{\"on\":$spec},\"required\":[\"on\"]}" }
+
+test "XML accepts Python and JSON booleans and null in a type list at every split" {
+    let schema = object_schema("{\"type\":[\"boolean\",\"null\"]}")
+    for stream in [true, false] {
+        let r = value_reply(stream, schema)?
+        for (raw, expected) in [("True", std.json.Value.Bool { value: true }), ("true", .Bool { value: true }),
+            ("False", .Bool { value: false }), ("false", .Bool { value: false }), ("None", .Null), ("null", .Null)] {
+            assert_xml_value(r, raw, expected)?
+        }
+    }
+}
+
+test "XML accepts booleans and null under anyOf and an enum, and passes other enum values on" {
+    for spec in ["{\"anyOf\":[{\"type\":\"boolean\"},{\"type\":\"null\"}]}", "{\"enum\":[true,false,null]}"] {
+        let schema = object_schema(spec)
+        for stream in [true, false] {
+            let r = value_reply(stream, schema)?
+            assert_xml_value(r, "True", .Bool { value: true })?
+            assert_xml_value(r, "False", .Bool { value: false })?
+            assert_xml_value(r, "None", .Null)?
+        }
+    }
+    let r = value_reply(true, object_schema("{\"enum\":[true,false,null]}"))?
+    let o = ToolOutput.new(r, .Xml, "")
+    let _ = o.finish(r, "<tool_call><function=set_lamp><parameter=on>1</parameter></function></tool_call>", .Stop, eng_api.Usage {})?
+    assert o.response.tool_calls[0].arguments.get("on")?.as_i64() == .Some(1)
+}
+
+test "XML keeps a boolean-looking word as text whenever the schema allows text" {
+    for spec in ["{\"type\":\"string\"}", "{\"type\":[\"string\",\"boolean\"]}", "{\"anyOf\":[{\"type\":\"string\"},{\"type\":\"boolean\"}]}", "{\"enum\":[\"False\"]}"] {
+        let r = value_reply(true, object_schema(spec))?
+        assert_xml_value(r, "False", .Str { value: "False" })?
+    }
+}
+
+test "XML reads JSON and keeps other text when the schema leaves its kind open" {
+    for spec in ["{\"description\":\"anything\"}", "{\"$$ref\":\"#/$$defs/flag\"}", "{\"oneOf\":[{\"type\":\"boolean\"}]}"] {
+        let r = value_reply(true, object_schema(spec))?
+        assert_xml_value(r, "hello world", .Str { value: "hello world" })?
+        assert_xml_value(r, "False", .Str { value: "False" })?
+        assert_xml_value(r, "[5]", std.json.Value.parse("[5]")?)?
+    }
+}
+
+test "XML reads a nested object with arrays booleans and null as JSON" {
+    let r = value_reply(true, object_schema("{\"type\":\"object\"}"))?
+    let text = r#"<tool_call><function=set_lamp><parameter=on>{"room":"hall","flags":{"on":false,"items":[1,true,null]}}</parameter></function></tool_call>"#
+    for split in 0..text.len() + 1 {
+        let o = ToolOutput.new(r, .Xml, "")
+        let _ = o.push(r, text[0..split])?
+        let _ = o.finish(r, text[split..text.len()], .Stop, eng_api.Usage {})?
+        let nested = o.response.tool_calls[0].arguments.get("on")?.get("flags")?
+        assert nested.get("on")?.as_bool() == .Some(false)
+        let items = nested.get("items")?
+        assert items.at_view(1) is .Some(v) && v.as_bool() == .Some(true)
+        assert items.at_view(2) is .Some(v) && v == .Null
+    }
+}
+
+test "history keeps boolean values for Python and JSON template rendering" {
+    let body = r#"{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"one","type":"function","function":{"name":"set_lamp","arguments":"{\"room\":\"hall\",\"on\":false}"}}]}]}"#
+    let r = decode(std.bytes.of_str(body), true)?
+    normalize_history(mut r)?
+    let .Some(calls) = r.messages[0].tool_calls else { assert false; return }
+    let args = calls[0].get("function")?.get("arguments")?
+    assert args.get("on")?.as_bool() == .Some(false)
+    let python = "{% for message in messages %}{% for call in message.tool_calls %}{{ call.function.arguments.on }}{% endfor %}{% endfor %}"
+    assert eng_tokens.render_chat(python, r.messages.view_of(), eng_tokens.ChatOptions {})? == "False"
+    let json = "{% for message in messages %}{% for call in message.tool_calls %}{{ call.function.arguments | tojson }}{% endfor %}{% endfor %}"
+    assert eng_tokens.render_chat(json, r.messages.view_of(), eng_tokens.ChatOptions {})? == "{\"room\": \"hall\", \"on\": false}"
+}
