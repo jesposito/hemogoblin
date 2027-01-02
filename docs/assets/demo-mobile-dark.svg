@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1005.6" viewBox="0 0 1000 1005.6" role="img"><title>Two local models answering over HTTP</title><g transform="scale(2.7777777777777777)"><rect x="0" y="0" width="360" height="362" rx="12" fill="#221c23"/>
+<rect x="0" y="0" width="360" height="42" rx="0" fill="#453940"/>
+<text x="59" y="27" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#fff6ee">Local session  /  SmolLM2 135M  /  CPU</text>
+<circle cx="15" cy="21" r="4" fill="#ff7894"/>
+<circle cx="28" cy="21" r="4" fill="#d0bdc5"/>
+<circle cx="41" cy="21" r="4" fill="#221c23"/>
+<g class="focus" style="--delay:0.0s"><rect x="6" y="62" width="348" height="23" rx="4" fill="#453940"/></g>
+<text x="14" y="79" font-family="monospace" font-size="15" font-weight="700" fill="#ff7894">$ ./server --port 49386 --threads 2</text>
+<g class="focus" style="--delay:0.5s"><rect x="6" y="85" width="348" height="23" rx="4" fill="#453940"/></g>
+<text x="14" y="102" font-family="monospace" font-size="15" font-weight="400" fill="#fff6ee">  small=a.gguf other=b.gguf</text>
+<g class="focus" style="--delay:1.0s"><rect x="6" y="108" width="348" height="46" rx="4" fill="#453940"/></g>
+<text x="14" y="125" font-family="monospace" font-size="15" font-weight="400" fill="#fff6ee">server: small, other on</text>
+<text x="14" y="148" font-family="monospace" font-size="15" font-weight="400" fill="#fff6ee">127.0.0.1:49386</text>
+<g class="focus" style="--delay:1.5s"><rect x="6" y="163" width="348" height="46" rx="4" fill="#453940"/></g>
+<text x="14" y="180" font-family="monospace" font-size="15" font-weight="700" fill="#ff7894">$ ask small &#x27;What is the capital of</text>
+<text x="14" y="203" font-family="monospace" font-size="15" font-weight="700" fill="#ff7894">France?&#x27;</text>
+<g class="focus" style="--delay:2.0s"><rect x="6" y="209" width="348" height="46" rx="4" fill="#453940"/></g>
+<text x="14" y="226" font-family="monospace" font-size="15" font-weight="400" fill="#fff6ee">The capital of France is Paris. It</text>
+<text x="14" y="249" font-family="monospace" font-size="15" font-weight="400" fill="#fff6ee">is a city known</text>
+<g class="focus" style="--delay:2.5s"><rect x="6" y="264" width="348" height="46" rx="4" fill="#453940"/></g>
+<text x="14" y="281" font-family="monospace" font-size="15" font-weight="700" fill="#ff7894">$ ask other &#x27;What is the capital of</text>
+<text x="14" y="304" font-family="monospace" font-size="15" font-weight="700" fill="#ff7894">Italy?&#x27;</text>
+<g class="focus" style="--delay:3.0s"><rect x="6" y="310" width="348" height="23" rx="4" fill="#453940"/></g>
+<text x="14" y="327" font-family="monospace" font-size="15" font-weight="400" fill="#fff6ee">The capital of Italy is Rome.</text>
+<style>.focus{opacity:0}@media(prefers-reduced-motion:no-preference){.focus{animation:focus .5s ease-in-out var(--delay)}.caret{animation:pulse 1s steps(2,end) 4}}@keyframes focus{50%{opacity:.7}}@keyframes pulse{50%{opacity:.16}}</style>
+<g class="caret"><rect x="15" y="343" width="10" height="4" rx="0" fill="#ff7894"/></g></g></svg>

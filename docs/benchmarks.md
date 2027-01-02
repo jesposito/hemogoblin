@@ -10,7 +10,7 @@ for yours. If you run hemogoblin on another card, we would love to see your numb
   looped layers, a community fine-tune of it, which ran on a llama.cpp build patched for the loops
   (commit 4066b9d). Both engines had all of its layers on the card, with a context just big enough
   for the test.
-- hemogoblin with `--gpu --fast`. Fast mode, now the default, rounds more than `--exact` and can change
+- hemogoblin with `--gpu --fast`. Fast mode is the default for the file formats we have timed, and `--fast` turns it on for the rest. It rounds more than `--exact` and can change
   a word. llama.cpp rounds its inputs in a similar way.
 - Both engines used the same model file and the same prompt, one after the other in the same session.
 

@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use hemogoblin in your work, please cite this repository."
+title: hemogoblin
+type: software
+authors:
+  - family-names: Esposito
+    given-names: Jed
+repository-code: "https://github.com/jesposito/hemogoblin"
+license: MIT

@@ -1,0 +1,18 @@
+# hemogoblin
+
+> A local OpenAI-compatible GGUF inference server and optional model manager written in Blood.
+
+## Getting started
+
+- [Quick start](README.md#quick-start): Run a model on CPU.
+- [Server](engine/server/README.md): Requests, memory, settings and supported endpoints.
+- [Manager](docs/manager.md): Hand one GPU between external servers.
+
+## Guides and evidence
+
+- [Switch models](docs/guides/switch-models.md)
+- [Share prompts across agents](docs/guides/swarm.md)
+- [OpenCode](docs/guides/opencode.md)
+- [Open WebUI](docs/guides/open-webui.md)
+- [Compare servers](docs/guides/compare.md)
+- [Benchmarks](docs/benchmarks.md): RTX 3090 measurements and raw runs.

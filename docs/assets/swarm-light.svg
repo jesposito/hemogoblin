@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="308.1" viewBox="0 0 1000 308.1" role="img"><title>Time until the last of 16 agents gets a first word</title><g transform="scale(1.3513513513513513)"><rect x="0" y="0" width="740" height="228" rx="12" fill="#fbf6f3"/>
+<text x="17" y="34" font-family="DejaVu Sans,sans-serif" font-size="26" font-weight="700" fill="#291622">First word for agent 16</text>
+<text x="17" y="63" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="400" fill="#675663">Time to first word · Qwen3 4B · RTX 3090</text>
+<text x="17" y="104" font-family="DejaVu Sans,sans-serif" font-size="17" font-weight="700" fill="#291622">hemogoblin · sharing off</text>
+<rect x="17" y="116" width="610.0" height="16" rx="5" fill="#675663"/>
+<text x="636.0" y="130" font-family="DejaVu Sans,sans-serif" font-size="18" font-weight="700" fill="#675663">5.04 s</text>
+<text x="17" y="177" font-family="DejaVu Sans,sans-serif" font-size="17" font-weight="700" fill="#291622">hemogoblin · sharing on</text>
+<rect x="17" y="189" width="66.56746031746032" height="16" rx="5" fill="#ad193b"/>
+<text x="92.56746031746032" y="203" font-family="DejaVu Sans,sans-serif" font-size="18" font-weight="700" fill="#ad193b">0.55 s</text></g></svg>

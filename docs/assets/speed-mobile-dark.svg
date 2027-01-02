@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="2583.3" viewBox="0 0 1000 2583.3" role="img"><title>Relative reading and writing speed</title><g transform="scale(2.7777777777777777)"><rect x="0" y="0" width="360" height="930" rx="12" fill="#221c23"/>
+<text x="17" y="34" font-family="DejaVu Sans,sans-serif" font-size="22" font-weight="700" fill="#fff6ee">Reading and writing speed</text>
+<text x="17" y="61" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="400" fill="#d0bdc5">Fast mode vs llama.cpp · one RTX 3090</text>
+<text x="17" y="87" font-family="DejaVu Sans,sans-serif" font-size="16" font-weight="400" fill="#d0bdc5">+ faster     − slower     level: within 1%</text>
+<text x="17" y="124" font-family="DejaVu Sans,sans-serif" font-size="19" font-weight="700" fill="#fff6ee">1,124-token prompt</text>
+<text x="21" y="150" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="400" fill="#d0bdc5">Reading · 0–61%</text>
+<text x="191" y="150" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="400" fill="#d0bdc5">Writing · 0–8%</text>
+<rect x="17" y="158" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="178" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Qwen3 4B</text>
+<rect x="21" y="188" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="188" width="2.8344262295081966" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="198" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+1.9%</text>
+<rect x="191" y="188" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="188" width="34.125" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="198" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+3%</text>
+<rect x="17" y="208" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="228" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Qwen3.5 9B</text>
+<rect x="21" y="238" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="238" width="20.885245901639344" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="248" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+14%</text>
+<rect x="191" y="238" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="238" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="248" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="258" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="278" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Ornith 1.5 9B</text>
+<rect x="21" y="288" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="288" width="19.39344262295082" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="298" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+13%</text>
+<rect x="191" y="288" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="288" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="298" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="308" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="328" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Gemma 4 12B</text>
+<rect x="21" y="338" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="338" width="68.62295081967213" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="348" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+46%</text>
+<rect x="191" y="338" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="338" width="45.5" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="348" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+4%</text>
+<rect x="17" y="358" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="378" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Gemma 4 26B A4B</text>
+<rect x="21" y="388" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="388" width="91.0" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="398" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+61%</text>
+<rect x="191" y="388" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="388" width="91.0" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="398" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+8%</text>
+<rect x="17" y="408" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="428" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Qwen3.8 27B</text>
+<rect x="21" y="438" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="438" width="13.426229508196721" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="448" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+9%</text>
+<rect x="191" y="438" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="438" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="448" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="458" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="478" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Muse Glimmer 1.5 30B</text>
+<rect x="21" y="488" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="488" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="117" y="498" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="191" y="488" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="488" width="22.75" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="498" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+2%</text>
+<text x="17" y="534" font-family="DejaVu Sans,sans-serif" font-size="19" font-weight="700" fill="#fff6ee">4,096-token prompt</text>
+<text x="21" y="560" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="400" fill="#d0bdc5">Reading · 0–61%</text>
+<text x="191" y="560" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="400" fill="#d0bdc5">Writing · 0–8%</text>
+<rect x="17" y="568" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="588" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Qwen3 4B</text>
+<rect x="21" y="598" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="598" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="117" y="608" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="191" y="598" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="598" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="608" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="618" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="638" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Qwen3.5 9B</text>
+<rect x="21" y="648" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="648" width="1.640983606557377" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="658" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+1.1%</text>
+<rect x="191" y="648" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="648" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="658" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="668" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="688" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Ornith 1.5 9B</text>
+<rect x="21" y="698" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="698" width="2.685245901639344" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="708" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+1.8%</text>
+<rect x="191" y="698" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="698" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="708" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="718" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="738" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Gemma 4 12B</text>
+<rect x="21" y="748" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="748" width="16.40983606557377" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="758" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+11%</text>
+<rect x="191" y="748" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="748" width="34.125" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="758" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+3%</text>
+<rect x="17" y="768" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="788" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Gemma 4 26B A4B</text>
+<rect x="21" y="798" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="798" width="29.83606557377049" height="8" rx="3" fill="#78e8b9"/>
+<text x="117" y="808" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+20%</text>
+<rect x="191" y="798" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="798" width="79.625" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="808" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+7%</text>
+<rect x="17" y="818" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="838" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Qwen3.8 27B</text>
+<rect x="21" y="848" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="848" width="1.4918032786885247" height="8" rx="3" fill="#ff8994"/>
+<text x="117" y="858" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#ff8994">-1%</text>
+<rect x="191" y="848" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="848" width="0" height="8" rx="3" fill="#d0bdc5"/>
+<text x="287" y="858" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#d0bdc5">level</text>
+<rect x="17" y="868" width="323" height="1" rx="0" fill="#453940"/>
+<text x="17" y="888" font-family="DejaVu Sans,sans-serif" font-size="15" font-weight="700" fill="#fff6ee">Muse Glimmer 1.5 30B</text>
+<rect x="21" y="898" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="21" y="898" width="1.7901639344262295" height="8" rx="3" fill="#ff8994"/>
+<text x="117" y="908" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#ff8994">-1.2%</text>
+<rect x="191" y="898" width="91" height="8" rx="3" fill="#453940"/>
+<rect x="191" y="898" width="13.65" height="8" rx="3" fill="#78e8b9"/>
+<text x="287" y="908" font-family="DejaVu Sans,sans-serif" font-size="14" font-weight="700" fill="#78e8b9">+1.2%</text></g></svg>
