@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/blood-goblin.svg" width="1000" alt="hemogoblin: a grinning goblin made of wet, dripping blood"></p>
+<p align="center"><img src="docs/assets/blood-goblin-3d.webp" width="1000" alt="hemogoblin: a crouching goblin sculpted from glossy liquid blood, grinning at you, beside the name in dripping blood"></p>
 
 <h1 align="center">Run local LLMs and switch models on one GPU</h1>
 
@@ -8,7 +8,7 @@
 
 hemogoblin is an OpenAI-compatible server for local GGUF files. Pick a model in your chat app or coding agent and the engine puts it on the card.
 
-- **Switch in seconds.** From Qwen3.8 27B to the first word from Gemma 4 26B in 1.73 s with both files in RAM.
+- **Switch in seconds.** From Qwen3.8 27B to the first word from Gemma 4 26B in 1.73 s with both files cached in RAM, or about 5 s when it has to read them from a fast NVMe drive.
 - **Keep several models on one GPU.** Small models stay loaded together. Bigger ones take turns.
 - **Give many agents one model.** Qwen3 4B can read the instructions they share once for the whole group.
 - **Pick up a long chat.** When the previous turn is cached, the engine reads only the new tokens.
@@ -24,7 +24,7 @@ hemogoblin is an OpenAI-compatible server for local GGUF files. Pick a model in 
   <img src="docs/assets/switch-light.svg" width="1000" alt="Seconds to first word, hemogoblin vs llama.cpp: Qwen to Gemma 1.73 vs 3.01, Ornith to Gemma 1.85 vs 3.00, Muse to Inkling 1.97 vs 3.07, Gemma to Muse 1.74 vs 2.88.">
 </picture></p>
 
-From disk, Gemma 4 12B took **3.18 s** to load and answer. llama.cpp took **3.05 s**. [All switching results](docs/benchmarks.md#switching-between-models)
+These two files need about 33 GB of free RAM to stay cached. From disk, Gemma 4 12B took **3.18 s** to load and answer. llama.cpp took **3.05 s**. [All switching results](docs/benchmarks.md#switching-between-models)
 
 ## Quick start
 
