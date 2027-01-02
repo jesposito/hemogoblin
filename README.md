@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/assets/blood-goblin-3d.webp" width="1000" alt="hemogoblin: a crouching goblin sculpted from glossy liquid blood, grinning at you, beside the name in dripping blood"></p>
+<p align="center"><img src="docs/assets/liquid-goblin.webp" width="1000" alt="hemogoblin: a crouching goblin sculpted from glossy liquid blood, grinning at you, beside the name in dripping blood"></p>
 
 <h1 align="center">Run local LLMs and switch models on one GPU</h1>
 
