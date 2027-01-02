@@ -126,6 +126,7 @@ One JSON file. Every field is required. See [one engine](../examples/engine.json
 | `ttl_s` | Unload after this long idle. `0` never unloads. The home model is never unloaded for idleness. |
 | `drain_s` | Patience: how long a request for this model waits for another model before evicting it. |
 | `linger_s` | Grip: how long after its last request this model resists eviction. |
+| `waits_turn` | `true` means this model never pushes another one off the GPU. Requests for it get a 503 until the GPU is free. Good for a voice model that should stay quiet while a coding agent works. Off unless you set it. |
 
 Set `needs_free_mib` from what you observe. Load the model alone, ask a question, read its usage from
 `nvidia-smi` and add a little. The check reads the first GPU listed and needs `nvidia-smi` on `PATH`.

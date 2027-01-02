@@ -155,3 +155,11 @@ test "config round-trips through JSON" {
     let .Some(c) = back else { assert false; return }
     assert c.models.len() == 2 && c.home == "nano" && c.models[1].aliases[0] == "loop"
 }
+
+test "a model that waits its turn never pushes another one off, and takes an empty GPU" {
+    assert decide(holder(1, 0, 900, 0), 0, 900, 10, true) == Step.Refuse
+    assert decide(holder(0, 0, 900, 0), 0, 0, 10, true) == Step.Serve
+    assert decide(.None, 0, 0, 10, true) == Step.Swap
+    let m: Model = std.json.Cursor.new(b"{\"name\":\"a\",\"aliases\":[],\"program\":\"p\",\"args\":[],\"cwd\":\"\",\"upstream\":\"http://127.0.0.1:1\",\"health\":\"/h\",\"needs_free_mib\":0,\"start_s\":1,\"stop_s\":1,\"ttl_s\":0,\"drain_s\":0,\"linger_s\":0}").decode<Model>()?
+    assert !m.waits_turn
+}

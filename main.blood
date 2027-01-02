@@ -324,9 +324,10 @@ priv fn admit(ctx: Ctx, want: u64, request: u64) -> str
         let look: Look = ctx.gpu.with { mut slot =>
             reap(ctx, mut slot)
             let waited_s = (std.sys.Clock.now() - start) / NS
-            let look: Look = match decide(holder_of(ctx, slot), want, waited_s, ctx.cfg.models[want].drain_s) {
+            let look: Look = match decide(holder_of(ctx, slot), want, waited_s, ctx.cfg.models[want].drain_s, ctx.cfg.models[want].waits_turn) {
                 Step.Wait => Look.Again,
                 Step.Serve => Look.Admitted,
+                Step.Refuse => Look.Refused("${ctx.cfg.models[want].name} waits its turn: another model is using the GPU"),
                 Step.Swap => {
                     let why = swap_to(ctx, mut slot, want)
                     if why.len() == 0 { Look.Admitted } else { Look.Refused(why) }

@@ -25,6 +25,8 @@ pub struct Model {
     pub drain_s: u64,
     /// How long after its last request this model resists eviction by a waiting request.
     pub linger_s: u64,
+    /// Never push another model off the GPU. Requests are refused until the GPU is free.
+    pub waits_turn: bool = false,
 }
 
 @derive(std.Json)
@@ -74,6 +76,8 @@ pub enum Step {
     Wait,
     /// Stop whatever is loaded, then start `want`.
     Swap,
+    /// Another model has the GPU and `want` may not take it.
+    Refuse,
 }
 
 /// The loaded model as a request sees it.
@@ -91,9 +95,10 @@ pub struct Holder {
 
 /// A request for `want` that has waited `waited_s` out of its model's `drain_s`. The holder keeps
 /// the GPU while it is answering or inside its linger, until the request's patience runs out.
-pub fn decide(holder: Option<Holder>, want: u64, waited_s: u64, drain_s: u64) -> Step {
+pub fn decide(holder: Option<Holder>, want: u64, waited_s: u64, drain_s: u64, waits_turn: bool = false) -> Step {
     let .Some(h) = holder else { return Step.Swap }
     if h.idx == want { return Step.Serve }
+    if waits_turn { return Step.Refuse }
     let holding = h.in_flight > 0 || h.idle_s < h.linger_s
     // Time spent waiting for a previous holder does not count against this one.
     if holding && std.num.min(waited_s, h.held_s) < drain_s { Step.Wait } else { Step.Swap }
