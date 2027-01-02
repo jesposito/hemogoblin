@@ -48,8 +48,10 @@ pub struct Cli {
     gpu_headroom_mib: Option<u64>,
     @cli.Command(help: "Set the target number of experts per Nano block on the card, trading more memory for quicker answers.")
     nano_slots: Option<u64>,
-    @cli.Command(default: "8", help: "Let a Dory 2 model answer up to this many chats at once, from 1 to 64. It takes fewer if card memory is short.")
+    @cli.Command(default: "8", help: "Let a swarm or Dory 2 model answer up to this many chats at once, from 1 to 64. It takes fewer if card memory is short.")
     chats: u64,
+    @cli.Command(default: "off", help: "For plain attention models, use off for the usual queue, separate to overlap chats or shared to also copy matching prompt beginnings.")
+    swarm: str,
     @cli.Command(help: "Let the processor answer if the graphics card cannot take a request.")
     cpu_fallback: bool,
     @cli.Command(default: "0", help: "Protect a recently used model from eviction for this many seconds while another waits.")
@@ -144,7 +146,14 @@ priv fn run(c: Cli, only_fit: bool = false)
 
 /// What a start with these options chooses. `room` is the card memory the chats may be fitted to.
 priv fn Cli.context_for(c: Cli, names: [str], models: [eng_model.Model], room: u64) -> Context needs { std.sys.Fs } fails { Bad } {
-    let defaults = Defaults { suspend_mib: c.suspend_mib, chats: c.chats, nano_slots: c.nano_slots, params: SamplingFlags { temp: c.temp.map { move x => x.to_f32() }, top_p: c.top_p.map { move x => x.to_f32() }, top_k: c.top_k, min_p: c.min_p.map { move x => x.to_f32() } }, fast: c.fast, exact: c.exact, learned_fill: c.learned_fill, cache: c.cache.clone(), overflow: c.overflow.clone() }
+    let swarm: SwarmMode = match c.swarm {
+        "off" => .Off, "shared" => .Shared, "separate" => .Separate,
+        _ => fail Bad { message: "Use --swarm off, separate or shared." },
+    }
+    if swarm != .Off && !(models.any { m => m.family() == .Llama }) {
+        fail Bad { message: "--swarm needs a plain attention model such as Qwen3. Dory 2 already uses --chats." }
+    }
+    let defaults = Defaults { swarm, suspend_mib: c.suspend_mib, chats: c.chats, nano_slots: c.nano_slots, params: SamplingFlags { temp: c.temp.map { move x => x.to_f32() }, top_p: c.top_p.map { move x => x.to_f32() }, top_k: c.top_k, min_p: c.min_p.map { move x => x.to_f32() } }, fast: c.fast, exact: c.exact, learned_fill: c.learned_fill, cache: c.cache.clone(), overflow: c.overflow.clone() }
     Context.new(models, names, 0, if !c.gpu { .Cpu } else if c.cpu_fallback { .PreferGpu } else { .Gpu }, c.idle_load_file, c.idle_load, c.nano_context, defaults, c.routing, c.key_file, c.routing_slots, room)?
 }
 

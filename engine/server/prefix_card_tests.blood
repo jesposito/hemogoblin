@@ -1,0 +1,151 @@
+namespace server
+
+priv const SWARM_CONTEXT: u64 = 2112
+
+priv fn card_turn(mut c: Card, m: eng_model.Model, deed: Deed, fast: bool) -> Vec<Option<forward.Prediction>>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Disk, tier.Disk } fails { eng_gpu.Error } {
+    match deed {
+        .Open { place, .. } => {
+            let _ = c.join(0, m, SWARM_CONTEXT, place, 0, std.sys.Clock.now() / 1000000000, fast)? ?? fail eng_gpu.Error { message: "expected a free place" }
+            []
+        },
+        .Copy { source, place, tokens } => { c.copy_prefix(0, source, place, tokens)?; [] },
+        .Step(parts) => c.step(0, parts)?,
+        .Close(place) => { c.part(0, place)?; [] },
+    }
+}
+
+// Compare both predictions even when the winning token agrees.
+priv fn compare_group(full: [Vec<f32>], copied: [Vec<f32>], n: u64, batch: u64) -> bool needs { std.sys.Stdio } {
+    assert full.len() == n * 2 && copied.len() == full.len()
+    let same = true
+    for i in 0..full.len() {
+        let a = full[i]
+        let b = copied[i]
+        assert a.len() == b.len() && a.len() >= 2
+        if exact_bits(a) == exact_bits(b) { continue }
+        same = false
+        let left = forward.top(a, 2)
+        let right = forward.top(b, 2)
+        let mismatch = forward.greedy(a) != forward.greedy(b)
+        let first = 0u64
+        while a[first].to_bits() == b[first].to_bits() { first += 1 }
+        std.sys.Stdio.eprintln("swarm batch=$batch chats=$n place=${i % n} word=${1 + i / n} changed=$mismatch separate=${forward.greedy(a)} shared=${forward.greedy(b)} separate_gap=${left[0].logit - left[1].logit} shared_gap=${right[0].logit - right[1].logit} first_logit=$first separate_bits=${a[first].to_bits()} shared_bits=${b[first].to_bits()}")
+    }
+    same
+}
+
+// Eight pieces end exactly where the private 50 tokens begin.
+priv const MATCHED_BATCH: u64 = 250
+
+// Warm weights, then time a simultaneous arrival through the same queue as the server.
+priv fn measure_group(mut c: Card, m: eng_model.Model, n: u64, mode: SwarmMode, fast: bool, common: u64 = 2000, batch: u64 = MATCHED_BATCH) -> Vec<Vec<f32>>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Disk, tier.Disk } {
+    let name = if mode == .Shared { "shared" } else { "separate" }
+    let t = Tray.new(n, mode)
+    defer t.release()
+    for i in 0..n {
+        let ids: Vec<u32> = []
+        for j in 0..common { ids.push((32 + j % 200).to_u32()) }
+        for j in 0..50 { ids.push((256 + i + j * 16).to_u32()) }
+        enqueue(t, i, ids)
+    }
+    let reads = Vec.filled(n, 0u64)
+    let begin = std.sys.Clock.now()
+    let words: Vec<Vec<f32>> = []
+    scope {
+        let requests = fork {
+            let out: Vec<Vec<f32>> = []
+            for i in 0..n {
+                let saved = if mode == .Shared && i > 0 { common } else { 0u64 }
+                let row = receive_row(t, i, saved)
+                let ms = (std.sys.Clock.now() - begin) / 1000000
+                let first = forward.greedy(row)
+                std.sys.Stdio.eprintln("swarm mode=$name batch=$batch common=$common chats=$n place=$i first_ms=$ms token=$first copied=$saved")
+                out.push(move row)
+            }
+            for i in 0..n {
+                let .Ok(.Row(row)) = ask_word(t, i, i, [forward.greedy(out[i])], .Row) else { assert false; break }
+                out.push(move row)
+                t.leave(i)
+            }
+            t.stop()
+            move out
+        }
+        t.serve(batch, |_: u64| -> bool { true }) { deed =>
+            if deed is .Step(parts) {
+                for part in parts {
+                    if batch == MATCHED_BATCH && reads[part.chat] < common && (mode == .Separate || part.chat == 0) {
+                        assert reads[part.chat] + part.ids.len() <= common
+                    }
+                    reads[part.chat] += part.ids.len()
+                }
+            }
+            match try card_turn(mut c, m, deed, fast) {
+                .Ok(result) => .Ok(move result),
+                .Err(eng_gpu.Error { message }) => { std.sys.Stdio.eprintln(message); .Err(Bad { message }) },
+            }
+        }
+        words = requests.join_ok()
+    }
+    for i in 0..n {
+        assert reads[i] == (if i > 0 && mode == .Shared { 51 } else { common + 51 })
+    }
+    std.sys.Stdio.eprintln("swarm mode=$name chats=$n done_ms=${(std.sys.Clock.now() - begin) / 1000000} arena_bytes=${c.room()}")
+    move words
+}
+
+test "card swarm reads a shared beginning once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        let path = std.os.env("SWARM_MODEL") ?? rooted(MODEL)?
+        let fast = (std.os.env("SWARM_FAST") ?? "1") == "1"
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([path])?)
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1, false, SWARM_CONTEXT) { models =>
+            try {
+                for n in [1u64, 4, 16] {
+                    let c = Card.open(models, [SWARM_CONTEXT], Policy { plain: true, chats: n.to_u32(), headroom_mib: 0 }, [.F32], [false], [Ranking {}])?
+                    let result: Result<(), eng_gpu.Error> = try {
+                        assert c.places[0] == n
+                        let _ = card_turn(mut c, models[0], .Open { place: 0, job: 0, loops: 0 }, fast)?
+                        let _ = card_turn(mut c, models[0], .Close(0), fast)?
+                        // Replay the original uneven split for diagnosis. Only equal cuts must match bitwise.
+                        if fast && n == 16 {
+                            let old = measure_group(mut c, models[0], n, .Separate, fast, 2000, SHARED_BATCH)
+                            let forked = measure_group(mut c, models[0], n, .Shared, fast, 2000, SHARED_BATCH)
+                            let equal = compare_group(old, forked, n, SHARED_BATCH)
+                            std.sys.Stdio.eprintln("swarm original split bitwise_equal=$equal")
+                        }
+                        let full = measure_group(mut c, models[0], n, .Separate, fast)
+                        let copied = measure_group(mut c, models[0], n, .Shared, fast)
+                        assert compare_group(full, copied, n, MATCHED_BATCH)
+                        if n == 4 {
+                            let unrelated = measure_group(mut c, models[0], n, .Separate, fast, 0)
+                            assert compare_group(unrelated, measure_group(mut c, models[0], n, .Shared, fast, 0), n, MATCHED_BATCH)
+                        }
+                        if n > 1 {
+                            // No closed donor may seed a new conversation.
+                            let _ = card_turn(mut c, models[0], .Open { place: 1, job: 1, loops: 0 }, fast)?
+                            assert (try c.copy_prefix(0, 0, 1, 1)).is_err()
+                            let _ = card_turn(mut c, models[0], .Close(1), fast)?
+                        }
+                    }
+                    c.close()?
+                    result?
+                }
+            }
+        }?
+        done?
+    }
+}
+
+test "swarm diagnostics catch a changed runner up and a changed second word" {
+    provide { std.sys.SystemStdio } {
+        let a: Vec<Vec<f32>> = [[3.0, 1.0], [2.0, 1.0]]
+        assert compare_group(a, a, 1, MATCHED_BATCH)
+        assert !compare_group(a, [[3.0, 1.0], [2.0, 1.5]], 1, MATCHED_BATCH)
+        assert !compare_group(a, [[3.0, 1.0], [1.0, 2.0]], 1, SHARED_BATCH)
+    }
+}

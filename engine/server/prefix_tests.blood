@@ -1,0 +1,111 @@
+namespace server
+
+// Queue the whole group before the first step, independent of how the tasks happen to run.
+priv fn enqueue(t: Tray, place: u64, ids: [u32]) {
+    assert t.notes.try_send(.Asks(Ask { place, job: place, ids: ids.to_vec(), want: .Row, loops: .Some(0) })).is_ok()
+}
+
+priv fn receive_row(t: Tray, place: u64, copied: u64) -> Vec<f32> {
+    let .Ok(.Ok((.Row(row), count))) = try t.replies.view_linear()[place].recv() else { assert false; return [] }
+    assert count == copied
+    move row
+}
+
+priv fn compare_reads(m: eng_model.Model, mode: SwarmMode) needs { std.tasks.Tasks, std.sys.Clock } fails { eng_model.Error } {
+    let places = eng_model.Swarm.new(m, 3, 32, 4)?
+    let t = Tray.new(3, mode)
+    defer t.release()
+    let a: Vec<u32> = [1, 2, 3, 4, 5, 6, 7]
+    let b: Vec<u32> = [1, 2, 3, 4, 5, 9, 8]
+    let c: Vec<u32> = [9, 2, 3, 4, 5, 6, 7]
+    enqueue(t, 0, a)
+    enqueue(t, 1, b)
+    enqueue(t, 2, c)
+    let shared = if mode == .Shared { 5u64 } else { 0u64 }
+    let state = m.new_state()?
+    let want = m.eval(mut state, b)?
+    let later: Vec<Vec<f32>> = []
+    let next_word = forward.greedy(want)
+    for _ in 0..3 {
+        let next = m.eval(mut state, [next_word])?
+        next_word = forward.greedy(next)
+        later.push(move next)
+    }
+    let other = m.new_state()?
+    let fresh = m.eval(mut other, c)?
+    let reads = Vec.filled(3, 0u64)
+    scope {
+        let requests = fork {
+            let _ = receive_row(t, 0, 0)
+            let row = receive_row(t, 1, shared)
+            assert row == want
+            assert receive_row(t, 2, 0) == fresh
+            t.leave(0)
+            t.leave(2)
+            // The copy still predicts correctly after the first place has been wiped.
+            for expected in later {
+                let word = forward.greedy(row)
+                let .Ok(.Row(next)) = ask_word(t, 1, 1, [word], .Row) else { assert false; break }
+                row = move next
+                assert row == expected
+            }
+            // A new match with the old private suffix would save six tokens if place zero survived.
+            enqueue(t, 0, a)
+            let _ = receive_row(t, 0, shared)
+            t.leave(0)
+            t.leave(1)
+            enqueue(t, 0, a)
+            let _ = receive_row(t, 0, 0)
+            t.leave(0)
+            t.stop()
+        }
+        t.serve(4, |_: u64| -> bool { true }) { deed =>
+            if deed is .Step(parts) { for part in parts { reads[part.chat] += part.ids.len() } }
+            host_deed(mut places, m, deed)
+        }
+        requests.join_ok()
+    }
+    assert reads[0] == 21 - shared && reads[1] == 10 - shared && reads[2] == 7
+    for i in 0..3 { assert (try places.len(i)).is_err() }
+}
+
+test "plain swarm copies only common prompts and forgets the original" {
+    provide { std.sys.SystemFs, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        if !(std.sys.Fs.exists(rooted(MODEL)?)?) { std.test.skip("missing plain model"); return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        files.push_linear(eng_model.open([rooted(MODEL)?])?)
+        let done: Result<(), eng_model.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let m = models[0]
+                let one = shared_bytes(m, 32, 1)
+                let four = shared_bytes(m, 32, 4)
+                assert one > 0 && four > one && four < 4 * one
+                assert shared_bytes(m, 32, 65) == 0 && shared_bytes(m, 32, 0) == 0
+                assert (m.swarm_bytes(4, 32, 4) ?? 0) > 0
+                let ctx = Context.new(models, ["plain"], 32, .Cpu, "", [], 0, Defaults { chats: 4, swarm: .Shared }) catch { Bad { message } => fail eng_model.Error { message } }
+                assert ctx.modes[0].together() && ctx.modes[0].loops.is_none()
+                assert ctx.board.with { mut b => b.stats[0].chats_at_once == 4 && b.stats[0].chats_kept.contains("copies") }
+                ctx.close()
+                compare_reads(models[0], .Separate)?
+                compare_reads(models[0], .Shared)?
+            }
+        }?
+        done?
+    }
+}
+
+test "plain swarm drops abandoned matches and always reads a final token" {
+    let starts = Vec.filled(3, Opening {})
+    starts[0] = opening(starts, [1, 2, 3])
+    assert opening(starts, [1]).donor.is_none()
+    assert opening(starts, [9, 2, 3]).donor.is_none()
+    assert opening(starts, [1, 2, 3]).donor == .Some((0, 2))
+    starts[1] = opening(starts, [1, 2, 4, 5])
+    starts[2] = opening(starts, [1, 2, 4, 6])
+    assert starts[1].donor == .Some((0, 2)) && starts[2].donor == .Some((1, 3))
+    forget_opening(mut starts, 1)
+    assert starts[2].donor.is_none() && starts[1].ids.is_empty()
+    starts[1] = opening(starts, [8, 8, 8])
+    assert starts[2].donor.is_none()
+}

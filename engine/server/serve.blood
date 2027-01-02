@@ -257,7 +257,7 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
         vocab.push(grammar.Vocab.new(pieces, text[i].stop))
         let fast = backend != .Cpu && can_fast(models[i], limits[i])
         let (low, high) = models[i].expert_range()
-        modes.push(Modes { card: backend != .Cpu, ram: backend != .Cpu && high > low, identity: models[i].identity(), host: backend != .Cpu && models[i].cache_slots(1) > 0, half: backend != .Cpu && models[i].half_cache(), half_fast: models[i].family() == .Qwen35, fast, draft: backend == .Cpu && models[i].can_draft(), greedy: models[i].loop_range().is_some() || (backend != .Cpu && models[i].can_greedy()), loops: models[i].loop_range() })
+        modes.push(Modes { swarm: if models[i].family() == .Llama { defaults.swarm } else { .Off }, card: backend != .Cpu, ram: backend != .Cpu && high > low, identity: models[i].identity(), host: backend != .Cpu && models[i].cache_slots(1) > 0, half: backend != .Cpu && models[i].half_cache(), half_fast: models[i].family() == .Qwen35, fast, draft: backend == .Cpu && models[i].can_draft(), greedy: models[i].loop_range().is_some() || (backend != .Cpu && models[i].can_greedy()), loops: models[i].loop_range() })
     }
     let routes = store.bind(names, modes)?
     let plans: Vec<MemoryPlan> = []
@@ -276,30 +276,41 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
             host_tier_auto: modes[i].host, host_tier_mib: if modes[i].host { 166 } else { 0 },
             nano_slots_auto: modes[i].host && defaults.nano_slots.is_none(),
             nano_slots_target: if modes[i].host { defaults.nano_slots ?? 16 } else { 0 },
-            chats_at_once: if modes[i].loops.is_some() { defaults.chats } else { 0 },
-            chats_why: if modes[i].loops.is_some() { chats_why(defaults.chats, defaults.chats, limit) } else { "" },
+            chats_at_once: if modes[i].together() { defaults.chats } else { 0 },
+            chats_why: if modes[i].together() { chats_why(defaults.chats, defaults.chats, limit) } else { "" },
             num_loops: if modes[i].loops is .Some((usual, _)) { usual } else { 0 },
             loops_why: if modes[i].loops is .Some((usual, most)) { loops_why(usual, most) } else { "" },
             chats_kept: "${chats_kept(models[i].family(), backend != .Cpu, defaults.suspend_mib)}${if backend != .Cpu && models[i].keeps_places() { places_kept(defaults.suspend_mib) } else { "" }}",
             model: names[i].clone(), context: limit }
+        if modes[i].swarm != .Off {
+            stat.chats_kept = if modes[i].swarm == .Shared { "copies matching prompt tokens from open chats and wipes each chat when it ends." }
+                else { "reads each prompt separately and wipes each chat when it ends." }
+        }
         stat.init_sampling(models[i].sampling_hints(), params, text[i].sampling_mode(models[i].family()))
         stat.apply(row)
         stat.fast = runs_fast
         stat.mode_why = mode_line(modes[i], runs_fast, if saved { .Saved } else if defaults.fast || defaults.exact { .Flag } else { .Server })
         let most = models[i].trained()
-        stat.context_why = if limit < trained { context_line(limit, "--nano-context was given", "To allow more, set a larger --nano-context.") }
+        stat.context_why = if limit < trained && (context == 0 || limit < context) { context_line(limit, "--nano-context was given", "To allow more, set a larger --nano-context.") }
             else if limit < most { context_line(limit, "--context was given", "To allow more, set a larger --context; it takes more memory.") }
             else { context_line(limit, "it was trained for no more", "To save memory, set a smaller --context.") }
         stats.push(move stat)
     }
     let longest: Vec<u64> = []
-    if room > 0 {
+    if room > 0 && context == 0 {
         longest = move limits
-        let chosen = lengths(models, longest, stats, room)
+        let (chosen, turns) = plan_lengths(models, longest, stats, room)
         for i in 0..chosen.len() {
-            if chosen[i] == stats[i].context { continue }
+            if models.len() > 1 {
+                let budget = if turns[i] { "the models can take turns on the card" } else { "the models share the memory available on the card" }
+                let why = if chosen[i] == models[i].trained() { "$budget and this is its training limit" }
+                    else if chosen[i] == stats[i].context && chosen[i] < models[i].context { "$budget and --nano-context sets this limit" }
+                    else { budget }
+                stats[i].context_why = context_line(chosen[i], why, "")
+            } else if chosen[i] < stats[i].context {
+                stats[i].context_why = context_line(chosen[i], "that fits the card beside everything else", "To choose yourself, set --context; a larger one takes more card memory.")
+            }
             stats[i].context = chosen[i]
-            stats[i].context_why = context_line(chosen[i], "that fits the card beside everything else", "To choose yourself, set --context; a larger one takes more card memory.")
         }
     }
     let books = rankings(path, names, modes, seeds, defaults.learned_fill, slot_seeds)?
@@ -387,7 +398,7 @@ priv fn Context.announce(ctx: Context) needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln("server: ${row.model} ${row.chats_kept}")
         if !row.chats_why.is_empty() {
             std.sys.Stdio.eprintln("server: ${row.model} ${row.chats_why}")
-            std.sys.Stdio.eprintln("server: ${row.model} ${row.loops_why}")
+            if !row.loops_why.is_empty() { std.sys.Stdio.eprintln("server: ${row.model} ${row.loops_why}") }
         }
         if !row.memory_why.is_empty() { std.sys.Stdio.eprintln("server: ${row.model} ${row.memory_why}") }
         if !row.nano_slots_why.is_empty() {
@@ -418,12 +429,14 @@ pub fn Context.still_fits(ctx: Context, i: u64, mut job: Job) -> bool {
 pub fn Context.lower(ctx: Context, models: [eng_model.Model], capacity: u64) -> bool {
     if ctx.longest.is_empty() { return false }
     let rows = ctx.board.with { mut b => b.stats.clone() }
-    let chosen = lengths(models, ctx.longest, rows, capacity)
+    let (chosen, turns) = plan_lengths(models, ctx.longest, rows, capacity)
     let lowered = false
     for i in 0..chosen.len() {
         if chosen[i] >= rows[i].context { continue }
         lowered = true
-        let why = context_line(chosen[i], "the card has less free memory than at the start", "To get more, free card memory and restart, or set --context.")
+        let why = if turns[i] { context_line(chosen[i], "less memory was free even when the models take turns on the card", "") }
+            else if models.len() > 1 { context_line(chosen[i], "the models share less memory than was free at startup", "") }
+            else { context_line(chosen[i], "the card has less free memory than at the start", "To get more, free card memory and restart, or set --context.") }
         ctx.board.with { mut b =>
             b.stats[i].context = chosen[i]
             b.stats[i].context_why = why.clone()
@@ -477,7 +490,7 @@ priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u
         let .Some(index) = ctx.routes.lookup(r.model) else { return refuse(404u16, "Unknown model. Choose a name from /v1/models.") }
         index
     }
-    let shared = ctx.modes[i].loops.is_some()
+    let shared = ctx.modes[i].together()
     if r.num_loops is .Some(n) {
         let (_, most) = ctx.modes[i].loops ?? return refuse(400u16, "this model has no loops to choose, leave num_loops out")
         if n == 0 || n > most { return refuse(400u16, "num_loops must be from 1 to $most, leave it out to use the model's own number") }
@@ -574,7 +587,7 @@ priv fn Context.reject(ctx: Context, job: Job, message: str) {
     ctx.board.with { mut b =>
         let _ = b.flights.modify(job.id) { mut f =>
             // Once the head has gone out the reason goes into the body.
-            if ctx.modes[f.model].loops.is_some() && f.waiter.is_none() {
+            if ctx.modes[f.model].together() && f.waiter.is_none() {
                 let body = eng_api.error_body(message, "server_error")
                 let out = if job.stream { "data: $body\n\n${eng_api.sse_done()}" } else { body }
                 f.out.push_bytes(std.bytes.of_str(out))
@@ -593,7 +606,7 @@ pub fn Board.standing(b: Board, covered: bool) -> str { if covered { "" } else {
 
 /// Whether the processor can answer for every model. One whose chats share steps has no such way
 /// while the server uses the card.
-pub fn Context.covered(ctx: Context) -> bool { ctx.fallback && !(ctx.modes.any { row => row.loops.is_some() }) }
+pub fn Context.covered(ctx: Context) -> bool { ctx.fallback && !(ctx.modes.any { row => row.together() }) }
 
 /// A call to the card failed. The next check then doesn't wait for a quiet moment.
 pub fn Context.doubt(ctx: Context) { ctx.board.with { mut b => b.card_doubted = true } }
@@ -622,7 +635,7 @@ priv fn Context.card_lost(ctx: Context, message: str) needs { std.sys.Stdio } {
         b.unavailable = b.standing(covered)
         if ctx.fallback {
             let line = signpost("runs on the processor", "the graphics card stopped working", "Start the server again to use the card.")
-            for i in 0..b.stats.len() { if ctx.modes[i].loops.is_none() { b.stats[i].mode_why = line.clone() } }
+            for i in 0..b.stats.len() { if !ctx.modes[i].together() { b.stats[i].mode_why = line.clone() } }
         }
     }
 }
@@ -735,6 +748,7 @@ priv fn ThinkingLimit.mask(cap: ThinkingLimit, ban: Ban, mut row: [f32]) {
 }
 
 priv struct FeedResult {
+    copied: u64 = 0,
     prediction: forward.Prediction,
     reads: Option<u64> = .None,
     hits: Option<u64> = .None,
@@ -774,6 +788,7 @@ test "reply class follows the admitted device, mode and effective cache" {
 /// `feed` gets what a thinking limit forbids. It hands back a row with every score, or a choice that keeps to it.
 pub fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, feed: |[u32], Ban| -> Result<FeedResult, Bad>, wake: || -> ()) -> bool needs { std.sys.Clock, std.sys.Stdio } {
     let fed = a.fed
+    let copied: u64 = 0
     let device = a.gpu
     let prompt_tier_reads: Option<u64> = .None
     let prompt_ram_hits: Option<u64> = .None
@@ -806,8 +821,8 @@ pub fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, 
         }
         let start = std.sys.Clock.now()
         let logits = match feed(ids, ban) {
-            .Ok(FeedResult { prediction, reads, hits }) => {
-                if prefill { prompt_tier_reads = reads; prompt_ram_hits = hits }
+            .Ok(FeedResult { prediction, reads, hits, copied: reused }) => {
+                if prefill { copied = reused; prompt_tier_reads = reads; prompt_ram_hits = hits }
                 move prediction
             },
             .Err(e) => { failure = .Some(move e); return .None },
@@ -829,7 +844,7 @@ pub fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, 
         }
         ctx.board.with { mut b =>
             if prefill {
-                b.prefilled[i] += ids.len()
+                b.prefilled[i] += ids.len() - copied
                 if device { b.stats[i].gpu_requests += 1; b.stats[i].nano_slots = a.nano_slots } else { b.stats[i].cpu_requests += 1 }
                 b.stats[i].last_device = if device { "gpu" } else { "cpu" }
                 let _ = b.flights.modify(job.id) { mut f =>
@@ -890,7 +905,7 @@ pub fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, 
     if failure is .Some(why) {
         if why.message == CANCELLED { ctx.reject(job, STOPPING); return false }
         std.sys.Stdio.eprintln("server: evaluation failed model_index=$i")
-        if (ctx.gpu && prefill) || ctx.modes[i].loops.is_some() {
+        if (ctx.gpu && prefill) || ctx.modes[i].together() {
             ctx.reject(job, why.message)
         } else {
             ctx.board.with { mut b => let _ = b.flights.remove(job.id) }
@@ -909,11 +924,11 @@ pub fn Context.answer_predictions(ctx: Context, i: u64, job: Job, a: Admission, 
         device: if device { .Gpu } else { .Cpu }, resident_hit: a.resident_hit, load_us: a.load_us,
         prompt_tier_reads, prompt_ram_hits,
         prompt_us: elapsed_us(prompt_ns), first_sample_us: if sampled_at == 0 { 0 } else { elapsed_us(sampled_at - prefilled_at) }, first_decode_us,
-        prompt_tokens_per_second: rate(job.prompt.len() - fed, prompt_ns),
+        prompt_tokens_per_second: rate(job.prompt.len() - fed - copied, prompt_ns),
         decode_tokens_per_second: rate(steps, decode_ns),
         write_tokens_per_second: .Some(rate(count, std.sys.Clock.now() - prefilled_at)),
     }
-    let usage = eng_api.Usage { timings: .Some(timing), prompt_tokens: job.prompt.len(), completion_tokens: count, total_tokens: job.prompt.len() + count, prompt_tokens_details: eng_api.Cached { cached_tokens: fed } }
+    let usage = eng_api.Usage { timings: .Some(timing), prompt_tokens: job.prompt.len(), completion_tokens: count, total_tokens: job.prompt.len() + count, prompt_tokens_details: eng_api.Cached { cached_tokens: fed + copied } }
     let last = if !output.is_empty() {
         output[0].finish(job.reply, text[std.num.min(sent, end)..end], reason, usage) catch {
             problem => output[0].error(job.stream, problem),
@@ -1426,7 +1441,7 @@ priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_m
 pub fn Context.owners(ctx: Context, models: [eng_model.Model], pool: Option<view std.sync.Mutex<Card>>, why: str, handle: http.ServerHandle, lo: u64, hi: u64, room: u64)
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
     if hi - lo == 1 {
-        let ok: Option<()> = if ctx.modes[lo].loops.is_some() { try ctx.run_shared(models, lo, handle, pool, why) } else { try ctx.run_queue(models, lo, handle, pool, why, room) }
+        let ok: Option<()> = if ctx.modes[lo].together() { try ctx.run_shared(models, lo, handle, pool, why) } else { try ctx.run_queue(models, lo, handle, pool, why, room) }
         if ok.is_none() {
             std.sys.Stdio.eprintln("server: cannot maintain state for ${ctx.names[lo]}")
             handle.shutdown()
@@ -1447,14 +1462,16 @@ priv fn Context.generate(ctx: Context, models: [eng_model.Model], policy: Policy
     let why = ""
     let room = policy.suspend_mib.to_u64() * 1048576
     if gpu {
+        let plan = policy
+        plan.plain = ctx.modes.any { m => m.swarm != .Off }
         let (formats, ram, targets, auto) = ctx.board.with { mut b => (b.stats.map { row => row.format() }, b.stats.map { row => row.overflow == "ram" }, b.stats.map { row => row.nano_slots_target }, b.stats.map { row => row.nano_slots_auto }) }
         let books = ctx.board.with { mut b => std.mem.take(mut b.books) }
         let opened: Result<Card, eng_gpu.Error> = try {
-            let card = Card.open(models, ctx.limits(), policy, formats, ram, books, targets, auto)?
+            let card = Card.open(models, ctx.limits(), plan, formats, ram, books, targets, auto)?
             // A capacity below the wish is all that was free.
             if card.short(models, ctx.limits()) && ctx.lower(models, card.session.capacity()) {
                 card.close()?
-                card = Card.open(models, ctx.limits(), policy, formats, ram, books, targets, auto)?
+                card = Card.open(models, ctx.limits(), plan, formats, ram, books, targets, auto)?
             }
             move card
         }

@@ -135,10 +135,10 @@ pub fn Store.save(mut store: Store, row: Settings) needs { std.sys.Fs } fails { 
 }
 
 @derive(Copy)
-pub struct Modes { pub card: bool = false, pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub half_fast: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false, pub loops: Option<(u64, u64)> = .None }
+pub struct Modes { pub swarm: SwarmMode = .Off, pub card: bool = false, pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub half_fast: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false, pub loops: Option<(u64, u64)> = .None }
 
 /// `fast` and `exact` are the flags as typed. Without either, fast mode runs where it helps.
-pub struct Defaults { pub nano_slots: Option<u64> = .None, pub params: SamplingFlags = SamplingFlags {}, pub fast: bool = false, pub exact: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap", pub chats: u64 = 8, pub suspend_mib: u32 = 4096 }
+pub struct Defaults { pub swarm: SwarmMode = .Off, pub nano_slots: Option<u64> = .None, pub params: SamplingFlags = SamplingFlags {}, pub fast: bool = false, pub exact: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap", pub chats: u64 = 8, pub suspend_mib: u32 = 4096 }
 
 pub fn Settings.validate(row: Settings, modes: Modes) fails { Bad } {
     let params = Params { temp: row.temp ?? 0.0, top_p: row.top_p ?? 1.0, min_p: row.min_p ?? 0.0 }
@@ -383,3 +383,8 @@ test "a persisted off overrides an initial idle selection after restart" {
         assert std.sys.Fs.read("bad.json")? == b"{"
     }
 }
+
+@derive(Copy, Eq)
+pub enum SwarmMode { Off, Separate, Shared }
+
+pub fn Modes.together(m: Modes) -> bool { m.loops.is_some() || m.swarm != .Off }

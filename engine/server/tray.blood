@@ -4,7 +4,7 @@ namespace server
 
 /// What the steps are run on. `Step` has at most one turn a place and answers in their order.
 /// A `Close` that fails has lost every place, and each has to be opened again.
-pub enum Deed { Open { place: u64, job: u64, loops: u64 }, Step(Vec<forward.Turn>), Close(u64) }
+pub enum Deed { Open { place: u64, job: u64, loops: u64 }, Copy { source: u64, place: u64, tokens: u64 }, Step(Vec<forward.Turn>), Close(u64) }
 
 priv struct Ask { place: u64, job: u64, ids: Vec<u32>, want: forward.Want, loops: Option<u64> }
 priv enum Note { Asks(Ask), Leaves(u64) }
@@ -13,19 +13,20 @@ priv const STOPPED: str = "the server is stopping, send the request again once i
 priv const LOST: str = "the GPU failed and this chat was lost, send the request again"
 
 pub struct Tray {
+    priv mode: SwarmMode,
     priv notes: std.sync.Channel<Note>,
-    priv replies: Vec<std.sync.Channel<Result<forward.Prediction, Bad>>>,
+    priv replies: Vec<std.sync.Channel<Result<(forward.Prediction, u64), Bad>>>,
 }
 
-pub fn Tray.new(places: u64) -> Tray requires places > 0 {
-    let replies = Vec.new_linear<std.sync.Channel<Result<forward.Prediction, Bad>>>()
-    for _ in 0..places { replies.push_linear(std.sync.Channel.new<Result<forward.Prediction, Bad>>(1)) }
+pub fn Tray.new(places: u64, mode: SwarmMode = .Off) -> Tray requires places > 0 {
+    let replies = Vec.new_linear<std.sync.Channel<Result<(forward.Prediction, u64), Bad>>>()
+    for _ in 0..places { replies.push_linear(std.sync.Channel.new<Result<(forward.Prediction, u64), Bad>>(1)) }
     // A place has one note under way at most.
-    Tray { notes: std.sync.Channel.new<Note>(places), replies: move replies }
+    Tray { mode, notes: std.sync.Channel.new<Note>(places), replies: move replies }
 }
 
 pub fn Tray.release(move t: Tray) {
-    let Tray { notes, replies } = move t
+    let Tray { notes, replies, .. } = move t
     notes.release()
     replies.drain_with { move r => r.release() }
 }
@@ -33,7 +34,7 @@ pub fn Tray.release(move t: Tray) {
 /// Ends `serve` once it has taken the notes already there.
 pub fn Tray.stop(t: Tray) { t.notes.close() }
 
-priv fn Tray.tell(t: Tray, place: u64, move note: Note) -> Result<forward.Prediction, Bad> {
+priv fn Tray.tell(t: Tray, place: u64, move note: Note) -> Result<(forward.Prediction, u64), Bad> {
     if t.notes.try_send(move note).is_err() { return .Err(Bad { message: STOPPED }) }
     match try t.replies.view_linear()[place].recv() {
         .Ok(reply) => move reply,
@@ -41,9 +42,9 @@ priv fn Tray.tell(t: Tray, place: u64, move note: Note) -> Result<forward.Predic
     }
 }
 
-/// Appends `ids` to the chat at `place` and waits for what follows them. The first ask of a chat names
-/// its loops. Whoever has asked must ask again or leave: the next step waits a little for it.
-pub fn Tray.ask(t: Tray, place: u64, job: u64, ids: [u32], want: forward.Want, loops: Option<u64> = .None) -> Result<forward.Prediction, Bad> {
+/// Append ids and return the prediction and number of prompt tokens copied. The first ask names
+/// the loops. Ask again or leave after each reply, since the next step waits a little for it.
+pub fn Tray.ask(t: Tray, place: u64, job: u64, ids: [u32], want: forward.Want, loops: Option<u64> = .None) -> Result<(forward.Prediction, u64), Bad> {
     t.tell(place, .Asks(Ask { place, job, ids: ids.to_vec(), want, loops }))
 }
 
@@ -53,15 +54,47 @@ pub fn Tray.leave(t: Tray, place: u64) { let _ = t.tell(place, .Leaves(place)) }
 /// What waits at a place. `taken` ids have been in earlier steps.
 priv struct Waiting { job: u64 = 0, ids: Vec<u32>, want: forward.Want, taken: u64 = 0 }
 
-/// The turns of the next step, at most `batch` ids in all. Every place gets one id, then the earlier
+priv fn discard_waiting(mut waiting: [Option<Waiting>], place: u64) {
+    if std.mem.replace(mut waiting[place], .None) is .Some(w) { std.mem.volatile_zero_slice(mut w.ids) }
+}
+
+// Only prompt ids can match. A later chat waits on an earlier one, never the reverse.
+priv struct Opening { ids: Vec<u32> = [], ready: u64 = 0, donor: Option<(u64, u64)> = .None, copied: u64 = 0 }
+
+priv fn forget_opening(mut starts: [Opening], place: u64) {
+    std.mem.volatile_zero_slice(mut starts[place].ids)
+    starts[place] = Opening {}
+    for i in 0..starts.len() {
+        if starts[i].donor is .Some((from, _)) && from == place { starts[i].donor = .None }
+    }
+}
+
+priv fn opening(starts: [Opening], ids: [u32]) -> Opening {
+    let best = Opening { ids: ids.to_vec() }
+    let longest = 0u64
+    for i in 0..starts.len() {
+        // Read at least the last token to get this chat's logits.
+        let count = std.num.min(ids.len() - 1, slots.common_prefix(ids, starts[i].ids))
+        if count > longest || (count == longest && count > 0 && starts[i].ready >= count) {
+            longest = count
+            best.donor = .Some((i, count))
+        }
+    }
+    best
+}
+
+/// The turns of the next step, at most `batch` ids per model call. Every place gets one id, then the earlier
 /// places fill up, so a long prompt never keeps the others from their next token.
-priv fn turns(waiting: [Option<Waiting>], batch: u64) -> Vec<forward.Turn> {
+priv fn turns(waiting: [Option<Waiting>], batch: u64, starts: [Opening] = [], plain: bool = false) -> Vec<forward.Turn> {
     let count: u64 = 0
-    for w in waiting { if w.is_some() { count += 1 } }
+    for i in 0..waiting.len() { if waiting[i].is_some() && (starts.is_empty() || starts[i].donor.is_none()) { count += 1 } }
     let room = batch - count
     let out: Vec<forward.Turn> = []
     for place in 0..waiting.len() {
         let .Some(w) = waiting[place] else { continue }
+        if !starts.is_empty() && starts[place].donor.is_some() { continue }
+        // Plain decoders run each turn separately, so each can use a full batch.
+        if plain { room = batch - 1 }
         let left = w.ids.len() - w.taken
         let more = std.num.min(left - 1, room)
         room -= more
@@ -114,6 +147,8 @@ test "a prompt gets as much of a step as doubles the time of those who write" {
 pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Result<Vec<Option<forward.Prediction>>, Bad>)
     needs { std.sys.Clock } requires batch >= t.replies.len() {
     let n = t.replies.len()
+    let starts = Vec.filled(n, Opening {})
+    defer { for i in 0..n { std.mem.volatile_zero_slice(mut starts[i].ids) } }
     let held: Vec<bool> = Vec.filled(n, false)
     let waiting: Vec<Option<Waiting>> = []
     for _ in 0..n { waiting.push(.None) }
@@ -121,6 +156,23 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
     let until: u64 = 0
     let pace = Pace { alone: Vec.filled(n + 1, 0u64) }
     loop {
+        for p in 0..n {
+            let .Some((source, tokens)) = starts[p].donor else { continue }
+            if starts[source].ready < tokens { continue }
+            starts[p].donor = .None
+            if act(.Copy { source, place: p, tokens }) is .Err(e) {
+                forget_opening(mut starts, p)
+                discard_waiting(mut waiting, p)
+                t.reply(p, .Err(Bad { message: e.message.clone() }))
+                continue
+            }
+            starts[p].ready = tokens
+            starts[p].copied = tokens
+            if std.mem.replace(mut waiting[p], .None) is .Some(w) {
+                w.taken = tokens
+                waiting[p] = .Some(move w)
+            }
+        }
         // Every chat that got its token asks again or leaves. Waiting for it keeps the steps full, but
         // only for a fifth of the last step, so that a slow one never holds up the others.
         let missing: u64 = 0
@@ -143,6 +195,7 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
                 }
                 if !held[place] { t.reply(place, .Err(Bad { message: LOST })); continue }
                 if ids.is_empty() { t.reply(place, .Err(Bad { message: "nothing to read" })); continue }
+                if loops.is_some() && t.mode == .Shared { starts[place] = opening(starts, ids) }
                 waiting[place] = .Some(Waiting { job, ids: move ids, want })
                 continue
             },
@@ -151,13 +204,15 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
                 // already be in a model that was loaded since.
                 if held[place] && act(.Close(place)).is_err() {
                     for p in 0..n {
+                        forget_opening(mut starts, p)
                         held[p] = false
                         if waiting[p].is_some() { t.reply(p, .Err(Bad { message: LOST })) }
-                        waiting[p] = .None
+                        discard_waiting(mut waiting, p)
                     }
                 }
+                forget_opening(mut starts, place)
                 held[place] = false
-                t.reply(place, .Ok(.Greedy(0)))
+                t.reply(place, .Ok((.Greedy(0), 0)))
                 continue
             },
             .None => if busy == 0 { return },
@@ -165,15 +220,16 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
         let ended = false
         for p in 0..n {
             if waiting[p] is .Some(w) && !alive(w.job) {
-                waiting[p] = .None
+                forget_opening(mut starts, p)
+                discard_waiting(mut waiting, p)
                 t.reply(p, .Err(Bad { message: "the request has ended" }))
                 ended = true
             }
         }
         if ended { continue }
         // One id at a time is a chat that writes.
-        let writes = waiting.view_of().any { w => w is .Some(a) && a.ids.len() == 1 }
-        let parts = turns(waiting, if writes { pace.room(busy, batch) } else { batch })
+        let writes = t.mode == .Off && waiting.view_of().any { w => w is .Some(a) && a.ids.len() == 1 }
+        let parts = turns(waiting, if writes { pace.room(busy, batch) } else { batch }, starts, t.mode != .Off)
         let sizes = parts.map { p => (p.chat, p.ids.len()) }
         let begin = std.sys.Clock.now()
         let result = act(.Step(move parts))
@@ -188,20 +244,25 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
                 }
                 for i in 0..sizes.len() {
                     let (place, count) = sizes[i]
+                    starts[place].ready = std.num.min(starts[place].ids.len(), starts[place].ready + count)
                     let done = waiting[place] is .Some(w) && w.taken + count == w.ids.len()
                     if !done {
-                        if std.mem.replace(mut waiting[place], .None) is .Some(w) { waiting[place] = .Some(Waiting { job: w.job, ids: w.ids.clone(), want: w.want, taken: w.taken + count }) }
+                        if std.mem.replace(mut waiting[place], .None) is .Some(w) {
+                            w.taken += count
+                            waiting[place] = .Some(move w)
+                        }
                         continue
                     }
-                    waiting[place] = .None
+                    discard_waiting(mut waiting, place)
                     t.reply(place, match std.mem.replace(mut got[i], .None) {
-                        .Some(p) => .Ok(move p),
+                        .Some(p) => .Ok((move p, std.mem.replace(mut starts[place].copied, 0u64))),
                         .None => .Err(Bad { message: "the model gave no answer, send the request again" }),
                     })
                 }
             },
             .Err(e) => for (place, _) in sizes {
-                waiting[place] = .None
+                forget_opening(mut starts, place)
+                discard_waiting(mut waiting, place)
                 t.reply(place, .Err(Bad { message: e.message.clone() }))
             },
         }
@@ -209,6 +270,6 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
 }
 
 // The place waits for exactly this reply, so its channel has room.
-priv fn Tray.reply(t: Tray, place: u64, move r: Result<forward.Prediction, Bad>) {
+priv fn Tray.reply(t: Tray, place: u64, move r: Result<(forward.Prediction, u64), Bad>) {
     let _ = t.replies.view_linear()[place].try_send(move r)
 }

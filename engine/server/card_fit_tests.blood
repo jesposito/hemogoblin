@@ -217,3 +217,131 @@ test "fit counts automatic Nano slots the same way as health" {
         assert valid
     }
 }
+
+test "swapping models can each use 8192 tokens when only one chat fits on the card" {
+    provide { std.sys.SystemFs } {
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        for _ in 0..2 { files.push_linear(eng_model.open([rooted(MODEL)?])?) }
+        let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+            let room = size(models[0], 8192, 0, .F32, 1)
+            let rows = [Stats { model: "first" }, Stats { model: "second" }]
+            let full = lengths(models, [8192, 8192], rows, room)
+            assert full == [8192u64, 8192]
+            assert lengths(models, [3072, 8192], rows, room) == [3072u64, 8192]
+            let (mixed, turns) = plan_lengths(models, [256, 8192], rows, room)
+            assert mixed == [256u64, 8192] && turns == [false, true]
+            let tight = lengths(models, [8192, 8192], rows, room - 16)
+            assert tight[0] < 8192 && size(models[0], tight[0], 0, .F32, 1) <= room - 16
+            let .Ok(ctx) = (try Context.new(models, ["first", "second"], 0, .Gpu, "", [], 0, Defaults {}, [], .None, [], room)) else { return false }
+            defer ctx.close()
+            assert ctx.limits() == full && !ctx.lower(models, room)
+            assert ctx.status_rows()[0].context_why.contains("training limit")
+            assert ctx.lower(models, room - 16) && ctx.limits() == tight
+            assert ctx.status_rows()[0].context_why.contains("less memory")
+            let .Ok(reduced) = (try Context.new(models, ["first", "second"], 0, .Gpu, "", [], 0, Defaults {}, [], .None, [], room - 16)) else { return false }
+            defer reduced.close()
+            let why = reduced.status_rows()[0].context_why
+            assert why.contains("take turns") && why.contains("${tight[0]} tokens")
+            let .Ok(given) = (try Context.new(models, ["first", "second"], 700, .Gpu, "", [], 0, Defaults {}, [], .None, [], room)) else { return false }
+            defer given.close()
+            given.limits() == [700u64, 700] && given.status_rows()[0].context_why.contains("--context") && !given.lower(models, room - 16)
+        }?
+        assert ok
+    }
+}
+
+test "a short chat may grow on a 24 GiB card unless RAM overflow needs a shared plan" {
+    let rows = [Stats { model: "coder" }, Stats { model: "voice" }]
+    assert can_swap(rows)
+    rows[1].overflow = "ram"
+    assert !can_swap(rows)
+    let room = 24 * GIB
+    let coder = turn_length(131072, room, |n| -> u64 { 18 * GIB + n * 262144 }) { n => 18 * GIB + n * 262144 }
+    let voice = turn_length(524288, room, |n| -> u64 { voice_long(n, 16) }) { n => voice_long(n, 10) }
+    assert coder >= 8192 && voice > coder && voice <= 524288
+    assert 18 * GIB + coder * 262144 <= room && voice_long(voice, 16) <= room
+    // The normal batch cannot fit 8192, the smallest one fits exactly.
+    assert turn_length(16384, room, |n| -> u64 { 17 * GIB + n * 1048576 }) { n => 16 * GIB + n * 1048576 } == 8192
+}
+
+test "GPU admits both automatic 8192 token plans in turn" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks, std.sys.Clock.Live, std.Unsafe, eng_gpu.Driver, load.Memory, load.Disk, tier.Disk } {
+        if (std.os.env("HEMO_GPU_TEST") ?? "") != "1" { std.test.skip("requires HEMO_GPU_TEST"); return }
+        if no_models() { return }
+        let files = Vec.new_linear<eng_model.Files>()
+        defer { files.drain_with { move f => f.close() } }
+        for _ in 0..2 { files.push_linear(eng_model.open([rooted(MODEL)?])?) }
+        let done: Result<(), eng_gpu.Error> = eng_model.with_models(files.view_linear(), 1) { models =>
+            try {
+                let room = size(models[0], 8192, 0, .F32, 1)
+                let limits = lengths(models, [8192, 8192], [Stats { model: "first" }, Stats { model: "second" }], room)
+                assert limits == [8192u64, 8192]
+                let card = Card.open(models, limits, Policy {}, [.F32, .F32], [false, false], [Ranking {}, Ranking {}])?
+                let result: Result<(), eng_gpu.Error> = try {
+                    for i in [0u64, 1, 0] {
+                        let got = card.acquire(i, models[i], limits[i], [1, 2, 3], 0, false, 0)?
+                        assert got.is_some()
+                        let _ = card.eval(i, models[i], [1, 2, 3])?
+                        card.finish(i, true)?
+                    }
+                }
+                card.close()?
+                result?
+            }
+        }?
+        done?
+    }
+}
+
+priv fn check_shared_chats(count: u64) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } fails { std.sys.IoError, eng_model.Error } {
+    if no_models() { return }
+    let dir = std.r#test.TempDir.with_prefix("shared-chats")?
+    defer { std.r#test.TempDir.close_quiet(move dir) }
+    let path = dir.join("long.gguf")?
+    longer(rooted("models/ref-qwen35/tiny.gguf")?, path, "qwen35.context_length", 131072)?
+    let files = Vec.new_linear<eng_model.Files>()
+    defer { files.drain_with { move f => f.close() } }
+    for _ in 0..count { files.push_linear(eng_model.open([path.clone()])?) }
+    let ok = eng_model.with_models(files.view_linear(), 1) { models =>
+        let room = count * size(models[0], 32768, 0, .F32, 1)
+        let names = ["a", "b", "c", "d"]
+        let limits = models.map { m => m.context }
+        let shared = fitting(limits, room, |i, n| -> u64 { size(models[i], n, 0, .F32, 1) }) { _ => true }
+        assert shared[0] >= SHORT_CHAT && shared[0] < limits[0]
+        let .Ok(ctx) = (try Context.new(models, names[0..count], 0, .Gpu, "", [], 0, Defaults {}, [], .None, [], room)) else { return false }
+        defer ctx.close()
+        let chosen = ctx.limits()
+        assert chosen == shared
+        let total: u64 = 0
+        let rows = ctx.status_rows()
+        for i in 0..count {
+            total += size(models[i], chosen[i], 0, rows[i].format(), 1)
+            assert rows[i].context_why.contains("share")
+        }
+        total <= room
+    }?
+    assert ok
+}
+
+test "two small models keep their shared chat lengths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } { check_shared_chats(2)? }
+}
+
+test "four small models keep their shared chat lengths" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } { check_shared_chats(4)? }
+}
+
+test "two and four 2.5 GiB models share six GiB of chat history on a 24 GiB card" {
+    let room = 24 * GIB
+    let bytes: fn(u64) -> u64 = { n => 5 * GIB / 2 + n * 131072 }
+    let alone = turn_length(131072, room, |n| -> u64 { bytes(n) }) { n => bytes(n) }
+    assert alone == 49152
+    for (count, tokens, total) in [(2u64, 24576u64, 11u64), (4, 12288, 16)] {
+        let limits = Vec.filled(count, 131072u64)
+        let shared = fitting(limits, room, |_i, n| -> u64 { bytes(n) }) { _ => true }
+        assert shared == Vec.filled(count, tokens) && count * bytes(tokens) == total * GIB
+        assert (count * bytes(alone) > room) == (count == 4)
+    }
+}

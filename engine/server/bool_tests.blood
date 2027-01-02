@@ -90,3 +90,26 @@ test "history keeps boolean values for Python and JSON template rendering" {
     let json = "{% for message in messages %}{% for call in message.tool_calls %}{{ call.function.arguments | tojson }}{% endfor %}{% endfor %}"
     assert eng_tokens.render_chat(json, r.messages.view_of(), eng_tokens.ChatOptions {})? == "{\"room\": \"hall\", \"on\": false}"
 }
+
+test "XML nested Python literals reach the client as objects and lists at every split" {
+    let raw = r#"{"nested": False, "None":[True, null, {"key":None,"text":"\"False\" and None"}]}"#
+    let expected = std.json.Value.parse(r#"{"nested": false, "None":[true, null, {"key":null,"text":"\"False\" and None"}]}"#)?
+    for stream in [true, false] {
+        for spec in ["{}", "{\"type\":\"object\"}"] {
+            assert_xml_value(value_reply(stream, object_schema(spec))?, raw, expected)?
+        }
+        let list = value_reply(stream, object_schema("{\"type\":\"array\"}"))?
+        assert_xml_value(list, r#"[{'on': True, 'note': 'it\'s "None"'}, False]"#, std.json.Value.parse(r#"[{"on":true,"note":"it's \"None\""},false]"#)?)?
+    }
+}
+
+test "XML keeps Python words in text and rejects malformed nested values" {
+    let r = value_reply(true, object_schema("{\"type\":\"string\"}"))?
+    for raw in ["None", "say None", "{\"nested\": False}"] {
+        assert_xml_value(r, raw, .Str { value: raw.clone() })?
+    }
+    for raw in ["[NoneSuch]", "[False_]", "[True,]", "[None", "['True]"] {
+        assert_xml_value(value_reply(true, object_schema("{}"))?, raw, .Str { value: raw.clone() })?
+        assert (try argument(std.json.Value.parse(object_schema("{\"type\":\"array\"}"))?, "on", raw)).is_err()
+    }
+}

@@ -26,6 +26,7 @@ test "the log says how many chats and loops, why, and what changes it" {
 priv fn Context.card_deed(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_model.Model], i: u64, deed: Deed) -> Result<Vec<Option<forward.Prediction>>, Bad>
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.Unsafe, eng_gpu.Driver, load.Disk, tier.Disk } {
     let done: Result<Vec<Option<forward.Prediction>>, eng_gpu.Error> = match deed {
+        .Copy { source, place, tokens } => pool.with { mut c => try { c.copy_prefix(i, source, place, tokens)?; [] } },
         .Step(parts) => pool.with { mut c => try c.step(i, parts) },
         .Close(place) => {
             let closed: Result<(), eng_gpu.Error> = pool.with { mut c =>
@@ -82,6 +83,7 @@ priv fn host_deed(mut places: eng_model.Swarm, m: eng_model.Model, deed: Deed) -
     let done: Result<Vec<Option<forward.Prediction>>, eng_model.Error> = try {
         match deed {
             .Open { place, loops, .. } => { places.open(m, place, loops)?; [] },
+            .Copy { source, place, tokens } => { places.copy_prefix(source, place, tokens)?; [] },
             .Step(parts) => places.step(m, parts)?,
             .Close(place) => { places.close(place)?; [] },
         }
@@ -132,8 +134,8 @@ priv fn Context.shared_answer(ctx: Context, tray: Tray, m: eng_model.Model, i: u
         loops = .None
         match move got {
             // A list is for drawing. Temperature 0 takes the word itself.
-            .Ok(.Top(c)) => .Ok(FeedResult { prediction: if width == .Some(0) { .Greedy(c[0].token) } else { .Top(move c) } }),
-            .Ok(prediction) => .Ok(FeedResult { prediction: move prediction }),
+            .Ok((.Top(c), copied)) => .Ok(FeedResult { copied, prediction: if width == .Some(0) { .Greedy(c[0].token) } else { .Top(move c) } }),
+            .Ok((prediction, copied)) => .Ok(FeedResult { copied, prediction: move prediction }),
             .Err(e) => .Err(move e),
         }
     }) { => handle.wake() }
@@ -173,7 +175,7 @@ pub fn Context.run_shared(ctx: Context, models: [eng_model.Model], i: u64, handl
     let places: Vec<eng_model.Swarm> = []
     let chats = ctx.board.with { mut b => b.stats[i].chats_at_once }
     if !ctx.gpu { places.push(eng_model.Swarm.new(models[i], chats, ctx.limits()[i], SHARED_BATCH)?) }
-    let tray = Tray.new(chats)
+    let tray = Tray.new(chats, ctx.modes[i].swarm)
     defer tray.release()
     scope {
         let asking = fork {

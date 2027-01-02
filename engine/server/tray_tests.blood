@@ -15,6 +15,7 @@ priv fn alone(loops: u64, prompt: [u32], count: u64) -> Vec<u32> {
 
 priv fn Echo.act(mut e: Echo, deed: Deed) -> Result<Vec<Option<forward.Prediction>>, Bad> {
     match deed {
+        .Copy { .. } => .Err(Bad { message: "unexpected prefix" }),
         .Open { place, loops, .. } => {
             if loops > 4 { return .Err(Bad { message: "too many loops" }) }
             assert e.chats[place].is_none()
@@ -53,7 +54,7 @@ priv fn talk(t: Tray, place: u64, loops: u64, prompt: [u32], count: u64) -> Resu
     let ids = prompt.to_vec()
     let first: Option<u64> = .Some(loops)
     while out.len() < count {
-        match t.ask(place, 0, ids, .Best(1), first) {
+        match ask_word(t, place, 0, ids, .Best(1), first) {
             .Ok(.Greedy(id)) => { out.push(id); ids = [id] },
             .Ok(_) => return .Err(Bad { message: "not a greedy choice" }),
             .Err(Bad { message }) => { let why = message.clone(); t.leave(place); return .Err(Bad { message: why }) },
@@ -137,7 +138,7 @@ test "a chat that takes its time does not hold up the others" {
         let done = std.sync.Channel.new<u64>(1)
         scope {
             let steps = fork { t.serve(8, |_: u64| -> bool { true }) { deed => echo.with { mut e => e.act(deed) } } }
-            assert t.ask(0, 0, [1], .Best(1), .Some(1)) is .Ok(_)
+            assert ask_word(t, 0, 0, [1], .Best(1), .Some(1)) is .Ok(_)
             let other = fork {
                 let all = talk(t, 1, 2, [5], 30)
                 let _ = done.try_send(1)
@@ -163,15 +164,15 @@ test "a place that cannot be wiped ends every chat, and a late one leaves the ne
         let echo = std.sync.Mutex.new<Echo>(Echo { chats: [.None, .None], steps: [], stuck: true })
         scope {
             let steps = fork { t.serve(8, |_: u64| -> bool { true }) { deed => echo.with { mut e => e.act(deed) } } }
-            assert t.ask(0, 0, [1], .Best(1), .Some(1)) is .Ok(_)
-            assert t.ask(1, 0, [2], .Best(1), .Some(1)) is .Ok(_)
+            assert ask_word(t, 0, 0, [1], .Best(1), .Some(1)) is .Ok(_)
+            assert ask_word(t, 1, 0, [2], .Best(1), .Some(1)) is .Ok(_)
             t.leave(0)
             // Opened again before the other chat has noticed anything.
             let word = alone(3, [7], 2)
-            assert t.ask(0, 0, [7], .Best(1), .Some(3)) is .Ok(.Greedy(a)) && a == word[0]
-            assert t.ask(1, 0, [3], .Best(1)) is .Err(e) && e.message == LOST
+            assert ask_word(t, 0, 0, [7], .Best(1), .Some(3)) is .Ok(.Greedy(a)) && a == word[0]
+            assert ask_word(t, 1, 0, [3], .Best(1)) is .Err(e) && e.message == LOST
             t.leave(1)
-            assert t.ask(0, 0, [word[0]], .Best(1)) is .Ok(.Greedy(b)) && b == word[1]
+            assert ask_word(t, 0, 0, [word[0]], .Best(1)) is .Ok(.Greedy(b)) && b == word[1]
             t.leave(0)
             t.stop()
             steps.join_ok()
@@ -189,7 +190,7 @@ test "a request that has ended stops between two pieces of its prompt" {
         let long: Vec<u32> = Vec.filled(40, 3u32)
         scope {
             let steps = fork { t.serve(4, |job: u64| -> bool { job != 9 || echo.with { mut e => e.steps.len() < 2 } }) { deed => echo.with { mut e => e.act(deed) } } }
-            assert t.ask(0, 9, long, .Best(1), .Some(1)) is .Err(e) && e.message == "the request has ended"
+            assert ask_word(t, 0, 9, long, .Best(1), .Some(1)) is .Err(e) && e.message == "the request has ended"
             t.leave(0)
             assert talk(t, 0, 2, [5], 3) is .Ok(x) && x == alone(2, [5], 3)
             t.stop()
@@ -199,5 +200,12 @@ test "a request that has ended stops between two pieces of its prompt" {
         // Two pieces of four, then the next chat's three steps.
         assert e.steps.len() == 5 && e.closed == [0u64, 0]
         t.release()
+    }
+}
+
+priv fn ask_word(t: Tray, place: u64, job: u64, ids: [u32], want: forward.Want, loops: Option<u64> = .None) -> Result<forward.Prediction, Bad> {
+    match t.ask(place, job, ids, want, loops) {
+        .Ok((p, _)) => .Ok(move p),
+        .Err(e) => .Err(move e),
     }
 }

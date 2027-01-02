@@ -38,26 +38,62 @@ priv fn fitting(trained: [u64], capacity: u64, bytes: |u64, u64| -> u64, togethe
 
 /// The larger of both modes, so that switching between them never needs more room. A model whose chats
 /// share steps needs room for all `chats` of them.
-priv fn size(m: eng_model.Model, n: u64, slots: u64, format: eng_model.Cache, chats: u64) -> u64 {
-    let shared = shared_bytes(m, n, chats)
-    let exact = m.device_bytes(n, false, slots, eng_model.Q4_BATCH, format) ?? shared
-    aligned(std.num.max(exact, m.device_bytes(n, true, slots, eng_model.Q4_BATCH, format) ?? shared))
+priv fn size(m: eng_model.Model, n: u64, slots: u64, format: eng_model.Cache, chats: u64, batch: u64 = eng_model.Q4_BATCH) -> u64 {
+    if m.family() == .Llama && chats > 1 { return aligned(shared_bytes(m, n, chats)) }
+    let shared = if m.family() == .Dory { shared_bytes(m, n, chats) } else { 0u64 }
+    let exact = m.device_bytes(n, false, slots, batch, format) ?? shared
+    aligned(std.num.max(exact, m.device_bytes(n, true, slots, batch, format) ?? shared))
 }
+
+/// Keep the usual history budget, but allow an ordinary prompt if it fits with one chat,
+/// one prompt row and the smallest expert cache.
+priv fn turn_length(limit: u64, capacity: u64, usual: |u64| -> u64, minimum: |u64| -> u64) -> u64 {
+    let shortest = std.num.min(limit, SHORTEST)
+    let base = minimum(shortest)
+    if base == 0 || base > capacity { return shortest }
+    let solo = fitting([limit], capacity, |_i, n| -> u64 { usual(n) }) { limits => minimum(limits[0]) <= capacity }
+    let goal = std.num.min(limit, SHORT_CHAT)
+    if solo[0] >= goal { return solo[0] }
+    let need = minimum(goal)
+    if need > 0 && need <= capacity { goal } else { solo[0] }
+}
+
+priv fn can_swap(rows: [Stats]) -> bool { rows.len() > 1 && !(rows.any { row => row.overflow == "ram" }) }
 
 /// The limit of each model for `capacity` bytes of card memory, by the sizes the card itself plans with.
 pub fn lengths(models: [eng_model.Model], longest: [u64], rows: [Stats], capacity: u64) -> Vec<u64> {
+    let (chosen, _) = plan_lengths(models, longest, rows, capacity)
+    chosen
+}
+
+/// The second vector marks only the models that gained a longer chat by taking turns.
+priv fn plan_lengths(models: [eng_model.Model], longest: [u64], rows: [Stats], capacity: u64) -> (Vec<u64>, Vec<bool>) {
     let formats = rows.map { row => row.format() }
     let ram = rows.map { row => row.overflow == "ram" }
     let floor: u64 = 0
     for m in models { floor = std.num.max(floor, m.minimum_slots()) }
     let slots: Vec<u64> = rows.map { row => std.num.max(floor, row.nano_slots_target) }
-    fitting(longest, capacity, |i, n| -> u64 { size(models[i], n, slots[i], formats[i], rows[i].chats_at_once) }) { limits =>
+    let chosen = fitting(longest, capacity, |i, n| -> u64 { size(models[i], n, slots[i], formats[i], rows[i].chats_at_once) }) { limits =>
         let sizes: Vec<u64> = []
         for i in 0..limits.len() { sizes.push(size(models[i], limits[i], slots[i], formats[i], rows[i].chats_at_once)) }
         let pools = plan_pools(models, limits, sizes, floor, formats, ram, capacity)
         let (_, least, largest) = batch_size(models, limits, sizes, 1, floor, formats, pools)
         (if (ram.any { on => on }) { least } else { largest }) <= capacity
     }
+    let turns = Vec.filled(models.len(), false)
+    if can_swap(rows) {
+        for i in 0..models.len() {
+            if chosen[i] >= std.num.min(SHORT_CHAT, longest[i]) { continue }
+            let solo = turn_length(longest[i], capacity, |n| -> u64 {
+                size(models[i], n, slots[i], formats[i], rows[i].chats_at_once)
+            }) { n => size(models[i], n, floor, formats[i], 1, 1) }
+            if solo > chosen[i] {
+                chosen[i] = solo
+                turns[i] = true
+            }
+        }
+    }
+    (chosen, turns)
 }
 
 priv const GIB: u64 = 1073741824

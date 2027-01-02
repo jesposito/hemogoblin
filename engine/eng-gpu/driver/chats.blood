@@ -1,0 +1,99 @@
+/// Independent attention histories on one upload. The session lock serializes all use of scratch.
+namespace eng_gpu
+
+priv fn bank_bytes(c: forward.Config, capacity: u64, flash: bool) -> u64 {
+    capacity * c.layers * head_width(c) * c.kv_heads * (if flash { 2 } else { 4 })
+}
+
+priv fn banks_size(bank: u64) -> u64 { (bank * 2 + 15) / 16 * 16 }
+
+pub fn plan_chats(file: [u8], c: forward.Config, capacity: u64, chats: u64, mode: Mode) -> u64 fails { Error } {
+    if chats == 0 || chats > 64 { fail Error { message: "invalid chat count" } }
+    let one = plan_gguf(file, c, capacity, mode)?
+    (one + 15) / 16 * 16 + (chats - 1) * banks_size(bank_bytes(c, capacity, fused_heads(c, mode)))
+}
+
+@derive(Copy)
+priv struct Banks { keys: u64, values: u64, pos: u64 = 0 }
+
+pub struct ChatGroup {
+    priv model: ResidentModel,
+    priv banks: Vec<Banks>,
+    priv bank: u64,
+    priv scratch: u64,
+}
+
+/// Place zero uses the original cache. A captured graph points at that cache, so turn it off.
+pub fn ChatGroup.new(move model: ResidentModel, mut s: Session, chats: u64) -> ChatGroup
+    needs { Driver, std.Unsafe } fails { Error } {
+    if !model.filled || model.pos != 0 || chats == 0 || chats > 64 { fail Error { message: "expected a fresh model and 1 to 64 places" } }
+    model.replay(mut s, false)?
+    let bank = bank_bytes(model.model.config, model.model.capacity, model.model.fast.flash != 0)
+    let scratch = model.model.scratch.keys - s.base
+    let banks: Vec<Banks> = [Banks { keys: scratch, values: model.model.scratch.values - s.base }]
+    for _ in 1..chats {
+        let start = s.alloc_bytes(banks_size(bank))?.offset()
+        banks.push(Banks { keys: start, values: start + bank })
+    }
+    ChatGroup { model: move model, banks, bank, scratch }
+}
+
+priv fn ChatGroup.check(g: ChatGroup, s: Session, place: u64) fails { Error } {
+    if place >= g.banks.len() || g.model.session_id != s.id || g.model.epoch != s.epoch || s.epoch == 0 {
+        fail Error { message: "inactive chat place" }
+    }
+    runnable(s.pool, s.epoch)?
+}
+
+/// Copy just the live prefix of each layer, never the other chat's private tail.
+pub fn ChatGroup.copy_prefix(mut g: ChatGroup, mut s: Session, source: u64, place: u64, tokens: u64)
+    needs { Driver, std.Unsafe } fails { Error } {
+    g.check(s, source)?
+    g.check(s, place)?
+    if source == place || tokens == 0 || tokens > g.banks[source].pos || g.banks[place].pos != 0 {
+        fail Error { message: "invalid chat prefix" }
+    }
+    let layers = g.model.model.config.layers
+    let stride = g.bank / layers
+    let bytes = stride / g.model.capacity() * tokens
+    let src = g.banks[source]
+    let dst = g.banks[place]
+    let copy = required(s.lib, c"cuMemcpyDtoDAsync_v2")?
+    outside_capture(s)?
+    enter(s)?
+    let result: Result<(), Error> = try {
+        for (read, write) in [(src.keys, dst.keys), (src.values, dst.values)] {
+            for layer in 0..layers {
+                let base = s.base + layer * stride
+                check_status("copy chat prefix", Driver.async_copy(copy, base + write, base + read, bytes, s.api.stream))?
+            }
+        }
+    }
+    leave(s, move result)?
+    s.sync()?
+    g.banks[place].pos = tokens
+}
+
+pub fn ChatGroup.eval(mut g: ChatGroup, mut s: Session, place: u64, ids: [u32]) -> Vec<f32>
+    needs { Driver, std.Unsafe } fails { Error } {
+    g.check(s, place)?
+    let b = g.banks[place]
+    g.model.model.scratch.keys = s.base + b.keys
+    g.model.model.scratch.values = s.base + b.values
+    g.model.pos = b.pos
+    let row = g.model.eval(mut s, ids)?
+    g.banks[place].pos = g.model.pos
+    row
+}
+
+/// Clear the whole place even after a partial read, plus scratch shared across calls.
+pub fn ChatGroup.clear(mut g: ChatGroup, mut s: Session, place: u64) needs { Driver, std.Unsafe } fails { Error } {
+    g.check(s, place)?
+    let b = g.banks[place]
+    s.wipe_bytes(b.keys, g.bank)?
+    s.wipe_bytes(b.values, g.bank)?
+    s.wipe_bytes(0, g.scratch)?
+    if g.model.model.fast.bytes > 0 { s.wipe_bytes(g.model.model.arena_bytes, g.model.model.fast.bytes)? }
+    s.wipe_transfers()?
+    g.banks[place].pos = 0
+}

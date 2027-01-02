@@ -114,6 +114,11 @@ Licence text: `eng-nano-moe-gpu/kernels/LICENSE-ortaria`. The integer tile itsel
 
 ## Behaviour followed, no code taken
 
+[llama.blood](https://github.com/Heman10x-NGU/llama.blood/tree/7accbc030a445b399b7f8cfc548fdd378aa971d1)
+(MIT, Copyright (c) 2026 Hemant) informed the server swarm design. One chat reads the common
+opening and each chat adds its own ending. This engine copies the matching attention state to
+a separate place for each chat. All implementation code here is original.
+
 These projects were read to make the engine load the same files and give the same numbers. The
 code here is our own.
 
