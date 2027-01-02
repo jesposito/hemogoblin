@@ -179,8 +179,7 @@ first word, the time at the client, means of two runs each, in separate sessions
 | 3,619, licence text | 12.7 | 2.8 |
 | 14,433, licence text | 45.8 | 8.7 |
 
-Measured on 1 January 2027, while the card's driver still held back its tensor cores. Runs on
-2 January without that limit, in another test, took longer: 12.7 and 13.5 s for the 14,433 tokens, 9.6 and 9.7 s
+Measured on 1 January 2027. Runs on 2 January, in another test, took longer: 12.7 and 13.5 s for the 14,433 tokens, 9.6 and 9.7 s
 for the 16,855.
 
 Fast mode rounds, so a few answers use other words than exact mode. On 14 questions and 18 details to

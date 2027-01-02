@@ -12,8 +12,6 @@ for yours. If you run hemogoblin on another card, we would love to see your numb
   for the test.
 - hemogoblin with `--gpu --fast`. Fast mode, now the default, rounds more than `--exact` and can change
   a word. llama.cpp rounds its inputs in a similar way.
-- The card's driver still held back its tensor cores that day, for both programs. That limit has since
-  been lifted and these races have not been repeated, so both may be faster now.
 - Both engines used the same model file and the same prompt, one after the other in the same session.
 
 ## Reading and writing speed

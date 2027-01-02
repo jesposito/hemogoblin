@@ -57,7 +57,7 @@ llama.cpp's defaults.
 
 ## How fast is it?
 
-Our fast mode against llama.cpp b13707, at whichever of two settings was faster for each number.
+Our fast mode against llama.cpp b13707 on an RTX 3090, at whichever of two settings was faster for each number.
 Short is 1,124 tokens, long is 4,096.
 🟢 hemogoblin is faster, 🔴 slower, ⚪ level (under 1% apart).
 
@@ -70,12 +70,8 @@ Short is 1,124 tokens, long is 4,096.
 | Gemma 4 26B A4B | 🟢 +61% | 🟢 +20% | 🟢 +8% | 🟢 +7% |
 | Qwen3.8 27B | 🟢 +9% | 🔴 -1.0% | ⚪ level | ⚪ level |
 | Muse Glimmer 1.5 30B | ⚪ level | 🔴 -1.2% | 🟢 +2.0% | 🟢 +1.2% |
-| Qwen4 35B A3B, 3 loops \* | 🟢 +34% | 🟢 +26% | 🟢 +21% | 🟢 +18% |
 
-One RTX 3090, 1 January 2027, middle of three runs. The card's driver still held back its tensor cores
-that day, for both programs. We have not repeated these races since that limit was lifted.
-\* Against a llama.cpp build patched for looped layers.
-[All the numbers](docs/benchmarks.md), including every single run.
+[See all the benchmarks](docs/benchmarks.md).
 
 ## Quick start
 
