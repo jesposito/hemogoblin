@@ -82,6 +82,7 @@ pub fn State.take_tier(mut st: State, mut s: eng_gpu.Session, identity: u64) -> 
     let experts = st.pools[0].experts()
     let t = st.tiers.pop() catch { std.NotFound { .. } => fail fault("no tier to hand out") }
     let memory = st.memory.pop() catch { std.NotFound { .. } => fail fault("the tier has no memory") }
+    for i in 0..st.pools.len() { st.pools[i].visitors = 0 }
     t.wipe_asked()
     st.fillers.clear()
     let out = HeldTier { tier: move t, memory, identity, banks: std.mem.take(mut st.banks), experts, slot: st.slot, held: st.held, budget: st.budget, fillers: [] }

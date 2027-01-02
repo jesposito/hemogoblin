@@ -80,7 +80,7 @@ pub fn Swarm.step(mut s: Swarm, m: Model, parts: [forward.Turn]) -> Vec<Option<f
 }
 
 /// The same places on a GPU session. One chat alone is a swarm of one.
-pub struct CardSwarm { priv places: Vec<dory.Gpu> = [], priv groups: Vec<eng_gpu.ChatGroup> = [], priv dirty: Vec<bool> = [], priv plain: Plain = Plain {}, pub options: SwarmOptions }
+pub struct CardSwarm { pub opening_id: u64 = 0, priv saved: SavedOpening = SavedOpening {}, priv places: Vec<dory.Gpu> = [], priv groups: Vec<eng_gpu.ChatGroup> = [], priv dirty: Vec<bool> = [], priv plain: Plain = Plain {}, pub options: SwarmOptions }
 
 /// `fast` rounds the inputs of packed products to eight bits.
 @derive(Copy, Eq)
@@ -124,6 +124,17 @@ pub fn CardSwarm.open(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64, loops
     if !c.groups.is_empty() {
         if chat >= c.plain.held.len() || loops != 0 { fail eng_gpu.Error { message: "invalid chat or loop count" } }
         // A failed step invalidates the position but may already have written keys.
+        if c.saved.at(chat) {
+            for i in 0..c.dirty.len() {
+                if c.plain.held[i].is_none() && !c.dirty[i] {
+                    c.groups[0].exchange(s, chat, i)?
+                    c.saved.place = i
+                    c.dirty[i] = true
+                    c.dirty[chat] = false
+                    break
+                }
+            }
+        }
         if c.dirty[chat] { c.close(mut s, chat)? }
         c.plain.held[chat] = .Some(0)
         return
@@ -134,6 +145,7 @@ pub fn CardSwarm.open(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64, loops
 /// Zeroes what the chat left. Its place refuses tokens until it is opened again.
 pub fn CardSwarm.close(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
     if !c.groups.is_empty() {
+        if c.saved.at(chat) { c.forget_ids() }
         c.groups[0].clear(mut s, chat)?
         c.dirty[chat] = false
         c.plain.held[chat] = .None
@@ -234,4 +246,66 @@ pub fn CardSwarm.copy_prefix(mut c: CardSwarm, mut s: eng_gpu.Session, source: u
     c.dirty[chat] = true
     c.groups[0].copy_prefix(mut s, source, chat, tokens)?
     c.plain.held[chat] = .Some(tokens)
+}
+
+priv struct SavedOpening { place: u64 = 0, ids: Vec<u32> = [] }
+
+priv fn SavedOpening.at(o: SavedOpening, place: u64) -> bool { !o.ids.is_empty() && o.place == place }
+
+priv fn SavedOpening.hit(o: SavedOpening, ids: [u32], live: u64) -> u64 {
+    let n = o.ids.len()
+    if n == 0 || ids.len() < n || ids[0..n] != o.ids.view_of() { return 0 }
+    let count = std.num.min(n, ids.len() - 1)
+    if count > live { count } else { 0 }
+}
+
+/// Called on eviction when the entire device region is about to be erased.
+pub fn CardSwarm.forget_ids(mut c: CardSwarm) {
+    std.mem.volatile_zero_slice(mut c.saved.ids)
+    c.saved = SavedOpening {}
+    c.opening_id = 0
+}
+
+pub fn CardSwarm.forget_opening(mut c: CardSwarm, mut s: eng_gpu.Session) needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if !c.saved.ids.is_empty() {
+        let place = c.saved.place
+        c.close(mut s, place)?
+    }
+}
+
+/// Close a borrower, retaining just the opening it shared with another chat.
+pub fn CardSwarm.retain(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64, ids: [u32])
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    if ids.is_empty() { c.close(mut s, chat)?; return }
+    if c.groups.is_empty() || ids.len() > c.len(chat)? { fail eng_gpu.Error { message: "invalid saved opening" } }
+    c.forget_opening(mut s)?
+    c.groups[0].clear(mut s, chat, ids.len())?
+    c.plain.held[chat] = .None
+    c.saved = SavedOpening { place: chat, ids: ids.to_vec() }
+}
+
+/// An exact match beats a shorter live match. The retained bank is never appended to.
+pub fn CardSwarm.recall(mut c: CardSwarm, mut s: eng_gpu.Session, chat: u64, ids: [u32], live: u64) -> u64
+    needs { std.Unsafe, eng_gpu.Driver } fails { eng_gpu.Error } {
+    let count = c.saved.hit(ids, live)
+    if count == 0 { return 0 }
+    if c.len(chat)? != 0 { fail eng_gpu.Error { message: "expected a fresh chat" } }
+    c.dirty[chat] = true
+    c.groups[0].copy_prefix(mut s, c.saved.place, chat, count)?
+    c.plain.held[chat] = .Some(count)
+    count
+}
+
+test "a saved opening requires every token and leaves one for the logits" {
+    let o = SavedOpening { place: 1, ids: [1, 2, 3] }
+    assert o.at(1) && !o.at(0)
+    assert o.hit([1, 2, 3, 9], 0) == 3 && o.hit([1, 2, 3], 0) == 2
+    assert o.hit([1, 2, 9, 9], 0) == 0 && o.hit([1, 2], 0) == 0
+    assert o.hit([1, 2, 3, 4], 3) == 0 && o.hit([1, 2, 3, 4], 2) == 3
+    assert (SavedOpening {}).hit([1], 0) == 0
+}
+
+pub fn CardSwarm.opening_size(c: CardSwarm) -> (u64, u64) {
+    let n = c.saved.ids.len()
+    if n == 0 { (0, 0) } else { (n, c.groups[0].history_bytes(n)) }
 }

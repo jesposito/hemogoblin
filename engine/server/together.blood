@@ -23,14 +23,14 @@ test "the log says how many chats and loops, why, and what changes it" {
 }
 
 /// Opens, steps and closes chats on the card.
-priv fn Context.card_deed(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_model.Model], i: u64, deed: Deed) -> Result<Vec<Option<forward.Prediction>>, Bad>
+priv fn Context.card_deed(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_model.Model], i: u64, deed: Deed, keep: [u32]) -> Result<Vec<Option<forward.Prediction>>, Bad>
     needs { std.sys.Fs, std.tasks.Tasks, std.sys.Stdio, std.sys.Clock, std.Unsafe, eng_gpu.Driver, load.Disk, tier.Disk } {
     let done: Result<Vec<Option<forward.Prediction>>, eng_gpu.Error> = match deed {
         .Copy { source, place, tokens } => pool.with { mut c => try { c.copy_prefix(i, source, place, tokens)?; [] } },
         .Step(parts) => pool.with { mut c => try c.step(i, parts) },
         .Close(place) => {
             let closed: Result<(), eng_gpu.Error> = pool.with { mut c =>
-                let result: Result<(), eng_gpu.Error> = try c.part(i, place)
+                let result: Result<(), eng_gpu.Error> = try c.part(i, place, keep, .Some(ctx.board))
                 c.report(ctx, models, ctx.limits())
                 move result
             }
@@ -183,7 +183,14 @@ pub fn Context.run_shared(ctx: Context, models: [eng_model.Model], i: u64, handl
             tray.stop()
         }
         if pool is .Some(card) {
-            tray.serve(SHARED_BATCH, |job: u64| -> bool { !ctx.ended(job) }) { deed => ctx.card_deed(card, models, i, deed) }
+            tray.serve_saved(SHARED_BATCH, |job: u64| -> bool { !ctx.ended(job) }, |place: u64, ids: [u32], live: u64| -> Result<u64, Bad> {
+                card.with { mut c =>
+                    match try c.recall(i, place, ids, live, .Some(ctx.board)) {
+                        .Ok(count) => .Ok(count),
+                        .Err(eng_gpu.Error { message }) => .Err(Bad { message }),
+                    }
+                }
+            }) { deed, keep => ctx.card_deed(card, models, i, deed, keep) }
         } else {
             tray.serve(SHARED_BATCH, |job: u64| -> bool { !ctx.ended(job) }) { deed =>
                 if places.is_empty() { .Err(Bad { message: "GPU unavailable" }) } else { host_deed(mut places[0], models[i], deed) }

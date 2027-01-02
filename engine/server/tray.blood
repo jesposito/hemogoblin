@@ -59,7 +59,7 @@ priv fn discard_waiting(mut waiting: [Option<Waiting>], place: u64) {
 }
 
 // Only prompt ids can match. A later chat waits on an earlier one, never the reverse.
-priv struct Opening { ids: Vec<u32> = [], ready: u64 = 0, donor: Option<(u64, u64)> = .None, copied: u64 = 0 }
+priv struct Opening { ids: Vec<u32> = [], ready: u64 = 0, donor: Option<(u64, u64)> = .None, copied: u64 = 0, keep: u64 = 0 }
 
 priv fn forget_opening(mut starts: [Opening], place: u64) {
     std.mem.volatile_zero_slice(mut starts[place].ids)
@@ -146,6 +146,12 @@ test "a prompt gets as much of a step as doubles the time of those who write" {
 /// of its prompt.
 pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Result<Vec<Option<forward.Prediction>>, Bad>)
     needs { std.sys.Clock } requires batch >= t.replies.len() {
+    t.serve_saved(batch, alive, |_:u64, _:[u32], _:u64| -> Result<u64, Bad> { .Ok(0) }) { deed, _ => act(deed) }
+}
+
+/// Only a successful live copy can nominate a finished opening. The owner keeps one per model.
+pub fn Tray.serve_saved(t: Tray, batch: u64, alive: |u64| -> bool, recall: |u64, [u32], u64| -> Result<u64, Bad>, act: |Deed, [u32]| -> Result<Vec<Option<forward.Prediction>>, Bad>)
+    needs { std.sys.Clock } requires batch >= t.replies.len() {
     let n = t.replies.len()
     let starts = Vec.filled(n, Opening {})
     defer { for i in 0..n { std.mem.volatile_zero_slice(mut starts[i].ids) } }
@@ -160,12 +166,14 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
             let .Some((source, tokens)) = starts[p].donor else { continue }
             if starts[source].ready < tokens { continue }
             starts[p].donor = .None
-            if act(.Copy { source, place: p, tokens }) is .Err(e) {
+            if act(.Copy { source, place: p, tokens }, []) is .Err(e) {
                 forget_opening(mut starts, p)
                 discard_waiting(mut waiting, p)
                 t.reply(p, .Err(Bad { message: e.message.clone() }))
                 continue
             }
+            for i in 0..n { starts[i].keep = 0 }
+            starts[p].keep = tokens
             starts[p].ready = tokens
             starts[p].copied = tokens
             if std.mem.replace(mut waiting[p], .None) is .Some(w) {
@@ -190,19 +198,38 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
             .Some(.Asks(ask)) => {
                 let Ask { place, job, ids, want, loops } = move ask
                 if loops is .Some(count) {
-                    if act(.Open { place, job, loops: count }) is .Err(e) { t.reply(place, .Err(Bad { message: e.message.clone() })); continue }
+                    if act(.Open { place, job, loops: count }, []) is .Err(e) { t.reply(place, .Err(Bad { message: e.message.clone() })); continue }
                     held[place] = true
                 }
                 if !held[place] { t.reply(place, .Err(Bad { message: LOST })); continue }
                 if ids.is_empty() { t.reply(place, .Err(Bad { message: "nothing to read" })); continue }
-                if loops.is_some() && t.mode == .Shared { starts[place] = opening(starts, ids) }
-                waiting[place] = .Some(Waiting { job, ids: move ids, want })
+                let taken = 0u64
+                if loops.is_some() && t.mode == .Shared {
+                    let start = opening(starts, ids)
+                    let live = if start.donor is .Some((_, count)) { count } else { 0u64 }
+                    match recall(place, ids, live) {
+                        .Err(e) => {
+                            std.mem.volatile_zero_slice(mut start.ids)
+                            std.mem.volatile_zero_slice(mut ids)
+                            t.reply(place, .Err(move e))
+                            continue
+                        },
+                        .Ok(count) => if count > 0 {
+                            start.donor = .None
+                            start.ready = count
+                            start.copied = count
+                            taken = count
+                        },
+                    }
+                    starts[place] = move start
+                }
+                waiting[place] = .Some(Waiting { job, ids: move ids, want, taken })
                 continue
             },
             .Some(.Leaves(place)) => {
                 // A chat that never got in, or has lost its place, has nothing to close. Its place may
                 // already be in a model that was loaded since.
-                if held[place] && act(.Close(place)).is_err() {
+                if held[place] && act(.Close(place), starts[place].ids.view_of()[0..starts[place].keep]).is_err() {
                     for p in 0..n {
                         forget_opening(mut starts, p)
                         held[p] = false
@@ -232,7 +259,7 @@ pub fn Tray.serve(t: Tray, batch: u64, alive: |u64| -> bool, act: |Deed| -> Resu
         let parts = turns(waiting, if writes { pace.room(busy, batch) } else { batch }, starts, t.mode != .Off)
         let sizes = parts.map { p => (p.chat, p.ids.len()) }
         let begin = std.sys.Clock.now()
-        let result = act(.Step(move parts))
+        let result = act(.Step(move parts), [])
         let end = std.sys.Clock.now()
         until = end + (end - begin) / 5
         match move result {

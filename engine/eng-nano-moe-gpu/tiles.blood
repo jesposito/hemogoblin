@@ -72,7 +72,7 @@ pub struct Order { pub rounds: Vec<Vec<u32>>, pub keep: Vec<u32> }
 /// Each chosen expert in one round: first those in the pool, then the missing ones that shall not
 /// stay, through as few slots as possible, then the missing ones that shall. The caller touches
 /// `keep` and then the round before it copies.
-pub fn lined_up(ids: [u32], used: u64, resident: [bool], slots: u64) -> Order {
+pub fn lined_up(ids: [u32], used: u64, resident: [bool], slots: u64, fixed: [bool] = []) -> Order {
     let late: Vec<u64> = Vec.filled(resident.len(), 0)
     let all: Vec<u64> = Vec.filled(resident.len(), 0)
     let tail = ids.len() - std.num.min(ids.len(), RECENT * used)
@@ -82,13 +82,16 @@ pub fn lined_up(ids: [u32], used: u64, resident: [bool], slots: u64) -> Order {
     }
     // By late uses, then all uses, then whether it is there already.
     let order: Vec<u64> = []
+    let here: Vec<u32> = []
     for e in 0..resident.len() {
+        // Protected hits run in the first round without consuming visitor capacity.
+        if all[e] > 0 && !fixed.is_empty() && fixed[e] { here.push(e.to_u32()); continue }
         if all[e] > 0 { order.push(late[e] << 44u64 | all[e] << 20u64 | (if resident[e] { 65536u64 } else { 0u64 }) | e) }
     }
     order.sort()
     let gone = order.len() - std.num.min(order.len(), slots)
     let keep: Vec<u32> = []
-    let (here, rare, wanted): (Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [])
+    let (rare, wanted): (Vec<u32>, Vec<u32>) = ([], [])
     let free = slots
     for i in 0..order.len() {
         let e = order[i] & 65535u64

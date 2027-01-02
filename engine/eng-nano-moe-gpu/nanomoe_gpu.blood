@@ -525,13 +525,13 @@ priv fn advance(mut t: Turns, ids: [u32], used: u64, slots: u64) -> bool {
 priv fn begun(n: Shape, pool: eng_gpu.ExpertPool, ids: [u32]) -> Turns {
     let resident: Vec<bool> = Vec.with_capacity(n.experts)
     for e in 0..n.experts { resident.push(pool.slot(e).is_some()) }
-    turns(ids, resident, pool.slots, n.by_expert && parted(n, pool))
+    turns(ids, resident, pool.movable(), n.by_expert && parted(n, pool))
 }
 
 /// The next round on `pool`; `missing` gets the experts to copy before `settled`.
 priv fn opened(mut t: Turns, n: Shape, mut pool: eng_gpu.ExpertPool, ids: [u32], mut missing: Vec<u32>) -> bool {
     missing.clear()
-    if !advance(mut t, ids, n.used, pool.slots) { return false }
+    if !advance(mut t, ids, n.used, pool.movable()) { return false }
     pool.touch(t.need)
     for id in t.need { if pool.slot(id.to_u64()).is_none() { missing.push(id) } }
     true
@@ -632,7 +632,7 @@ priv fn fetch(mut s: eng_gpu.Session, mut pool: eng_gpu.ExpertPool, mut host: ti
         // Each expert is queued for the card as soon as it is read, in the order of `batch`.
         try {
             host.fetch_each<eng_gpu.Error>(wants, from.workers) { i, got =>
-                pool.load_host_async(mut s, pool.coldest(), batch[i].to_u64(), from.memory, got.up, got.down)?
+                pool.load_host_async(mut s, pool.visitor_slot(), batch[i].to_u64(), from.memory, got.up, got.down)?
             }?
         } catch {
             tier.Error { message } => fail eng_gpu.Error { message },

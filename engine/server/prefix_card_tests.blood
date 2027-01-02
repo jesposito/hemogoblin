@@ -122,6 +122,7 @@ test "card swarm reads a shared beginning once" {
                         let copied = measure_group(mut c, models[0], n, .Shared, fast)
                         assert compare_group(full, copied, n, MATCHED_BATCH)
                         if n == 4 {
+                            later_on_card(mut c, models, fast)?
                             let unrelated = measure_group(mut c, models[0], n, .Separate, fast, 0)
                             assert compare_group(unrelated, measure_group(mut c, models[0], n, .Shared, fast, 0), n, MATCHED_BATCH)
                         }
@@ -148,4 +149,38 @@ test "swarm diagnostics catch a changed runner up and a changed second word" {
         assert !compare_group(a, [[3.0, 1.0], [2.0, 1.5]], 1, MATCHED_BATCH)
         assert !compare_group(a, [[3.0, 1.0], [1.0, 2.0]], 1, SHARED_BATCH)
     }
+}
+
+// Exercise retention, moving the idle bank, repeated reads, and erasure by chat number.
+priv fn later_on_card(mut c: Card, models: [eng_model.Model], fast: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, std.Unsafe, eng_gpu.Driver, load.Disk, tier.Disk } fails { eng_gpu.Error } {
+    let ctx = Context.new(models, ["plain"], SWARM_CONTEXT, .Gpu, "", [], 0, Defaults { chats: 4, swarm: .Shared }) catch { Bad { message } => fail eng_gpu.Error { message } }
+    defer ctx.close()
+    let m = models[0]
+    let ids: Vec<u32> = [4, 5, 6, 7, 8]
+    for p in 0..2 { let _ = card_turn(mut c, m, .Open { place: p, job: p, loops: 0 }, fast)? }
+    let _ = c.step(0, [forward.Turn { chat: 0, ids: [4, 5, 6], want: .Nothing }])?
+    c.copy_prefix(0, 0, 1, 3)?
+    let rows = c.step(0, [forward.Turn { chat: 0, ids: [7, 8], want: .Row }, forward.Turn { chat: 1, ids: [9, 10], want: .Row }])?
+    let .Some(.Row(expected)) = rows[0] else { fail eng_gpu.Error { message: "missing baseline" } }
+    c.part(0, 0)?
+    c.part(0, 1, ids.view_of()[0..3], .Some(ctx.board))?
+    c.report(ctx, models, [SWARM_CONTEXT])
+    let listed = ctx.board.with { mut b => b.registry.list(ctx.names, 0) }
+    assert listed.len() == 1 && listed[0].tokens == 3 && listed[0].bytes > 0
+    for p in [1u64, 0] {
+        let _ = card_turn(mut c, m, .Open { place: p, job: p, loops: 0 }, fast)?
+        assert c.recall(0, p, [4, 5, 1, 7, 8], 0)? == 0
+        assert c.recall(0, p, ids, 0)? == 3
+        let got = c.step(0, [forward.Turn { chat: p, ids: [7, 8], want: .Row }])?
+        let .Some(.Row(actual)) = got[0] else { fail eng_gpu.Error { message: "missing retained reply" } }
+        assert exact_bits(actual) == exact_bits(expected)
+        c.part(0, p)?
+    }
+    assert c.erase(0, Erase { cpu: false, gpu: true, counts: false, chat: listed[0].chat })?
+    c.report(ctx, models, [SWARM_CONTEXT])
+    assert ctx.board.with { mut b => b.registry.list(ctx.names, 0).is_empty() }
+    let _ = card_turn(mut c, m, .Open { place: 1, job: 1, loops: 0 }, fast)?
+    assert c.recall(0, 1, ids, 0)? == 0
+    c.part(0, 1)?
 }

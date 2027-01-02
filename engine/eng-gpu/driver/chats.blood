@@ -86,14 +86,40 @@ pub fn ChatGroup.eval(mut g: ChatGroup, mut s: Session, place: u64, ids: [u32]) 
     row
 }
 
-/// Clear the whole place even after a partial read, plus scratch shared across calls.
-pub fn ChatGroup.clear(mut g: ChatGroup, mut s: Session, place: u64) needs { Driver, std.Unsafe } fails { Error } {
+/// Move a retained opening to an idle place without moving the underlying bytes.
+pub fn ChatGroup.exchange(mut g: ChatGroup, s: Session, source: u64, empty: u64) fails { Error } {
+    g.check(s, source)?
+    g.check(s, empty)?
+    if g.banks[empty].pos != 0 { fail Error { message: "expected an empty chat" } }
+    let saved = g.banks[source]
+    g.banks[source] = g.banks[empty]
+    g.banks[empty] = saved
+}
+
+/// Wipe scratch and everything past the retained position, including unused capacity.
+pub fn ChatGroup.clear(mut g: ChatGroup, mut s: Session, place: u64, keep: u64 = 0) needs { Driver, std.Unsafe } fails { Error } {
     g.check(s, place)?
     let b = g.banks[place]
-    s.wipe_bytes(b.keys, g.bank)?
-    s.wipe_bytes(b.values, g.bank)?
+    if keep > b.pos { fail Error { message: "invalid retained position" } }
+    if keep == 0 {
+        s.wipe_bytes(b.keys, g.bank)?
+        s.wipe_bytes(b.values, g.bank)?
+    } else if keep < g.model.capacity() {
+        let layers = g.model.model.config.layers
+        let stride = g.bank / layers
+        let start = stride / g.model.capacity() * keep
+        for layer in 0..layers {
+            let offset = layer * stride + start
+            s.wipe_bytes(b.keys + offset, stride - start)?
+            s.wipe_bytes(b.values + offset, stride - start)?
+        }
+    }
     s.wipe_bytes(0, g.scratch)?
     if g.model.model.fast.bytes > 0 { s.wipe_bytes(g.model.model.arena_bytes, g.model.model.fast.bytes)? }
     s.wipe_transfers()?
-    g.banks[place].pos = 0
+    g.banks[place].pos = keep
+}
+
+pub fn ChatGroup.history_bytes(g: ChatGroup, tokens: u64) -> u64 {
+    2 * (g.bank / g.model.capacity()) * tokens
 }

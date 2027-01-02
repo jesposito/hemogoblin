@@ -46,7 +46,7 @@ priv fn cached_switch(mut c: Card, models: [eng_model.Model])
     assert c.caches[0].usage() != no_cache
     assert cached_turn(mut c, models[0], 0)? == want
     assert c.caches[0].usage() == no_cache && c.host_usage(0) == no_cache
-    c.pressure = true
+    c.loans[0].pressure = true
     assert cached_turn(mut c, models[0], 4)? == want
     assert c.host_usage(0) == no_cache
     std.sys.Stdio.eprintln("host cache switch verified bytes=$size hits=$hits reads=$reads")

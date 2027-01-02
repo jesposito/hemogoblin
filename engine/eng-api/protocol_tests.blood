@@ -247,3 +247,22 @@ test "prompt tier counts distinguish an unused tier from zero reads" {
     assert data.contains("\"prompt_tier_reads\":0") && data.contains("\"prompt_ram_hits\":27")
     assert std.json.decode<Timings>(data)? == t
 }
+
+test "an Anthropic history keeps thoughts, calls and results in order" {
+    let body = r#"{"model":"m","max_tokens":9,"thinking":{"type":"disabled"},
+        "system":[{"type":"text","text":"Be brief. ","cache_control":{"type":"ephemeral"}},{"type":"text","text":"Use tools."}],
+        "tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"read","description":"Read a file","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],
+        "messages":[{"role":"user","content":[{"type":"text","text":"Look"}]},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"hm","signature":""},{"type":"text","text":"Sure"},{"type":"tool_use","id":"t1","name":"read","input":{"path":"a"}}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"six"}]},{"type":"text","text":"And?"}]},
+        {"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"seven"}]},
+        {"role":"system","content":"note"}]}"#
+    let r = anthropic_request(std.bytes.of_str(body))?
+    assert r.anthropic && r.reasoning_effort == .Some("none")
+    assert r.messages.map { m => "${m.role}:${m.content}" } == ["system:Be brief. Use tools.", "user:Look", "assistant:Sure", "tool:six", "user:And?", "tool:seven", "user:note"]
+    assert r.messages[3].tool_call_id == .Some("t1")
+    assert std.json.encode(r.messages[2].tool_calls) == r#"[{"id":"t1","type":"function","function":{"name":"read","arguments":{"path":"a"}}}]"#
+    assert std.json.encode(r.messages[2].reasoning_content) == "\"hm\""
+    assert std.json.encode(r.tools) == r#"[{"type":"function","function":{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{"path":{"type":"string"}}}}}]"#
+    assert (try anthropic_request(std.bytes.of_str(r#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image"}]}]}]}"#))).is_err()
+}

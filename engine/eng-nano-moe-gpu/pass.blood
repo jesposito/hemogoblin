@@ -70,8 +70,13 @@ pub fn Pass.experts_checked(p: Pass, mut s: eng_gpu.Session, w: Work, mut pool: 
     let ids = s.download_u32(p.ids.offset(), n * c.used)?
     let missing: Vec<u32> = []
     let resident: Vec<bool> = Vec.with_capacity(c.experts)
-    for e in 0..c.experts { resident.push(pool.slot(e).is_some()) }
-    let plan = lined_up(ids, c.used, resident, pool.slots)
+    let fixed: Vec<bool> = []
+    for e in 0..c.experts {
+        let slot = pool.slot(e)
+        resident.push(slot.is_some())
+        if pool.visitors > 0 { fixed.push(slot is .Some(j) && j >= pool.visitors) }
+    }
+    let plan = lined_up(ids, c.used, resident, pool.movable(), fixed)
     let ran: Vec<bool> = Vec.filled(c.experts, false)
     s.settle()?
     let queued = false

@@ -1,0 +1,95 @@
+namespace nano_gpu
+
+priv const VISITORS: u64 = 16
+
+/// Leave room for partially used growth pieces. Small tiers keep normal replacement.
+priv fn covers(banks: [FileBank], rooms: [u64], experts: u64, budget: u64) -> bool {
+    if banks.len() != rooms.len() || banks.is_empty() { return false }
+    let bytes: u64 = 0
+    for i in 0..banks.len() {
+        if rooms[i] <= VISITORS || rooms[i] > experts { return false }
+        bytes += (experts-rooms[i]+VISITORS)*tier.slot_bytes(banks[i].up_len,banks[i].down_len)
+    }
+    bytes + bytes/16 <= budget
+}
+
+/// Include every expert outside the protected set, even if neither list named it.
+priv fn complement(banks: [FileBank], experts: u64, fixed: [bool]) -> Vec<tier.Want> {
+    let out: Vec<tier.Want> = []
+    for b in banks {
+        for e in 0..experts {
+            let w = bank_want(b,e,experts)
+            if !fixed[w.key] { out.push(w) }
+        }
+    }
+    out
+}
+
+/// A visitor can be replaced by the very next prompt, so it needs RAM backing too.
+priv fn backed(slot: Option<u64>, in_ram: bool) -> bool {
+    in_ram || (slot is .Some(j) && j >= VISITORS)
+}
+
+pub fn State.covered(st: State) -> bool {
+    if st.tiers.is_empty() || st.pools.is_empty() { return false }
+    for i in 0..st.pools.len() {
+        let pool = st.pools[i]
+        if pool.visitors != VISITORS { return false }
+        let offset = st.banks[i].block * pool.experts()
+        for e in 0..pool.experts() {
+            if !backed(pool.slot(e), st.tiers[0].contains(offset+e)) { return false }
+        }
+    }
+    true
+}
+
+test "a visitor is not durable coverage and every missing card expert needs RAM" {
+    assert !backed(.None,false) && !backed(.Some(15),false)
+    assert backed(.Some(16),false) && backed(.None,true) && backed(.Some(0),true)
+}
+
+/// Requests may have filled slots before idle work finished. Use the actual placement.
+priv fn partition(mut st: State) {
+    let experts = st.pools[0].experts()
+    let fixed = Vec.filled((st.banks[st.banks.len()-1].block+1)*experts,false)
+    let overlap = false
+    for i in 0..st.pools.len() {
+        st.pools[i].visitors = VISITORS
+        for j in VISITORS..st.pools[i].slots {
+            if st.pools[i].held(j) is .Some(e) {
+                let key = st.banks[i].block*experts+e
+                fixed[key] = true
+                if st.tiers[0].contains(key) { overlap = true }
+            }
+        }
+    }
+    // A parked list favours hot experts. Return its slots together to avoid tiny gaps.
+    if overlap { st.tiers[0].repartition() }
+    st.fillers.clear()
+    st.fillers.push(tier.Filler.new(complement(st.banks,experts,fixed)))
+}
+
+test "paired lists cover fixed slots, visitors and unnamed experts exactly once" {
+    let banks = [FileBank { block: 3, up: 0, down: 100, up_len: 32, down_len: 32 },
+        FileBank { block: 7, up: 200, down: 300, up_len: 32, down_len: 32 }]
+    let rooms = [18u64,17]
+    assert covers(banks,rooms,20,1048576) && !covers(banks,rooms,20,32768)
+    let fixed = Vec.filled(160,false)
+    for key in [67u64,66,148] { fixed[key] = true }
+    let ram = complement(banks,20,fixed)
+    assert ram.len() == 37
+    for w in ram { assert !fixed[w.key]; fixed[w.key] = true }
+    for b in banks { for i in 0u64..20 { assert fixed[b.block*20+i] } }
+}
+
+pub fn Model.pairable(m: Model) -> bool {
+    if m.experts is .Some(work) { return work.shape.used <= VISITORS }
+    false
+}
+
+pub fn State.expert_counts(st: State) -> (u64,u64,u64) {
+    let (hits,reads) = st.tier_counts()
+    let (routes,loads) = (0u64,0u64)
+    for p in st.pools { routes += p.routed; loads += p.fetched() }
+    (routes,hits,if st.tiers.is_empty() { loads } else { reads })
+}

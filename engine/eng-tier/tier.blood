@@ -262,6 +262,35 @@ priv fn HostTier.touch(mut t: HostTier, s: u32) {
     t.stamp[s.to_u64()] = t.clock
 }
 
+pub fn HostTier.contains(t: HostTier, key: u64) -> bool {
+    key < t.index.len() && t.index[key] != NONE
+}
+
+/// Borrow an existing slot until the next tier write. Idle uploads do not count as requests.
+pub fn HostTier.peek_slot(t: HostTier, key: u64) -> Option<Got> {
+    if !t.contains(key) { return .None }
+    let i = t.index[key].to_u64()
+    .Some(Got { up: t.ups[i], down: t.downs[i], hit: true })
+}
+
+/// Start a new placement in the same locked regions after all copies have settled.
+pub fn HostTier.repartition(mut t: HostTier) {
+    if t.at.is_empty() { return }
+    t.uncut = t.regions.clone()
+    for key in 0..t.index.len() { t.index[key] = NONE }
+    t.at.clear()
+    t.wide.clear()
+    t.held.clear()
+    t.unused.clear()
+    t.ups.clear()
+    t.downs.clear()
+    t.newer.clear()
+    t.older.clear()
+    t.stamp.clear()
+    t.newest = NONE
+    t.oldest = NONE
+}
+
 priv fn HostTier.drop_slot(mut t: HostTier, s: u64) {
     if t.held[s] != NONE { t.index[t.held[s].to_u64()] = NONE }
     t.held[s] = NONE

@@ -61,3 +61,24 @@ test "a tier told not to count forgets what it counted, and a filling goes on" {
         })?
     }
 }
+
+test "the parked tier serves hot prompts until actual placement then backs every visitor" {
+    provide { std.sys.Host, std.Unsafe, Disk, Mem, std.tasks.PoolTasks } {
+        with_tier<Error>(3, |mut t: HostTier, data: [u8]| {
+            let hot = Filler.new([want(0),want(1),want(2)])
+            assert hot.step(mut t,3,1)? == .More
+            assert t.fetch([want(0)],1)?[0].hit && t.reads == 0
+            let .Some(g) = t.peek_slot(1) else { assert false; return }
+            assert same(data,want(1),g) && t.hits == 1
+            t.repartition()
+            assert !t.contains(0) && t.taken() == (0,3)
+            let tail = Filler.new([want(3),want(4),want(5)])
+            assert tail.step(mut t,3,1)? == .More
+            for e in [3u64,4,5,3] {
+                let got = t.fetch([want(e)],1)?[0]
+                assert got.hit && same(data,want(e),got)
+            }
+            assert t.reads == 0 && t.hits == 5
+        })?
+    }
+}

@@ -32,6 +32,8 @@ pub struct Request {
     pub reasoning_effort: Option<str>,
     pub response_format: ResponseFormat,
     pub tools: Vec<std.json.Value>,
+    /// Asked through `/v1/messages`, so the reply takes Anthropic's shape.
+    pub anthropic: bool = false,
 }
 
 

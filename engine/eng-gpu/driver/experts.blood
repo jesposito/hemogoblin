@@ -28,8 +28,12 @@ pub fn ExpertBook.slot(b: ExpertBook, expert: u64) -> Option<u64> {
 }
 
 pub fn ExpertBook.coldest(b: ExpertBook) -> u64 {
+    b.victim(b.held.len())
+}
+
+priv fn ExpertBook.victim(b: ExpertBook, slots: u64) -> u64 {
     let best = b.held.len()
-    for i in 0..b.held.len() {
+    for i in 0..slots {
         if b.pending[i] != MISS { continue }
         if b.held[i] == MISS { return i }
         if best == b.held.len() || b.stamp[i] < b.stamp[best] { best = i }
@@ -87,6 +91,8 @@ pub struct ExpertPool {
     pub gate: Option<Matrix>,
     pub slots: u64,
     pub routed: u64 = 0,
+    /// For a fixed Nano list, only these low slots change hands.
+    pub visitors: u64 = 0,
     priv book: ExpertBook,
     priv table: DevicePtr<u32>,
     priv dirty: bool = true,
@@ -114,6 +120,19 @@ pub fn expert_pool(mut s: Session, experts: u64, slots: u64, ff: u64, latent: u6
 pub fn ExpertPool.experts(p: ExpertPool) -> u64 { p.book.mapping.len() }
 pub fn ExpertPool.strides(p: ExpertPool) -> (u64, u64) { (p.up.data.len() / p.slots, p.down.data.len() / p.slots) }
 pub fn ExpertPool.slot(p: ExpertPool, expert: u64) -> Option<u64> { p.book.slot(expert) }
+pub fn ExpertPool.movable(p: ExpertPool) -> u64 { if p.visitors == 0 { p.slots } else { p.visitors } }
+pub fn ExpertPool.visitor_slot(p: ExpertPool) -> u64 { p.book.victim(p.movable()) }
+
+test "visitors never displace a fixed slot even when it is coldest" {
+    let b = ExpertBook.new(8, 4)?
+    for i in 0u64..4 { b.place(i,i)? }
+    b.touch([0u32,1])
+    assert b.coldest() == 2 && b.victim(2) == 0
+    b.touch([0u32])
+    b.place(b.victim(2), 6)?
+    assert b.slot(1).is_none() && b.slot(2) == .Some(2) && b.slot(6) == .Some(1)
+}
+
 pub fn ExpertPool.coldest(p: ExpertPool) -> u64 { p.book.coldest() }
 pub fn ExpertPool.touch(mut p: ExpertPool, ids: [u32]) { p.book.touch(ids) }
 pub fn ExpertPool.fetched(p: ExpertPool) -> u64 { p.book.fetched }

@@ -237,6 +237,16 @@ pub fn Text.chat(m: Text, messages: [eng_tokens.Message], tools: [std.json.Value
     single_bos(move ids, m.bos_id)
 }
 
+/// OpenAI clients say none and minimal. Give templates that say off and low their own words.
+pub fn Text.effort(text: Text, asked: Option<str>) -> Option<str> {
+    let .Some(level) = asked else { return .None }
+    let template = text.words.chat_template() ?? ""
+    let nano = template.contains("[MODEL_SETTINGS]") && template.contains("[THINK]")
+    if level == "none" && (nano || qwen_takes(template, "off")) { return .Some("off") }
+    if level == "minimal" && (nano || qwen_takes(template, "low")) { return .Some("low") }
+    .Some(level.clone())
+}
+
 /// Qwen4 and Agnes templates raise an error for an effort they do not list, and the lists differ:
 /// only Agnes has medium. Any other word is left out, and the template uses its default.
 priv fn qwen_takes(template: str, level: str) -> bool {

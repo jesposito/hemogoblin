@@ -108,7 +108,7 @@ pub fn Device.seed_step(mut d: Device, mut s: eng_gpu.Session, m: Model, slots: 
         defer { std.sys.Fs.close_quiet(move fd) }
         let path = "/proc/self/fd/${fd.borrow().raw_fd()}"
         let .Nano { model, state } = std.mem.replace(mut d.decoder, Resident.Empty) else { fail eng_gpu.Error { message: "expected Nano" } }
-        let opened: Result<str, eng_gpu.Error> = try state.fill_slots(mut s, path, slots)
+        let opened: Result<str, eng_gpu.Error> = try state.fill_slots(mut s, path, slots, !host.is_empty() && model.pairable())
         d.decoder = .Nano { model: move model, state: move state }
         let why = opened?
         if !why.is_empty() { std.sys.Stdio.eprintln("server: card fill unavailable ($why)") }
@@ -137,6 +137,7 @@ pub fn HostCache.seed_step(mut h: HostCache, mut s: eng_gpu.Session, m: Model, b
         match nano_gpu.open_held(mut s, host, path, m.tensors, m.identity(), budget) {
             .Ok(tier) => {
                 tier.track_asked(false)
+                // There is no card placement yet. A demand request may beat the idle timer.
                 tier.fill(ranked)
                 h.origin = .Some(m.source.clone())
                 h.saved = .Some(move tier)
@@ -153,4 +154,14 @@ pub fn HostCache.seed_step(mut h: HostCache, mut s: eng_gpu.Session, m: Model, b
     let more = result?
     if more { h.seed_fill = .Running }
     more
+}
+
+pub fn Device.expert_counts(d: Device) -> Option<(u64,u64,u64)> {
+    if d.decoder is .Nano { state, .. } { return .Some(state.expert_counts()) }
+    .None
+}
+
+pub fn Device.experts_ready(d: Device) -> bool {
+    if d.seed_fill == .Done && d.decoder is .Nano { state, .. } { return state.covered() }
+    false
 }

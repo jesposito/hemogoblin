@@ -34,6 +34,7 @@ pub fn Stats.explain_memory(mut row: Stats, plan: MemoryPlan) {
     } else if plan.saved_slots { "the settings file says so" }
     else if row.nano_slots_auto { "that is the default" } else { "--nano-slots was given" }
     row.nano_slots_why = signpost("keeps up to $slots experts per block on the card", why, "Set nano_slots to change it. More can speed up answers and use more card memory.")
+    let reserve = if row.keep_free_mib == 16384 { "16 GiB" } else { "${row.keep_free_mib} MiB" }
     let change = "Set host_tier_mib to change it. Zero turns it off."
     let large = plan.borrowed || plan.fixed
     let target = if row.host_tier_auto && large { 8192u64 } else { row.host_tier_mib }
@@ -41,15 +42,15 @@ pub fn Stats.explain_memory(mut row: Stats, plan: MemoryPlan) {
     row.host_tier_why = if target == 0 {
         signpost("reads experts from the file as needed", "host_tier_mib is zero", "Set host_tier_mib to keep experts in RAM.")
     } else if plan.pressure {
-        signpost("has paused loading experts into RAM", "the server leaves 16 GiB free", "Free RAM to let it try again.")
+        signpost("has paused loading experts into RAM", "the server leaves $reserve free", "Free RAM to let it try again.")
     } else if limit > 0 && limit < target {
-        signpost("can currently keep up to $limit MiB of experts in RAM", "the current allocation is below the $target MiB target", "The server leaves 16 GiB free. $change")
+        signpost("can currently keep up to $limit MiB of experts in RAM", "the current allocation is below the $target MiB target", "The server leaves $reserve free. $change")
     } else {
         let source = if !row.host_tier_auto { "the settings file says so" }
         else if plan.fixed { "a fixed list of experts was given" }
         else if plan.borrowed { "the model is borrowing room on the card" }
         else { "that is the default" }
-        signpost("may keep up to $target MiB of experts in RAM", source, "The server leaves 16 GiB free. $change")
+        signpost("may keep up to $target MiB of experts in RAM", source, "The server leaves $reserve free. $change")
     }
 }
 

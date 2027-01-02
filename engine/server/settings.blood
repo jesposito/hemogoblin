@@ -11,6 +11,8 @@ pub struct Settings {
     top_k: Option<u64> = .None,
     min_p: Option<f32> = .None,
     host_tier_mib: Option<u64> = .None,
+    keep_free_mib: Option<u32> = .None,
+    thinking_limit: Option<u64> = .None,
     cache: Option<str> = .None,
     overflow: Option<str> = .None,
     lend: bool = true,
@@ -30,6 +32,8 @@ priv struct Change {
     top_k: Option<u64> = .None,
     min_p: Option<f32> = .None,
     host_tier_mib: Option<u64> = .None,
+    keep_free_mib: Option<u32> = .None,
+    thinking_limit: Option<u64> = .None,
     model: str,
     cache: Option<str> = .None,
     overflow: Option<str> = .None,
@@ -138,12 +142,14 @@ pub fn Store.save(mut store: Store, row: Settings) needs { std.sys.Fs } fails { 
 pub struct Modes { pub swarm: SwarmMode = .Off, pub card: bool = false, pub ram: bool = false, pub identity: u64 = 0, pub host: bool = false, pub half: bool = false, pub half_fast: bool = false, pub fast: bool = false, pub draft: bool = false, pub greedy: bool = false, pub loops: Option<(u64, u64)> = .None }
 
 /// `fast` and `exact` are the flags as typed. Without either, fast mode runs where it helps.
-pub struct Defaults { pub swarm: SwarmMode = .Off, pub nano_slots: Option<u64> = .None, pub params: SamplingFlags = SamplingFlags {}, pub fast: bool = false, pub exact: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap", pub chats: u64 = 8, pub suspend_mib: u32 = 4096 }
+pub struct Defaults { pub keep_free_mib: u32 = 16384, pub swarm: SwarmMode = .Off, pub nano_slots: Option<u64> = .None, pub params: SamplingFlags = SamplingFlags {}, pub fast: bool = false, pub exact: bool = false, pub learned_fill: bool = false, pub cache: Option<str> = .None, pub overflow: str = "swap", pub chats: u64 = 8, pub suspend_mib: u32 = 4096 }
 
 pub fn Settings.validate(row: Settings, modes: Modes) fails { Bad } {
     let params = Params { temp: row.temp ?? 0.0, top_p: row.top_p ?? 1.0, min_p: row.min_p ?? 0.0 }
     params.validate()?
     if row.nano_slots is .Some(n) && (!modes.host || n == 0 || n > 512) { fail Bad { message: "nano_slots works only for Nano on the card. Use 1 to 512 or remove it for this model." } }
+    if row.keep_free_mib.is_some() && !modes.host { fail Bad { message: "keep_free_mib applies only to Nano on the card." } }
+    if row.thinking_limit.is_some() && !modes.host { fail Bad { message: "thinking_limit works only for Nano on the card. Remove it for this model." } }
     let mib = row.host_tier_mib ?? 0
     if mib > std.u64.MAX / 1048576 { fail Bad { message: "host_tier_mib is too large. Give the RAM for experts in MiB, for example 8192." } }
     if mib != 0 && !modes.host { fail Bad { message: "host_tier_mib works only for Nano on the card. Remove it for this model or set it to 0." } }
@@ -243,6 +249,8 @@ pub fn Stats.apply(mut stat: Stats, row: Settings) {
     stat.top_k = row.top_k ?? stat.top_k
     stat.min_p = row.min_p ?? stat.min_p
     for j in 0..stat.sampling_profiles.len() { stat.sampling_profiles[j].apply(row) }
+    if row.keep_free_mib is .Some(free) { stat.keep_free_mib = free }
+    stat.thinking_limit = row.thinking_limit ?? stat.thinking_limit
     if row.host_tier_mib is .Some(mib) { stat.host_tier_mib = mib; stat.host_tier_auto = false }
     stat.lend = row.lend
     stat.idle_load = row.idle_load
@@ -255,7 +263,7 @@ pub fn Stats.apply(mut stat: Stats, row: Settings) {
 pub fn Context.configure(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.Fs } {
     let change = std.json.decode_bytes<Change>(body) catch { std.json.Bad { .. } => return refuse(400u16, "Invalid settings. Send a JSON object with model and the settings to change.") }
     if change.temp.is_none() && change.top_p.is_none() && change.top_k.is_none() && change.min_p.is_none() &&
-        change.nano_slots.is_none() && change.lend.is_none() && change.host_tier_mib.is_none() && change.cache.is_none() && change.overflow.is_none() && change.idle_load.is_none() && change.idle_order.is_none() && change.fast.is_none() && change.prefer_loaded.is_none() && change.draft.is_none() {
+        change.nano_slots.is_none() && change.lend.is_none() && change.keep_free_mib.is_none() && change.thinking_limit.is_none() && change.host_tier_mib.is_none() && change.cache.is_none() && change.overflow.is_none() && change.idle_load.is_none() && change.idle_order.is_none() && change.fast.is_none() && change.prefer_loaded.is_none() && change.draft.is_none() {
         return refuse(400u16, "Specify a setting to change, for example idle_load.")
     }
     let i: u64 = 0
@@ -272,6 +280,8 @@ pub fn Context.configure(ctx: Context, body: [u8]) -> http.Outcome needs { std.s
             top_p: if change.top_p.is_some() { change.top_p } else { prior.top_p },
             top_k: if change.top_k.is_some() { change.top_k } else { prior.top_k },
             min_p: if change.min_p.is_some() { change.min_p } else { prior.min_p },
+            keep_free_mib: if change.keep_free_mib.is_some() { change.keep_free_mib } else { prior.keep_free_mib },
+            thinking_limit: if change.thinking_limit.is_some() { change.thinking_limit } else { prior.thinking_limit },
             host_tier_mib: if change.host_tier_mib.is_some() { change.host_tier_mib } else { prior.host_tier_mib },
             // A default must not turn into a choice when another setting is saved.
             cache: if change.cache.is_some() { change.cache.clone() } else if ctx.modes[i].half_fast || !current.cache_next.is_empty() { prior.cache.clone() } else { .Some(current.cache.clone()) },
@@ -388,3 +398,13 @@ test "a persisted off overrides an initial idle selection after restart" {
 pub enum SwarmMode { Off, Separate, Shared }
 
 pub fn Modes.together(m: Modes) -> bool { m.loops.is_some() || m.swarm != .Off }
+
+test "twenty seconds of parked RAM cannot certify a thirty second idle upload" {
+    let idle = Idle {}
+    let rows = [Stats { model: "voice", idle_load: true, host_tier_held: true }]
+    for now in [0u64,20000000000] {
+        assert idle.pick(rows,1,false,now,30,10,|_i: u64| -> u64 { 6 }).is_none()
+        assert !rows[0].host_tier_filling && !rows[0].host_tier_covered
+    }
+    assert idle.pick(rows,1,false,30000000000,30,10,|_i: u64| -> u64 { 6 }) == .Some(0)
+}

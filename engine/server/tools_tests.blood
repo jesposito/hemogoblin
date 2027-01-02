@@ -192,3 +192,21 @@ test "refused tool calls log only their name and reason" {
         assert !log.contains("secret.txt") && !log.contains("3.5") && !log.contains("check")
     }
 }
+
+test "a request through /v1/messages gets Anthropic events and replies" {
+    for stream in [true, false] {
+        let body = "{\"stream\":$stream,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"name\":\"read\",\"input_schema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}}]}"
+        let r = Reply { id: "msg_7", model: "m", created: 7, chat: true, asked: decode_messages(std.bytes.of_str(body))? }
+        let o = ToolOutput.new(r, .Xml, "<think>\n", 11)
+        let out = o.push(r, "hm</think>Sure<tool_call>\n<function=read>\n<parameter=path>\na\n</parameter>\n</function>\n")?
+        out.push(o.finish(r, "</tool_call>", .Stop, eng_api.Usage { prompt_tokens: 11, completion_tokens: 5, total_tokens: 16 })?)
+        assert !out.contains("[DONE]") && !out.contains("chat.completion")
+        let want: Vec<str> = if stream { ["event: message_start", "\"input_tokens\":11", "\"thinking\":\"hm\"", "\"text\":\"Sure\"", "\"name\":\"read\"", "input_json_delta", "\"stop_reason\":\"tool_use\"", "event: message_stop"] }
+        else { ["\"type\":\"message\"", "\"thinking\":\"hm\"", "\"text\":\"Sure\"", "\"input\":{\"path\":\"a\"}", "\"stop_reason\":\"tool_use\"", "\"input_tokens\":11"] }
+        let at: u64 = 0
+        for part in want {
+            assert out[at..out.len()].contains(part)
+            at += out[at..out.len()].find(part)?
+        }
+    }
+}

@@ -39,7 +39,8 @@ priv fn Seat.usage(seat: Seat) -> (u64, u64, u64) {
 priv fn Seat.release(move seat: Seat, mut session: eng_gpu.Session)
     needs { eng_gpu.Driver, tier.Disk, std.Unsafe } fails { eng_gpu.Error } {
     match move seat {
-        .Empty | .Shared { .. } => {},
+        .Empty => {},
+        .Shared { places, .. } => places.forget_ids(),
         .Idle { device, .. } => { device.forget(); device.close_tier(mut session)? },
         .Busy(device) => { device.forget(); device.close_tier(mut session)? },
     }
@@ -119,7 +120,6 @@ priv fn Ahead.restart(mut a: Ahead) {
 pub linear struct Card {
     priv ahead: Vec<Ahead>,
     priv caches: Vec<eng_model.HostCache>,
-    priv pressure: bool = false,
     priv checked_s: u64 = 0,
     priv loans: Vec<Credit>,
     priv targets: Vec<u64>,
@@ -158,19 +158,19 @@ pub fn shared_bytes(m: eng_model.Model, limit: u64, chats: u64) -> u64 {
     if chats == 0 || (m.loop_range().is_none() && m.family() != .Llama) { 0 } else { m.card_swarm_bytes(chats, limit, SHARED_BATCH) ?? 0 }
 }
 
-priv fn spare_bytes(available_kib: u64) -> u64 {
-    if available_kib <= RESERVE_KIB { return 0 }
-    (available_kib - RESERVE_KIB) * 1024
+priv fn spare_bytes(available_kib: u64, reserve: u64 = RESERVE_KIB) -> u64 {
+    if available_kib <= reserve { return 0 }
+    (available_kib - reserve) * 1024
 }
 
 // An existing tier already counts against MemAvailable. Reuse it across
 // turns. Check each additional piece separately, including learned fills.
-priv fn tier_limit_bytes(available_kib: u64, target: u64, existing: u64, same_target: bool) -> u64 {
-    if available_kib < RESERVE_KIB || target == 0 { return 0 }
+priv fn tier_limit_bytes(available_kib: u64, target: u64, existing: u64, same_target: bool, reserve: u64 = RESERVE_KIB) -> u64 {
+    if available_kib < reserve || target == 0 { return 0 }
     if existing == target || (same_target && existing > 0 && existing < target) {
         return existing
     }
-    std.num.min(target, spare_bytes(available_kib))
+    std.num.min(target, spare_bytes(available_kib, reserve))
 }
 
 priv fn Card.tier_limit(c: Card, i: u64) -> u64 {
@@ -444,6 +444,7 @@ pub fn Card.select(mut c: Card, ctx: Context, models: [eng_model.Model], limits:
             c.loans[j].enabled = b.stats[j].lend
             c.loans[j].auto_slots = b.stats[j].nano_slots_auto
             c.loans[j].auto_tier = b.stats[j].host_tier_auto
+            c.loans[j].reserve_kib = b.stats[j].keep_free_mib.to_u64()*1024
             if c.targets[j] != b.stats[j].nano_slots_target {
                 c.targets[j] = b.stats[j].nano_slots_target
                 different = true
@@ -689,7 +690,7 @@ pub fn Card.erase(mut c: Card, i: u64, command: Erase) -> bool
     needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, tier.Disk } fails { eng_gpu.Error } {
     if !command.gpu { return true }
     if c.holders[i] is .Busy(_) { fail eng_gpu.Error { message: "cannot erase a busy sequence" } }
-    let live = match c.holders[i] { .Idle { device, .. } => device.chat, _ => 0 }
+    let live = match c.holders[i] { .Idle { device, .. } => device.chat, .Shared { places, .. } => places.opening_id, _ => 0 }
     c.suspended.forget(i, command.chat)
     c.starts[i].wipe()
     // Only a saved chat was named: the one on the card stays.
@@ -708,6 +709,13 @@ pub fn Card.erase(mut c: Card, i: u64, command: Erase) -> bool
         }
         c.holders[i] = .Idle { device: move device, last }
         result?
+    } else if c.holders[i] is .Shared { .. } {
+        c.session.activate(i)?
+        let (places, chats, last) = c.shared(i)?
+        let wiped: Result<(), eng_gpu.Error> = try places.forget_opening(mut c.session)
+        c.holders[i] = .Shared { places: move places, chats, last }
+        wiped?
+        c.session.wipe_transfers()?
     } else {
         c.session.wipe_transfers()?
     }
@@ -743,7 +751,7 @@ pub fn Card.report(c: Card, ctx: Context, models: [eng_model.Model], limits: [u6
                     else if c.holders[i] is .Empty && wide > c.planned_slots(i, b.stats[i].fast) { aligned(models[i].device_bytes(limits[i], b.stats[i].fast, wide, eng_model.Q4_BATCH, .F32, 0, .Standard, if b.stats[i].fast && c.wide { .Wide } else { .Standard }) ?? required) }
                     else { required },
                 capacity: c.room(), borrowed,
-                pressure: c.pressure, saved_slots: b.plans[i].saved_slots, f32_lacks: c.f32_lacks[i],
+                pressure: c.loans[i].pressure, saved_slots: b.plans[i].saved_slots, f32_lacks: c.f32_lacks[i],
             }
             if !ctx.fallback && b.unavailable.is_empty() {
                 b.unavailable = admission_error(b.stats[i].model, required, c.room(), if c.ram[i] { c.deficit } else { 0 })
@@ -766,6 +774,7 @@ pub fn Card.report(c: Card, ctx: Context, models: [eng_model.Model], limits: [u6
                 .Empty | .Shared { .. } => c.caches[i].next_piece(),
             }
             b.stats[i].host_tier_held = host > 0
+            b.stats[i].host_tier_covered = if c.holders[i] is .Idle { device, .. } { device.experts_ready() } else { false }
             b.stats[i].host_tier_limit_mib = c.tier_limit(i) / 1048576
             b.stats[i].lent_bytes = if c.loans[i].held is .Some(loan) { let (_, size) = loan.range(); size } else { 0 }
             b.stats[i].checkpoint_bytes = c.marks.bytes_for(i) + c.starts[i].bytes()
@@ -776,6 +785,10 @@ pub fn Card.report(c: Card, ctx: Context, models: [eng_model.Model], limits: [u6
                     _ => (0u64, 0u64),
                 }
                 let rows = c.suspended.list(i)
+                if c.holders[i] is .Shared { places, .. } && places.opening_id != 0 {
+                    let (_, kept) = places.opening_size()
+                    rows.push((places.opening_id, kept))
+                }
                 if n != 0 && c.holders[i] is .Idle { device, .. } { rows.push((device.chat, live + b.stats[i].checkpoint_bytes)) }
                 b.registry.retain(i, true, rows)
             }
@@ -797,7 +810,7 @@ pub fn Card.report(c: Card, ctx: Context, models: [eng_model.Model], limits: [u6
 }
 
 pub fn Card.close(move card: Card) needs { std.sys.Fs, std.sys.Stdio, std.Unsafe, eng_gpu.Driver, tier.Disk } fails { eng_gpu.Error } {
-    let Card { places: _, starts, ahead: _, caches, pressure: _, checked_s: _, targets: _, loans, restocking: _, marks, suspended, ram: _, pools: _, deficit: _, books, session, given: _, formats: _, f32_lacks: _, holders, sizes: _, q4_rows: _, exact_slots: _, fast_slots: _, policy: _, fast_sizes: _, wide: _, timer: _ } = move card
+    let Card { places: _, starts, ahead: _, caches, checked_s: _, targets: _, loans, restocking: _, marks, suspended, ram: _, pools: _, deficit: _, books, session, given: _, formats: _, f32_lacks: _, holders, sizes: _, q4_rows: _, exact_slots: _, fast_slots: _, policy: _, fast_sizes: _, wide: _, timer: _ } = move card
     marks.trim(0)
     suspended.clear()
     for i in 0..starts.len() { starts[i].wipe() }
@@ -881,7 +894,7 @@ pub fn Card.evict(mut c: Card, i: u64, save: bool = true)
         }
         if size != 0 { std.sys.Stdio.eprintln("server: suspended model_index=$i bytes=$size") }
     }
-    if !c.pressure && c.holders[i] is .Idle { device, .. } && device.host_budget > 0 && eng_model.host_room(0) {
+    if !c.loans[i].release_tier && c.holders[i] is .Idle { device, .. } && device.host_budget > 0 && eng_model.host_room(0) {
         c.books[i].detach()
         let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
         if move seat is .Idle { device, last } {
@@ -990,17 +1003,20 @@ priv fn Card.planned_slots(c: Card, i: u64, fast: bool) -> u64 {
 
 /// A new automatic store holds no more than `missing_bytes` for `slots` a block on the card.
 /// One that is there keeps its size, so that a switch never throws it away.
-priv fn Card.allowance(mut c: Card, i: u64, m: eng_model.Model, slots: u64, host_mib: u64, present: u64) -> u64 needs { std.sys.Fs } {
+priv fn Card.allowance(mut c: Card, i: u64, m: eng_model.Model, slots: u64, host_mib: u64, present: u64) -> u64 needs { std.sys.Fs, std.sys.Stdio } {
     let target = host_mib * 1048576
     let old = std.num.max(present, c.caches[i].budget())
-    let allowed: u64 = 0
-    if target != 0 && !c.pressure {
-        let available = eng_model.host_available_kib()
-        if available < RESERVE_KIB { c.pressure = true }
-        allowed = tier_limit_bytes(available, target, old, c.loans[i].last_tier_target == target)
-        if old == 0 && c.loans[i].auto_tier { allowed = std.num.min(allowed, missing_bytes(m, slots)) }
-        c.loans[i].last_tier_target = target
+    if target == 0 { return 0 }
+    let available = eng_model.host_available_kib()
+    let reserve = c.loans[i].reserve_kib
+    if available < reserve { c.loans[i].check_free(available,reserve) }
+    if c.loans[i].pressure { return c.loans[i].paused_limit(target,old) }
+    let allowed = tier_limit_bytes(available, target, old, c.loans[i].last_tier_target == target, c.loans[i].reserve_kib)
+    if allowed < target && allowed != old {
+        std.sys.Stdio.eprintln("server: Nano model_index=$i expert store capped at ${allowed/1048576} MiB of $host_mib MiB requested, keeping ${c.loans[i].reserve_kib/1024} MiB available (--keep-free-mib or keep_free_mib).")
     }
+    if old == 0 && c.loans[i].auto_tier { allowed = std.num.min(allowed, missing_bytes(m, slots)) }
+    c.loans[i].last_tier_target = target
     allowed
 }
 
@@ -1008,7 +1024,7 @@ priv fn Card.attach(mut c: Card, i: u64, m: eng_model.Model, mut device: eng_mod
     needs { std.sys.Fs, std.Unsafe, eng_gpu.Driver, std.sys.Stdio, tier.Disk } fails { eng_gpu.Error } {
     let allowed = c.allowance(i, m, device.slots, host_mib, device.host_budget)
     if device.host_budget != allowed { c.books[i].detach() }
-    if c.pressure { c.caches[i].close(mut c.session)? }
+    if c.loans[i].release_tier { c.caches[i].close(mut c.session)? }
     device.attach_tier(mut c.session, m, mut c.caches[i], allowed, c.policy.learned_fill)?
 }
 
@@ -1328,13 +1344,33 @@ pub fn Card.step(mut c: Card, i: u64, parts: [forward.Turn]) -> Vec<Option<forwa
     got?
 }
 
-/// Wipes a place. One that cannot be wiped takes the whole model off the card, which wipes its region
+pub fn Card.recall(mut c: Card, i: u64, place: u64, ids: [u32], live: u64, board: Option<view std.sync.Mutex<Board>> = .None) -> u64
+    needs { std.Unsafe, eng_gpu.Driver, std.sys.Clock } fails { eng_gpu.Error } {
+    c.session.activate(i)?
+    let (places, chats, last) = c.shared(i)?
+    let result: Result<u64, eng_gpu.Error> = try places.recall(mut c.session, place, ids, live)
+    if result is .Ok(count) && count > 0 && board is .Some(lock) {
+        let (n, bytes) = places.opening_size()
+        let now = std.sys.Clock.now()
+        let id = places.opening_id
+        places.opening_id = lock.with { mut b => b.registry.note(i, true, id, n, bytes, now) }
+    }
+    c.holders[i] = .Shared { places: move places, chats, last }
+    result?
+}
+
+/// Wipes a place except for an optional shared opening. One that cannot be wiped takes the whole model off the card, which wipes its region
 /// and with it every other chat. The caller learns of it by the error.
-pub fn Card.part(mut c: Card, i: u64, place: u64) needs { std.Unsafe, eng_gpu.Driver, tier.Disk, std.sys.Clock } fails { eng_gpu.Error } {
+pub fn Card.part(mut c: Card, i: u64, place: u64, keep: [u32] = [], board: Option<view std.sync.Mutex<Board>> = .None) needs { std.Unsafe, eng_gpu.Driver, tier.Disk, std.sys.Clock } fails { eng_gpu.Error } {
     let (places, chats, _) = c.shared(i)?
     let wiped: Result<(), eng_gpu.Error> = try {
         c.session.activate(i)?
-        places.close(mut c.session, place)?
+        places.retain(mut c.session, place, keep)?
+        if !keep.is_empty() && board is .Some(lock) {
+            let (n, bytes) = places.opening_size()
+            let now = std.sys.Clock.now()
+            places.opening_id = lock.with { mut b => b.registry.note(i, true, 0, n, bytes, now) }
+        }
     }
     c.holders[i] = .Shared { places: move places, chats: if wiped.is_ok() { chats - 1 } else { 0 }, last: std.sys.Clock.now() / 1000000000 }
     if wiped.is_err() { c.drop(i)? }
@@ -1366,7 +1402,18 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
     let inspect = now != c.checked_s
     if inspect {
         c.checked_s = now
-        c.pressure = eng_model.host_available_kib() < RESERVE_KIB + (if c.pressure { 262144u64 } else { 0u64 })
+        let free = eng_model.host_available_kib()
+        for i in 0..stats.len() {
+            let reserve = stats[i].keep_free_mib
+            if !c.loans[i].pressure && free < reserve.to_u64()*1024 && stats[i].host_tier_mib > 0 {
+                std.sys.Stdio.eprintln("server: ${stats[i].model} pausing expert store growth, ${free/1024} MiB available below $reserve MiB (--keep-free-mib or keep_free_mib).")
+            }
+            let released = c.loans[i].release_tier
+            c.loans[i].check_free(free,reserve.to_u64()*1024)
+            if !released && c.loans[i].release_tier && stats[i].host_tier_mib > 0 {
+                std.sys.Stdio.eprintln("server: ${stats[i].model} releasing expert store at ${free/1024} MiB available to protect the host.")
+            }
+        }
     }
     // After a fault the driver refuses every call. While replies run we ask only if a call has failed.
     if inspect && (!active || ctx.board.with({ mut b => b.card_doubted })) {
@@ -1381,7 +1428,7 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
             ctx.changes.signal()
             c.report(ctx, models, limits)
         }
-        let budget = if c.pressure { 0u64 } else if stats[i].host_tier_auto || c.loans[i].last_tier_target == stats[i].host_tier_mib * 1048576 {
+        let budget = if c.loans[i].release_tier { 0u64 } else if stats[i].host_tier_auto || c.loans[i].last_tier_target == stats[i].host_tier_mib * 1048576 {
             c.tier_limit(i)
         } else { stats[i].host_tier_mib * 1048576 }
         if (inspect || budget == 0) && !c.caches[i].valid(budget) {
@@ -1428,14 +1475,14 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
         c.give_back()?
     }
     for i in 0..models.len() {
-        if c.pressure || stats[i].host_tier_mib == 0 || c.loans[i].held.is_some() { continue }
+        if c.loans[i].pressure || stats[i].host_tier_mib == 0 || c.loans[i].held.is_some() { continue }
         if !c.books[i].has_lists() { continue }
         if c.holders[i] is .Empty {
             if c.books[i].fixed.is_empty() { continue }
             // Bring the weights outside the expert banks into the page
             // cache first. Release the lock between every 16 MiB read.
             if c.ahead[i].checking {
-                if spare_bytes(eng_model.host_available_kib()) < 16 * 1048576 { continue }
+                if spare_bytes(eng_model.host_available_kib(), c.loans[i].reserve_kib) < 16 * 1048576 { continue }
                 if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
                 let more = c.ahead[i].reader.step()
                 c.ahead[i].checking = more
@@ -1447,7 +1494,7 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
                 }
             }
             if c.caches[i].seed_fill == .Done { continue }
-            if c.caches[i].next_piece() > spare_bytes(eng_model.host_available_kib()) { continue }
+            if c.caches[i].next_piece() > spare_bytes(eng_model.host_available_kib(), c.loans[i].reserve_kib) { continue }
             let allowed = c.allowance(i, models[i], std.num.max(c.planned_slots(i, stats[i].fast), c.wide_slots(i, stats[i].fast)), stats[i].host_tier_mib, 0)
             if allowed == 0 { continue }
             if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
@@ -1472,7 +1519,7 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
         // The slot reader locks a small temporary buffer in addition to
         // any new piece of the host cache.
         let scratch = if device.seed_fill == .Pending && !c.books[i].slots.is_empty() { 32u64 * 1048576 } else { 0u64 }
-        if next + scratch > spare_bytes(eng_model.host_available_kib()) { continue }
+        if next + scratch > spare_bytes(eng_model.host_available_kib(), c.loans[i].reserve_kib) { continue }
         if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
         let seat = std.mem.replace(mut c.holders[i], Seat.Empty)
         if move seat is .Idle { device, last } {
@@ -1493,8 +1540,8 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
     // once after each load and once after it left the card, since the next model may have pushed them
     // out of the page cache. Only what is missing is read.
     for i in 0..models.len() {
-        if c.pressure || models[i].family() == .Nano || !c.ahead[i].checking { continue }
-        if spare_bytes(eng_model.host_available_kib()) < 16 * 1048576 { continue }
+        if c.loans[i].pressure || models[i].family() == .Nano || !c.ahead[i].checking { continue }
+        if spare_bytes(eng_model.host_available_kib(), c.loans[i].reserve_kib) < 16 * 1048576 { continue }
         if !(ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }) { return }
         c.ahead[i].checking = c.ahead[i].reader.step()
         c.restocking = c.ahead[i].checking
@@ -1503,10 +1550,11 @@ pub fn Card.idle(mut c: Card, ctx: Context, models: [eng_model.Model], limits: [
     let .Some(since) = c.timer.since else { return }
     if (ns - since) / 1000000000 < c.policy.idle_after_s { return }
     for i in 0..models.len() {
+        if c.loans[i].pressure { continue }
         let learn = c.books[i].dirty || c.books[i].filling
         let next = if c.holders[i] is .Idle { device, .. } { device.next_piece() } else { 0u64 }
         if !learn && next == 0 { continue }
-        if next > 0 && next > spare_bytes(eng_model.host_available_kib()) { continue }
+        if next > 0 && next > spare_bytes(eng_model.host_available_kib(), c.loans[i].reserve_kib) { continue }
         let current = ctx.board.with { mut b => b.flights.is_empty() && !b.registry.clearing && b.epoch == epoch }
         if !current { return }
         let ranked = if c.books[i].dirty { c.books[i].save() } else { [] }
@@ -1588,4 +1636,49 @@ pub fn Card.copy_prefix(mut c: Card, i: u64, source: u64, place: u64, tokens: u6
     let result: Result<(), eng_gpu.Error> = try places.copy_prefix(mut c.session, source, place, tokens)
     c.holders[i] = .Shared { places: move places, chats, last }
     result?
+}
+
+pub fn Card.expert_counts(c: Card, i: u64) -> Option<(u64,u64,u64)> {
+    if c.holders[i] is .Busy(device) { return device.expert_counts() }
+    .None
+}
+
+/// A fetched expert can serve multiple routes of this request.
+pub fn request_counts(before: (u64,u64,u64), after: (u64,u64,u64)) -> (u64,u64,u64) {
+    let hits = after.1.saturating_sub(before.1)
+    let reads = after.2.saturating_sub(before.2)
+    (after.0.saturating_sub(before.0).saturating_sub(hits+reads),hits,reads)
+}
+
+test "per request counts and a six GiB reserve" {
+    assert request_counts((100,20,10),(380,25,12)) == (273,5,2)
+    assert tier_limit_bytes(8*1048576, 4*GIB,0,false,6*1048576) == 2*GIB
+    assert tier_limit_bytes(8*1048576, 4*GIB,0,false) == 0
+    let row = Stats { model: "voice", nano_slots_target: 288, host_tier_mib: 16384 }
+    row.apply(Settings { model: "voice", keep_free_mib: .Some(6144) })
+    row.explain_memory(MemoryPlan { capacity: GIB, pressure: true })
+    assert row.host_tier_why.contains("6144 MiB")
+}
+
+// The desktop reserve gates growth. Release existing locks at the driver floor (6 GB).
+priv fn Credit.check_free(mut loan: Credit, free: u64, reserve: u64) {
+    loan.pressure = free < reserve + (if loan.pressure { 262144u64 } else { 0u64 })
+    loan.release_tier = free < std.num.min(reserve,5859375u64)
+}
+
+priv fn Credit.paused_limit(loan: Credit, target: u64, existing: u64) -> u64 {
+    if loan.release_tier || existing > target { 0 } else { existing }
+}
+
+test "the desktop reserve pauses growth without losing a warm store" {
+    let loan = Credit {}
+    loan.check_free(12960*1024,RESERVE_KIB)
+    assert loan.pressure && !loan.release_tier
+    assert loan.paused_limit(16*GIB,16*GIB) == 16*GIB && loan.paused_limit(16*GIB,0) == 0
+    loan.check_free(RESERVE_KIB,RESERVE_KIB)
+    assert loan.pressure
+    loan.check_free(RESERVE_KIB+262144,RESERVE_KIB)
+    assert !loan.pressure
+    loan.check_free(5859374,RESERVE_KIB)
+    assert loan.release_tier && loan.paused_limit(16*GIB,16*GIB) == 0
 }

@@ -40,7 +40,17 @@ pub fn decode(body: [u8], chat: bool) -> eng_api.Request fails { Bad } {
     let r = try {
         if chat { eng_api.chat_request(body)? } else { eng_api.completion_request(body)? }
     } catch { eng_api.Error { message } => fail Bad { message } }
-    if chat { normalize_history(mut r)? }
+    checked(move r)?
+}
+
+/// Decodes the body of a `/v1/messages` request.
+pub fn decode_messages(body: [u8]) -> eng_api.Request fails { Bad } {
+    let r = eng_api.anthropic_request(body) catch { eng_api.Error { message } => fail Bad { message } }
+    checked(move r)?
+}
+
+priv fn checked(move r: eng_api.Request) -> eng_api.Request fails { Bad } {
+    normalize_history(mut r)?
     if r.response_format is .Schema { choice, .. } && choice == "none" { r.tools = [] }
     let s = sampling(r)
     let params = Params { temp: s.temperature, top_p: s.top_p, top_k: s.top_k, min_p: s.min_p }

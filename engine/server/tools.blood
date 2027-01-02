@@ -354,9 +354,11 @@ pub struct ToolOutput {
     priv pending: str = "",
     priv response: eng_api.Response,
     priv started: bool = false,
+    /// Set for a request through `/v1/messages`.
+    priv anthropic: Option<eng_api.AnthropicStream> = .None,
 }
 
-pub fn ToolOutput.new(r: Reply, style: ToolStyle, tail: str) -> ToolOutput {
+pub fn ToolOutput.new(r: Reply, style: ToolStyle, tail: str, prompt_tokens: u64 = 0) -> ToolOutput {
     let bracket = tail.trim().ends_with("[THINK]") || style == .Nano
     let section = if style == .Inkling { Section.Header }
     else if style == .Muse { Section.FirstHeader }
@@ -366,7 +368,8 @@ pub fn ToolOutput.new(r: Reply, style: ToolStyle, tail: str) -> ToolOutput {
     else { Section.Prose }
     let parser = eng_api.StreamParser.new()
     let response = eng_api.Response { id: r.id.clone(), created: r.created, model: r.model.clone() }
-    ToolOutput { parser, style, bracket, section, response }
+    let anthropic: Option<eng_api.AnthropicStream> = if r.asked.anthropic { .Some(eng_api.AnthropicStream.new(prompt_tokens)) } else { .None }
+    ToolOutput { parser, style, bracket, section, response, anthropic }
 }
 
 /// Hold a partial recipient or delimiter across reads. A call is
@@ -454,6 +457,22 @@ priv fn ToolOutput.section_events(mut o: ToolOutput, tools: [std.json.Value], de
     events
 }
 
+/// One event in the shape the client asked for.
+priv fn ToolOutput.event(mut o: ToolOutput, r: Reply, move event: eng_api.StreamEvent) -> str {
+    if o.anthropic is .Some(held) {
+        let stream = held
+        let out = eng_api.anthropic_sse(r.id, r.model, event, mut stream)
+        o.anthropic = .Some(stream)
+        return out
+    }
+    match move event {
+        .ToolCall(call) => call_events(r, call, o.response.tool_calls.len()),
+        .Content(text) => r.chunk(false, text, .None, .None),
+        .Done { finish_reason, usage } => "${r.chunk(false, "", .Some(finish_reason), .Some(move usage))}${eng_api.sse_done()}",
+        .Reasoning(text) => eng_api.chat_event_sse(r.id, r.model, r.created, .Reasoning(move text)),
+    }
+}
+
 /// Emit an indexed function header once, followed by UTF-8-safe argument
 /// fragments. Calls are validated before any fragment can leave the server.
 priv fn call_events(r: Reply, call: eng_api.ToolCall, index: u64) -> str {
@@ -500,7 +519,7 @@ pub fn ToolOutput.push(mut o: ToolOutput, r: Reply, delta: str, end: bool = fals
     }
     let out = ""
     if r.asked.stream && !o.started {
-        out.push(r.chunk(true, "", .None, .None))
+        if o.anthropic.is_none() { out.push(r.chunk(true, "", .None, .None)) }
         o.started = true
     }
     for event in move events {
@@ -512,16 +531,16 @@ pub fn ToolOutput.push(mut o: ToolOutput, r: Reply, delta: str, end: bool = fals
                 if !call.arguments.is_object() { fail Bad { message: "invalid tool arguments" } }
                 if call.id.is_empty() { call.id = "call_${r.id}_$index" }
                 if (o.response.tool_calls.any { old => old.id == call.id }) { fail Bad { message: "duplicate tool call ID" } }
-                if r.asked.stream { out.push(call_events(r, call, index)) }
+                if r.asked.stream { out.push(o.event(r, .ToolCall(call.clone()))) }
                 o.response.tool_calls.push(move call)
                 o.tool_name = ""
             },
             .Reasoning(t) => {
-                if r.asked.stream { out.push(eng_api.chat_event_sse(r.id, r.model, r.created, .Reasoning(move t))) }
+                if r.asked.stream { out.push(o.event(r, .Reasoning(move t))) }
                 else { o.response.reasoning.push(t) }
             },
             .Content(t) => {
-                if r.asked.stream { out.push(r.chunk(false, t, .None, .None)) }
+                if r.asked.stream { out.push(o.event(r, .Content(move t))) }
                 else { o.response.content.push(t) }
             },
             .Done { .. } => {},
@@ -534,17 +553,17 @@ pub fn ToolOutput.finish(mut o: ToolOutput, r: Reply, tail: str, reason: eng_api
     let out = o.push(r, tail, true)?
     let stop = if o.response.tool_calls.is_empty() { reason } else { eng_api.FinishReason.ToolCalls }
     if r.asked.stream {
-        out.push(r.chunk(false, "", .Some(stop), .Some(usage.clone())))
-        out.push(eng_api.sse_done())
+        out.push(o.event(r, .Done { finish_reason: stop, usage: usage.clone() }))
         return out
     }
     o.response.finish_reason = stop
     o.response.usage = usage.clone()
-    eng_api.chat_response(r.asked, o.response)
+    if r.asked.anthropic { eng_api.anthropic_response(r.asked, o.response) } else { eng_api.chat_response(r.asked, o.response) }
 }
 
 pub fn ToolOutput.error(o: ToolOutput, stream: bool, problem: Bad) -> str needs { std.sys.Stdio } {
-    tool_error(stream, problem, o.tool_name)
+    let out = tool_error(stream, problem, o.tool_name)
+    if stream && o.anthropic.is_some() { eng_api.anthropic_error_sse(problem.message, "api_error") } else { out }
 }
 
 pub fn tool_error(stream: bool, problem: Bad, name: str) -> str needs { std.sys.Stdio } {

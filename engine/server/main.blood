@@ -6,6 +6,8 @@ namespace server
 pub struct Cli {
     @cli.Command(positional: true, value_name: "MODEL.gguf", help: "one or more [NAME=]FILE[,SECOND_SHARD] arguments")
     models: Vec<str>,
+    @cli.Command(last_wins: true, default: "16384", help: "Keep this much RAM available in MiB when filling Nano expert stores.")
+    keep_free_mib: u32,
     @cli.Command(last_wins: true, default: "8095", value_name: "PORT", help: "Listen on this local port, or use 0 to choose a free port and print it.")
     port: u16,
     @cli.Command(default: "127.0.0.1", help: "Use 127.0.0.1 or localhost to serve only this computer.")
@@ -153,7 +155,7 @@ priv fn Cli.context_for(c: Cli, names: [str], models: [eng_model.Model], room: u
     if swarm != .Off && !(models.any { m => m.family() == .Llama }) {
         fail Bad { message: "--swarm needs a plain attention model such as Qwen3. Dory 2 already uses --chats." }
     }
-    let defaults = Defaults { swarm, suspend_mib: c.suspend_mib, chats: c.chats, nano_slots: c.nano_slots, params: SamplingFlags { temp: c.temp.map { move x => x.to_f32() }, top_p: c.top_p.map { move x => x.to_f32() }, top_k: c.top_k, min_p: c.min_p.map { move x => x.to_f32() } }, fast: c.fast, exact: c.exact, learned_fill: c.learned_fill, cache: c.cache.clone(), overflow: c.overflow.clone() }
+    let defaults = Defaults { swarm, keep_free_mib: c.keep_free_mib, suspend_mib: c.suspend_mib, chats: c.chats, nano_slots: c.nano_slots, params: SamplingFlags { temp: c.temp.map { move x => x.to_f32() }, top_p: c.top_p.map { move x => x.to_f32() }, top_k: c.top_k, min_p: c.min_p.map { move x => x.to_f32() } }, fast: c.fast, exact: c.exact, learned_fill: c.learned_fill, cache: c.cache.clone(), overflow: c.overflow.clone() }
     Context.new(models, names, 0, if !c.gpu { .Cpu } else if c.cpu_fallback { .PreferGpu } else { .Gpu }, c.idle_load_file, c.idle_load, c.nano_context, defaults, c.routing, c.key_file, c.routing_slots, room)?
 }
 

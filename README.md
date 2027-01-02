@@ -12,6 +12,7 @@ hemogoblin is an OpenAI-compatible server for local GGUF files. Pick a model in 
 - **Keep several models on one GPU.** Small models stay loaded together. Bigger ones take turns.
 - **Give many agents one model.** Qwen3 4B can read the instructions they share once for the whole group.
 - **Pick up a long chat.** When the previous turn is cached, the engine reads only the new tokens.
+- **Use it from Claude Code.** The engine also answers Anthropic-style `/v1/messages` requests, with streaming and tool calls.
 - **Run one small program.** The engine reads GGUF and serves requests without Python or the CUDA toolkit.
 
 > [!WARNING]

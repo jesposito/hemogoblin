@@ -5,6 +5,8 @@ priv const ROUTE_HEALTH: u32 = 1
 priv const ROUTE_MODELS: u32 = 2
 priv const ROUTE_CHAT: u32 = 3
 priv const ROUTE_TEXT: u32 = 4
+priv const ROUTE_MESSAGES: u32 = 20
+priv const ROUTE_COUNT: u32 = 21
 
 priv const ROUTE_STATUS: u32 = 5
 priv const ROUTE_CHATS: u32 = 7
@@ -86,6 +88,9 @@ pub struct Stats {
     memory_why: str = "",
     nano_slots_why: str = "",
     host_tier_why: str = "",
+    keep_free_mib: u32 = 16384,
+    /// Tokens Nano may think before it must answer. Zero leaves it to the request.
+    thinking_limit: u64 = 0,
     temp: f32 = 0.8,
     top_p: f32 = 0.95,
     top_k: u64 = 40,
@@ -107,6 +112,7 @@ pub struct Stats {
     host_tier_hits: u64 = 0,
     host_tier_reads: u64 = 0,
     host_tier_filling: bool = false,
+    host_tier_covered: bool = false,
     host_tier_steps: u64 = 0,
     host_tier_known: u64 = 0,
     cache: str = "f32",
@@ -273,6 +279,7 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
         if row.overflow.is_none() && modes[i].ram { row.overflow = .Some(defaults.overflow.clone()) }
         row.validate(modes[i])?
         let stat = Stats {
+            keep_free_mib: if modes[i].host { defaults.keep_free_mib } else { 16384 },
             host_tier_auto: modes[i].host, host_tier_mib: if modes[i].host { 166 } else { 0 },
             nano_slots_auto: modes[i].host && defaults.nano_slots.is_none(),
             nano_slots_target: if modes[i].host { defaults.nano_slots ?? 16 } else { 0 },
@@ -283,7 +290,8 @@ pub fn Context.new(models: [eng_model.Model], names: [str], context: u64, backen
             chats_kept: "${chats_kept(models[i].family(), backend != .Cpu, defaults.suspend_mib)}${if backend != .Cpu && models[i].keeps_places() { places_kept(defaults.suspend_mib) } else { "" }}",
             model: names[i].clone(), context: limit }
         if modes[i].swarm != .Off {
-            stat.chats_kept = if modes[i].swarm == .Shared { "copies matching prompt tokens from open chats and wipes each chat when it ends." }
+            stat.chats_kept = if modes[i].swarm == .Shared && backend != .Cpu { "copies matching prompt tokens and keeps the last shared beginning in an idle place." }
+                else if modes[i].swarm == .Shared { "copies matching prompt tokens from open chats and wipes each chat when it ends." }
                 else { "reads each prompt separately and wipes each chat when it ends." }
         }
         stat.init_sampling(models[i].sampling_hints(), params, text[i].sampling_mode(models[i].family()))
@@ -403,7 +411,7 @@ priv fn Context.announce(ctx: Context) needs { std.sys.Stdio } {
         if !row.memory_why.is_empty() { std.sys.Stdio.eprintln("server: ${row.model} ${row.memory_why}") }
         if !row.nano_slots_why.is_empty() {
             std.sys.Stdio.eprintln("server: ${row.model} ${row.nano_slots_why}")
-            std.sys.Stdio.eprintln("server: ${row.model} ${row.host_tier_why}")
+            std.sys.Stdio.eprintln("server: ${row.model} ${row.host_tier_why} Keep ${row.keep_free_mib} MiB available for other work (--keep-free-mib or keep_free_mib).")
         }
     }
 }
@@ -482,10 +490,32 @@ priv fn pick_width(s: forward.Sampling, requested: Option<u64>, vocab: u64, cons
     if s.temperature > 0.0 && k == s.top_k && k > 0 && k <= 64 && k < vocab { .Some(k) } else { .None }
 }
 
+/// A request that names its own limit, or asks for high or max, keeps its choice.
+priv fn thinking_budget(r: eng_api.Request, limit: u64) -> Option<u64> {
+    if limit == 0 || r.thinking_budget.is_some() || r.reasoning_effort == .Some("high") || r.reasoning_effort == .Some("max") { return r.thinking_budget }
+    .Some(limit)
+}
+
+/// How many tokens an Anthropic request would take. Nothing is generated.
+priv fn Context.count(ctx: Context, body: [u8]) -> http.Outcome needs { std.sys.Clock } {
+    let r = decode_messages(body) catch { Bad { message } => return refuse(400u16, message) }
+    let i = if r.model.is_empty() { 0u64 } else {
+        ctx.routes.lookup(r.model) ?? return refuse(404u16, "Unknown model. Choose a name from /v1/models.")
+    }
+    r.reasoning_effort = ctx.text[i].effort(r.reasoning_effort)
+    let prompt = ctx.prompt(i, r) catch { Bad { message } => return refuse(400u16, message) }
+    http.Outcome.Reply(http.Response.json(200u16, TokenCount { input_tokens: prompt.len() }))
+}
+
+@derive(std.Json, Copy)
+priv struct TokenCount { input_tokens: u64 }
+
 /// Decodes one request and queues it. Runs on a worker.
-priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u64, conn: u64 = 0) -> http.Outcome needs { std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u64, conn: u64 = 0, anthropic: bool = false) -> http.Outcome needs { std.sys.Clock, std.sys.Stdio, std.sys.Random } {
     let started = std.sys.Clock.now()
-    let r = decode(body, chat) catch { Bad { message } => return refuse(400u16, message) }
+    let r = try {
+        if anthropic { decode_messages(body)? } else { decode(body, chat)? }
+    } catch { Bad { message } => return refuse(400u16, message) }
     let i = if r.model.is_empty() { 0u64 } else {
         let .Some(index) = ctx.routes.lookup(r.model) else { return refuse(404u16, "Unknown model. Choose a name from /v1/models.") }
         index
@@ -496,6 +526,8 @@ priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u
         if n == 0 || n > most { return refuse(400u16, "num_loops must be from 1 to $most, leave it out to use the model's own number") }
     }
     let requested = if r.model.is_empty() { ctx.names[i].clone() } else { r.model.clone() }
+    r.reasoning_effort = ctx.text[i].effort(r.reasoning_effort)
+    r.thinking_budget = thinking_budget(r, ctx.board.with { mut b => b.stats[i].thinking_limit })
     let prompt = ctx.prompt(i, r) catch { Bad { message } => return refuse(400u16, message) }
     let style = if chat { tool_style(ctx.text[i].words.chat_template() ?? "") } else { ToolStyle.Hermes }
     let rules = constraints(r, style) catch { grammar.Bad { why } => return refuse(400u16, why) }
@@ -519,7 +551,7 @@ priv fn Context.accept(ctx: Context, id: u64, body: [u8], chat: bool, created: u
         prompt,
         options: engine.Options { sampling: sampling(r), max_tokens: std.num.min(r.max_tokens ?? room, room), stop, seed },
         stop: r.stop.clone(),
-        reply: Reply { chat, id: if chat { "chatcmpl-$id" } else { "cmpl-$id" }, model: move requested, created, asked: move r },
+        reply: Reply { chat, id: if anthropic { "msg_$id" } else if chat { "chatcmpl-$id" } else { "cmpl-$id" }, model: move requested, created, asked: move r },
     }
     let verdict: Enqueue = ctx.board.with { mut b =>
         if b.gone.remove(id) { return .Gone }
@@ -589,7 +621,7 @@ priv fn Context.reject(ctx: Context, job: Job, message: str) {
             // Once the head has gone out the reason goes into the body.
             if ctx.modes[f.model].together() && f.waiter.is_none() {
                 let body = eng_api.error_body(message, "server_error")
-                let out = if job.stream { "data: $body\n\n${eng_api.sse_done()}" } else { body }
+                let out = if job.stream && job.reply.asked.anthropic { eng_api.anthropic_error_sse(message, "api_error") } else if job.stream { "data: $body\n\n${eng_api.sse_done()}" } else { body }
                 f.out.push_bytes(std.bytes.of_str(out))
             }
             ctx.notify(mut f, .Refused(message.clone()))
@@ -683,16 +715,16 @@ priv fn Job.output(job: Job, words: eng_tokens.Tokenizer) -> Vec<ToolOutput> {
     // The schema constrains the next character directly, even if the prompt
     // normally opens a thought. Only Muse and Inkling wrap JSON in a message.
     if job.reply.asked.response_format is .Schema { .. } && job.style != .Muse && job.style != .Inkling {
-        if job.reply.asked.tools.is_empty() { return [] }
-        return [ToolOutput.new(job.reply, job.style, "")]
+        if job.reply.asked.tools.is_empty() && !job.reply.asked.anthropic { return [] }
+        return [ToolOutput.new(job.reply, job.style, "", job.prompt.len())]
     }
     let n = job.prompt.len()
     let tail = words.decode(job.prompt.view_of()[n - std.num.min(n, 16)..n])
     if job.reply.asked.tools.is_empty() && job.style != .Xml && job.style != .Nano && job.style != .Muse && job.style != .Gemma && job.style != .Inkling {
         let template = words.chat_template() ?? ""
-        if !template.contains("<think>") && !template.contains("[THINK]") { return [] }
+        if !job.reply.asked.anthropic && !template.contains("<think>") && !template.contains("[THINK]") { return [] }
     }
-    [ToolOutput.new(job.reply, job.style, tail)]
+    [ToolOutput.new(job.reply, job.style, tail, job.prompt.len())]
 }
 
 /// Nano generates its own bracket tokens. Keep them in the normal sampling
@@ -1035,6 +1067,8 @@ priv layer Exchange.Front(ctx: Context, port: u16): http.Exchange {
         b.add_with_plan(http.Method.Get, "/v1/models", ROUTE_MODELS, http.BodyPlan.Discard)?
         b.add_with_plan(http.Method.Post, "/v1/chat/completions", ROUTE_CHAT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
         b.add_with_plan(http.Method.Post, "/v1/completions", ROUTE_TEXT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Post, "/v1/messages", ROUTE_MESSAGES, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
+        b.add_with_plan(http.Method.Post, "/v1/messages/count_tokens", ROUTE_COUNT, http.BodyPlan.Worker { max_bytes: .Some(MAX_BODY) })?
     }
 
     /// Answers on the reactor thread, so nothing here may wait.
@@ -1073,7 +1107,7 @@ priv layer Exchange.Front(ctx: Context, port: u16): http.Exchange {
 
     /// The request ended, however it ended.
     fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
-        if meta.route_id != ROUTE_CHAT && meta.route_id != ROUTE_TEXT { return }
+        if meta.route_id != ROUTE_CHAT && meta.route_id != ROUTE_TEXT && meta.route_id != ROUTE_MESSAGES { return }
         ctx.leave(meta.request_id)
     }
 }
@@ -1112,7 +1146,9 @@ priv layer WorkerHandler.Front(ctx: Context, port: u16): http.WorkerHandler need
             for row in waiting { if !row.cache_next_why.is_empty() { std.sys.Stdio.eprintln("server: ${row.model} ${row.cache_next_why}") } }
             return reply
         }
-        ctx.accept(meta.request_id, req.body_bytes(), meta.route_id == ROUTE_CHAT, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), meta.conn_id.raw())
+        if meta.route_id == ROUTE_COUNT { return ctx.count(req.body_bytes()) }
+        let anthropic = meta.route_id == ROUTE_MESSAGES
+        ctx.accept(meta.request_id, req.body_bytes(), meta.route_id == ROUTE_CHAT || anthropic, (std.sys.Clock.wall().ns / 1_000_000_000).to_u64(), meta.conn_id.raw(), anthropic)
     }
 }
 
@@ -1395,6 +1431,7 @@ priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_m
             },
         }
         if ready is .Some(admission) {
+            let counts: Option<(u64,u64,u64)> = if m.family() == .Nano { pool.with { mut c => c.expert_counts(i) } } else { .None }
             let first = true
             let system = if job.reply.chat && m.keeps_places() { m.text.system_end(job.prompt) } else { 0u64 }
             let reply = job.reply_at(m)
@@ -1422,6 +1459,10 @@ priv fn Context.on_card(ctx: Context, pool: std.sync.Mutex<Card>, models: [eng_m
                 }
             }) { => handle.wake() }
             pool.with { mut c =>
+                if counts is .Some(before) && c.expert_counts(i) is .Some(after) {
+                    let (card, ram, file) = request_counts(before, after)
+                    std.sys.Stdio.eprintln("server: Nano request=${job.id} card_hits=$card ram_hits=$ram file_reads=$file")
+                }
                 c.finish(i, valid) catch { eng_gpu.Error { message } => std.sys.Stdio.eprintln(message) }
                 c.record(ctx, i, std.sys.Clock.now())
                 c.report(ctx, models, ctx.limits())
@@ -2220,9 +2261,12 @@ test "Nano off blocks reasoning and a forced close permits a tool call in both r
             ctx.vocab[0] = grammar.Vocab.new(pieces, [2])
             let id: u64 = 0
             for stream in [false, true] {
+                ctx.board.with { mut b => b.stats[0].thinking_limit = if stream { 1 } else { 0 } }
                 for (off, tools, card) in [(true, false, false), (false, true, false), (false, false, false), (true, false, true), (false, true, true), (false, false, true)] {
                     id += 1
-                    let settings = if off { r#""reasoning_effort":"off","reasoning_budget_tokens":1"# }
+                    let settings = if off && stream { r#""reasoning_effort":"none","reasoning_budget_tokens":1"# }
+                        else if off { r#""reasoning_effort":"off","reasoning_budget_tokens":1"# }
+                        else if !tools && stream { r#""reasoning_effort":"minimal""# }
                         else if !tools { r#""reasoning_effort":"low","reasoning_budget_tokens":1"# }
                         else { r#""reasoning_effort":"low","reasoning_budget_tokens":1,"tools":[{"type":"function","function":{"name":"now","parameters":{"type":"object","properties":{}}}}]"# }
                     let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],$settings,\"max_tokens\":32,\"stream\":$stream,\"temperature\":0}"
@@ -2587,4 +2631,20 @@ test "review 18 a refused shared chat gets a server error in a whole reply or a 
         }?
         assert ok
     }
+}
+
+test "a model's thinking limit gives way to the request" {
+    let cases: Vec<(str, u64, u64)> = [("", 48, 48), ("", 0, 0), (r#","reasoning_effort":"low""#, 48, 48), (r#","reasoning_effort":"high""#, 48, 0),
+        (r#","reasoning_effort":"max""#, 48, 0), (r#","reasoning_budget_tokens":200"#, 48, 200)]
+    for (extra, limit, want) in cases {
+        let r = decode(std.bytes.of_str("{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]$extra}"), true)?
+        assert (thinking_budget(r, limit) ?? 0) == want
+    }
+    let row = Stats { model: "voice" }
+    row.apply(Settings { model: "voice", thinking_limit: .Some(48) })
+    assert row.thinking_limit == 48
+    row.apply(Settings { model: "voice" })
+    assert row.thinking_limit == 48
+    row.apply(Settings { model: "voice", thinking_limit: .Some(0) })
+    assert row.thinking_limit == 0
 }

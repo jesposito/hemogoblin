@@ -135,6 +135,7 @@ test "Inkling keeps message boundaries, stops at end of sampling and reports rej
         let text = Text { words, stop, bos: "", bos_id: .None, eos: "<|content_model_end_sampling|>", qwen: false }
         let messages = [eng_tokens.Message { role: "user", content: "hi" }]
         assert text.words.decode(text.chat(messages, [], .None, .Some("none"))?).contains("Thinking effort level: 0<|end_message|>")
+        assert text.effort(.Some("none")) == .Some("none")
         let .Err(Error { message }) = try text.chat(messages, [], .None, .Some("bad-value")) else { assert false; return }
         assert message.contains("reasoning_effort") && !message.contains("bad-value")
     }
@@ -159,6 +160,9 @@ test "Nano forwards low high and max, defaults to high and prefills a closed blo
         let off = text.chat(messages, [], .None, .Some("off"))?
         assert text.words.decode(off) == "<s>[INST]Hi[/INST][THINK][/THINK]"
         assert off[off.len() - 2] == 34 && off[off.len() - 1] == 35
+        assert text.chat(messages, [], .None, text.effort(.Some("none")))? == off
+        assert text.chat(messages, [], .None, text.effort(.Some("minimal")))? == text.chat(messages, [], .None, .Some("low"))?
+        assert text.effort(.Some("max")) == .Some("max") && text.effort(.None).is_none()
     }
 }
 

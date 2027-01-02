@@ -13,8 +13,8 @@ priv fn stops(cursor: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Ba
     out
 }
 
-priv fn content(cursor: std.json.Cursor) -> (str, Option<std.json.Value>) fails { std.json.Bad, Error } {
-    let .Some(value) = cursor.opt_field("content")? else { return ("", .None) }
+priv fn content(cursor: std.json.Cursor, key: str = "content") -> (str, Option<std.json.Value>) fails { std.json.Bad, Error } {
+    let .Some(value) = cursor.opt_field(key)? else { return ("", .None) }
     if value.kind()? is .Str { return (value.as_str()?, .None) }
     if value.kind()? is .Null { return ("", .None) }
     if value.kind()? is .Array {
@@ -163,14 +163,89 @@ pub fn completion_request(body: [u8]) -> Request fails { Error } {
     request
 }
 
+/// A past call in the shape chat templates read.
+priv fn anthropic_call(part: std.json.Cursor) -> std.json.Value fails { std.json.Bad } {
+    let function = std.json.object()
+    function.push("name", .Str { value: part.str_or("name", "")? })
+    function.push("arguments", json_value(part.field("input")?)?)
+    let call = std.json.object()
+    call.push("id", .Str { value: part.str_or("id", "")? })
+    call.push("type", .Str { value: "function" })
+    call.push("function", function.finish())
+    call.finish()
+}
+
+/// One Anthropic message can hold text, thoughts, calls and tool results. Each result becomes its own message.
+priv fn anthropic_messages(cursor: std.json.Cursor) -> Vec<eng_tokens.Message> fails { std.json.Bad, Error } {
+    let list = cursor.field("messages")?
+    let out: Vec<eng_tokens.Message> = []
+    while list.next_elem()? is .Some(message) {
+        let role = message.str_or("role", "")?
+        // Templates accept a system message only at the start.
+        if role == "system" { role = "user" }
+        let (text, _) = content(message)?
+        let thoughts = ""
+        let calls: Vec<std.json.Value> = []
+        let results: u64 = 0
+        if message.opt_field("content")? is .Some(found) && found.kind()? is .Array {
+            let parts = found
+            while parts.next_elem()? is .Some(part) {
+                match part.str_or("type", "")? {
+                    "thinking" => thoughts.push(part.str_or("thinking", "")?),
+                    "tool_use" => calls.push(anthropic_call(part)?),
+                    "tool_result" => {
+                        let (result, _) = content(part)?
+                        out.push(eng_tokens.Message { role: "tool", content: result, tool_call_id: part.opt_str("tool_use_id")? })
+                        results += 1
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if results > 0 && text.is_empty() { continue }
+        out.push(eng_tokens.Message {
+            role, content: text,
+            reasoning_content: if thoughts.is_empty() { .None } else { .Some(.Str { value: thoughts }) },
+            tool_calls: if calls.is_empty() { .None } else { .Some(calls) },
+        })
+    }
+    out
+}
+
+/// Tools the client runs. Anthropic's own hosted tools have no schema and are left out.
+priv fn anthropic_tools(cursor: std.json.Cursor) -> Vec<std.json.Value> fails { std.json.Bad } {
+    let out: Vec<std.json.Value> = []
+    let .Some(list) = cursor.opt_field("tools")? else { return out }
+    if !(list.kind()? is .Array) { return out }
+    while list.next_elem()? is .Some(tool) {
+        let .Some(schema) = tool.opt_field("input_schema")? else { continue }
+        let function = std.json.object()
+        function.push("name", .Str { value: tool.str_or("name", "")? })
+        function.push("description", .Str { value: tool.str_or("description", "")? })
+        function.push("parameters", json_value(schema)?)
+        let wrapped = std.json.object()
+        wrapped.push("type", .Str { value: "function" })
+        wrapped.push("function", function.finish())
+        out.push(wrapped.finish())
+    }
+    out
+}
+
+/// `thinking: {"type": "disabled"}` is how Anthropic clients say "don't think".
+priv fn anthropic_effort(cursor: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    if cursor.opt_field("thinking")? is .Some(thinking) && thinking.opt_str("type")? == .Some("disabled") { return .Some("none") }
+    reasoning_effort(cursor)?
+}
+
 pub fn anthropic_request(body: [u8]) -> Request fails { Error } {
     let cursor = std.json.Cursor.new(body)
-    let system = cursor.opt_str("system") catch {
-        _ => fail Error { message: "system must be a string" },
+    let (system, _) = content(cursor, "system") catch {
+        Error { message } => fail Error { message },
+        _ => fail Error { message: "system must be a string or a list of text blocks" },
     }
     let request = Request {
         model: cursor.str_or("model", "")?,
-        messages: messages(cursor)?,
+        messages: anthropic_messages(cursor)?,
         prompt: "",
         stream: cursor.bool_or("stream", false)?,
         max_tokens: cursor.opt_u64("max_tokens")?,
@@ -184,14 +259,15 @@ pub fn anthropic_request(body: [u8]) -> Request fails { Error } {
         stop: stops(cursor, "stop_sequences")?,
         thinking_budget: thinking_budget(cursor)?,
         num_loops: cursor.opt_u64("num_loops")?,
-        reasoning_effort: reasoning_effort(cursor)?,
+        reasoning_effort: anthropic_effort(cursor)?,
         response_format: response_format(cursor)?,
-        tools: tools(cursor)?,
+        tools: anthropic_tools(cursor)?,
+        anthropic: true,
     } catch {
         Error { message } => fail Error { message },
         _ => fail Error { message: "the body must be JSON with messages and Anthropic fields" },
     }
     if request.messages.is_empty() { fail Error { message: "messages is empty" } }
-    if system is .Some(text) { request.messages.insert(0, eng_tokens.Message { role: "system", content: text.clone() }) ?? () }
+    if !system.is_empty() { request.messages.insert(0, eng_tokens.Message { role: "system", content: system }) ?? () }
     request
 }

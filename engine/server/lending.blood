@@ -6,6 +6,9 @@ pub struct Credit {
     enabled: bool = true,
     auto_slots: bool = false,
     auto_tier: bool = false,
+    reserve_kib: u64 = RESERVE_KIB,
+    pressure: bool = false,
+    release_tier: bool = false,
     /// Experts per block to load without a setting where there is room.
     exact_wide: u64 = 0,
     fast_wide: u64 = 0,

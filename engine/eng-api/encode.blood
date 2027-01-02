@@ -445,6 +445,17 @@ priv struct ErrorEnvelope {
     error: Fault,
 }
 
+/// An error after an Anthropic stream has begun.
+pub fn anthropic_error_sse(message: str, kind: str) -> str {
+    let fault = std.json.object()
+    fault.push("type", json_str(kind))
+    fault.push("message", json_str(message))
+    let data = std.json.object()
+    data.push("type", json_str("error"))
+    data.push("error", fault.finish())
+    anthropic_event("error", data.finish())
+}
+
 pub fn error_body(message: str, kind: str) -> str {
     std.json.encode(ErrorEnvelope { error: Fault { message: message.clone(), kind: kind.clone() } })
 }
